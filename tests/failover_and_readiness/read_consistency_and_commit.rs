@@ -60,7 +60,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, e1, _, primary_addr) = cluster
+    let stream_id = cluster
         .create_stream(
             "issue5-001-e2e",
             1,
@@ -69,6 +69,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
         )
         .await
         .unwrap();
+    let (e1, _, primary_addr) = cluster.wait_stream_ready(stream_id).await.unwrap();
 
     // Write 10 records "old-0".."old-9" onto old Primary (EN1 or EN2).
     for i in 0..10u64 {

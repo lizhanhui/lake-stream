@@ -70,6 +70,7 @@ impl SuspectRegistry {
 /// persisted by the heartbeat handler via `MetadataStore::persist_node_metrics()`.
 /// Nodes with no metrics yet (just registered, first heartbeat not received) get a neutral
 /// score of 0.5 so they are neither penalized nor aggressively preferred.
+#[derive(Clone)]
 pub struct Allocator {
     store: MetadataStore,
     suspects: Arc<SuspectRegistry>,

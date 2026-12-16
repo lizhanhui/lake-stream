@@ -405,27 +405,17 @@ pub(super) fn encode<'a>(
         VariableHeader::CreateStreamResp {
             request_id,
             stream_id,
-            extent_id,
-            epoch,
-            primary_addr,
-        } => {
-            let addr_str = checked_str("primary_addr", primary_addr)?;
-            let addr_off = fbb.create_string(addr_str);
-            (
-                fb::Message::CreateStreamResp,
-                fb::CreateStreamResp::create(
-                    fbb,
-                    &fb::CreateStreamRespArgs {
-                        request_id: *request_id,
-                        stream_id: stream_id.0,
-                        extent_id: extent_id.0,
-                        epoch: epoch.0,
-                        primary_addr: Some(addr_off),
-                    },
-                )
-                .as_union_value(),
+        } => (
+            fb::Message::CreateStreamResp,
+            fb::CreateStreamResp::create(
+                fbb,
+                &fb::CreateStreamRespArgs {
+                    request_id: *request_id,
+                    stream_id: stream_id.0,
+                },
             )
-        }
+            .as_union_value(),
+        ),
         VariableHeader::CreateStreamRespError {
             request_id,
             error_code,

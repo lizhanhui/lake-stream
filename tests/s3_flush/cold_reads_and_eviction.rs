@@ -36,7 +36,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
 
     // 1. Create RF=2 S3 stream, append 50 messages, seal, and wait until Flushed.
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, _epoch, _primary_addr) = cluster
+    let stream_id = cluster
         .create_stream(
             "test-stateless-cold-read",
             2,
@@ -150,7 +150,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
     // 1. Create RF=2 S3 stream via ClusterClient and append 30 messages.
     //    This populates ClusterClient's en_pool with a TCP connection to `primary_addr`.
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, _epoch, primary_addr) = cluster
+    let stream_id = cluster
         .create_stream(
             "test-same-addr-restart-cold-read",
             2,
@@ -159,6 +159,10 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
         )
         .await
         .expect("create_stream");
+    let (_eid, _epoch, primary_addr) = cluster
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
 
     for i in 0..30usize {
         cluster
@@ -304,7 +308,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
     // Create 2 initial RF=2 S3 streams:
     // - s_resume (RF=2): verifies resumed appends after TimeBasedFlush + TTL eviction on live Primary
     // - s_rf2 (RF=2): verifies Primary kill + seal + recovery after TimeBasedFlush + TTL eviction
-    let (s_resume, _, _, _) = cluster
+    let s_resume = cluster
         .create_stream(
             "carbon003-rf2-resume",
             2,
@@ -313,7 +317,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
         )
         .await
         .unwrap();
-    let (s_rf2, _, _, pri_rf2) = cluster
+    let s_rf2 = cluster
         .create_stream(
             "carbon003-rf2-failover",
             2,
@@ -322,6 +326,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
         )
         .await
         .unwrap();
+    let (_, _, pri_rf2) = cluster.wait_stream_ready(s_rf2).await.unwrap();
 
     for sid in [s_resume, s_rf2] {
         for i in 0..20u64 {
@@ -415,7 +420,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
     }
     sleep(Duration::from_millis(400)).await;
 
-    let (s_rf3, _, _, pri_rf3) = cluster
+    let s_rf3 = cluster
         .create_stream(
             "carbon003-rf3-failover",
             3,
@@ -424,6 +429,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
         )
         .await
         .unwrap();
+    let (_, _, pri_rf3) = cluster.wait_stream_ready(s_rf3).await.unwrap();
     for i in 0..20u64 {
         let r = cluster
             .append(s_rf3, Bytes::from(format!("idle-{}-msg-{i}", s_rf3.0)))

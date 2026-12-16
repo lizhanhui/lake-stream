@@ -41,7 +41,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
         setup_cluster_with_s3(1, &bucket, &namespace, path_style).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "test-graceful-shutdown-s3-drain",
             1,
@@ -56,6 +56,10 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
         )
         .await
         .expect("create_stream");
+    let (_eid, epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
 
     // Append enough records to trigger multiple autonomous extent seals back-to-back,
     // then seal via SM and IMMEDIATELY call `primary_en.stop().await` without waiting.
@@ -189,7 +193,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // 1. Create RF=1 S3 stream while ONLY en1 is alive -> guaranteed on en1!
-    let (s_rf1, _, _, pri_rf1) = cluster
+    let s_rf1 = cluster
         .create_stream(
             "carbon004-rf1-active-s3",
             1,
@@ -198,6 +202,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
         )
         .await
         .unwrap();
+    let (_, _, pri_rf1) = cluster.wait_stream_ready(s_rf1).await.unwrap();
     assert_eq!(pri_rf1, en1_addr);
 
     // Append 15 records into s_rf1's Active extent WITHOUT calling sm.seal()!
@@ -254,7 +259,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     let mut en3_primaries = 0u32;
     let mut dummy = 0u32;
     while (en2_primaries < en1_primaries || en3_primaries < en1_primaries) && dummy < 16 {
-        let (_, _, _, pri) = cluster
+        let dummy_sid = cluster
             .create_stream(
                 &format!("carbon004-dummy-{dummy}"),
                 1,
@@ -263,6 +268,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             )
             .await
             .unwrap();
+        let (_, _, pri) = cluster.wait_stream_ready(dummy_sid).await.unwrap();
         if pri == en1_addr {
             en1_primaries += 1;
         } else if pri == en2_addr {
@@ -276,7 +282,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     let mut s_rf2 = None;
     let mut last_pri = String::new();
     for attempt in 0..8u32 {
-        let (sid, _, _, pri) = cluster
+        let sid = cluster
             .create_stream(
                 &format!("carbon004-rf2-failover-{attempt}"),
                 2,
@@ -285,6 +291,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             )
             .await
             .unwrap();
+        let (_, _, pri) = cluster.wait_stream_ready(sid).await.unwrap();
         info!(
             "[test] s_rf2 attempt={attempt} primary={pri} (en1={en1_addr}, dummies={dummy}, counts=({en1_primaries},{en2_primaries},{en3_primaries}))"
         );
@@ -469,7 +476,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
-    let (stream_id, _, _, _) = cluster
+    let stream_id = cluster
         .create_stream(
             "carbon009-rolling-restart-rf2",
             2,

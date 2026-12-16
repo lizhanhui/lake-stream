@@ -38,7 +38,7 @@ async fn primary_flushes_sealed_extent_to_s3() {
 
     // Create stream RF=2, StorageClass::S3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "test-s3-flush",
             2,
@@ -47,6 +47,10 @@ async fn primary_flushes_sealed_extent_to_s3() {
         )
         .await
         .expect("create_stream");
+    let (_eid, epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
     info!("[test] Stream {stream_id} created, primary={primary_addr}");
 
     // Append messages.
@@ -112,7 +116,7 @@ async fn dr_flush_after_primary_killed() {
 
     // Create stream RF=3.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "test-dr-flush",
             3,
@@ -121,6 +125,10 @@ async fn dr_flush_after_primary_killed() {
         )
         .await
         .expect("create_stream");
+    let (_eid, epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
     info!("[test] Stream {stream_id}, RF=3, primary={primary_addr}");
 
     // Append messages.
@@ -193,7 +201,7 @@ async fn staleness_scan_triggers_dr_flush() {
 
     // Create stream RF=2 with tiny extent capacity to trigger extent-full quickly.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _eid, _epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "test-staleness-flush",
             2,
@@ -206,6 +214,10 @@ async fn staleness_scan_triggers_dr_flush() {
         )
         .await
         .expect("create_stream");
+    let (_eid, _epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
     info!("[test] Stream {stream_id}, RF=2, primary={primary_addr}, capacity=1024");
 
     // Append enough to fill the 1KiB extent and trigger EN-initiated seal.
@@ -303,7 +315,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // Create RF=1 S3 stream and append 12 records into E1 (Active in EN RAM).
-    let (stream_id, e1, _, _) = cluster
+    let stream_id = cluster
         .create_stream(
             "carbon005-rf1-staleness-rescue",
             1,
@@ -312,6 +324,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
         )
         .await
         .unwrap();
+    let (e1, _, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
     for i in 0..12u64 {
         let r = cluster
             .append(stream_id, Bytes::from(format!("rf1-stale-{i}")))
@@ -395,7 +408,7 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
     sleep(Duration::from_millis(600)).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, extent_id, epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "carbon016-unrecoverable-partial",
             1,
@@ -404,6 +417,7 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
         )
         .await
         .unwrap();
+    let (extent_id, epoch, primary_addr) = sm_client.wait_stream_ready(stream_id).await.unwrap();
     assert_eq!(primary_addr, en_addr);
 
     // Write 3 records ([0, 3)) to the EN.

@@ -354,12 +354,45 @@ impl StreamManagerStore {
         extent_id: ExtentId,
         start_offset: u64,
     ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
+        self.try_replace_unready_epoch_excluding_locked(
+            permit,
+            stream_id,
+            expected_epoch,
+            extent_id,
+            start_offset,
+            &[],
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn try_replace_unready_epoch_excluding_locked(
+        &self,
+        permit: &StreamPermit,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        start_offset: u64,
+        exclude_addrs: &[String],
+        require_non_excluded: bool,
+    ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
         let Some(stream_row) = self.store.get_stream(stream_id).await? else {
             return Ok(None);
         };
         let rf = stream_row.replication_factor as usize;
         let quorum = rf / 2 + 1;
-        let nodes = self.allocator.pick_nodes(rf, quorum).await?;
+        let nodes = self
+            .allocator
+            .pick_nodes_excluding(rf, quorum, exclude_addrs)
+            .await?;
+        if require_non_excluded
+            && nodes
+                .iter()
+                .any(|n| exclude_addrs.iter().any(|ex| ex == &n.addr))
+        {
+            return Ok(None);
+        }
         let new_replicas: Vec<(String, u8)> = nodes
             .iter()
             .enumerate()
@@ -450,7 +483,7 @@ impl StreamManagerStore {
                             .await?;
                         Ok(Some((confirmed_epoch, Offset(0), primary_addr)))
                     }
-                    DriveOutcome::Failed(e) => Err(e),
+                    DriveOutcome::Failed { err: e, .. } => Err(e),
                 }
             }
         }

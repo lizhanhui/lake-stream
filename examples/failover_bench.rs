@@ -228,10 +228,14 @@ async fn setup_streams(sm_addr: &str, prefix: &str, num_streams: usize, rf: u8) 
     let mut metas = Vec::with_capacity(num_streams);
     for i in 0..num_streams {
         let name = format!("{prefix}-s{i}");
-        let (sid, _eid, epoch, primary) = sm
+        let sid = sm
             .create_stream(&name, rf, StorageClass::S3, policy)
             .await
             .unwrap_or_else(|e| panic!("create_stream({name}) failed: {e}"));
+        let (_eid, epoch, primary) = sm
+            .wait_stream_ready(sid)
+            .await
+            .unwrap_or_else(|e| panic!("wait_stream_ready({name}) failed: {e}"));
         let extents = sm
             .describe_stream(sid, 1)
             .await

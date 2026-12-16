@@ -95,7 +95,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // Small capacity (64 KiB) with cache=1 so autonomous rollover + S3 flush + eviction happen fast.
-    let (stream_id, _e1, _ep1, _) = cluster
+    let stream_id = cluster
         .create_stream(
             "kafka-cold-s3-timestamps",
             1,
@@ -301,7 +301,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
-    let (stream_id, _e1, _ep1, _) = cluster
+    let stream_id = cluster
         .create_stream(
             "ts-issue1-all-trimmed",
             1,

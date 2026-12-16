@@ -16,14 +16,14 @@ use super::schema::{
     StreamRecord, TransitionEventRecord, TransitionRecord, cf, decode_inventory,
     decode_stream_id_bytes, decode_transition_non_terminal_key, extent_key, extent_stream_prefix,
     hot_extent_state_prefix, hot_extent_state_stream_prefix, prefix_upper_bound,
-    replica_epoch_prefix, stream_key, transition_event_prefix, transition_key,
-    transition_stream_prefix,
+    replica_epoch_prefix, replica_stream_prefix, stream_key, transition_event_prefix,
+    transition_key, transition_stream_prefix,
 };
 use crate::metadata::types::{
     ActivationState, AllocationSnapshot, ClusterInventorySnapshot, DrainSafetyStatus,
     EpochTransitionEventRow, EpochTransitionRow, ExtentRow, NodeRow, Phase2State, SealContext,
-    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow,
-    TransitionKind,
+    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamCleanupTargets,
+    StreamReplicaRow, StreamRow, TransitionKind,
 };
 
 fn db_err(ctx: &str, e: impl std::fmt::Display) -> StorageError {
@@ -666,7 +666,7 @@ impl<'a> SnapReader<'a> {
         {
             let (_, v) = item.map_err(|e| db_err("scan streams without mutable", e))?;
             let s = StreamRecord::decode(&v)?;
-            if mutable_streams.contains(&s.stream_id) {
+            if s.epoch.0 == 0 || mutable_streams.contains(&s.stream_id) {
                 continue;
             }
             let epoch_sealed = self.has_seal_only_transition(s.stream_id, s.epoch)?;
@@ -1056,6 +1056,51 @@ impl<'a> SnapReader<'a> {
         }
         draining.extend(dead);
         Ok(draining)
+    }
+
+    pub fn get_stream_cleanup_targets(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<StreamCleanupTargets, StorageError> {
+        let mut s3_keys = Vec::new();
+        for ext in self.list_stream_extents(stream_id)? {
+            if let Some(key) = ext.s3_key
+                && !key.is_empty()
+            {
+                s3_keys.push(key);
+            }
+        }
+
+        let live_by_addr = self.live_nodes_by_addr()?;
+        let mut alive_replica_addrs = Vec::new();
+        let mut seen_addrs = HashSet::new();
+        let prefix = replica_stream_prefix(stream_id);
+        let iter = self.snap.iterator_cf(
+            cf(self.db, CF_REPLICAS),
+            IteratorMode::From(&prefix, Direction::Forward),
+        );
+        for item in iter {
+            let (k, v) = item.map_err(|e| db_err("get_stream_cleanup_targets", e))?;
+            if !k.starts_with(&prefix) {
+                break;
+            }
+            let r = ReplicaRecord::decode(&v)?;
+            let is_live = match live_by_addr.get(&r.node_addr) {
+                Some(n) => {
+                    matches!(n.state, NodeState::Alive | NodeState::Draining)
+                        && (r.node_incarnation == 0 || r.node_incarnation == n.incarnation_id)
+                }
+                None => false,
+            };
+            if is_live && seen_addrs.insert(r.node_addr.clone()) {
+                alive_replica_addrs.push(r.node_addr);
+            }
+        }
+
+        Ok(StreamCleanupTargets {
+            alive_replica_addrs,
+            s3_keys,
+        })
     }
 
     pub fn describe_stream_extents(

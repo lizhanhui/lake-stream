@@ -56,7 +56,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // ── Part A: Transient failover failure retries on later ticks without new node transition ──
-    let (stream_a, _, ep_a, primary_a) = cluster
+    let stream_a = cluster
         .create_stream(
             "issue007-retry",
             2,
@@ -65,6 +65,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         )
         .await
         .unwrap();
+    let (_, ep_a, primary_a) = cluster.wait_stream_ready(stream_a).await.unwrap();
     assert_eq!(ep_a, Epoch(1));
     cluster
         .append(stream_a, Bytes::from_static(b"a-0"))
@@ -140,7 +141,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let en4 = ExtentNode::start(make_en_cfg()).await;
     sleep(Duration::from_millis(700)).await;
 
-    let (stream_b, _, _, primary_b) = cluster
+    let stream_b = cluster
         .create_stream(
             "issue007-disconnect",
             2,
@@ -149,6 +150,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         )
         .await
         .unwrap();
+    let (_, _, primary_b) = cluster.wait_stream_ready(stream_b).await.unwrap();
     cluster
         .append(stream_b, Bytes::from_static(b"b-0"))
         .await
@@ -263,7 +265,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         scale_factor: 1,
         enable_extent_pool: false,
     };
-    let (s_mem, _, _, primary_mem) = cluster
+    let s_mem = cluster
         .create_stream(
             "issue3-001-mem-client",
             2,
@@ -272,6 +274,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         )
         .await
         .unwrap();
+    let (_, _, primary_mem) = cluster.wait_stream_ready(s_mem).await.unwrap();
 
     // Append 12 x 256B records -> forces autonomous rollovers across 3+ extents ahead of metadata.
     let n_mem = 12u64;
@@ -353,7 +356,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     // ── Part 2: Heartbeat-checker detects in-place Primary restart via incarnation_id (no client seal!) ──
     // Create the RF=3 S3 stream after Part 1's node restart so all 3 replicas hold live epoch-1
     // state, then restart ONLY its Primary (single-node fault within RF=3 quorum tolerance).
-    let (s_hb, _, _, primary_hb) = cluster
+    let s_hb = cluster
         .create_stream(
             "issue3-001-s3-hb",
             3,
@@ -362,6 +365,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         )
         .await
         .unwrap();
+    let (_, _, primary_hb) = cluster.wait_stream_ready(s_hb).await.unwrap();
     let n_hb = 5u64;
     for i in 0..n_hb {
         let r = cluster

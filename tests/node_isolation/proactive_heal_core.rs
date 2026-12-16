@@ -70,7 +70,7 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid1, ep1, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "heal-rf3-n3",
             3,
@@ -79,6 +79,7 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
         )
         .await
         .unwrap();
+    let (eid1, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
 
     // Seed initial writes replicated to all 3 replicas.
@@ -239,7 +240,7 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, _, ep1, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "heal-rf3-zero-bump",
             3,
@@ -248,6 +249,7 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
         )
         .await
         .unwrap();
+    let (_, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("init-0")).await.unwrap();
 
@@ -321,7 +323,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
     wait_nodes_registered(&sm_client, 4, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid1, ep1, _) = cluster
+    let sid = cluster
         .create_stream(
             "heal-rf3-n4",
             3,
@@ -330,6 +332,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
         )
         .await
         .unwrap();
+    let (eid1, ep1, _) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("n4-0")).await.unwrap();
 

@@ -52,13 +52,14 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = Arc::new(ClusterClient::connect(&sm_addr).await.unwrap());
-    let (s_rf2, _, _, primary_addr) = cluster
+    let s_rf2 = cluster
         .create_stream("sigterm-rf2", 2, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
+    let (_, _, primary_addr) = cluster.wait_stream_ready(s_rf2).await.unwrap();
     let mut s_rf1_on_primary = None;
     for i in 0..8 {
-        let (sid, _, _, p_addr) = cluster
+        let sid = cluster
             .create_stream(
                 &format!("sigterm-rf1-{i}"),
                 1,
@@ -67,6 +68,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
             )
             .await
             .unwrap();
+        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
         if p_addr == primary_addr {
             s_rf1_on_primary = Some(sid);
             break;
@@ -160,7 +162,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
 
     let mut s_zero = None;
     for i in 0..10 {
-        let (sid, _, _, p_addr) = cluster
+        let sid = cluster
             .create_stream(
                 &format!("sigterm-zero-{i}"),
                 1,
@@ -169,6 +171,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
             )
             .await
             .unwrap();
+        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
         if p_addr == en_zero.addr().to_string() {
             s_zero = Some(sid);
             break;
@@ -229,7 +232,7 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let mut target_sid = None;
     for i in 0..8 {
-        let (sid, _, _, p_addr) = cluster
+        let sid = cluster
             .create_stream(
                 &format!("c1-rf1-{i}"),
                 1,
@@ -238,6 +241,7 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
             )
             .await
             .unwrap();
+        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
         if p_addr == en1.addr().to_string() {
             target_sid = Some(sid);
             break;
@@ -321,7 +325,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let mut target_sid = None;
     for i in 0..8 {
-        let (sid, _, _, p_addr) = cluster
+        let sid = cluster
             .create_stream(
                 &format!("r2-2-rf1-{i}"),
                 1,
@@ -330,6 +334,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
             )
             .await
             .unwrap();
+        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
         if p_addr == en1.addr().to_string() {
             target_sid = Some(sid);
             break;
@@ -422,7 +427,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     let en6 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-6", 5000, None)).await;
     wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
 
-    let (sid5, _, _, _) = cluster
+    let sid5 = cluster
         .create_stream("r2-5-rf5", 5, StorageClass::Memory, ExtentPolicy::default())
         .await
         .unwrap();
@@ -480,7 +485,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid, ep, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "n2-rf2-stream",
             2,
@@ -489,6 +494,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
         )
         .await
         .unwrap();
+    let (eid, ep, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep, Epoch(1));
     assert_eq!(eid, ExtentId(1));
 
@@ -609,14 +615,16 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid_rf1, _, _, pri_rf1) = cluster
+    let sid_rf1 = cluster
         .create_stream("sm-down-rf1", 1, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
-    let (sid_rf2, _, _, pri_rf2) = cluster
+    let (_, _, pri_rf1) = cluster.wait_stream_ready(sid_rf1).await.unwrap();
+    let sid_rf2 = cluster
         .create_stream("sm-down-rf2", 2, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
+    let (_, _, pri_rf2) = cluster.wait_stream_ready(sid_rf2).await.unwrap();
 
     for i in 0..8u64 {
         cluster

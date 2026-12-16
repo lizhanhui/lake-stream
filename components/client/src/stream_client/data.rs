@@ -12,13 +12,18 @@ use crate::{AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOu
 
 impl StreamClient {
     /// Create a new stream on the StreamManager (defaults to [`TimestampType::LogAppendTime`]).
+    ///
+    /// Stream creation is declarative: StreamManager persists the desired stream
+    /// specification and returns `StreamId` immediately while reconciling replica
+    /// placement and ExtentNode registration asynchronously. Use
+    /// [`Self::wait_stream_ready`] when a caller needs an active `(ExtentId, Epoch, primary_addr)`.
     pub async fn create_stream(
         &self,
         name: &str,
         replication_factor: u8,
         storage_class: StorageClass,
         policy: ExtentPolicy,
-    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+    ) -> Result<StreamId, StorageError> {
         self.create_stream_with_timestamp_type(
             name,
             replication_factor,
@@ -38,7 +43,7 @@ impl StreamClient {
         storage_class: StorageClass,
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
-    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+    ) -> Result<StreamId, StorageError> {
         let req = Frame::new(
             VariableHeader::CreateStream {
                 request_id: self.alloc_request_id(),
@@ -54,17 +59,7 @@ impl StreamClient {
         Self::check_error(&resp)?;
 
         match &resp.variable_header {
-            VariableHeader::CreateStreamResp {
-                stream_id,
-                extent_id,
-                epoch,
-                primary_addr,
-                ..
-            } => {
-                let addr = String::from_utf8_lossy(primary_addr).to_string();
-                self.cache_primary(*stream_id, &addr).await;
-                Ok((*stream_id, *extent_id, *epoch, addr))
-            }
+            VariableHeader::CreateStreamResp { stream_id, .. } => Ok(*stream_id),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected CreateStreamResp, got {:?}", other.opcode()),
             }

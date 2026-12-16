@@ -51,14 +51,16 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     wait_nodes_registered(&sm_client, 4, Duration::from_secs(5)).await;
 
     let cluster = Arc::new(ClusterClient::connect(&sm_addr).await.unwrap());
-    let (s_rf3, _, ep_rf3, primary_rf3_addr) = cluster
+    let s_rf3 = cluster
         .create_stream("iso-rf3", 3, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
-    let (s_rf1, _, ep_rf1, _) = cluster
+    let (_, ep_rf3, primary_rf3_addr) = cluster.wait_stream_ready(s_rf3).await.unwrap();
+    let s_rf1 = cluster
         .create_stream("iso-rf1", 1, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
+    let (_, ep_rf1, _) = cluster.wait_stream_ready(s_rf1).await.unwrap();
     assert_eq!(ep_rf3, Epoch(1));
     assert_eq!(ep_rf1, Epoch(1));
 
@@ -373,7 +375,7 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
     //    and kill it abruptly: heartbeat expiry MUST transition Draining -> Dead, fail
     //    over the stream, and trigger DR FlushExtent from the surviving Secondary!
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid, _, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "crash-mid-drain",
             2,
@@ -382,6 +384,7 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
         )
         .await
         .unwrap();
+    let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     for i in 0..12u64 {
         cluster
             .append(sid, Bytes::from(format!("crash-rec-{i}")))
@@ -468,7 +471,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, _eid, _, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "sweep-test",
             2,
@@ -477,6 +480,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
         )
         .await
         .unwrap();
+    let (_eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     cluster.append(sid, Bytes::from("rec-0")).await.unwrap();
 
     // 1. Mark primary Draining directly in MySQL (simulating SM crash before isolate_node
@@ -570,10 +574,11 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid, ep1, primary_addr) = cluster
+    let sid = cluster
         .create_stream("cc-retry", 1, StorageClass::Memory, ExtentPolicy::default())
         .await
         .unwrap();
+    let (eid, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("m0")).await.unwrap();
 
@@ -669,10 +674,11 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
     //    `SeekTimestamp` steer cold reads exclusively to the strictly-`Alive` peer
     //    (demoting the `Draining` historical Primary to `is_alive = false`).
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid, _, primary_addr) = cluster
+    let sid = cluster
         .create_stream("g1-cold", 1, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
+    let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     for i in 0..5u64 {
         cluster
             .append(sid, Bytes::from(format!("cold-{i}")))

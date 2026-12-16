@@ -66,7 +66,7 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
         scale_factor: 1,
         enable_extent_pool: false,
     };
-    let (stream_id, _, ep1, en_addr) = cluster
+    let stream_id = cluster
         .create_stream_with_timestamp_type(
             "kafka-create-time-stream",
             1,
@@ -76,6 +76,7 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
         )
         .await
         .unwrap();
+    let (_, ep1, en_addr) = cluster.wait_stream_ready(stream_id).await.unwrap();
     let en_client = StreamClient::connect(&en_addr).await.unwrap();
     assert_eq!(
         meta.get_stream(stream_id)
@@ -275,7 +276,7 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
     sleep(Duration::from_millis(300)).await;
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
-    let (stream_id, _, epoch, _) = cluster
+    let stream_id = cluster
         .create_stream_with_timestamp_type(
             "rb-002-snapshot-stream",
             1,
@@ -285,6 +286,7 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
         )
         .await
         .unwrap();
+    let (_, epoch, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
 
     // Run `seek_timestamp_with_hook` for target_ts = 3500:
     //  - Query 1 (trim_offset) & Query 2 (Sealed/Flushed) execute while Extent 1 is Active
@@ -377,7 +379,7 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
     sleep(Duration::from_millis(300)).await;
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
-    let (stream_id, _, ep1, _) = cluster
+    let stream_id = cluster
         .create_stream_with_timestamp_type(
             "crb-002-mem-ct0",
             1,
@@ -387,6 +389,7 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
         )
         .await
         .unwrap();
+    let (_, ep1, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
 
     // Record Extent 1 [0..10) Sealed with CreateTime=5000 -> Extent 2 [10..?) Active,
     // then seal Extent 2 [10..20) as SealedOnly (new_extent_id=0) with CreateTime=0!

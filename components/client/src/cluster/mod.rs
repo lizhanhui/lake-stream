@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
-use common::errors::{InternalSnafu, NetworkSnafu, StorageError, UnknownStreamSnafu};
+use common::errors::{InternalSnafu, NetworkSnafu, StorageError};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId, StreamRecord,
     TimestampType,
@@ -250,10 +250,16 @@ impl ClusterClient {
         }
     }
 
-    pub(super) async fn refresh_route(
+    /// Perform a single non-blocking `DescribeStream(stream_id, 1)` lookup.
+    ///
+    /// Returns:
+    /// - `Ok(Some(route))` when a ready Primary extent is published (updating the route cache).
+    /// - `Ok(None)` when the stream exists in metadata but is still `Pending` (0 ready extents).
+    /// - `Err(StorageError::UnknownStream { .. })` when `stream_id` does not exist.
+    pub(super) async fn try_refresh_route(
         &self,
         stream_id: StreamId,
-    ) -> Result<StreamRoute, StorageError> {
+    ) -> Result<Option<StreamRoute>, StorageError> {
         let sm = self.get_sm_client().await?;
         let extents = match sm.describe_stream(stream_id, 1).await {
             Ok(e) => e,
@@ -264,11 +270,13 @@ impl ClusterClient {
             }
             Err(e) => return Err(e),
         };
-        let target = extents
+        let Some(target) = extents
             .iter()
             .find(|e| e.state == ExtentState::Mutable)
             .or_else(|| extents.first())
-            .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
+        else {
+            return Ok(None);
+        };
         let primary = target
             .replicas
             .iter()
@@ -284,17 +292,107 @@ impl ClusterClient {
             primary_addr: primary.node_addr.clone(),
         };
         self.routes.lock().await.insert(stream_id, route.clone());
-        Ok(route)
+        Ok(Some(route))
     }
 
-    /// Create a stream (default [`TimestampType::LogAppendTime`]) and cache its initial Primary route.
+    pub(super) async fn refresh_route(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<StreamRoute, StorageError> {
+        self.try_refresh_route(stream_id).await?.ok_or_else(|| {
+            InternalSnafu {
+                message: format!("stream {stream_id} has no ready extent yet"),
+            }
+            .build()
+        })
+    }
+
+    /// Wait until `stream_id` has a ready primary route published by StreamManager
+    /// (up to `timeout`), caching the route and returning `(ExtentId, Epoch, primary_addr)`.
+    pub async fn wait_stream_ready_with_timeout(
+        &self,
+        stream_id: StreamId,
+        timeout: Duration,
+    ) -> Result<(ExtentId, Epoch, String), StorageError> {
+        let deadline = Instant::now() + timeout;
+        let mut delay = Duration::from_millis(2);
+        loop {
+            let sm = self.get_sm_client().await?;
+            let extents = match sm.describe_stream(stream_id, 1).await {
+                Ok(e) => e,
+                Err(StorageError::Network { .. }) => {
+                    self.invalidate_sm_client().await;
+                    let sm = self.get_sm_client().await?;
+                    sm.describe_stream(stream_id, 1).await?
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(target) = extents
+                .iter()
+                .find(|e| e.state == ExtentState::Mutable)
+                .or_else(|| extents.first())
+                && let Some(primary) = target.replicas.iter().find(|r| r.role == 0)
+            {
+                let route = StreamRoute {
+                    epoch: target.epoch,
+                    primary_addr: primary.node_addr.clone(),
+                };
+                self.routes.lock().await.insert(stream_id, route);
+                return Ok((
+                    ExtentId(target.extent_id),
+                    target.epoch,
+                    primary.node_addr.clone(),
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "timed out waiting for stream {stream_id} to become ready after {}ms",
+                        timeout.as_millis()
+                    ),
+                }
+                .build());
+            }
+            let sleep_for = delay.min(deadline - now);
+            tokio::time::sleep(sleep_for).await;
+            delay = (delay * 2).min(Duration::from_millis(50));
+        }
+    }
+
+    /// Wait until `stream_id` has a ready primary route published by StreamManager
+    /// using this client's `request_timeout`.
+    pub async fn wait_stream_ready(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(ExtentId, Epoch, String), StorageError> {
+        self.wait_stream_ready_with_timeout(stream_id, self.request_timeout)
+            .await
+    }
+
+    pub(super) async fn refresh_route_wait_ready(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<StreamRoute, StorageError> {
+        let (_, epoch, primary_addr) = self.wait_stream_ready(stream_id).await?;
+        Ok(StreamRoute {
+            epoch,
+            primary_addr,
+        })
+    }
+
+    /// Declaratively create a stream (default [`TimestampType::LogAppendTime`]).
+    ///
+    /// Returns `StreamId` immediately once StreamManager persists the desired stream
+    /// specification. Data-plane operations (`append`, `read`, `open`) and
+    /// [`Self::wait_stream_ready`] wait for initial replica readiness when needed.
     pub async fn create_stream(
         &self,
         name: &str,
         replication_factor: u8,
         storage_class: StorageClass,
         policy: ExtentPolicy,
-    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+    ) -> Result<StreamId, StorageError> {
         self.create_stream_with_timestamp_type(
             name,
             replication_factor,
@@ -305,8 +403,8 @@ impl ClusterClient {
         .await
     }
 
-    /// Create a stream with an explicit [`TimestampType`] (`LogAppendTime` or `CreateTime`)
-    /// and cache its initial Primary route.
+    /// Declaratively create a stream with an explicit [`TimestampType`]
+    /// (`LogAppendTime` or `CreateTime`).
     pub async fn create_stream_with_timestamp_type(
         &self,
         name: &str,
@@ -314,28 +412,20 @@ impl ClusterClient {
         storage_class: StorageClass,
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
-    ) -> Result<(StreamId, ExtentId, Epoch, String), StorageError> {
+    ) -> Result<StreamId, StorageError> {
         let sm = self.get_sm_client().await?;
-        let (stream_id, extent_id, epoch, primary_addr) = sm
-            .create_stream_with_timestamp_type(
-                name,
-                replication_factor,
-                storage_class,
-                timestamp_type,
-                policy,
-            )
-            .await?;
-        self.routes.lock().await.insert(
-            stream_id,
-            StreamRoute {
-                epoch,
-                primary_addr: primary_addr.clone(),
-            },
-        );
-        Ok((stream_id, extent_id, epoch, primary_addr))
+        sm.create_stream_with_timestamp_type(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+        )
+        .await
     }
 
-    /// Open a stream by name (describe or create) and cache its Primary route.
+    /// Open a stream by name (describe or create), wait for initial readiness, and
+    /// cache its Primary route.
     pub async fn open(
         &self,
         stream_name: &str,
@@ -347,7 +437,7 @@ impl ClusterClient {
         let stream_id = sm
             .open(stream_name, replication_factor, storage_class, policy)
             .await?;
-        let _ = self.refresh_route(stream_id).await?;
+        let _ = self.refresh_route_wait_ready(stream_id).await?;
         Ok(stream_id)
     }
 

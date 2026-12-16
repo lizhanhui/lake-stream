@@ -62,9 +62,6 @@ fn create_stream_resp_round_trip() {
         VariableHeader::CreateStreamResp {
             request_id: 5,
             stream_id: StreamId(42),
-            extent_id: ExtentId(1),
-            epoch: Epoch(0),
-            primary_addr: Bytes::from_static(b"127.0.0.1:9000"),
         },
         None,
     );
@@ -76,13 +73,13 @@ fn create_stream_resp_round_trip() {
     assert_eq!(decoded.opcode(), Opcode::CreateStream);
     assert_eq!(decoded.request_id(), 5);
     assert_eq!(decoded.stream_id(), StreamId(42));
-    assert_eq!(decoded.extent_id(), ExtentId(1));
-    match &decoded.variable_header {
-        VariableHeader::CreateStreamResp { primary_addr, .. } => {
-            assert_eq!(primary_addr, &Bytes::from_static(b"127.0.0.1:9000"));
+    assert!(matches!(
+        decoded.variable_header,
+        VariableHeader::CreateStreamResp {
+            request_id: 5,
+            stream_id: StreamId(42),
         }
-        _ => panic!("expected CreateStreamResp"),
-    }
+    ));
     assert!(decoded.payload.is_none());
     assert!(buf.is_empty());
 }

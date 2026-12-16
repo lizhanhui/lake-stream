@@ -29,3 +29,564 @@ fn rf3_fallback_seal_rejects_single_secondary_to_prevent_split_brain() {
     .expect("2 sealed secondaries satisfy RF=3 seal quorum");
     assert_eq!(picked, (ExtentId(2), 1000, 1050, 2000, 2050));
 }
+
+mod stream_gate_regressions {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use common::config::{MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
+    use common::types::{ExtentPolicy, StorageClass, TimestampType};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::codec::FrameCodec;
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::Framed;
+
+    use super::*;
+    use crate::metadata::raft::RaftMetadataBackend;
+    use crate::metadata::raft::types::SmPeerNode;
+    use crate::metadata::{ActivationState, InitialActivation};
+    use crate::peer::client::PeerClientPool;
+
+    async fn start_single_node_raft_store() -> (TempDir, MetadataStore, Arc<RaftMetadataBackend>) {
+        let dir = TempDir::new().expect("tempdir");
+        let cfg = StreamManagerConfig {
+            bind_ip: "127.0.0.1".into(),
+            port: 0,
+            raft_port: 0,
+            metadata_backend: MetadataBackendKind::Raft,
+            raft_node_id: 1,
+            raft_data_dir: dir.path().to_string_lossy().to_string(),
+            raft_peers: vec![RaftPeerConfig {
+                node_id: 1,
+                raft_addr: "127.0.0.1:0".into(),
+                rpc_addr: "127.0.0.1:0".into(),
+            }],
+            raft_heartbeat_interval_ms: 50,
+            raft_election_timeout_min_ms: 150,
+            raft_election_timeout_max_ms: 300,
+            ..Default::default()
+        };
+        let peer_client = PeerClientPool::new(Duration::from_millis(500));
+        let backend = RaftMetadataBackend::start(&cfg, "127.0.0.1:0".into(), peer_client)
+            .await
+            .expect("start raft backend");
+        backend
+            .bootstrap_if_needed(
+                &cfg.raft_peers,
+                SmPeerNode {
+                    raft_addr: "127.0.0.1:0".into(),
+                    rpc_addr: "127.0.0.1:0".into(),
+                },
+            )
+            .await
+            .expect("bootstrap single-node raft");
+        backend
+            .wait_for_leader(Duration::from_secs(5))
+            .await
+            .expect("elect single-node leader");
+        let meta = MetadataStore::from_raft(Arc::clone(&backend));
+        (dir, meta, backend)
+    }
+
+    /// Spawn a lightweight mock ExtentNode answering `RegisterExtent`: fails the
+    /// first `fail_first_n` calls with `InternalError` and ACKs all later calls.
+    async fn spawn_mock_en(
+        fail_first_n: usize,
+    ) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let handle = tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                let hits_conn = Arc::clone(&hits_srv);
+                tokio::spawn(async move {
+                    let mut framed = Framed::new(sock, FrameCodec);
+                    while let Some(Ok(frame)) = framed.next().await {
+                        if let VariableHeader::RegisterExtent {
+                            request_id,
+                            extent_id,
+                            config,
+                            ..
+                        } = frame.variable_header
+                        {
+                            let n = hits_conn.fetch_add(1, Ordering::SeqCst);
+                            let resp = if n < fail_first_n {
+                                Frame::error_from_request(
+                                    &frame,
+                                    ErrorCode::InternalError,
+                                    "simulated transient register failure",
+                                    extent_id,
+                                )
+                            } else {
+                                Frame::new(
+                                    VariableHeader::RegisterExtentAck {
+                                        request_id,
+                                        stream_id: config.stream_id,
+                                        extent_id,
+                                    },
+                                    None,
+                                )
+                            };
+                            let _ = framed.send(resp).await;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, hits, handle)
+    }
+
+    /// Declarative CreateStream with 0 Alive ExtentNodes persists the desired
+    /// stream spec at Epoch(0) (`Pending`), records `placement_failed`, stays
+    /// excluded from `SealedOnly` scans, and converges to Epoch(1) `Ready` once
+    /// an ExtentNode connects. Also verifies `DescribeStream` distinguishes
+    /// an existing Pending stream (`Ok([])`) from an unknown StreamId (`UnknownStream`).
+    #[tokio::test]
+    async fn declarative_create_with_zero_nodes_reconciles_when_node_connects() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let store = StreamManagerStore::new(meta.clone());
+
+        // 0 Alive nodes -> CreateStream still succeeds declaratively at Epoch(0).
+        let create_frame = Frame::new(
+            VariableHeader::CreateStream {
+                request_id: 1,
+                stream_name: "zero-node-stream".into(),
+                replication_factor: 1,
+                storage_class: StorageClass::Memory,
+                timestamp_type: TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
+            None,
+        );
+        let resp = store.handle_frame(create_frame, None).await.unwrap();
+        let sid = match resp.variable_header {
+            VariableHeader::CreateStreamResp { stream_id, .. } => stream_id,
+            other => panic!("expected CreateStreamResp, got {other:?}"),
+        };
+
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(0));
+        // Must NOT be treated as SealedOnly while unplaced at Epoch(0).
+        assert!(
+            meta.get_streams_without_mutable_extent()
+                .await
+                .unwrap()
+                .iter()
+                .all(|s| s.stream_id != sid),
+            "Epoch(0) stream must not appear in get_streams_without_mutable_extent"
+        );
+
+        // Wait for the detached initial reconcile task (or sweep) to run with 0 nodes,
+        // recording `placement_failed` and leaving Epoch(0) Pending.
+        let _ = store.reconcile_sweep(16).await;
+        drop(store.stream_gate.acquire(sid).await);
+        let _ = store.reconcile_sweep(16).await;
+        let tr0 = meta
+            .get_advance_transition(sid, Epoch(0))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tr0.activation, ActivationState::Pending);
+        assert!(tr0.new_extent_id.is_none());
+        assert!(tr0.register_attempts >= 1);
+        assert!(tr0.last_error.is_some());
+
+        // DescribeStream on existing Pending stream returns Ok([]); unknown ID returns UnknownStream.
+        let desc_pending = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::DescribeStream {
+                        request_id: 2,
+                        stream_id: sid,
+                        count: 1,
+                        stream_name: None,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        match desc_pending.variable_header {
+            VariableHeader::DescribeStreamResp { extents, .. } => assert!(extents.is_empty()),
+            other => panic!("expected empty DescribeStreamResp for Pending stream, got {other:?}"),
+        }
+        let desc_unknown = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::DescribeStream {
+                        request_id: 3,
+                        stream_id: StreamId(99_999),
+                        count: 1,
+                        stream_name: None,
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(desc_unknown.error_code(), ErrorCode::UnknownStream as u16);
+
+        // Now an ExtentNode joins -> sweep places Epoch(1), registers it, and flips Ready.
+        let (en_addr, _hits, en_task) = spawn_mock_en(0).await;
+        meta.register_node("en-1", &en_addr, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+
+        assert_eq!(store.reconcile_sweep(16).await, 1);
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(1));
+        assert!(meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+        assert_eq!(
+            meta.get_advance_transition(sid, Epoch(0))
+                .await
+                .unwrap()
+                .unwrap()
+                .activation,
+            ActivationState::Superseded
+        );
+        assert_eq!(meta.describe_stream_extents(sid, 0).await.unwrap().len(), 1);
+
+        en_task.abort();
+        backend.shutdown().await;
+    }
+
+    /// Declarative creation never rolls back on RegisterExtent failure: the
+    /// stream stays reserved, the failing replica is marked suspect, and once a
+    /// healthy peer is available `reconcile_sweep` replaces the suspect placement.
+    /// Also verifies multi-leader handoff during Pending creation converges cleanly
+    /// and `DeleteStream` cleans up both Epoch(0) and Pending Epoch(1) streams.
+    #[tokio::test]
+    async fn declarative_create_replaces_suspect_and_converges_across_handoff() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (bad_addr, _bad_hits, bad_task) = spawn_mock_en(usize::MAX).await;
+
+        meta.register_node("en-bad", &bad_addr, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+
+        let store_a = StreamManagerStore::new(meta.clone());
+        let store_b = StreamManagerStore::new(meta.clone());
+
+        // Part A: Declarative create onto failing EN keeps stream reserved (no rollback)
+        // and marks `bad_addr` suspect; once a healthy EN joins, sweep replaces it.
+        let (sid, _tr0) = meta
+            .create_stream(
+                "suspect-replace-stream",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store_a.reconcile_sweep(16).await, 0);
+        assert!(
+            meta.get_stream_by_name("suspect-replace-stream")
+                .await
+                .unwrap()
+                .is_some(),
+            "failed RegisterExtent must keep declarative stream reserved"
+        );
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(1));
+        assert!(!meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+        assert!(store_a.is_node_suspect(&bad_addr));
+
+        // Add a healthy EN; next sweep replaces suspect Epoch(1) -> Epoch(2) Ready!
+        let (good_addr, _good_hits, good_task) = spawn_mock_en(0).await;
+        meta.register_node("en-good", &good_addr, 5000, "az-2", "pg-2")
+            .await
+            .unwrap();
+        assert_eq!(store_a.reconcile_sweep(16).await, 1);
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
+        assert!(meta.is_epoch_ready(sid, Epoch(2)).await.unwrap());
+
+        // Part B: Multi-leader handoff over one Raft backend during Epoch(0) Pending.
+        meta.mark_node_dead("en-bad").await.unwrap();
+        let (handoff_sid, tr0_handoff) = meta
+            .create_stream(
+                "handoff-declarative-stream",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        // Store B (new leader) sweeps first -> Epoch(1) Ready!
+        // (Also completes Phase 2 on `sid`'s Epoch(2) now that `en-bad` is Dead.)
+        assert!(store_b.reconcile_sweep(16).await >= 1);
+        assert!(meta.is_epoch_ready(handoff_sid, Epoch(1)).await.unwrap());
+        // Stepped-down Store A tries driving stale Epoch(0) row -> Superseded, stream stays intact!
+        let permit_a = store_a.stream_gate.acquire(handoff_sid).await;
+        let out_a = store_a
+            .drive_transition_locked(&permit_a, &tr0_handoff, None, "create_stream")
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_a,
+            super::epoch_reconciler::DriveOutcome::Superseded(Epoch(1))
+        ));
+        assert!(meta.is_epoch_ready(handoff_sid, Epoch(1)).await.unwrap());
+        assert_eq!(
+            meta.describe_stream_extents(handoff_sid, 0)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        drop(permit_a);
+
+        // Part C: DeleteStream cleans up Epoch(0) and Pending Epoch(1) streams.
+        let (ep0_sid, _) = meta
+            .create_stream(
+                "delete-epoch0-stream",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        let del0 = store_a
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::DeleteStream {
+                        request_id: 10,
+                        stream_id: ep0_sid,
+                        s3_keys: Vec::new(),
+                    },
+                    None,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!del0.is_error_response());
+        assert!(meta.get_stream(ep0_sid).await.unwrap().is_none());
+
+        let (pend_sid, _, _) = meta
+            .create_stream_with_initial_extent(
+                "delete-pending-ep1",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(good_addr.clone(), 0)],
+                Epoch(1),
+                InitialActivation::Pending,
+            )
+            .await
+            .unwrap();
+        let targets = meta.get_stream_cleanup_targets(pend_sid).await.unwrap();
+        assert_eq!(targets.alive_replica_addrs, vec![good_addr.clone()]);
+
+        bad_task.abort();
+        good_task.abort();
+        backend.shutdown().await;
+    }
+
+    /// P1-2 regression: if `reconcile_sweep` wins `StreamGate` between initial
+    /// allocation and creator registration (either failing once and bumping
+    /// activation_version, or succeeding to Ready), the creator re-reads under
+    /// the permit and succeeds without rolling back or re-registering.
+    #[tokio::test]
+    async fn p1_2_create_reconciles_transition_after_sweep_wins_gate() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+
+        // Subcase A: sweep fails 1st RegisterExtent (bumping version 0 -> 1);
+        // creator acquires gate, re-reads v1, ACKs 2nd RegisterExtent -> Ready.
+        let (en1_addr, en1_hits, en1_task) = spawn_mock_en(1).await;
+        meta.register_node("en-1", &en1_addr, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        let store = StreamManagerStore::new(meta.clone());
+
+        let (s1, e1, _stale_tr0) = meta
+            .create_stream_with_initial_extent(
+                "race-sweep-failed-first",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(en1_addr.clone(), 0)],
+                Epoch(1),
+                InitialActivation::Pending,
+            )
+            .await
+            .unwrap();
+        // Sweep wins gate first and fails against mock EN (version 0 -> 1).
+        assert_eq!(store.reconcile_sweep(16).await, 0);
+        let after_sweep = meta
+            .get_advance_transition(s1, Epoch(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_sweep.activation, ActivationState::Pending);
+        assert_eq!(after_sweep.activation_version, 1);
+
+        // Creator now acquires gate, re-reads fresh transition under permit, and registers.
+        let permit1 = store.stream_gate.acquire(s1).await;
+        let fresh1 = meta
+            .get_advance_transition(s1, Epoch(1))
+            .await
+            .unwrap()
+            .unwrap();
+        let out1 = store
+            .drive_transition_locked(
+                &permit1,
+                &fresh1,
+                Some(super::epoch_reconciler::RegInputs {
+                    config: common::types::StreamConfig {
+                        stream_id: s1,
+                        replication_factor: 1,
+                        epoch: Epoch(1),
+                        storage_class: StorageClass::Memory,
+                        timestamp_type: TimestampType::LogAppendTime,
+                        policy: ExtentPolicy::default(),
+                    },
+                    extent_id: e1,
+                    start_offset: 0,
+                    replicas: vec![(en1_addr.clone(), 0)],
+                    bootstrap: crate::metadata::EpochBootstrap::default(),
+                }),
+                "create_stream",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            out1,
+            super::epoch_reconciler::DriveOutcome::Activated(_)
+        ));
+        assert!(meta.is_epoch_ready(s1, Epoch(1)).await.unwrap());
+        assert_eq!(meta.describe_stream_extents(s1, 0).await.unwrap().len(), 1);
+        assert_eq!(en1_hits.load(Ordering::SeqCst), 2);
+        drop(permit1);
+
+        // Subcase B: sweep wins gate and succeeds -> Ready. Creator re-reads under
+        // permit and must NOT issue a duplicate RegisterExtent RPC.
+        let hits_before_b = en1_hits.load(Ordering::SeqCst);
+        let (s2, _e2, _stale_tr2) = meta
+            .create_stream_with_initial_extent(
+                "race-sweep-succeeded-first",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(en1_addr.clone(), 0)],
+                Epoch(1),
+                InitialActivation::Pending,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.reconcile_sweep(16).await, 1);
+        assert_eq!(en1_hits.load(Ordering::SeqCst), hits_before_b + 1);
+
+        let permit2 = store.stream_gate.acquire(s2).await;
+        let fresh2 = meta
+            .get_advance_transition(s2, Epoch(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(fresh2.is_ready(), "sweep must have activated s2 to Ready");
+        let out2 = store
+            .drive_transition_locked(&permit2, &fresh2, None, "create_stream")
+            .await
+            .unwrap();
+        assert!(matches!(
+            out2,
+            super::epoch_reconciler::DriveOutcome::Activated(_)
+        ));
+        assert_eq!(
+            en1_hits.load(Ordering::SeqCst),
+            hits_before_b + 1,
+            "creator must not re-register an epoch the sweep already marked Ready"
+        );
+        drop(permit2);
+
+        en1_task.abort();
+        backend.shutdown().await;
+    }
+
+    /// P2-1 regression: when a Pending epoch targets a Draining node and no
+    /// eligible replacement node exists, `reconcile_sweep` must NOT fall back to
+    /// registering the draining node; once an Alive node joins, the next sweep
+    /// replaces and activates the stream on the Alive node.
+    #[tokio::test]
+    async fn sweep_never_registers_draining_replica_when_replacement_fails() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (draining_addr, draining_hits, draining_task) = spawn_mock_en(0).await;
+
+        meta.register_node("en-draining", &draining_addr, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        let (sid, _eid, _) = meta
+            .create_stream_with_initial_extent(
+                "draining-only-stream",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(draining_addr.clone(), 0)],
+                Epoch(1),
+                InitialActivation::Pending,
+            )
+            .await
+            .unwrap();
+        meta.mark_node_draining("en-draining").await.unwrap();
+
+        let store = StreamManagerStore::new(meta.clone());
+        let repaired = store.reconcile_sweep(16).await;
+        assert_eq!(repaired, 0, "failed replacement must not count as repaired");
+        assert_eq!(
+            draining_hits.load(Ordering::SeqCst),
+            0,
+            "sweep must send zero RegisterExtent RPCs to a Draining node"
+        );
+        let tr1 = meta
+            .get_advance_transition(sid, Epoch(1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tr1.activation,
+            ActivationState::Pending,
+            "activation must remain Pending when replacement fails"
+        );
+
+        // Add an Alive replacement node: next sweep must supersede Epoch(1) -> Epoch(2) on en-alive.
+        let (alive_addr, alive_hits, alive_task) = spawn_mock_en(0).await;
+        meta.register_node("en-alive", &alive_addr, 5000, "az-2", "pg-1")
+            .await
+            .unwrap();
+
+        let repaired2 = store.reconcile_sweep(16).await;
+        assert_eq!(repaired2, 1);
+        assert_eq!(
+            draining_hits.load(Ordering::SeqCst),
+            0,
+            "draining node must still receive zero RegisterExtent RPCs"
+        );
+        assert_eq!(alive_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            meta.get_advance_transition(sid, Epoch(1))
+                .await
+                .unwrap()
+                .unwrap()
+                .activation,
+            ActivationState::Superseded
+        );
+        assert!(meta.is_epoch_ready(sid, Epoch(2)).await.unwrap());
+        let reps = meta.get_replicas(sid, Epoch(2)).await.unwrap();
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].node_addr, alive_addr);
+
+        draining_task.abort();
+        alive_task.abort();
+        backend.shutdown().await;
+    }
+}

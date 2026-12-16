@@ -222,7 +222,7 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
 
     // 4. Connect ClusterClient EXCLUSIVELY to Follower A and run full stream lifecycle!
     let cluster = ClusterClient::new(vec![follower_a_addr.clone(), follower_b_addr.clone()]);
-    let (stream_id, _, _, _) = cluster
+    let stream_id = cluster
         .create_stream(
             "raft-forwarded-stream",
             2,
@@ -395,7 +395,7 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
             .unwrap();
     }
     // Create one more stream after snapshot threshold so we verify snapshot + tail catch-up.
-    let (post_snap_sid, _, _, _) = cluster
+    let post_snap_sid = cluster
         .create_stream(
             "post-snapshot-stream",
             2,
@@ -404,6 +404,7 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         )
         .await
         .unwrap();
+    let _ = cluster.wait_stream_ready(post_snap_sid).await.unwrap();
 
     info!("Restarting stopped Raft SM node {stopped_node_id} for snapshot catch-up...");
     let restarted_cfg = make_raft_sm_config(

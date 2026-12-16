@@ -17,8 +17,8 @@ use super::schema::{
     transition_event_prefix, transition_key, transition_non_terminal_key, transition_stream_prefix,
 };
 use super::types::{
-    AllocatedTransitionWire, EpochSealResultWire, EpochTransitionRowWire, MetadataGcStatsWire,
-    NodeRowWire, RaftResponse,
+    AllocatedTransitionWire, EpochSealResultWire, EpochTransitionRowWire,
+    InitialExtentAllocationWire, MetadataGcStatsWire, NodeRowWire, RaftResponse,
 };
 use crate::metadata::types::{
     ActivationState, ClusterInventorySnapshot, Phase2State, TransitionAxis, TransitionKind,
@@ -893,6 +893,18 @@ fn dispatch_command(
                 .ok_or("missing CmdCreateStream")?;
             apply_create_stream(ctx, cmd)
         }
+        fb::RaftCommandPayload::CmdDeclareStream => {
+            let cmd = stamped
+                .payload_as_cmd_declare_stream()
+                .ok_or("missing CmdDeclareStream")?;
+            apply_declare_stream(ctx, cmd)
+        }
+        fb::RaftCommandPayload::CmdAllocateInitialExtent => {
+            let cmd = stamped
+                .payload_as_cmd_allocate_initial_extent()
+                .ok_or("missing CmdAllocateInitialExtent")?;
+            apply_allocate_initial_extent(ctx, cmd)
+        }
         fb::RaftCommandPayload::CmdDeleteStream => {
             let cmd = stamped
                 .payload_as_cmd_delete_stream()
@@ -1108,9 +1120,9 @@ fn apply_create_stream(
     })
 }
 
-fn apply_delete_stream(ctx: &mut ApplyCtx<'_>, sid: StreamId) -> Result<RaftResponse, String> {
+fn delete_stream_rows(ctx: &mut ApplyCtx<'_>, sid: StreamId) -> Result<bool, String> {
     let Some(stream) = ctx.get_stream(sid)? else {
-        return Ok(RaftResponse::Unit);
+        return Ok(false);
     };
 
     // Delete events
@@ -1165,6 +1177,170 @@ fn apply_delete_stream(ctx: &mut ApplyCtx<'_>, sid: StreamId) -> Result<RaftResp
     ctx.batch.delete_cf(cf(ctx.db, CF_STREAMS), stream_key(sid));
     ctx.inventory.streams_total = ctx.inventory.streams_total.saturating_sub(1);
 
+    Ok(true)
+}
+
+fn apply_declare_stream(
+    ctx: &mut ApplyCtx<'_>,
+    cmd: fb::CmdDeclareStream<'_>,
+) -> Result<RaftResponse, String> {
+    let name = cmd.name().unwrap_or_default();
+    if ctx
+        .db
+        .get_cf(cf(ctx.db, CF_STREAM_NAMES), name.as_bytes())
+        .map_err(|e| format!("check stream name: {e}"))?
+        .is_some()
+    {
+        return Ok(RaftResponse::ErrStreamAlreadyExists(name.to_string()));
+    }
+
+    let stream_id = StreamId(ctx.counters.next_stream_id);
+    ctx.counters.next_stream_id += 1;
+    let storage_class = StorageClass::from_u8(cmd.storage_class()).unwrap_or(StorageClass::S3);
+    let timestamp_type =
+        TimestampType::from_u8(cmd.timestamp_type()).unwrap_or(TimestampType::LogAppendTime);
+
+    let stream = StreamRecord {
+        stream_id,
+        stream_name: name.to_string(),
+        replication_factor: cmd.replication_factor(),
+        min_extent_capacity: cmd.min_capacity(),
+        max_extent_capacity: cmd.max_capacity(),
+        extent_growth_factor: cmd.scale_factor(),
+        cache_extents: cmd.cache(),
+        enable_extent_pool: cmd.enable_extent_pool(),
+        storage_class,
+        timestamp_type,
+        epoch: Epoch(0),
+        trim_offset: 0,
+        next_extent_id: 0,
+        producer_state: None,
+        created_at_ms: ctx.now_ms,
+        updated_at_ms: ctx.now_ms,
+    };
+    ctx.put_stream(&stream, true);
+
+    let inserted = ctx
+        .insert_transition(
+            stream_id,
+            Epoch(0),
+            TransitionKind::Advance,
+            None,
+            None,
+            ActivationState::Pending,
+            Phase2State::NotApplicable,
+            "create_stream",
+        )?
+        .ok_or("failed to insert Epoch(0) initial Advance transition")?;
+
+    Ok(RaftResponse::StreamDeclared {
+        stream_id: stream_id.0,
+        transition: Box::new(EpochTransitionRowWire::from(inserted.to_row(ctx.now_ms))),
+    })
+}
+
+fn apply_allocate_initial_extent(
+    ctx: &mut ApplyCtx<'_>,
+    cmd: fb::CmdAllocateInitialExtent<'_>,
+) -> Result<RaftResponse, String> {
+    let sid = StreamId(cmd.stream_id());
+    let nodes: Vec<(String, u8)> = cmd
+        .nodes()
+        .map(|v| {
+            v.iter()
+                .map(|n| (n.addr().unwrap_or_default().to_string(), n.role()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if nodes.is_empty() {
+        return Ok(RaftResponse::ErrInternal(
+            "allocate_initial_extent: empty node list".to_string(),
+        ));
+    }
+
+    let Some(mut stream) = ctx.get_stream(sid)? else {
+        return Ok(RaftResponse::ErrUnknownStream(sid.0));
+    };
+    if stream.epoch != Epoch(0) {
+        return Ok(RaftResponse::InitialExtentAllocated(
+            InitialExtentAllocationWire::AlreadyAllocated {
+                current_epoch: stream.epoch.0,
+            },
+        ));
+    }
+
+    if let Some(old) = ctx.get_transition(sid, Epoch(0), TransitionKind::Advance)? {
+        if old.activation != ActivationState::Pending || old.new_extent_id.is_some() {
+            return Ok(RaftResponse::InitialExtentAllocated(
+                InitialExtentAllocationWire::AlreadyAllocated {
+                    current_epoch: stream.epoch.0,
+                },
+            ));
+        }
+        let _ = ctx.apply_activation_cas(
+            &old,
+            ActivationState::Superseded,
+            Some(None),
+            None,
+            0,
+            "initial_extent_allocated",
+            "allocate_initial_extent",
+        );
+    }
+
+    let new_epoch = Epoch(1);
+    let initial_extent_id = ExtentId(1);
+    stream.epoch = new_epoch;
+    stream.next_extent_id = 1;
+    stream.updated_at_ms = ctx.now_ms;
+    ctx.put_stream(&stream, false);
+
+    let ext = ExtentRecord {
+        stream_id: sid,
+        extent_id: initial_extent_id,
+        epoch: new_epoch,
+        start_offset: 0,
+        end_offset: 0,
+        first_timestamp_ms: 0,
+        max_timestamp_ms: 0,
+        state: ExtentState::Mutable,
+        s3_key: None,
+        created_at_ms: ctx.now_ms,
+        immutable_at_ms: None,
+        flushed_at_ms: None,
+    };
+    ctx.put_extent(None, &ext, stream.storage_class);
+    ctx.put_replicas(sid, new_epoch, &nodes, true)?;
+
+    let inserted = ctx
+        .insert_transition(
+            sid,
+            new_epoch,
+            TransitionKind::Advance,
+            None,
+            Some(initial_extent_id),
+            ActivationState::Pending,
+            Phase2State::NotApplicable,
+            "allocate_initial_extent",
+        )?
+        .ok_or("failed to insert Epoch(1) initial Advance transition")?;
+
+    Ok(RaftResponse::InitialExtentAllocated(
+        InitialExtentAllocationWire::Allocated {
+            epoch: new_epoch.0,
+            extent_id: initial_extent_id.0,
+            allocated: Box::new(AllocatedTransitionWire {
+                transition: EpochTransitionRowWire::from(inserted.to_row(ctx.now_ms)),
+                timestamp_floor_ms: 0,
+                trim_offset: stream.trim_offset,
+                producer_state: stream.producer_state.clone().filter(|v| !v.is_empty()),
+            }),
+        },
+    ))
+}
+
+fn apply_delete_stream(ctx: &mut ApplyCtx<'_>, sid: StreamId) -> Result<RaftResponse, String> {
+    let _ = delete_stream_rows(ctx, sid)?;
     Ok(RaftResponse::Unit)
 }
 

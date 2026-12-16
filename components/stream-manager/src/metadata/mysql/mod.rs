@@ -17,10 +17,11 @@ use sqlx::{MySqlPool, Row};
 use crate::metadata::types::{
     ActivationState, AllocatedTransition, AllocationSnapshot, ClusterInventorySnapshot,
     DrainSafetyStatus, EpochBootstrap, EpochSealResult, EpochTransitionEventRow,
-    EpochTransitionRow, ExtentRow, InitialActivation, LeaderEndpoint,
+    EpochTransitionRow, ExtentRow, InitialActivation, InitialExtentAllocation, LeaderEndpoint,
     MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealContext,
-    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow,
-    TransitionAxis, TransitionKind, can_transition_activation, can_transition_phase2,
+    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamCleanupTargets,
+    StreamReplicaRow, StreamRow, TransitionAxis, TransitionKind, can_transition_activation,
+    can_transition_phase2,
 };
 
 mod embedded {

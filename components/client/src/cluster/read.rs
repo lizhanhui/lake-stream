@@ -91,6 +91,7 @@ impl ClusterClient {
         max_bytes: u32,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
         let mut last_err = None;
+        let mut waited_for_ready = false;
         for attempt in 0..2 {
             let sm = self.get_sm_client().await?;
             let extent_info = match sm.seek(stream_id, offset).await {
@@ -98,6 +99,18 @@ impl ClusterClient {
                 Err(StorageError::Network { .. }) if attempt == 0 => {
                     self.invalidate_sm_client().await;
                     continue;
+                }
+                Err(e @ StorageError::InvalidOffset { .. })
+                    if !waited_for_ready && self.routes.lock().await.get(&stream_id).is_none() =>
+                {
+                    if matches!(self.try_refresh_route(stream_id).await, Ok(None)) {
+                        waited_for_ready = true;
+                        let _ = self.wait_stream_ready(stream_id).await?;
+                        let sm = self.get_sm_client().await?;
+                        sm.seek(stream_id, offset).await?
+                    } else {
+                        return Err(e);
+                    }
                 }
                 Err(e) => return Err(e),
             };

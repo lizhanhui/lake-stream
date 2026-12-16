@@ -62,7 +62,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     // ── Part 1: Concurrent HealReplica on the same (stream, epoch) ──
-    let (sid_conc, _, ep_conc, _) = cluster
+    let sid_conc = cluster
         .create_stream(
             "heal-concurrent",
             3,
@@ -71,6 +71,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
         )
         .await
         .unwrap();
+    let (_, ep_conc, _) = cluster.wait_stream_ready(sid_conc).await.unwrap();
     cluster
         .append(sid_conc, Bytes::from("conc-0"))
         .await
@@ -121,7 +122,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
     );
 
     // ── Part 2: Non-stalled Secondary down while stalled Secondary is reachable ──
-    let (sid_keep_pri, _, ep1, primary_addr) = cluster
+    let sid_keep_pri = cluster
         .create_stream(
             "heal-keep-primary",
             3,
@@ -130,6 +131,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
         )
         .await
         .unwrap();
+    let (_, ep1, primary_addr) = cluster.wait_stream_ready(sid_keep_pri).await.unwrap();
     cluster
         .append(sid_keep_pri, Bytes::from("keep-0"))
         .await
@@ -236,7 +238,7 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
     wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid1, ep1, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "heal-rf5-two-stalled",
             5,
@@ -245,6 +247,7 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
         )
         .await
         .unwrap();
+    let (eid1, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("rf5-0")).await.unwrap();
 
@@ -384,7 +387,7 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
-    let (sid, _eid1, ep1, _primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "rf2-fast-heal",
             2,
@@ -393,6 +396,7 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
         )
         .await
         .unwrap();
+    let (_eid1, ep1, _primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
 
     for i in 0..10u64 {
@@ -536,7 +540,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
-    let (sid, _eid1, ep1, _primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "wake-incarnation-rf2",
             2,
@@ -545,6 +549,7 @@ async fn connect_incarnation_change_wakes_heartbeat_checker_immediately() {
         )
         .await
         .unwrap();
+    let (_eid1, ep1, _primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep1, Epoch(1));
 
     for i in 0..8u64 {

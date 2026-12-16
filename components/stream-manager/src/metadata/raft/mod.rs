@@ -37,9 +37,10 @@ use self::schema::{
 };
 use self::state_machine::RocksStateMachine;
 use self::types::{
-    RaftCommandData, RaftResponse, SmPeerNode, SmRaft, build_cmd_bump_epoch_and_seal_allocate,
-    build_cmd_complete_phase2, build_cmd_create_stream, build_cmd_delete_stream,
-    build_cmd_heartbeat_node, build_cmd_mark_node_alive_from_draining, build_cmd_mark_node_dead,
+    RaftCommandData, RaftResponse, SmPeerNode, SmRaft, build_cmd_allocate_initial_extent,
+    build_cmd_bump_epoch_and_seal_allocate, build_cmd_complete_phase2, build_cmd_create_stream,
+    build_cmd_declare_stream, build_cmd_delete_stream, build_cmd_heartbeat_node,
+    build_cmd_mark_node_alive_from_draining, build_cmd_mark_node_dead,
     build_cmd_mark_node_draining, build_cmd_mark_ready_if_current, build_cmd_note_phase2_failure,
     build_cmd_persist_node_metrics, build_cmd_prune_expired_metadata, build_cmd_reconcile_extents,
     build_cmd_record_activation_failure, build_cmd_record_extent_flushed,
@@ -49,8 +50,9 @@ use self::types::{
 use crate::metadata::types::{
     AllocatedTransition, AllocationSnapshot, ClusterInventorySnapshot, DrainSafetyStatus,
     EpochSealResult, EpochTransitionEventRow, EpochTransitionRow, ExtentRow, InitialActivation,
-    LeaderEndpoint, MetadataGcStats, NodeRow, SealContext, SeekTimestampDbResult, StaleExtentRow,
-    StreamReplicaRow, StreamRow, TransitionKind,
+    InitialExtentAllocation, LeaderEndpoint, MetadataGcStats, NodeRow, SealContext,
+    SeekTimestampDbResult, StaleExtentRow, StreamCleanupTargets, StreamReplicaRow, StreamRow,
+    TransitionKind,
 };
 use crate::peer::client::{DrainSafetyOutcome, PeerClientPool, ProposeCmdOutcome};
 use crate::peer::network::SmRaftNetworkFactory;
@@ -851,12 +853,57 @@ impl RaftMetadataBackend {
         })
     }
 
+    pub async fn create_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
+        let cmd = build_cmd_declare_stream(
+            self.stamp_now_ms(),
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+        );
+        self.propose(cmd).await?.into_error_or(|r| match r {
+            RaftResponse::StreamDeclared {
+                stream_id,
+                transition,
+            } => Ok((StreamId(stream_id), (*transition).into())),
+            other => Err(other),
+        })
+    }
+
+    pub async fn allocate_initial_extent(
+        &self,
+        stream_id: StreamId,
+        nodes: &[(String, u8)],
+    ) -> Result<InitialExtentAllocation, StorageError> {
+        let cmd = build_cmd_allocate_initial_extent(self.stamp_now_ms(), stream_id, nodes);
+        self.propose(cmd).await?.into_error_or(|r| match r {
+            RaftResponse::InitialExtentAllocated(w) => Ok(w.into()),
+            other => Err(other),
+        })
+    }
+
     pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
         let cmd = build_cmd_delete_stream(self.stamp_now_ms(), stream_id);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::Unit => Ok(()),
             other => Err(other),
         })
+    }
+
+    pub async fn get_stream_cleanup_targets(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<StreamCleanupTargets, StorageError> {
+        self.read_linearizable(move |r| r.get_stream_cleanup_targets(stream_id))
+            .await
     }
 
     pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {

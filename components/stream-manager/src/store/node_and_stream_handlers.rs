@@ -1,15 +1,13 @@
-use std::collections::HashSet;
 use std::time::Duration;
 
-use bytes::Bytes;
 use common::config::{
     DEFAULT_CACHE_EXTENTS, DEFAULT_EXTENT_GROWTH_FACTOR, DEFAULT_MAX_EXTENT_CAPACITY,
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::errors::StorageError;
-use common::types::{ErrorCode, ExtentId, ExtentPolicy, INITIAL_STREAM_EPOCH, Offset, StreamId};
+use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, Offset};
 use futures_util::future;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::StreamManagerStore;
@@ -66,14 +64,12 @@ impl StreamManagerStore {
             .await
         {
             Ok(()) => {
-                let incarnation_changed = self.en_pool.note_incarnation(addr, incarnation_id).await;
+                let _ = self.en_pool.note_incarnation(addr, incarnation_id).await;
                 self.node_addrs
                     .lock()
                     .insert(node_id.to_string(), addr.to_string());
                 self.clear_addr_suspect(addr);
-                if incarnation_changed {
-                    self.heartbeat_wake.notify_one();
-                }
+                self.heartbeat_wake.notify_one();
                 info!(
                     "ExtentNode registered: node_id={node_id}, addr={addr}, incarnation={incarnation_id}, interval={interval_ms}ms, az={availability_zone}, pg={placement_group}"
                 );
@@ -275,143 +271,62 @@ impl StreamManagerStore {
             enable_extent_pool: policy.enable_extent_pool,
         };
 
-        let result = async {
-            // 1. Pick nodes BEFORE touching MySQL so insufficient capacity never
-            //    reserves a stream name.
-            let rf = replication_factor as usize;
-            let nodes = self.allocator.pick_nodes(rf, rf).await?;
-            let replicas: Vec<(String, u8)> = nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.addr.clone(), i as u8))
-                .collect();
-            let node_addrs: Vec<String> = replicas.iter().map(|(addr, _)| addr.clone()).collect();
-
-            // 2. Atomically create stream + sequence + initial extent + replica rows
-            //    with `InitialActivation::Pending`.
-            let (stream_id, extent_id, initial_transition) = self
-                .store
-                .create_stream_with_initial_extent(
-                    &stream_name,
+        match self
+            .store
+            .create_stream(
+                &stream_name,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+            )
+            .await
+        {
+            Ok((stream_id, _initial_transition)) => {
+                info!(
+                    "stream {stream_name} declared: stream_id={}, rf={}, min_capacity={}, max_capacity={}, cache={}, scale_factor={} (scheduling async placement & activation)",
+                    stream_id,
                     replication_factor,
-                    storage_class,
-                    timestamp_type,
-                    policy,
-                    0,
-                    &replicas,
-                    INITIAL_STREAM_EPOCH,
-                    crate::metadata::InitialActivation::Pending,
-                )
-                .await?;
-
-            info!(
-                "extent {} allocated for stream {}: replicas={:?}",
-                extent_id, stream_id, node_addrs
-            );
-
-            // 3. Serialize initial registration & potential rollback under StreamGate
-            //    for `stream_id`.
-            let permit = self.stream_gate.acquire(stream_id).await;
-            let initial_primary = replicas[0].0.clone();
-            let ready_result: Result<(common::types::Epoch, String), StorageError> =
-                if let Some(transition) = initial_transition {
-                    let config = common::types::StreamConfig {
-                        stream_id,
-                        replication_factor: replicas.len() as u8,
-                        epoch: INITIAL_STREAM_EPOCH,
-                        storage_class,
-                        timestamp_type,
-                        policy,
-                    };
-                    match self
-                        .drive_transition_locked(
-                            &permit,
-                            &transition,
-                            Some(super::epoch_reconciler::RegInputs {
-                                config,
-                                extent_id,
-                                start_offset: 0,
-                                replicas,
-                                bootstrap: crate::metadata::EpochBootstrap::default(),
-                            }),
-                            "create_stream",
-                        )
+                    policy.min_capacity,
+                    policy.max_capacity,
+                    policy.cache,
+                    policy.scale_factor
+                );
+                let store = self.clone();
+                tokio::spawn(async move {
+                    let permit = store.stream_gate.acquire(stream_id).await;
+                    match store
+                        .ensure_epoch_primary_ready_locked(&permit, stream_id, Epoch(0))
                         .await
                     {
-                        Ok(super::epoch_reconciler::DriveOutcome::Activated(_)) => {
-                            Ok((INITIAL_STREAM_EPOCH, initial_primary))
+                        Ok((epoch, primary_addr)) => {
+                            info!(
+                                "stream {} initial reconciliation ready: epoch={}, primary={primary_addr}",
+                                stream_id, epoch
+                            );
                         }
-                        Ok(super::epoch_reconciler::DriveOutcome::Superseded(latest)) => {
-                            self.ensure_epoch_primary_ready_locked(&permit, stream_id, latest)
-                                .await
+                        Err(StorageError::UnknownStream { .. }) => {
+                            debug!(
+                                "stream {} deleted before initial reconciliation ran",
+                                stream_id
+                            );
                         }
-                        Ok(super::epoch_reconciler::DriveOutcome::Failed(e)) => Err(e),
-                        Err(e) => Err(e),
+                        Err(e) => {
+                            warn!(
+                                "stream {} initial reconciliation deferred to sweep: {e}",
+                                stream_id
+                            );
+                        }
                     }
-                } else {
-                    self.ensure_epoch_primary_ready_locked(&permit, stream_id, INITIAL_STREAM_EPOCH)
-                        .await
-                };
-
-            let (effective_epoch, primary_addr) = match ready_result {
-                Ok(res) => res,
-                Err(e) => {
-                    warn!(
-                        "initial epoch registration failed for extent {} of stream {}: {e}; cleaning up metadata",
-                        extent_id, stream_id
-                    );
-                    if let Err(cleanup_err) = self.store.delete_stream(stream_id).await {
-                        error!(
-                            "failed to clean up stream {} after registration failure: {cleanup_err}",
-                            stream_id
-                        );
-                    }
-                    return Err(e);
-                }
-            };
-            let effective_extent_id = if effective_epoch != INITIAL_STREAM_EPOCH {
-                self.store
-                    .get_latest_extent_at_epoch(stream_id, effective_epoch)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|ext| ext.extent_id)
-                    .unwrap_or(extent_id)
-            } else {
-                extent_id
-            };
-
-            info!(
-                "stream {stream_name} created: stream_id={}, extent_id={}, epoch={}, primary={primary_addr}, min_capacity={}, max_capacity={}, cache={}, scale_factor={}",
-                stream_id,
-                effective_extent_id,
-                effective_epoch,
-                policy.min_capacity,
-                policy.max_capacity,
-                policy.cache,
-                policy.scale_factor
-            );
-
-            Ok::<(StreamId, ExtentId, common::types::Epoch, String), StorageError>((
-                stream_id,
-                effective_extent_id,
-                effective_epoch,
-                primary_addr,
-            ))
-        }
-        .await;
-
-        match result {
-            Ok((stream_id, extent_id, epoch, primary_addr)) => Frame::new(
-                VariableHeader::CreateStreamResp {
-                    request_id: frame.request_id(),
-                    stream_id,
-                    extent_id,
-                    epoch,
-                    primary_addr: Bytes::from(primary_addr),
-                },
-                None,
-            ),
+                });
+                Frame::new(
+                    VariableHeader::CreateStreamResp {
+                        request_id: frame.request_id(),
+                        stream_id,
+                    },
+                    None,
+                )
+            }
             Err(e @ StorageError::StreamAlreadyExists { .. }) => {
                 warn!("create_stream rejected (duplicate stream name): {e}");
                 Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
@@ -523,36 +438,27 @@ impl StreamManagerStore {
             }
         }
 
-        // Collect all alive replica addresses and all flushed S3 keys across every extent.
-        // KB2-003: Fail closed if describe fails so metadata is never deleted while S3 keys / arenas remain unknown.
-        let extents = match self.store.describe_stream_extents(stream_id, 0).await {
-            Ok(exts) => exts,
+        // Collect all live replica addresses across any epoch (including never-Ready
+        // Pending epochs) and all flushed S3 keys.
+        // KB2-003: Fail closed if cleanup target enumeration fails so metadata is
+        // never deleted while S3 keys / arenas remain unknown.
+        let targets = match self.store.get_stream_cleanup_targets(stream_id).await {
+            Ok(t) => t,
             Err(e) => {
-                error!("delete_stream describe_stream_extents failed for stream {stream_id}: {e}");
+                error!(
+                    "delete_stream get_stream_cleanup_targets failed for stream {stream_id}: {e}"
+                );
                 return Frame::delete_stream_resp_error(
                     request_id,
                     stream_id,
                     ErrorCode::InternalError,
-                    &format!("failed to enumerate extents before delete: {e}"),
+                    &format!("failed to enumerate cleanup targets before delete: {e}"),
                 );
             }
         };
 
-        let mut alive_addrs: Vec<String> = Vec::new();
-        let mut seen_addrs: HashSet<String> = HashSet::new();
-        let mut s3_keys: Vec<String> = Vec::new();
-        for ext in extents {
-            if let Some(key) = ext.s3_key
-                && !key.is_empty()
-            {
-                s3_keys.push(key);
-            }
-            for r in ext.replicas {
-                if r.is_alive && seen_addrs.insert(r.node_addr.clone()) {
-                    alive_addrs.push(r.node_addr);
-                }
-            }
-        }
+        let mut alive_addrs = targets.alive_replica_addrs;
+        let s3_keys = targets.s3_keys;
 
         // If S3 objects exist but no historical replica is alive, delegate S3 deletion to any alive EN.
         if !s3_keys.is_empty() && alive_addrs.is_empty() {
@@ -669,14 +575,14 @@ impl StreamManagerStore {
         let count = frame.count();
 
         // Resolve stream_id: by name if FLAG_DESCRIBE_STREAM_BY_NAME, else from header.
-        let stream_id = if let VariableHeader::DescribeStream {
+        let (stream_id, verified_exists) = if let VariableHeader::DescribeStream {
             stream_name: Some(ref name),
             ..
         } = frame.variable_header
         {
             let name_str = String::from_utf8_lossy(name);
             match self.store.get_stream_by_name(&name_str).await {
-                Ok(Some(row)) => row.stream_id,
+                Ok(Some(row)) => (row.stream_id, true),
                 Ok(None) => {
                     return Frame::error_from_request(
                         &frame,
@@ -696,18 +602,42 @@ impl StreamManagerStore {
                 }
             }
         } else {
-            frame.stream_id()
+            (frame.stream_id(), false)
         };
 
         match self.store.describe_stream_extents(stream_id, count).await {
-            Ok(extents) => Frame::new(
-                VariableHeader::DescribeStreamResp {
-                    request_id: frame.request_id(),
-                    stream_id,
-                    extents,
-                },
-                None,
-            ),
+            Ok(extents) => {
+                if extents.is_empty() && !verified_exists {
+                    match self.store.get_stream(stream_id).await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            return Frame::error_from_request(
+                                &frame,
+                                ErrorCode::UnknownStream,
+                                &format!("stream {} not found", stream_id),
+                                ExtentId(0),
+                            );
+                        }
+                        Err(e) => {
+                            error!("describe_stream get_stream failed: {e}");
+                            return Frame::error_from_request(
+                                &frame,
+                                ErrorCode::InternalError,
+                                &e.to_string(),
+                                ExtentId(0),
+                            );
+                        }
+                    }
+                }
+                Frame::new(
+                    VariableHeader::DescribeStreamResp {
+                        request_id: frame.request_id(),
+                        stream_id,
+                        extents,
+                    },
+                    None,
+                )
+            }
             Err(e) => {
                 error!("describe_stream failed: {e}");
                 Frame::error_from_request(

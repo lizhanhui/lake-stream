@@ -54,7 +54,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // 1. Create RF=2 Memory stream (exercises quorum-bounded Primary fast path).
-    let (stream_id, e1, epoch1, _primary) = cluster
+    let stream_id = cluster
         .create_stream(
             "mqtt-topic-telemetry",
             2,
@@ -63,6 +63,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
         )
         .await
         .unwrap();
+    let (e1, epoch1, _primary) = cluster.wait_stream_ready(stream_id).await.unwrap();
     assert_eq!(epoch1, Epoch(1));
 
     // 2. MQTT SUBSCRIBE on an empty stream -> tail offset 0, matched = None.
@@ -286,7 +287,7 @@ async fn read_bytes_respects_max_bytes_across_extents() {
         scale_factor: 1,
         enable_extent_pool: false,
     };
-    let (stream_id, _, ep1, _) = cluster
+    let stream_id = cluster
         .create_stream_with_timestamp_type(
             "crb-001-read-bytes",
             1,
@@ -296,6 +297,7 @@ async fn read_bytes_respects_max_bytes_across_extents() {
         )
         .await
         .unwrap();
+    let (_, ep1, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
 
     // Extent 1: 4 entries of 1,000 wire bytes each (16B header + 984B payload = 4,000B total).
     let small_payload = Bytes::from(vec![b'a'; 984]);

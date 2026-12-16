@@ -179,6 +179,23 @@ table CmdCreateStream {
     initial_ready: bool;
 }
 
+table CmdDeclareStream {
+    name: string;
+    replication_factor: ubyte;
+    storage_class: ubyte;
+    timestamp_type: ubyte;
+    min_capacity: uint32;
+    max_capacity: uint32;
+    cache: uint16;
+    scale_factor: ubyte;
+    enable_extent_pool: bool;
+}
+
+table CmdAllocateInitialExtent {
+    stream_id: uint32;
+    nodes: [ReplicaAssign];
+}
+
 table CmdDeleteStream {
     stream_id: uint32;
 }
@@ -333,6 +350,8 @@ table CmdNotePhase2Failure {
 
 union RaftCommandPayload {
     CmdCreateStream,
+    CmdDeclareStream,
+    CmdAllocateInitialExtent,
     CmdDeleteStream,
     CmdRegisterNode,
     CmdHeartbeatNode,

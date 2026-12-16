@@ -44,7 +44,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, extent_id, _, primary_addr) = cluster
+    let stream_id = cluster
         .create_stream(
             "lsctl-test-stream",
             2,
@@ -53,6 +53,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
         )
         .await
         .unwrap();
+    let (extent_id, _, primary_addr) = cluster.wait_stream_ready(stream_id).await.unwrap();
     for i in 0..10u64 {
         cluster
             .append(stream_id, Bytes::from(format!("cli-msg-{i}")))
@@ -260,10 +261,11 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, eid, _, primary_addr) = cluster
+    let sid = cluster
         .create_stream("panic-n2-rf2", 2, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
+    let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     for i in 0..10u64 {
         cluster
             .append(sid, Bytes::from(format!("panic-rec-{i}")))
@@ -403,7 +405,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid_empty, _, _, _) = cluster
+    let sid_empty = cluster
         .create_stream(
             "panic-so-empty",
             2,
@@ -412,7 +414,8 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
         )
         .await
         .unwrap();
-    let (sid_data, _, _, _) = cluster
+    let _ = cluster.wait_stream_ready(sid_empty).await.unwrap();
+    let sid_data = cluster
         .create_stream(
             "panic-so-data",
             2,
@@ -421,7 +424,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
         )
         .await
         .unwrap();
-    let (sid_mem, _, _, _) = cluster
+    let sid_mem = cluster
         .create_stream(
             "panic-so-mem",
             2,
@@ -430,6 +433,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
         )
         .await
         .unwrap();
+    let _ = cluster.wait_stream_ready(sid_mem).await.unwrap();
 
     for i in 0..10u64 {
         cluster
@@ -566,7 +570,7 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, _, _, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "iso5-rf3-stream",
             3,
@@ -575,6 +579,7 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
         )
         .await
         .unwrap();
+    let (_, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     cluster.append(sid, Bytes::from("iso5-0")).await.unwrap();
 
     let secondary_id = [

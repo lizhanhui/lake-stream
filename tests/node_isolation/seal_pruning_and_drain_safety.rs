@@ -392,10 +392,11 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid_s3, _, _, primary_addr) = cluster
+    let sid_s3 = cluster
         .create_stream("m1-rf3-s3", 3, StorageClass::S3, ExtentPolicy::default())
         .await
         .unwrap();
+    let (_, _, primary_addr) = cluster.wait_stream_ready(sid_s3).await.unwrap();
     cluster.append(sid_s3, Bytes::from("m1-0")).await.unwrap();
 
     // Simulate an autonomous rollover leaving Extent(1) [0, 1) Sealed (unflushed)
@@ -488,7 +489,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
     .unwrap();
     en3.stop().await;
 
-    let (sid_mem, _, _, mem_primary_addr) = cluster
+    let sid_mem = cluster
         .create_stream(
             "m1-rf2-mem",
             2,
@@ -497,6 +498,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
         )
         .await
         .unwrap();
+    let (_, _, mem_primary_addr) = cluster.wait_stream_ready(sid_mem).await.unwrap();
     cluster.append(sid_mem, Bytes::from("mem-0")).await.unwrap();
     let mem_secondary_id = if en1.addr().to_string() == mem_primary_addr {
         "m1-en-2"

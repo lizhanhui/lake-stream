@@ -97,11 +97,92 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert_eq!(revived.state, NodeState::Alive);
     assert!(!store.has_any_draining_node().await.unwrap());
 
-    // 2. Stream CRUD + duplicate name rejection.
+    // 2. Stream CRUD + declarative Epoch(0) -> Epoch(1) allocation + duplicate name rejection.
     let replicas = vec![
         ("10.0.0.1:9801".to_string(), 0u8),
         ("10.0.0.2:9801".to_string(), 1u8),
     ];
+    let (decl_sid, decl_tr0) = store
+        .create_stream(
+            "conf-declarative-stream",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.get_stream_epoch(decl_sid).await.unwrap(), Epoch(0));
+    assert_eq!(decl_tr0.epoch, Epoch(0));
+    assert_eq!(decl_tr0.activation, ActivationState::Pending);
+    assert!(decl_tr0.new_extent_id.is_none());
+    // Epoch(0) declarative stream must NOT be reported as SealedOnly.
+    assert!(
+        store
+            .get_streams_without_mutable_extent()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.stream_id != decl_sid)
+    );
+    // Duplicate declarative name is rejected.
+    let decl_dup = store
+        .create_stream(
+            "conf-declarative-stream",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+        )
+        .await;
+    assert!(matches!(
+        decl_dup,
+        Err(StorageError::StreamAlreadyExists { .. })
+    ));
+    // Allocate initial extent atomically (Epoch(0) -> Epoch(1)).
+    match store
+        .allocate_initial_extent(decl_sid, &replicas)
+        .await
+        .unwrap()
+    {
+        stream_manager::metadata::InitialExtentAllocation::Allocated {
+            epoch,
+            extent_id,
+            allocated,
+        } => {
+            assert_eq!(epoch, Epoch(1));
+            assert_eq!(extent_id, ExtentId(1));
+            assert_eq!(allocated.transition.epoch, Epoch(1));
+            assert_eq!(allocated.transition.activation, ActivationState::Pending);
+            assert_eq!(allocated.transition.new_extent_id, Some(ExtentId(1)));
+        }
+        other => panic!("expected Allocated, got {other:?}"),
+    }
+    assert_eq!(
+        store
+            .get_advance_transition(decl_sid, Epoch(0))
+            .await
+            .unwrap()
+            .unwrap()
+            .activation,
+        ActivationState::Superseded
+    );
+    // Second allocate_initial_extent is idempotent and returns AlreadyAllocated(Epoch(1)).
+    assert!(matches!(
+        store
+            .allocate_initial_extent(decl_sid, &replicas)
+            .await
+            .unwrap(),
+        stream_manager::metadata::InitialExtentAllocation::AlreadyAllocated {
+            current_epoch: Epoch(1)
+        }
+    ));
+    // Cleanup targets include live replicas even while Epoch(1) is still Pending.
+    let targets = store.get_stream_cleanup_targets(decl_sid).await.unwrap();
+    assert_eq!(targets.alive_replica_addrs.len(), 2);
+    store.delete_stream(decl_sid).await.unwrap();
+    assert!(store.get_stream(decl_sid).await.unwrap().is_none());
+
     let (sid, eid1, _) = store
         .create_stream_with_initial_extent(
             "conf-stream",

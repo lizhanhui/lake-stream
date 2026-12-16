@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use common::errors::{InternalSnafu, StorageError};
+use common::errors::{InternalSnafu, StorageError, UnknownStreamSnafu};
 use common::types::{
     Epoch, EpochTransitionEventInfo, EpochTransitionInfo, ErrorCode, ExtentId, ExtentPolicy,
     StreamConfig, StreamId,
@@ -11,7 +11,8 @@ use rpc::frame::{Frame, VariableHeader};
 use super::StreamManagerStore;
 use super::stream_gate::StreamPermit;
 use crate::metadata::{
-    ActivationState, EpochBootstrap, EpochTransitionRow, Phase2State, TransitionKind,
+    ActivationState, EpochBootstrap, EpochTransitionRow, InitialExtentAllocation, Phase2State,
+    TransitionKind,
 };
 
 /// In-memory registration inputs carried directly from an atomic allocation
@@ -33,9 +34,9 @@ pub enum DriveOutcome {
     /// `NotApplicable` for `SealOnly` rows). Phase 2 delivery has been spawned
     /// when the row's phase2 axis was `Pending`.
     Activated(EpochTransitionRow),
-    /// Registration failed; the row remains `Pending` with incremented
-    /// `register_attempts` and recorded `last_error` for sweep retry.
-    Failed(StorageError),
+    /// Registration or initial placement failed; the row remains `Pending` with
+    /// incremented `register_attempts` and recorded `last_error` for sweep retry.
+    Failed { err: StorageError },
     /// The stream epoch advanced past this transition.
     Superseded(Epoch),
 }
@@ -143,6 +144,91 @@ impl StreamManagerStore {
             ActivationState::Pending => {}
         }
 
+        // Declarative stream creation: Epoch(0) with no extent yet. Reconciler
+        // picks initial replicas via Allocator, atomically allocates Epoch(1) +
+        // ExtentId(1), and immediately drives Epoch(1) registration under `permit`.
+        if row.epoch == Epoch(0) && row.new_extent_id.is_none() {
+            let Some(stream_row) = self.store.get_stream(row.stream_id).await? else {
+                return Err(UnknownStreamSnafu {
+                    stream_id: row.stream_id,
+                }
+                .build());
+            };
+            let rf = stream_row.replication_factor as usize;
+            let nodes = match self.allocator.pick_nodes(rf, rf).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = self
+                        .store
+                        .record_activation_failure(row, &e.to_string(), "placement_failed", actor)
+                        .await;
+                    return Ok(DriveOutcome::Failed { err: e });
+                }
+            };
+            let replicas: Vec<(String, u8)> = nodes
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (n.addr.clone(), i as u8))
+                .collect();
+
+            match self
+                .store
+                .allocate_initial_extent(row.stream_id, &replicas)
+                .await?
+            {
+                InitialExtentAllocation::AlreadyAllocated { current_epoch } => {
+                    return Ok(DriveOutcome::Superseded(current_epoch));
+                }
+                InitialExtentAllocation::Allocated {
+                    epoch,
+                    extent_id,
+                    allocated,
+                } => {
+                    let config = StreamConfig {
+                        stream_id: row.stream_id,
+                        replication_factor: replicas.len() as u8,
+                        epoch,
+                        storage_class: stream_row.storage_class,
+                        timestamp_type: stream_row.timestamp_type,
+                        policy: ExtentPolicy {
+                            cache: stream_row.cache_extents,
+                            min_capacity: stream_row.min_extent_capacity,
+                            max_capacity: stream_row.max_extent_capacity,
+                            scale_factor: stream_row.extent_growth_factor,
+                            enable_extent_pool: stream_row.enable_extent_pool,
+                        },
+                    };
+                    let inp = RegInputs {
+                        config,
+                        extent_id,
+                        start_offset: 0,
+                        replicas,
+                        bootstrap: allocated.bootstrap,
+                    };
+                    return self
+                        .drive_allocated_activation_locked(
+                            permit,
+                            &allocated.transition,
+                            Some(inp),
+                            actor,
+                        )
+                        .await;
+                }
+            }
+        }
+
+        self.drive_allocated_activation_locked(permit, row, reg_inputs, actor)
+            .await
+    }
+
+    async fn drive_allocated_activation_locked(
+        &self,
+        permit: &StreamPermit,
+        row: &EpochTransitionRow,
+        reg_inputs: Option<RegInputs>,
+        actor: &str,
+    ) -> Result<DriveOutcome, StorageError> {
+        debug_assert_eq!(permit.stream_id(), row.stream_id);
         let reg_res = match reg_inputs {
             Some(inp) => {
                 self.register_epoch_replicas_with_bootstrap(
@@ -166,7 +252,7 @@ impl StreamManagerStore {
                     );
                     return Ok(DriveOutcome::Activated(mark_row_ready_locally(row)));
                 }
-                // Cross-handoff CAS miss: re-read authoritative state.
+                // Cross-handoff or pre-gate sweep CAS miss: re-read authoritative state.
                 self.metrics
                     .epoch_transition_cas_miss_activation_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -182,20 +268,32 @@ impl StreamManagerStore {
                         let latest = self.store.get_stream_epoch(row.stream_id).await?;
                         return Ok(DriveOutcome::Superseded(latest));
                     }
+                    // Still Pending at a newer activation_version while our
+                    // RegisterExtent already ACKed on all replicas: complete
+                    // Ready flip against the fresh version.
+                    if after.activation == ActivationState::Pending
+                        && self.store.mark_ready_if_current(&after).await?
+                    {
+                        info!(
+                            "epoch transition ready (reconciled version): stream {} epoch {} kind {:?} extent {:?} actor={}",
+                            after.stream_id, after.epoch, after.kind, after.new_extent_id, actor
+                        );
+                        return Ok(DriveOutcome::Activated(mark_row_ready_locally(&after)));
+                    }
                 }
                 let latest = self.store.get_stream_epoch(row.stream_id).await?;
                 if latest.0 > row.epoch.0 {
                     return Ok(DriveOutcome::Superseded(latest));
                 }
-                Ok(DriveOutcome::Failed(
-                    InternalSnafu {
+                Ok(DriveOutcome::Failed {
+                    err: InternalSnafu {
                         message: format!(
                             "mark_ready_if_current missed for stream {} epoch {}",
                             row.stream_id, row.epoch
                         ),
                     }
                     .build(),
-                ))
+                })
             }
             Err(e) => {
                 let latest = self.store.get_stream_epoch(row.stream_id).await?;
@@ -206,11 +304,11 @@ impl StreamManagerStore {
                         .await;
                     return Ok(DriveOutcome::Superseded(latest));
                 }
-                if !self
+                let recorded = self
                     .store
                     .record_activation_failure(row, &e.to_string(), "register_failed", actor)
-                    .await?
-                {
+                    .await?;
+                if !recorded {
                     self.metrics
                         .epoch_transition_cas_miss_activation_total
                         .fetch_add(1, Ordering::Relaxed);
@@ -228,7 +326,7 @@ impl StreamManagerStore {
                         }
                     }
                 }
-                Ok(DriveOutcome::Failed(e))
+                Ok(DriveOutcome::Failed { err: e })
             }
         }
     }
@@ -417,7 +515,7 @@ impl StreamManagerStore {
                     self.spawn_ready_predecessor_phase2_bg(ready_row);
                 }
             }
-            DriveOutcome::Failed(_) => {
+            DriveOutcome::Failed { .. } => {
                 self.metrics
                     .epoch_transition_drives_failed_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -531,37 +629,104 @@ impl StreamManagerStore {
             }
 
             // Never activate an unready epoch onto a Draining or Dead replica set —
-            // supersede it onto surviving Alive nodes immediately.
-            if fresh.kind == TransitionKind::Advance {
+            // supersede it onto surviving Alive nodes instead, and never fall back
+            // to registering the unhealthy placement if replacement cannot proceed.
+            // Skip for Epoch(0) declarative specs (which have no replicas yet and
+            // are placed by `drive_transition_locked`).
+            if fresh.kind == TransitionKind::Advance && fresh.epoch.0 >= 1 {
                 let has_draining = self
                     .store
                     .has_draining_replica(fresh.stream_id, fresh.epoch)
                     .await
                     .unwrap_or(false);
-                let has_dead = matches!(
-                    self.store
-                        .get_replicas_with_liveness(fresh.stream_id, fresh.epoch)
-                        .await,
-                    Ok(replicas) if replicas.iter().any(|r| !r.is_alive)
-                );
-                if (has_draining || has_dead)
+                let replicas_with_liveness = self
+                    .store
+                    .get_replicas_with_liveness(fresh.stream_id, fresh.epoch)
+                    .await
+                    .unwrap_or_default();
+                let has_dead = replicas_with_liveness.iter().any(|r| !r.is_alive);
+                if has_draining || has_dead {
+                    let replace_res = match self
+                        .store
+                        .get_latest_extent_at_epoch(fresh.stream_id, fresh.epoch)
+                        .await
+                    {
+                        Ok(Some(ext)) => {
+                            self.try_replace_unready_epoch_locked(
+                                &permit,
+                                fresh.stream_id,
+                                fresh.epoch,
+                                ext.extent_id,
+                                ext.start_offset,
+                            )
+                            .await
+                        }
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e),
+                    };
+                    match replace_res {
+                        Ok(Some(_)) => {
+                            repaired += 1;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(
+                                "reconcile_sweep: cannot replace unready stream {} epoch {} on draining/dead replica(s): {e}",
+                                fresh.stream_id, fresh.epoch
+                            );
+                            let _ = self
+                                .store
+                                .record_activation_failure(
+                                    &fresh,
+                                    &e.to_string(),
+                                    "replacement_failed",
+                                    "reconcile_sweep",
+                                )
+                                .await;
+                        }
+                    }
+                    continue;
+                }
+
+                // If all replicas are still marked Alive but one or more failed a
+                // recent RPC (`Suspect`), proactively replace onto a distinct
+                // non-suspect replica set when healthy alternatives exist; otherwise
+                // fall through and retry RegisterExtent without churning epochs.
+                let suspect_addrs: Vec<String> = replicas_with_liveness
+                    .iter()
+                    .filter(|r| self.is_node_suspect(&r.node_addr))
+                    .map(|r| r.node_addr.clone())
+                    .collect();
+                if !suspect_addrs.is_empty()
                     && let Ok(Some(ext)) = self
                         .store
                         .get_latest_extent_at_epoch(fresh.stream_id, fresh.epoch)
                         .await
-                    && self
-                        .try_replace_unready_epoch_locked(
+                {
+                    match self
+                        .try_replace_unready_epoch_excluding_locked(
                             &permit,
                             fresh.stream_id,
                             fresh.epoch,
                             ext.extent_id,
                             ext.start_offset,
+                            &suspect_addrs,
+                            true,
                         )
                         .await
-                        .is_ok()
-                {
-                    repaired += 1;
-                    continue;
+                    {
+                        Ok(Some(_)) => {
+                            repaired += 1;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            warn!(
+                                "reconcile_sweep: suspect replacement unavailable for stream {} epoch {} (retrying current replicas): {e}",
+                                fresh.stream_id, fresh.epoch
+                            );
+                        }
+                    }
                 }
             }
 
@@ -577,7 +742,7 @@ impl StreamManagerStore {
                 Ok(DriveOutcome::Superseded(_)) => {
                     repaired += 1;
                 }
-                Ok(DriveOutcome::Failed(e)) => {
+                Ok(DriveOutcome::Failed { err: e, .. }) => {
                     warn!(
                         "reconcile_sweep: transition stream {} epoch {} kind {:?} still not ready: {e}",
                         fresh.stream_id, fresh.epoch, fresh.kind
@@ -646,7 +811,7 @@ impl StreamManagerStore {
                         DriveOutcome::Superseded(latest) => {
                             epoch = latest;
                         }
-                        DriveOutcome::Failed(e) => return Err(e),
+                        DriveOutcome::Failed { err: e, .. } => return Err(e),
                     }
                 }
                 None => {
