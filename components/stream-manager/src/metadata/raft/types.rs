@@ -75,7 +75,6 @@ pub struct NodeRowWire {
     pub availability_zone: String,
     pub placement_group: String,
     pub incarnation_id: u64,
-    pub last_heartbeat_ms: i64,
 }
 
 impl From<NodeRow> for NodeRowWire {
@@ -88,7 +87,6 @@ impl From<NodeRow> for NodeRowWire {
             availability_zone: n.availability_zone,
             placement_group: n.placement_group,
             incarnation_id: n.incarnation_id,
-            last_heartbeat_ms: n.last_heartbeat_ms,
         }
     }
 }
@@ -103,7 +101,6 @@ impl From<NodeRowWire> for NodeRow {
             availability_zone: n.availability_zone,
             placement_group: n.placement_group,
             incarnation_id: n.incarnation_id,
-            last_heartbeat_ms: n.last_heartbeat_ms,
         }
     }
 }

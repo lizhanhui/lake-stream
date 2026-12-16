@@ -185,8 +185,7 @@ impl MySqlMetadataBackend {
     pub async fn get_alive_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT node_id, addr, heartbeat_interval_ms, state, availability_zone, placement_group, \
-                    incarnation_id, \
-                    CAST(FLOOR(UNIX_TIMESTAMP(last_heartbeat) * 1000) AS SIGNED) AS last_heartbeat_ms \
+                    incarnation_id \
              FROM node WHERE state = ?",
         )
         .bind(NodeState::Alive.as_u8())
@@ -280,7 +279,6 @@ impl MySqlMetadataBackend {
                 availability_zone: r.get("availability_zone"),
                 placement_group: r.get("placement_group"),
                 incarnation_id: 0,
-                last_heartbeat_ms: 0,
             })
             .collect();
         if live_matches.len() > 1 {

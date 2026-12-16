@@ -1,41 +1,26 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::metadata::{MetadataStore, NodeRow};
 use common::errors::{InvalidRequestSnafu, ResourceExhaustedSnafu, StorageError};
 use common::types::NodeMetrics;
 
 /// Safety TTL for suspect entries so decommissioned addresses cannot accumulate
-/// indefinitely in memory. Live nodes clear their entry immediately as soon as
-/// MySQL reflects a newer `incarnation_id` or `last_heartbeat` (from ANY SM).
+/// indefinitely in memory. Under the Single-Leader SM model, every `Connect` and
+/// `Heartbeat` lands on the Leader and clears suspect entries immediately.
 const SUSPECT_ADDR_TTL: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy)]
-struct SuspectEntry {
-    marked_at: Instant,
-    marked_wall_ms: i64,
-    observed_db: Option<(u64, i64)>,
-}
-
-fn now_unix_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
-
-/// Multi-SM-safe suspect address tracker shared between `StreamManagerStore`,
+/// Leader-local suspect address tracker shared between `StreamManagerStore`,
 /// `Allocator`, and `heartbeat_checker`.
 ///
 /// Entries are recorded when an ExtentNode fails Phase 1 seal, `RegisterExtent`,
-/// or a pre-flight TCP reachability probe before its MySQL heartbeat expires.
-/// Clearing is driven directly from MySQL truth (`NodeRow.incarnation_id` /
-/// `NodeRow.last_heartbeat_ms`) so a node reconnecting or heartbeating to *any*
-/// StreamManager instance immediately clears suspect status on all instances.
+/// or a pre-flight TCP reachability probe before its heartbeat expires. Cleared
+/// directly when the node sends `Connect` or `Heartbeat` to the Leader, and
+/// wiped via [`Self::clear_all`] on every `follower -> leader` transition.
 #[derive(Default)]
 pub struct SuspectRegistry {
-    entries: Mutex<HashMap<String, SuspectEntry>>,
+    entries: Mutex<HashMap<String, Instant>>,
 }
 
 impl SuspectRegistry {
@@ -44,17 +29,9 @@ impl SuspectRegistry {
             return;
         }
         let now = Instant::now();
-        let wall_ms = now_unix_ms();
         let mut map = self.entries.lock().unwrap();
         for addr in addrs {
-            map.insert(
-                addr.clone(),
-                SuspectEntry {
-                    marked_at: now,
-                    marked_wall_ms: wall_ms,
-                    observed_db: None,
-                },
-            );
+            map.insert(addr.clone(), now);
         }
     }
 
@@ -68,37 +45,20 @@ impl SuspectRegistry {
         self.entries.lock().unwrap().clear();
     }
 
-    /// Check whether `node` is still suspect given its fresh MySQL `NodeRow`.
-    /// Automatically clears and returns `false` if MySQL shows a newer
-    /// `incarnation_id`, a `last_heartbeat_ms` strictly after `marked_wall_ms`,
-    /// or a `last_heartbeat_ms` newer than the previously observed DB snapshot.
-    pub fn is_suspect_for_node(&self, node: &NodeRow) -> bool {
+    /// Fast check indicating whether any suspect addresses are currently tracked.
+    pub fn has_entries(&self) -> bool {
+        !self.entries.lock().unwrap().is_empty()
+    }
+
+    /// Check whether `addr` is still suspect, expiring entries past `SUSPECT_ADDR_TTL`.
+    pub fn is_suspect(&self, addr: &str) -> bool {
         let mut map = self.entries.lock().unwrap();
-        let Some(entry) = map.get_mut(&node.addr) else {
+        let Some(&marked_at) = map.get(addr) else {
             return false;
         };
-        if entry.marked_at.elapsed() >= SUSPECT_ADDR_TTL {
-            map.remove(&node.addr);
+        if marked_at.elapsed() >= SUSPECT_ADDR_TTL {
+            map.remove(addr);
             return false;
-        }
-        if node.last_heartbeat_ms > 0 {
-            if node.last_heartbeat_ms > entry.marked_wall_ms {
-                map.remove(&node.addr);
-                return false;
-            }
-            match entry.observed_db {
-                Some((obs_inc, obs_hb)) => {
-                    if (node.incarnation_id != 0 && node.incarnation_id != obs_inc)
-                        || node.last_heartbeat_ms > obs_hb
-                    {
-                        map.remove(&node.addr);
-                        return false;
-                    }
-                }
-                None => {
-                    entry.observed_db = Some((node.incarnation_id, node.last_heartbeat_ms));
-                }
-            }
         }
         true
     }
@@ -307,8 +267,7 @@ impl Allocator {
         let non_excluded_non_suspect: Vec<NodeRow> = alive
             .iter()
             .filter(|n| {
-                !exclude_addrs.iter().any(|ex| ex == &n.addr)
-                    && !self.suspects.is_suspect_for_node(n)
+                !exclude_addrs.iter().any(|ex| ex == &n.addr) && !self.suspects.is_suspect(&n.addr)
             })
             .cloned()
             .collect();
@@ -442,7 +401,6 @@ mod tests {
             availability_zone: az.into(),
             placement_group: pg.into(),
             incarnation_id: 1,
-            last_heartbeat_ms: 0,
         }
     }
 
@@ -571,35 +529,25 @@ mod tests {
     }
 
     #[test]
-    fn suspect_registry_clears_from_mysql_incarnation_or_heartbeat_across_multi_sm() {
+    fn suspect_registry_marks_clears_and_resets_on_leader_transition() {
         let reg = SuspectRegistry::default();
-        let addr = "10.0.0.2:9801".to_string();
-        reg.mark(std::slice::from_ref(&addr));
+        let addr_a = "10.0.0.2:9801".to_string();
+        let addr_b = "10.0.0.3:9801".to_string();
+        assert!(!reg.has_entries());
 
-        // 1. Stale DB snapshot (incarnation=10, heartbeat older than mark): stays suspect.
-        let mut stale = make_node("en-2", &addr, "az-2", "pg-1");
-        stale.incarnation_id = 10;
-        stale.last_heartbeat_ms = now_unix_ms() - 5_000;
-        assert!(reg.is_suspect_for_node(&stale));
-        // Repeated check with unchanged DB row stays suspect.
-        assert!(reg.is_suspect_for_node(&stale));
+        reg.mark(&[addr_a.clone(), addr_b.clone()]);
+        assert!(reg.has_entries());
+        assert!(reg.is_suspect(&addr_a));
+        assert!(reg.is_suspect(&addr_b));
 
-        // 2. Restarted EN connects to *another* SM -> MySQL incarnation bumps to 11.
-        let mut restarted = stale.clone();
-        restarted.incarnation_id = 11;
-        assert!(
-            !reg.is_suspect_for_node(&restarted),
-            "incarnation change in MySQL must clear suspect entry immediately"
-        );
+        // Direct clear on Connect/Heartbeat removes only that address.
+        reg.clear(&addr_a);
+        assert!(!reg.is_suspect(&addr_a));
+        assert!(reg.is_suspect(&addr_b));
 
-        // 3. Re-mark suspect, then a fresh Heartbeat hits *another* SM -> newer heartbeat clears.
-        reg.mark(std::slice::from_ref(&addr));
-        assert!(reg.is_suspect_for_node(&stale));
-        let mut refreshed_hb = stale.clone();
-        refreshed_hb.last_heartbeat_ms = now_unix_ms() + 1_000;
-        assert!(
-            !reg.is_suspect_for_node(&refreshed_hb),
-            "newer MySQL heartbeat must clear suspect entry across SMs"
-        );
+        // Leadership transition clears all leader-local entries.
+        reg.clear_all();
+        assert!(!reg.has_entries());
+        assert!(!reg.is_suspect(&addr_b));
     }
 }

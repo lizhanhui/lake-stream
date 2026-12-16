@@ -85,8 +85,21 @@ impl SmRequestRouter {
         *self.cached_mysql_leader.write() = None;
     }
 
+    fn route_mysql_leader_endpoint(&self, ep: &LeaderEndpoint) -> Result<Option<String>, String> {
+        if ep.node_id == self.node_id || ep.peer_addr == self.self_peer_addr {
+            return Ok(None);
+        }
+        if ep.peer_addr.is_empty() {
+            return Err(format!(
+                "MySQL leader '{}' is missing internal peer_addr",
+                ep.node_id
+            ));
+        }
+        Ok(Some(ep.peer_addr.clone()))
+    }
+
     /// Resolve the current MySQL leader's endpoint (with short TTL caching).
-    /// Returns `Ok(None)` when this node should handle the frame locally.
+    /// Returns `Ok(None)` when this node is the Leader and should handle locally.
     async fn resolve_mysql_forward_target(&self) -> Result<Option<String>, String> {
         if self.is_mysql_leader.load(Ordering::Acquire) {
             return Ok(None);
@@ -95,33 +108,20 @@ impl SmRequestRouter {
         if let Some((ts, ep)) = self.cached_mysql_leader.read().clone()
             && ts.elapsed() < MYSQL_LEADER_CACHE_TTL
         {
-            if ep.node_id == self.node_id
-                || ep.peer_addr == self.self_peer_addr
-                || ep.peer_addr.is_empty()
-            {
-                return Ok(None);
-            }
-            return Ok(Some(ep.peer_addr));
+            return self.route_mysql_leader_endpoint(&ep);
         }
 
         let store = self.sm_store.store();
         match store.get_leader_endpoint().await {
             Ok(Some(ep)) => {
                 *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
-                if ep.node_id == self.node_id
-                    || ep.peer_addr == self.self_peer_addr
-                    || ep.peer_addr.is_empty()
-                {
-                    Ok(None)
-                } else {
-                    Ok(Some(ep.peer_addr))
-                }
+                self.route_mysql_leader_endpoint(&ep)
             }
             Ok(None) => {
                 // Lease is currently vacant (e.g. startup or immediately after leader stop):
                 // acquire immediately so requests don't wait for the next heartbeat tick.
                 match store
-                    .try_acquire_leadership_with_peer(
+                    .try_acquire_leadership(
                         &self.node_id,
                         &self.self_peer_addr,
                         self.lease_duration_secs,
@@ -136,14 +136,7 @@ impl SmRequestRouter {
                     Ok(false) => match store.get_leader_endpoint().await {
                         Ok(Some(ep)) => {
                             *self.cached_mysql_leader.write() = Some((Instant::now(), ep.clone()));
-                            if ep.node_id == self.node_id
-                                || ep.peer_addr == self.self_peer_addr
-                                || ep.peer_addr.is_empty()
-                            {
-                                Ok(None)
-                            } else {
-                                Ok(Some(ep.peer_addr))
-                            }
+                            self.route_mysql_leader_endpoint(&ep)
                         }
                         Ok(None) => Err(
                             "MySQL leadership lease is contested/unavailable; retry request"

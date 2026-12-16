@@ -565,7 +565,7 @@ impl StreamManagerStore {
                     }
                     DriveOutcome::Failed(e) => return Err(e),
                     DriveOutcome::Waiting => {
-                        // Another SM instance holds the registration claim;
+                        // Another concurrent driver holds the registration claim;
                         // wait for its Ready flip instead of duplicating work.
                         let (confirmed_epoch, primary_addr) = self
                             .ensure_epoch_primary_ready_until(stream_id, new_epoch, seal_deadline)

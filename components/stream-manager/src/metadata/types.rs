@@ -361,8 +361,6 @@ pub struct NodeRow {
     pub placement_group: String,
     /// Current registration incarnation (populated by `get_alive_nodes`, 0 otherwise).
     pub incarnation_id: u64,
-    /// Last heartbeat timestamp in Unix milliseconds (populated by `get_alive_nodes`, 0 otherwise).
-    pub last_heartbeat_ms: i64,
 }
 
 /// Cluster-wide S3 rolling-update / drain safety snapshot (`CARBON-009`).

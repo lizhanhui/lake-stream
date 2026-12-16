@@ -228,11 +228,12 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             .all(|e| e.extent_id != new_e3.0)
     );
 
-    // Start a restarted SM instance — its reconcile_on_startup repairs s3!
-    let sm2 = StreamManager::start(sm_cfg).await;
-    let sm2_client = StreamClient::connect(&sm2.addr().to_string())
-        .await
-        .unwrap();
+    // Stop the old SM (releasing leadership) and start a restarted SM instance —
+    // its leader startup reconcile_on_startup repairs s3!
+    sm.stop().await;
+    let sm2 = StreamManager::start(sm_cfg.clone()).await;
+    let sm2_addr = sm2.addr().to_string();
+    let sm2_client = StreamClient::connect(&sm2_addr).await.unwrap();
     let after_restart = sm2_client.describe_stream(s3, 0).await.unwrap();
     assert!(
         after_restart
@@ -241,9 +242,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         "restarted SM must repair unready active extent on startup: {after_restart:?}"
     );
 
-    let cluster2 = ClusterClient::connect(&sm2.addr().to_string())
-        .await
-        .unwrap();
+    let cluster2 = ClusterClient::connect(&sm2_addr).await.unwrap();
     let r3 = cluster2
         .append(s3, Bytes::from_static(b"after-sm-restart"))
         .await
@@ -252,16 +251,18 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     assert_eq!(r3.offset, Offset(1));
 
     // ── Case 4 (OPEN-004): Concurrent seals & stale retries always pair epoch with its own Primary ──
+    let sm3 = StreamManager::start(sm_cfg).await;
+    let sm3_addr = sm3.addr().to_string();
     let mut seal_tasks = Vec::new();
     for i in 0..6u32 {
-        let addr = sm_addr.clone();
+        let addr = sm3_addr.clone();
         let req_epoch = if i % 2 == 0 { Epoch(2) } else { Epoch(1) };
         seal_tasks.push(tokio::spawn(async move {
             let c = StreamClient::connect(&addr).await.unwrap();
             c.seal(s3, req_epoch).await.unwrap()
         }));
     }
-    let addr_bump = sm2.addr().to_string();
+    let addr_bump = sm2_addr.clone();
     let bump_task = tokio::spawn(async move {
         let c = StreamClient::connect(&addr_bump).await.unwrap();
         let _ = c.seal(s3, Epoch(2)).await;
@@ -282,8 +283,8 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     }
     bump_task.await.unwrap();
 
+    sm3.stop().await;
     sm2.stop().await;
-    sm.stop().await;
     en1.stop().await;
     en2.stop().await;
 }
@@ -413,9 +414,11 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
-    // Register mock EN with high available memory and depress real EN metrics so
-    // the allocator picks mock_addr for Epoch(2).
-    meta.register_node("mock-sealed-en", &mock_addr, 60_000, "", "")
+    // Register mock EN through SM's Connect RPC (clearing Part 1 suspect state)
+    // with high available memory and depress real EN metrics so the allocator
+    // picks mock_addr for Epoch(2).
+    sm_client
+        .connect_extent_node("mock-sealed-en", &mock_addr, 60_000, "", "")
         .await
         .unwrap();
     meta.persist_node_metrics(

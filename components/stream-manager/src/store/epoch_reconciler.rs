@@ -22,7 +22,7 @@ pub enum DriveOutcome {
     Failed(StorageError),
     /// The stream epoch advanced past this transition (winner/reallocation).
     Superseded(Epoch),
-    /// Another SM instance holds a fresh `Registering` claim; try again later.
+    /// Another concurrent driver holds a fresh `Registering` claim; try again later.
     Waiting,
 }
 
@@ -688,7 +688,7 @@ impl StreamManagerStore {
     /// Wait until `epoch`'s `Advance` transition is `Ready` (driving it if
     /// needed), following supersession to newer epochs. Replaces the former
     /// `ensure_epoch_primary_ready` re-register-on-sight loop: a fresh claim
-    /// by another SM is waited on, not duplicated.
+    /// by another concurrent driver is waited on, not duplicated.
     pub async fn ensure_epoch_primary_ready(
         &self,
         stream_id: StreamId,

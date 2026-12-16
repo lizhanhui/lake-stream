@@ -209,7 +209,7 @@ impl StreamManager {
         //     `reconcile_on_startup` asynchronously in `run_heartbeat_checker`.
         if config.metadata_backend == MetadataBackendKind::Mysql {
             match store
-                .try_acquire_leadership_with_peer(
+                .try_acquire_leadership(
                     &node_id,
                     &peer_advertise_addr,
                     config.leadership_lease_duration_secs,
