@@ -376,6 +376,28 @@ pub struct AllocationSnapshot {
     pub primary_counts: std::collections::HashMap<String, u32>,
 }
 
+/// Result of atomically allocating a declaratively created stream's initial
+/// extent (`Epoch(0) -> Epoch(1)`, `ExtentId(1)`).
+#[derive(Debug, Clone)]
+pub enum InitialExtentAllocation {
+    Allocated {
+        epoch: Epoch,
+        extent_id: ExtentId,
+        allocated: Box<AllocatedTransition>,
+    },
+    AlreadyAllocated {
+        current_epoch: Epoch,
+    },
+}
+
+/// Cleanup targets for `DeleteStream`: all live replica addresses across any
+/// epoch (including never-Ready `Pending` epochs) and all flushed S3 keys.
+#[derive(Debug, Clone, Default)]
+pub struct StreamCleanupTargets {
+    pub alive_replica_addrs: Vec<String>,
+    pub s3_keys: Vec<String>,
+}
+
 /// Result of an atomic epoch-bump + seal + successor allocation transaction.
 #[derive(Debug, Clone)]
 pub enum EpochSealResult {

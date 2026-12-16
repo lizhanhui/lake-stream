@@ -364,22 +364,23 @@ struct StaleFlushState {
 }
 
 /// The Stream Manager's request handler.
+#[derive(Clone)]
 pub struct StreamManagerStore {
     pub(crate) store: MetadataStore,
     allocator: Allocator,
     en_pool: EnClientPool,
     /// Per-`(StreamId, ExtentId)` backoff and escalation state for stale S3 flush
     /// recovery (`CARBON-016`).
-    stale_flush_tracker: std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>,
+    stale_flush_tracker: Arc<std::sync::Mutex<HashMap<(StreamId, ExtentId), StaleFlushState>>>,
     /// Leader-local suspect registry shared with `Allocator` and
     /// `heartbeat_checker`. Cleared directly on `Connect` / `Heartbeat` and
     /// reset via [`Self::on_became_leader`] on every `follower -> leader` transition.
     suspects: Arc<crate::allocator::SuspectRegistry>,
     /// Leader-local `node_id -> addr` cache updated on `Connect` so `Heartbeat`
     /// can clear suspect entries in O(1) without querying metadata.
-    node_addrs: parking_lot::Mutex<HashMap<String, String>>,
+    node_addrs: Arc<parking_lot::Mutex<HashMap<String, String>>>,
     /// Immediate wake-up signal for `run_heartbeat_checker` (fired when an
-    /// ExtentNode reconnects with a new `incarnation_id` or sends `Disconnect`).
+    /// ExtentNode connects, reconnects, disconnects, or is unisolated).
     heartbeat_wake: Arc<tokio::sync::Notify>,
     /// Per-`StreamId` sequential serializer eliminating intra-Leader concurrency
     /// on mutating stream lifecycle operations.
@@ -408,9 +409,9 @@ impl StreamManagerStore {
             store,
             allocator,
             en_pool: EnClientPool::with_timeouts(connect_timeout, request_timeout),
-            stale_flush_tracker: std::sync::Mutex::new(HashMap::new()),
+            stale_flush_tracker: Arc::new(std::sync::Mutex::new(HashMap::new())),
             suspects,
-            node_addrs: parking_lot::Mutex::new(HashMap::new()),
+            node_addrs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             heartbeat_wake: Arc::new(tokio::sync::Notify::new()),
             stream_gate: stream_gate::StreamGate::new(),
             metrics: Arc::new(StreamManagerMetrics::default()),

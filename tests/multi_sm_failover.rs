@@ -108,7 +108,7 @@ async fn multi_sm_leadership_failover() {
     let sm_client = StreamClient::connect(&sm2_addr)
         .await
         .expect("connect to standby SM-2");
-    let (stream_id, _extent_id, epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "failover-test",
             2,
@@ -123,6 +123,10 @@ async fn multi_sm_leadership_failover() {
         )
         .await
         .expect("create_stream via standby SM-2");
+    let (_extent_id, epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready via standby SM-2");
     assert!(
         sm2.metrics()
             .forwarded_requests_total

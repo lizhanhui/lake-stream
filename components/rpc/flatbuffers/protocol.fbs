@@ -588,9 +588,6 @@ table CreateStream {
 table CreateStreamResp {
     request_id: uint32;
     stream_id: uint32;
-    extent_id: uint32;
-    epoch: uint32;
-    primary_addr: string;
 }
 
 table CreateStreamRespError {

@@ -127,18 +127,24 @@ async fn main() {
                 }
                 let name = format!("{prefix}-{idx}");
                 match sm.create_stream(&name, rf, StorageClass::S3, policy).await {
-                    Ok((sid, _eid, epoch, primary)) => {
-                        created_ok.fetch_add(1, Ordering::Relaxed);
-                        by_primary
-                            .lock()
-                            .await
-                            .entry(primary)
-                            .or_default()
-                            .push(StreamTarget {
-                                stream_id: sid,
-                                epoch,
-                            });
-                    }
+                    Ok(sid) => match sm.wait_stream_ready(sid).await {
+                        Ok((_eid, epoch, primary)) => {
+                            created_ok.fetch_add(1, Ordering::Relaxed);
+                            by_primary.lock().await.entry(primary).or_default().push(
+                                StreamTarget {
+                                    stream_id: sid,
+                                    epoch,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            created_err.fetch_add(1, Ordering::Relaxed);
+                            let mut fe = first_err.lock().await;
+                            if fe.is_none() {
+                                *fe = Some(e.to_string());
+                            }
+                        }
+                    },
                     Err(e) => {
                         created_err.fetch_add(1, Ordering::Relaxed);
                         let mut fe = first_err.lock().await;

@@ -149,6 +149,18 @@ impl StreamManagerStore {
             .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
 
         let current_epoch = ctx.current_epoch;
+        if current_epoch == Epoch(0) {
+            if expected_epoch.0 > 0 {
+                return Err(common::errors::EpochStaleSnafu {
+                    stream_id,
+                    epoch: current_epoch,
+                }
+                .build());
+            }
+            return self
+                .confirm_already_advanced_epoch_locked(permit, stream_id, Epoch(0))
+                .await;
+        }
         if expected_epoch.0 < current_epoch.0 {
             info!(
                 "Epoch seal: requested epoch {} is stale (current={}), confirming primary readiness",
@@ -544,7 +556,7 @@ impl StreamManagerStore {
                             already_advanced: false,
                         });
                     }
-                    DriveOutcome::Failed(e) => return Err(e),
+                    DriveOutcome::Failed { err: e, .. } => return Err(e),
                 }
 
                 self.metrics.record_seal_total(seal_t0.elapsed());

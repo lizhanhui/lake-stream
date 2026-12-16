@@ -103,7 +103,7 @@ async fn main() {
         .await
         .expect("failed to connect to StreamManager");
 
-    let (stream_id, extent_id, initial_epoch, primary_addr) = stream_manager_client
+    let stream_id = stream_manager_client
         .create_stream(
             "example-stream",
             2,
@@ -118,6 +118,10 @@ async fn main() {
         )
         .await
         .expect("failed to create stream");
+    let (extent_id, initial_epoch, primary_addr) = stream_manager_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("stream failed to become ready");
 
     info!(
         "[4] Created stream \"example-stream\" (replication_factor=2): stream_id={}, extent_id={}, primary={primary_addr}",

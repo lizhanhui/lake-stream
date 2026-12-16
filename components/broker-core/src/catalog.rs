@@ -313,7 +313,7 @@ impl TopicCatalog {
                 )
                 .await
             {
-                Ok((stream_id, _, _, _)) => {
+                Ok(stream_id) => {
                     created_partitions.push(PartitionMeta {
                         partition: p,
                         stream_id,

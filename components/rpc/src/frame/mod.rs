@@ -332,7 +332,6 @@ impl Frame {
             | VariableHeader::Read { extent_id, .. }
             | VariableHeader::ReadRespError { extent_id, .. }
             | VariableHeader::SealExtentNodeResp { extent_id, .. }
-            | VariableHeader::CreateStreamResp { extent_id, .. }
             | VariableHeader::RegisterExtentAck { extent_id, .. }
             | VariableHeader::RegisterExtentAckError { extent_id, .. }
             | VariableHeader::RegisterExtent { extent_id, .. }
@@ -368,8 +367,7 @@ impl Frame {
             | VariableHeader::AppendAck { epoch, .. }
             | VariableHeader::AppendAckError { epoch, .. }
             | VariableHeader::AppendBatch { epoch, .. }
-            | VariableHeader::AppendBatchAck { epoch, .. }
-            | VariableHeader::CreateStreamResp { epoch, .. } => *epoch,
+            | VariableHeader::AppendBatchAck { epoch, .. } => *epoch,
             VariableHeader::SealStreamManagerRequest { epoch, .. }
             | VariableHeader::SealExtentNodePrepare { epoch, .. }
             | VariableHeader::SealExtentNodeResp { epoch, .. }

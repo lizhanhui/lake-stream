@@ -1,4 +1,4 @@
-use common::errors::{InternalSnafu, StorageError, UnknownStreamSnafu};
+use common::errors::{InternalSnafu, StorageError};
 use common::types::{ExtentId, ExtentInfo, ExtentState, Offset, StreamId, TimestampLookupResult};
 
 use super::{ClusterClient, StreamRoute};
@@ -26,29 +26,23 @@ impl ClusterClient {
         .build())
     }
 
-    /// Resolve `name` to its `StreamId` and cache the Primary route directly from the
-    /// returned extent metadata (avoiding a second StreamManager round-trip).
+    /// Resolve `name` to its `StreamId` and opportunistically cache the Primary route
+    /// when a ready extent is already published.
     ///
-    /// Returns [`StorageError::UnknownStream`] with:
-    /// - `stream_id == StreamId(0)` when the stream name does not exist, or
-    /// - `stream_id != StreamId(0)` when the stream row exists but has no ready extents
-    ///   yet (`primary_ready = 0` while a peer's `CreateStream` is still registering replicas).
+    /// Returns [`StorageError::UnknownStream`] only when `name` does not exist.
     pub async fn describe_stream_by_name(&self, name: &str) -> Result<StreamId, StorageError> {
         for attempt in 0..2 {
             let sm = self.get_sm_client().await?;
             match sm.describe_stream_by_name(name, 1).await {
                 Ok((stream_id, extents)) => {
-                    let Some(target) = extents
+                    if let Some(target) = extents
                         .iter()
                         .find(|e| e.state == ExtentState::Mutable)
                         .or_else(|| extents.first())
-                    else {
-                        return Err(UnknownStreamSnafu { stream_id }.build());
-                    };
-                    if let Some(primary) = target
-                        .replicas
-                        .iter()
-                        .find(|r| r.role == common::types::ROLE_PRIMARY)
+                        && let Some(primary) = target
+                            .replicas
+                            .iter()
+                            .find(|r| r.role == common::types::ROLE_PRIMARY)
                     {
                         self.routes.lock().await.insert(
                             stream_id,
@@ -159,9 +153,9 @@ impl ClusterClient {
             let route = { self.routes.lock().await.get(&stream_id).cloned() };
             let primary_addr = match route {
                 Some(r) => r.primary_addr,
-                None => match self.refresh_route(stream_id).await {
-                    Ok(r) => r.primary_addr,
-                    Err(_) => {
+                None => match self.try_refresh_route(stream_id).await {
+                    Ok(Some(r)) => r.primary_addr,
+                    Ok(None) | Err(_) => {
                         let sm = self.get_sm_client().await?;
                         return sm.query_offset(stream_id).await;
                     }

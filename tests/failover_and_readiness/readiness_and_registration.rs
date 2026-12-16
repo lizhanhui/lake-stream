@@ -55,7 +55,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // ── Case 1: Unreachable Primary leaves successor unready & hidden ──
-    let (s1, e1, ep1, _) = cluster
+    let s1 = cluster
         .create_stream(
             "issue003-unreachable",
             1,
@@ -64,6 +64,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
+    let (e1, ep1, _) = cluster.wait_stream_ready(s1).await.unwrap();
     assert_eq!(ep1, Epoch(1));
     for i in 0..3u64 {
         let r = cluster
@@ -124,7 +125,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     );
 
     // ── Case 2: Stale-seal retry repairs unready successor on reachable Primary ──
-    let (s2, e2, _, _) = cluster
+    let s2 = cluster
         .create_stream(
             "issue003-retry-repair",
             1,
@@ -133,6 +134,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
+    let (e2, _, _) = cluster.wait_stream_ready(s2).await.unwrap();
     for i in 0..2u64 {
         cluster
             .append(s2, Bytes::from(format!("s2-rec-{i}")))
@@ -189,7 +191,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     assert_eq!(append_res.offset, Offset(2));
 
     // ── Case 3: Restarted SM repairs unready successor during reconcile_on_startup ──
-    let (s3, e3, _, _) = cluster
+    let s3 = cluster
         .create_stream(
             "issue003-restart-repair",
             1,
@@ -198,6 +200,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
+    let (e3, _, _) = cluster.wait_stream_ready(s3).await.unwrap();
     cluster
         .append(s3, Bytes::from_static(b"s3-rec-0"))
         .await
@@ -372,7 +375,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // ── Part 1: Stale-seal path (`ensure_epoch_primary_ready`) ──
-    let (s1, e1, _, _) = cluster
+    let s1 = cluster
         .create_stream(
             "race-stale-seal-already-ready",
             1,
@@ -381,6 +384,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
+    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
     let (res1, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
@@ -412,7 +416,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     assert_eq!(pri1, mock_addr);
 
     // ── Part 2: Winning-seal path (`seal_and_advance_epoch`) ──
-    let (s2, _, _, _) = cluster
+    let s2 = cluster
         .create_stream(
             "race-winning-seal-already-ready",
             1,
@@ -421,6 +425,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
+    let _ = cluster.wait_stream_ready(s2).await.unwrap();
     // Register mock EN through SM's Connect RPC (clearing Part 1 suspect state)
     // with high available memory and depress real EN metrics so the allocator
     // picks mock_addr for Epoch(2).
@@ -468,7 +473,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     meta.mark_node_dead("mock-sealed-en").await.unwrap();
 
     // ── Part 3: Sealing an unready (`primary_ready = 0`) epoch directly does not wedge EN ──
-    let (s3, e3, _, en_addr) = cluster
+    let s3 = cluster
         .create_stream(
             "race-seal-unready-epoch",
             1,
@@ -477,6 +482,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
+    let (e3, _, en_addr) = cluster.wait_stream_ready(s3).await.unwrap();
     cluster
         .append(s3, Bytes::from_static(b"s3-before-unready"))
         .await
@@ -586,7 +592,7 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (s1, e1, _, _) = cluster
+    let s1 = cluster
         .create_stream(
             "transition-reconciler",
             1,
@@ -595,6 +601,7 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
         )
         .await
         .unwrap();
+    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
     let r0 = cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
@@ -846,7 +853,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (s1, e1, _, _) = cluster
+    let s1 = cluster
         .create_stream(
             "transition-superseded-phase2",
             1,
@@ -855,6 +862,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
         )
         .await
         .unwrap();
+    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
     cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
@@ -993,7 +1001,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (s1, e1, _, _) = cluster
+    let s1 = cluster
         .create_stream(
             "transition-axis-cas",
             1,
@@ -1002,6 +1010,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         )
         .await
         .unwrap();
+    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
     cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
@@ -1114,7 +1123,7 @@ async fn pending_transition_on_dead_replica_supersedes_with_short_heartbeat_inte
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (s1, e1, _, _) = cluster
+    let s1 = cluster
         .create_stream(
             "transition-short-tick-supersede",
             1,
@@ -1123,6 +1132,7 @@ async fn pending_transition_on_dead_replica_supersedes_with_short_heartbeat_inte
         )
         .await
         .unwrap();
+    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
     cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await

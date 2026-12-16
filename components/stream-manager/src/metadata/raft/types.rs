@@ -330,6 +330,39 @@ impl From<MetadataGcStatsWire> for MetadataGcStats {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum InitialExtentAllocationWire {
+    Allocated {
+        epoch: u32,
+        extent_id: u32,
+        allocated: Box<AllocatedTransitionWire>,
+    },
+    AlreadyAllocated {
+        current_epoch: u32,
+    },
+}
+
+impl From<InitialExtentAllocationWire> for crate::metadata::types::InitialExtentAllocation {
+    fn from(w: InitialExtentAllocationWire) -> Self {
+        match w {
+            InitialExtentAllocationWire::Allocated {
+                epoch,
+                extent_id,
+                allocated,
+            } => Self::Allocated {
+                epoch: Epoch(epoch),
+                extent_id: ExtentId(extent_id),
+                allocated: Box::new((*allocated).into()),
+            },
+            InitialExtentAllocationWire::AlreadyAllocated { current_epoch } => {
+                Self::AlreadyAllocated {
+                    current_epoch: Epoch(current_epoch),
+                }
+            }
+        }
+    }
+}
+
 /// Result returned from `RocksStateMachine::apply` to `Raft::client_write`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub enum RaftResponse {
@@ -342,6 +375,11 @@ pub enum RaftResponse {
         #[serde(default)]
         transition: Option<Box<EpochTransitionRowWire>>,
     },
+    StreamDeclared {
+        stream_id: u32,
+        transition: Box<EpochTransitionRowWire>,
+    },
+    InitialExtentAllocated(InitialExtentAllocationWire),
     Node(Box<NodeRowWire>),
     EpochSeal(EpochSealResultWire),
     SealEpochOnly(Option<(u32, u64)>),
@@ -487,6 +525,72 @@ pub fn build_cmd_delete_stream(now_ms: u64, stream_id: StreamId) -> RaftCommandD
         b,
         now_ms,
         fb::RaftCommandPayload::CmdDeleteStream,
+        cmd.as_union_value(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_cmd_declare_stream(
+    now_ms: u64,
+    name: &str,
+    replication_factor: u8,
+    storage_class: StorageClass,
+    timestamp_type: TimestampType,
+    policy: ExtentPolicy,
+) -> RaftCommandData {
+    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(192);
+    let name_off = b.create_string(name);
+    let cmd = fb::CmdDeclareStream::create(
+        &mut b,
+        &fb::CmdDeclareStreamArgs {
+            name: Some(name_off),
+            replication_factor,
+            storage_class: storage_class.as_u8(),
+            timestamp_type: timestamp_type.as_u8(),
+            min_capacity: policy.min_capacity,
+            max_capacity: policy.max_capacity,
+            cache: policy.cache,
+            scale_factor: policy.scale_factor,
+            enable_extent_pool: policy.enable_extent_pool,
+        },
+    );
+    finish_stamped(
+        b,
+        now_ms,
+        fb::RaftCommandPayload::CmdDeclareStream,
+        cmd.as_union_value(),
+    )
+}
+
+pub fn build_cmd_allocate_initial_extent(
+    now_ms: u64,
+    stream_id: StreamId,
+    nodes: &[(String, u8)],
+) -> RaftCommandData {
+    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(192);
+    let mut node_offs = Vec::with_capacity(nodes.len());
+    for (addr, role) in nodes {
+        let addr_off = b.create_string(addr);
+        node_offs.push(fb::ReplicaAssign::create(
+            &mut b,
+            &fb::ReplicaAssignArgs {
+                addr: Some(addr_off),
+                role: *role,
+            },
+        ));
+    }
+    let nodes_vec = b.create_vector(&node_offs);
+    let cmd = fb::CmdAllocateInitialExtent::create(
+        &mut b,
+        &fb::CmdAllocateInitialExtentArgs {
+            stream_id: stream_id.0,
+            nodes: Some(nodes_vec),
+        },
+    );
+    finish_stamped(
+        b,
+        now_ms,
+        fb::RaftCommandPayload::CmdAllocateInitialExtent,
         cmd.as_union_value(),
     )
 }

@@ -37,30 +37,35 @@ async fn cluster_client_and_sm_atomicity() {
     let sm = StreamManager::start(sm_cfg).await;
     let sm_addr = sm.addr().to_string();
 
-    // ── 1. CreateStream fails & rolls back metadata when Primary is unreachable ──
+    // ── 1. Declarative CreateStream stays Pending when Primary is unreachable & reconciles once healthy ENs join ──
     meta.register_node("dead-en", "127.0.0.1:1", 60_000, "", "")
         .await
         .expect("register dead node");
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let failed_create = sm_client
+    let pending_sid = sm_client
         .create_stream(
             "atomic-create-test",
             1,
             StorageClass::S3,
             ExtentPolicy::default(),
         )
-        .await;
-    assert!(
-        failed_create.is_err(),
-        "CreateStream must fail when RegisterExtent to Primary fails"
-    );
+        .await
+        .expect("declarative CreateStream must succeed even when Primary is unreachable");
     assert!(
         meta.get_stream_by_name("atomic-create-test")
             .await
             .unwrap()
-            .is_none(),
-        "failed CreateStream must roll back stream metadata so retries work"
+            .is_some(),
+        "declarative CreateStream must keep stream reserved without rollback"
+    );
+    assert!(
+        sm_client
+            .describe_stream(pending_sid, 1)
+            .await
+            .unwrap()
+            .is_empty(),
+        "unready stream must report empty extent list on DescribeStream"
     );
 
     // Mark the bogus node dead and start 2 real ExtentNodes.
@@ -76,19 +81,29 @@ async fn cluster_client_and_sm_atomicity() {
     let en2 = ExtentNode::start(en_cfg()).await;
     sleep(Duration::from_secs(1)).await;
 
+    // Pending stream reconciles automatically once healthy ENs connect.
+    let (_pending_eid, _pending_ep, _pending_pri) = sm_client
+        .wait_stream_ready_with_timeout(pending_sid, Duration::from_secs(5))
+        .await
+        .expect("pending stream must reconcile to Ready once healthy ENs join");
+
     // ── 2. ClusterClient automatic routing + pooled connections ──
     let cluster = ClusterClient::connect(&sm_addr)
         .await
         .expect("ClusterClient connect");
-    let (stream_id, extent_id, epoch, _primary) = cluster
+    let stream_id = cluster
         .create_stream(
-            "atomic-create-test",
+            "cluster-routed-test",
             2,
             StorageClass::S3,
             ExtentPolicy::default(),
         )
         .await
-        .expect("retry CreateStream with same name should succeed");
+        .expect("ClusterClient create_stream should succeed");
+    let (extent_id, epoch, _primary) = cluster
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("stream must become ready");
     assert_eq!(epoch, Epoch(1));
 
     for i in 0..5u64 {
@@ -292,7 +307,7 @@ async fn topology_aware_connect_and_replica_spreading() {
 
     // Create an RF=3 stream: replicas MUST span all 3 distinct AZs (az-1, az-2, az-3).
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _, ep, _) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "topology-spread-rf3",
             3,
@@ -301,6 +316,10 @@ async fn topology_aware_connect_and_replica_spreading() {
         )
         .await
         .expect("create RF=3 stream");
+    let (_, ep, _) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait RF=3 stream ready");
 
     let replicas = meta.get_replicas(stream_id, ep).await.unwrap();
     assert_eq!(replicas.len(), 3);
@@ -352,7 +371,7 @@ async fn cluster_client_cold_route_append_does_not_deadlock() {
 
     // Create stream via SM directly so a fresh ClusterClient has NO cached route.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _, _, _) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "cold-route-stream",
             1,

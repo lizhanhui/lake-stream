@@ -927,4 +927,65 @@ async fn record_extent_flushed_ordering_variants() {
         1,
         "concurrent same-addr revival must leave exactly one Alive node_id: {alive_after_revival:?}"
     );
+
+    // ── Scenario 15: Declarative Epoch(0) stream creation & initial allocation on MySQL ──
+    let (s15, tr15_0) = store
+        .create_stream(
+            "scenario15-declarative",
+            1,
+            StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(store.get_stream_epoch(s15).await.unwrap(), Epoch(0));
+    assert_eq!(tr15_0.epoch, Epoch(0));
+    assert!(tr15_0.new_extent_id.is_none());
+    assert!(
+        store
+            .get_streams_without_mutable_extent()
+            .await
+            .unwrap()
+            .iter()
+            .all(|s| s.stream_id != s15),
+        "Epoch(0) declarative stream must not appear in SealedOnly scan"
+    );
+
+    match store
+        .allocate_initial_extent(s15, &[(shared_addr.to_string(), 0)])
+        .await
+        .unwrap()
+    {
+        stream_manager::metadata::InitialExtentAllocation::Allocated {
+            epoch,
+            extent_id,
+            allocated,
+        } => {
+            assert_eq!(epoch, Epoch(1));
+            assert_eq!(extent_id, ExtentId(1));
+            assert_eq!(allocated.transition.epoch, Epoch(1));
+            assert_eq!(allocated.transition.new_extent_id, Some(ExtentId(1)));
+        }
+        other => panic!("expected Allocated, got {other:?}"),
+    }
+    assert!(matches!(
+        store
+            .allocate_initial_extent(s15, &[(shared_addr.to_string(), 0)])
+            .await
+            .unwrap(),
+        stream_manager::metadata::InitialExtentAllocation::AlreadyAllocated {
+            current_epoch: Epoch(1)
+        }
+    ));
+    let targets15 = store.get_stream_cleanup_targets(s15).await.unwrap();
+    assert_eq!(targets15.alive_replica_addrs, vec![shared_addr.to_string()]);
+    store.delete_stream(s15).await.unwrap();
+    assert!(
+        store
+            .get_stream_by_name("scenario15-declarative")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

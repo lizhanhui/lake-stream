@@ -14,29 +14,19 @@ const SHARD_COUNT: usize = 64;
 
 type ShardMap = HashMap<StreamId, Weak<AsyncMutex<()>>>;
 
-/// Proof that the caller holds exclusive sequential execution rights for
-/// `stream_id` on this Leader `StreamManagerStore`.
+/// RAII cleanup guard shared between in-flight `acquire` futures, `try_acquire`,
+/// and `StreamPermit`.
 ///
-/// Internal `_locked` helpers accept `&StreamPermit` so nested re-locking on the
-/// same `StreamId` is prevented at compile time.
-pub struct StreamPermit {
+/// Must always be dropped **after** the caller's strong `Arc<AsyncMutex<()>>` /
+/// `OwnedMutexGuard<()>` so that cancelling the last waiter or dropping the
+/// final permit immediately prunes a dead `Weak` entry from `shard`.
+struct ShardCleanup {
     stream_id: StreamId,
-    guard: Option<OwnedMutexGuard<()>>,
     shard: Arc<parking_lot::Mutex<ShardMap>>,
 }
 
-impl StreamPermit {
-    pub fn stream_id(&self) -> StreamId {
-        self.stream_id
-    }
-}
-
-impl Drop for StreamPermit {
+impl Drop for ShardCleanup {
     fn drop(&mut self) {
-        // Release the async mutex and drop our `Arc` ref BEFORE checking
-        // `strong_count == 0`, so we never remove an entry still held or
-        // awaited by another task.
-        drop(self.guard.take());
         let mut map = self.shard.lock();
         if map
             .get(&self.stream_id)
@@ -44,6 +34,26 @@ impl Drop for StreamPermit {
         {
             map.remove(&self.stream_id);
         }
+    }
+}
+
+/// Proof that the caller holds exclusive sequential execution rights for
+/// `stream_id` on this Leader `StreamManagerStore`.
+///
+/// Internal `_locked` helpers accept `&StreamPermit` so nested re-locking on the
+/// same `StreamId` is prevented at compile time.
+pub struct StreamPermit {
+    stream_id: StreamId,
+    // Rust drops struct fields in declaration order: `_guard` MUST precede
+    // `_cleanup` so the strong `Arc` inside `OwnedMutexGuard` is released
+    // before `ShardCleanup::drop` checks `weak.strong_count() == 0`.
+    _guard: OwnedMutexGuard<()>,
+    _cleanup: ShardCleanup,
+}
+
+impl StreamPermit {
+    pub fn stream_id(&self) -> StreamId {
+        self.stream_id
     }
 }
 
@@ -73,25 +83,37 @@ impl StreamGate {
         &self.shards[(stream_id.0 as usize) & (SHARD_COUNT - 1)]
     }
 
+    fn get_or_insert_mutex(
+        shard: &Arc<parking_lot::Mutex<ShardMap>>,
+        stream_id: StreamId,
+    ) -> Arc<AsyncMutex<()>> {
+        let mut map = shard.lock();
+        if let Some(existing) = map.get(&stream_id).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(AsyncMutex::new(()));
+            map.insert(stream_id, Arc::downgrade(&fresh));
+            fresh
+        }
+    }
+
     /// Acquire exclusive sequential access for `stream_id`, awaiting any
     /// in-flight mutator on the same stream. Never blocks unrelated streams.
     pub async fn acquire(&self, stream_id: StreamId) -> StreamPermit {
         let shard = Arc::clone(self.shard_for(stream_id));
-        let mutex = {
-            let mut map = shard.lock();
-            if let Some(existing) = map.get(&stream_id).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(AsyncMutex::new(()));
-                map.insert(stream_id, Arc::downgrade(&fresh));
-                fresh
-            }
+        // Declare `cleanup` BEFORE `mutex` so reverse local drop order on
+        // future cancellation drops `mutex` (and `lock_owned`'s strong `Arc`)
+        // before `cleanup` inspects `weak.strong_count() == 0`.
+        let cleanup = ShardCleanup {
+            stream_id,
+            shard: Arc::clone(&shard),
         };
+        let mutex = Self::get_or_insert_mutex(&shard, stream_id);
         let guard = mutex.lock_owned().await;
         StreamPermit {
             stream_id,
-            guard: Some(guard),
-            shard,
+            _guard: guard,
+            _cleanup: cleanup,
         }
     }
 
@@ -101,38 +123,20 @@ impl StreamGate {
     /// currently being driven by an active RPC).
     pub fn try_acquire(&self, stream_id: StreamId) -> Option<StreamPermit> {
         let shard = Arc::clone(self.shard_for(stream_id));
-        let attempt = {
-            let mutex = {
-                let mut map = shard.lock();
-                if let Some(existing) = map.get(&stream_id).and_then(Weak::upgrade) {
-                    existing
-                } else {
-                    let fresh = Arc::new(AsyncMutex::new(()));
-                    map.insert(stream_id, Arc::downgrade(&fresh));
-                    fresh
-                }
-            };
-            mutex.try_lock_owned()
+        let cleanup = ShardCleanup {
+            stream_id,
+            shard: Arc::clone(&shard),
         };
-        match attempt {
+        let mutex = Self::get_or_insert_mutex(&shard, stream_id);
+        // `try_lock_owned(self: Arc<Self>)` consumes `mutex` and drops it on
+        // `Err`, after which `cleanup` drops on return and prunes any dead entry.
+        match mutex.try_lock_owned() {
             Ok(guard) => Some(StreamPermit {
                 stream_id,
-                guard: Some(guard),
-                shard,
+                _guard: guard,
+                _cleanup: cleanup,
             }),
-            Err(_) => {
-                // `mutex` was moved into `try_lock_owned` and dropped before
-                // returning `Err`, so `strong_count() == 0` accurately detects
-                // a holder that dropped concurrently in this window.
-                let mut map = shard.lock();
-                if map
-                    .get(&stream_id)
-                    .is_some_and(|weak| weak.strong_count() == 0)
-                {
-                    map.remove(&stream_id);
-                }
-                None
-            }
+            Err(_) => None,
         }
     }
 
@@ -145,8 +149,12 @@ impl StreamGate {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
     use std::time::Duration;
+
+    use futures_util::task::noop_waker;
 
     use super::*;
 
@@ -220,10 +228,37 @@ mod tests {
             dropper.await.unwrap();
             assert_eq!(gate.active_entries(), 0);
         }
-        // Subsequent acquire still works cleanly and leaves 0 entries after drop.
         let p = gate.acquire(StreamId(99)).await;
         assert_eq!(gate.active_entries(), 1);
         drop(p);
         assert_eq!(gate.active_entries(), 0);
+    }
+
+    /// P3-1 regression: cancelling the last waiting `acquire` future after the
+    /// holder drops (without polling the waiter again) must immediately prune
+    /// the dead `Weak` entry from the shard.
+    #[tokio::test]
+    async fn cancelled_last_waiter_prunes_dead_shard_entry() {
+        let gate = StreamGate::new();
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        for sid in 1u32..=128 {
+            let holder = gate.acquire(StreamId(sid)).await;
+            let mut waiter = Box::pin(gate.acquire(StreamId(sid)));
+            assert!(
+                matches!(waiter.as_mut().poll(&mut cx), Poll::Pending),
+                "waiter must be Pending while holder owns permit"
+            );
+            // Holder drops while waiter still holds a strong Arc, then waiter
+            // is cancelled without ever being polled again.
+            drop(holder);
+            drop(waiter);
+            assert_eq!(
+                gate.active_entries(),
+                0,
+                "cancelled last waiter for stream {sid} must not leak dead Weak"
+            );
+        }
     }
 }

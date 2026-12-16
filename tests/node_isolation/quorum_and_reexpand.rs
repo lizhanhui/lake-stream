@@ -47,10 +47,11 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     // stream degrades to 3 replicas (`replicas.len() = 3`, `configured_rf = 5`,
     // `epoch_quorum = 2`, `rf_quorum = 3`).
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, _, ep, _) = cluster
+    let sid = cluster
         .create_stream("c2-rf5", 5, StorageClass::Memory, ExtentPolicy::default())
         .await
         .unwrap();
+    let (_, ep, _) = cluster.wait_stream_ready(sid).await.unwrap();
     assert_eq!(ep, Epoch(1));
     cluster
         .append(sid, Bytes::from("before-degrade"))
@@ -174,7 +175,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid_sec_test, _, _, pri_sec_addr) = cluster
+    let sid_sec_test = cluster
         .create_stream(
             "sla-rf3-sec-stop",
             3,
@@ -183,7 +184,8 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         )
         .await
         .unwrap();
-    let (sid_pri_test, _, _, _) = cluster
+    let (_, _, pri_sec_addr) = cluster.wait_stream_ready(sid_sec_test).await.unwrap();
+    let sid_pri_test = cluster
         .create_stream(
             "sla-rf3-pri-reexpand",
             3,
@@ -374,7 +376,7 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let (sid, _, _, primary_addr) = cluster
+    let sid = cluster
         .create_stream(
             "iso2-rf3-stream",
             3,
@@ -383,6 +385,7 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
         )
         .await
         .unwrap();
+    let (_, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
     cluster.append(sid, Bytes::from("msg-0")).await.unwrap();
 
     let all_nodes = [

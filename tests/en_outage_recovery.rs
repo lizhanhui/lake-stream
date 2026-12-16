@@ -115,7 +115,7 @@ async fn client_recovers_after_primary_killed() {
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
     // (quorum=2 preserved) instead of failing allocation.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _extent_id, initial_epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "test-primary-outage",
             3,
@@ -124,6 +124,10 @@ async fn client_recovers_after_primary_killed() {
         )
         .await
         .expect("create_stream");
+    let (_extent_id, initial_epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
     info!("[test] Stream {stream_id} created with RF=3, primary={primary_addr}");
 
     // Append some messages before the outage.
@@ -288,7 +292,7 @@ async fn client_recovers_after_secondary_killed() {
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
     // (quorum=2 preserved) instead of failing allocation.
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _extent_id, initial_epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "test-secondary-outage",
             3,
@@ -297,6 +301,10 @@ async fn client_recovers_after_secondary_killed() {
         )
         .await
         .expect("create_stream");
+    let (_extent_id, initial_epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
     info!("[test] Stream {stream_id} created with RF=3, primary={primary_addr}");
 
     // Append some messages before the outage.

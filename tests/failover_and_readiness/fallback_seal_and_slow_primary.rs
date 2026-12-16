@@ -470,7 +470,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
 
     // ── Case A: RF=2 S3 stream, E1 [0, 4) -> E2 [4, 9) in DB, killed Primary ──
-    let (s_killed, e1_k, _, pri_k) = cluster
+    let s_killed = cluster
         .create_stream(
             "carbon001-rf2-s3-killed",
             2,
@@ -479,6 +479,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
         )
         .await
         .unwrap();
+    let (e1_k, _, pri_k) = cluster.wait_stream_ready(s_killed).await.unwrap();
     for i in 0..4u64 {
         let r = cluster
             .append(s_killed, Bytes::from(format!("k-ep0-{i}")))
@@ -538,7 +539,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     sleep(Duration::from_millis(500)).await;
 
     // ── Case B: RF=3 Memory stream, E1 [0, 5) -> E2 [5, 12) in DB, restarted Primary ──
-    let (s_restarted, e1_r, _, pri_r) = cluster
+    let s_restarted = cluster
         .create_stream(
             "carbon001-rf3-mem-restarted",
             3,
@@ -547,6 +548,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
         )
         .await
         .unwrap();
+    let (e1_r, _, pri_r) = cluster.wait_stream_ready(s_restarted).await.unwrap();
     for i in 0..5u64 {
         let r = cluster
             .append(s_restarted, Bytes::from(format!("r-ep0-{i}")))

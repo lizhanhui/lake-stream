@@ -805,6 +805,8 @@ impl StreamManagerStore {
             "unisolate_node: restored node {} (addr={}) to Alive",
             resolved.node_id, resolved.addr
         );
+        self.clear_addr_suspect(&resolved.addr);
+        self.heartbeat_wake().notify_one();
 
         match self.store.describe_nodes(Some(&resolved.node_id)).await {
             Ok(mut nodes) if !nodes.is_empty() => Frame::new(

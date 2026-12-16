@@ -467,7 +467,61 @@ impl StreamClient {
         Ok((stream_id, extents))
     }
 
-    /// Open a stream by name: describe if it exists, create if absent.
+    /// Wait until `stream_id` has a ready primary route published by StreamManager,
+    /// using this client's `request_timeout`.
+    pub async fn wait_stream_ready(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(ExtentId, Epoch, String), StorageError> {
+        self.wait_stream_ready_with_timeout(stream_id, self.request_timeout)
+            .await
+    }
+
+    /// Wait up to `timeout` for `stream_id` to publish a ready primary route.
+    ///
+    /// Polls `describe_stream(stream_id, 1)` with capped backoff (`2ms -> 50ms`)
+    /// while StreamManager reports an existing `Pending` stream (`Ok([])`), and
+    /// fails immediately on `UnknownStream` or other server errors.
+    pub async fn wait_stream_ready_with_timeout(
+        &self,
+        stream_id: StreamId,
+        timeout: std::time::Duration,
+    ) -> Result<(ExtentId, Epoch, String), StorageError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut delay = std::time::Duration::from_millis(2);
+        loop {
+            let extents = self.describe_stream(stream_id, 1).await?;
+            if let Some(target) = extents
+                .iter()
+                .find(|e| e.state == ExtentState::Mutable)
+                .or_else(|| extents.first())
+                && let Some(primary) = target.replicas.iter().find(|r| r.role == 0)
+            {
+                self.cache_primary(stream_id, &primary.node_addr).await;
+                return Ok((
+                    ExtentId(target.extent_id),
+                    target.epoch,
+                    primary.node_addr.clone(),
+                ));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "timed out waiting for stream {stream_id} to become ready after {}ms",
+                        timeout.as_millis()
+                    ),
+                }
+                .build());
+            }
+            let sleep_for = delay.min(deadline - now);
+            tokio::time::sleep(sleep_for).await;
+            delay = (delay * 2).min(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Open a stream by name: describe if it exists, create if absent, and wait
+    /// until its initial Primary route is ready and cached.
     ///
     /// The creation path exposes the same per-stream settings as `create_stream`.
     /// Returns the `StreamId`. The primary address is cached internally and
@@ -481,16 +535,29 @@ impl StreamClient {
     ) -> Result<StreamId, StorageError> {
         match self.describe_stream_by_name(stream_name, 1).await {
             Ok((stream_id, extents)) => {
-                // If the latest extent had no replicas, retry with all extents.
-                if self.cached_primary(stream_id).await.is_none() && !extents.is_empty() {
+                if extents.is_empty() {
+                    let _ = self.wait_stream_ready(stream_id).await?;
+                } else if self.cached_primary(stream_id).await.is_none() {
                     self.describe_stream(stream_id, 0).await?;
                 }
                 Ok(stream_id)
             }
             Err(StorageError::UnknownStream { .. }) => {
-                let (stream_id, _, _, _) = self
+                let stream_id = match self
                     .create_stream(stream_name, replication_factor, storage_class, policy)
-                    .await?;
+                    .await
+                {
+                    Ok(sid) => sid,
+                    Err(StorageError::StreamAlreadyExists { .. }) => {
+                        let (sid, extents) = self.describe_stream_by_name(stream_name, 1).await?;
+                        if !extents.is_empty() && self.cached_primary(sid).await.is_some() {
+                            return Ok(sid);
+                        }
+                        sid
+                    }
+                    Err(e) => return Err(e),
+                };
+                let _ = self.wait_stream_ready(stream_id).await?;
                 Ok(stream_id)
             }
             Err(e) => Err(e),

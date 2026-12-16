@@ -191,9 +191,6 @@ pub enum VariableHeader {
     CreateStreamResp {
         request_id: u32,
         stream_id: StreamId,
-        extent_id: ExtentId,
-        epoch: Epoch,
-        primary_addr: Bytes,
     },
     CreateStreamRespError {
         request_id: u32,

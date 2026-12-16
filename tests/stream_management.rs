@@ -139,13 +139,11 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
         "expected UnknownStream for nonexistent name, got: {missing_name:?}"
     );
 
-    // Unknown stream_id returns empty extent list; missing extent_id returns error.
+    // Unknown stream_id returns UnknownStream; missing extent_id returns error.
+    let missing_id = sm_client.describe_stream(StreamId(99_999), 0).await;
     assert!(
-        sm_client
-            .describe_stream(StreamId(99_999), 0)
-            .await
-            .unwrap()
-            .is_empty()
+        matches!(missing_id, Err(StorageError::UnknownStream { .. })),
+        "expected UnknownStream for nonexistent stream_id, got: {missing_id:?}"
     );
     assert!(
         sm_client
@@ -373,7 +371,7 @@ async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
     sleep(Duration::from_millis(600)).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (stream_id, _e1, initial_epoch, primary_addr) = sm_client
+    let stream_id = sm_client
         .create_stream(
             "carbon011-initial-epoch-fencing",
             1,
@@ -382,6 +380,10 @@ async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
         )
         .await
         .expect("create_stream");
+    let (_e1, initial_epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait_stream_ready");
     assert_eq!(initial_epoch, Epoch(1));
 
     let zombie_client = StreamClient::connect(&primary_addr).await.unwrap();
@@ -466,7 +468,7 @@ async fn sm_query_offset_returns_unknown_stream_for_missing_stream() {
     );
 
     // Existing empty stream still returns Offset(0).
-    let (sid, _eid, _ep, _p) = sm_client
+    let sid = sm_client
         .create_stream(
             "carbon014-empty-stream",
             1,
@@ -508,7 +510,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
         .unwrap();
 
     // ── Part 1: S3 stream contiguous prefix trim + no-hole guarantee ──
-    let (s3_sid, e1, ep1, pri) = sm_client
+    let s3_sid = sm_client
         .create_stream(
             "carbon015-s3-gc",
             1,
@@ -517,6 +519,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
         )
         .await
         .unwrap();
+    let (e1, ep1, pri) = sm_client.wait_stream_ready(s3_sid).await.unwrap();
     assert_eq!(e1, ExtentId(1));
     assert_eq!(ep1, Epoch(1));
 
@@ -641,7 +644,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
     assert_eq!(e4_info.extent_id, 4);
 
     // ── Part 2: StorageClass::Memory stream prunes expired Sealed extents ──
-    let (mem_sid, _m1, mem_ep1, mem_pri) = sm_client
+    let mem_sid = sm_client
         .create_stream(
             "carbon015-mem-gc",
             1,
@@ -650,6 +653,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
         )
         .await
         .unwrap();
+    let (_m1, mem_ep1, mem_pri) = sm_client.wait_stream_ready(mem_sid).await.unwrap();
     let mem_en = StreamClient::connect(&mem_pri).await.unwrap();
     for i in 0..5u64 {
         let r = mem_en
@@ -723,7 +727,7 @@ async fn sm_metrics_and_health_http_scrape() {
     sleep(Duration::from_millis(700)).await;
 
     let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let (sid, _eid, ep1, _) = sm_client
+    let sid = sm_client
         .create_stream(
             "carbon015-metrics",
             1,
@@ -732,6 +736,7 @@ async fn sm_metrics_and_health_http_scrape() {
         )
         .await
         .unwrap();
+    let (_eid, ep1, _) = sm_client.wait_stream_ready(sid).await.unwrap();
     let (_ep2, _) = sm_client.seal(sid, ep1).await.unwrap();
     sleep(Duration::from_millis(1200)).await;
 

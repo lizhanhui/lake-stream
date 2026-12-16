@@ -56,7 +56,7 @@ impl ClusterClient {
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
-                None => self.refresh_route(stream_id).await?,
+                None => self.refresh_route_wait_ready(stream_id).await?,
             };
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
@@ -187,7 +187,7 @@ impl ClusterClient {
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
-                None => self.refresh_route(stream_id).await?,
+                None => self.refresh_route_wait_ready(stream_id).await?,
             };
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
@@ -315,7 +315,7 @@ impl ClusterClient {
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
-                None => self.refresh_route(stream_id).await?,
+                None => self.refresh_route_wait_ready(stream_id).await?,
             };
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,

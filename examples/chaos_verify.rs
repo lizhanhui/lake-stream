@@ -242,27 +242,23 @@ async fn main() {
         .await
         .expect("connect to StreamManager");
 
-    let (stream_id, initial_epoch, initial_primary) = match sm
+    let stream_id = match sm
         .create_stream(&stream_name, rf, StorageClass::S3, policy)
         .await
     {
-        Ok((sid, _eid, epoch, primary)) => (sid, epoch, primary),
+        Ok(sid) => sid,
         Err(_) => {
-            let (sid, extents) = sm
+            let (sid, _) = sm
                 .describe_stream_by_name(&stream_name, 1)
                 .await
                 .expect("describe existing stream");
-            let active = extents.first().expect("existing stream has extent");
-            let primary = active
-                .replicas
-                .iter()
-                .find(|r| r.role == 0)
-                .expect("primary replica")
-                .node_addr
-                .clone();
-            (sid, active.epoch, primary)
+            sid
         }
     };
+    let (_eid, initial_epoch, initial_primary) = sm
+        .wait_stream_ready(stream_id)
+        .await
+        .expect("wait for stream ready");
 
     println!(
         "CHAOS_START stream={stream_name} stream_id={stream_id} rf={rf} epoch={initial_epoch} primary={initial_primary} senders={num_senders} pipeline={pipeline_depth} payload={payload_bytes}B duration={duration_secs}s"

@@ -1,11 +1,18 @@
-use common::errors::{DatabaseSnafu, InternalSnafu, StorageError, StreamAlreadyExistsSnafu};
+use std::collections::HashSet;
+
+use common::errors::{
+    DatabaseSnafu, InternalSnafu, StorageError, StreamAlreadyExistsSnafu, UnknownStreamSnafu,
+};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass, StreamId, TimestampType,
 };
 use snafu::{IntoError, ResultExt};
 use sqlx::{Acquire, Row};
 
-use super::{MySqlMetadataBackend, SealedOnlyStreamInfo, StreamRow};
+use super::{
+    AllocatedTransition, EpochBootstrap, EpochTransitionRow, InitialExtentAllocation,
+    MySqlMetadataBackend, SealedOnlyStreamInfo, StreamCleanupTargets, StreamRow,
+};
 
 impl MySqlMetadataBackend {
     // ── Stream operations ──
@@ -198,6 +205,312 @@ impl MySqlMetadataBackend {
         Ok(())
     }
 
+    /// Declaratively create a stream specification at `Epoch(0)` with no initial
+    /// extent or replica placement yet, and record a `Pending` `Epoch(0)` `Advance`
+    /// transition (`new_extent_id = None`) for the reconciler to place and activate.
+    pub async fn create_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "begin transaction",
+        })?;
+
+        let result = sqlx::query(
+            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        )
+        .bind(name)
+        .bind(replication_factor)
+        .bind(policy.min_capacity as i32)
+        .bind(policy.max_capacity as i32)
+        .bind(policy.cache)
+        .bind(policy.scale_factor)
+        .bind(u8::from(policy.enable_extent_pool))
+        .bind(storage_class.as_u8())
+        .bind(timestamp_type.as_u8())
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let sqlx::Error::Database(ref db_err) = err
+                && db_err.is_unique_violation()
+            {
+                return StreamAlreadyExistsSnafu {
+                    stream_name: name.to_string(),
+                }
+                .build();
+            }
+            DatabaseSnafu {
+                message: "create_stream",
+            }
+            .into_error(err)
+        })?;
+
+        let stream_id = StreamId(result.last_insert_id() as u32);
+
+        sqlx::query("INSERT INTO stream_sequence (stream_id, next_extent_id) VALUES (?, 0)")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "init stream_sequence",
+            })?;
+
+        let transition = Self::insert_transition_tx(
+            &mut tx,
+            stream_id,
+            Epoch(0),
+            super::TransitionKind::Advance,
+            None,
+            None,
+            super::ActivationState::Pending,
+            super::Phase2State::NotApplicable,
+            "create_stream",
+        )
+        .await?
+        .ok_or_else(|| {
+            InternalSnafu {
+                message: format!("failed to insert Epoch(0) transition for stream {stream_id}"),
+            }
+            .build()
+        })?;
+
+        tx.commit()
+            .await
+            .context(DatabaseSnafu { message: "commit" })?;
+
+        Ok((stream_id, transition))
+    }
+
+    /// Atomically place a declaratively created stream's initial extent
+    /// (`Epoch(0) -> Epoch(1)`, `ExtentId(1)`, `start_offset = 0`) and supersede
+    /// its `Epoch(0)` placement transition.
+    pub async fn allocate_initial_extent(
+        &self,
+        stream_id: StreamId,
+        nodes: &[(String, u8)],
+    ) -> Result<InitialExtentAllocation, StorageError> {
+        if nodes.is_empty() {
+            return InternalSnafu {
+                message: "allocate_initial_extent: empty node list",
+            }
+            .fail();
+        }
+
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "allocate_initial_extent acquire",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "allocate_initial_extent begin",
+        })?;
+
+        let stream_row = sqlx::query(
+            "SELECT epoch, trim_offset, producer_state FROM stream WHERE stream_id = ? FOR UPDATE",
+        )
+        .bind(stream_id.0)
+        .fetch_optional(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "allocate_initial_extent lock stream",
+        })?;
+        let Some(stream_row) = stream_row else {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "allocate_initial_extent commit",
+            })?;
+            return UnknownStreamSnafu { stream_id }.fail();
+        };
+        let current_epoch = Epoch(stream_row.get::<i32, _>("epoch") as u32);
+        if current_epoch != Epoch(0) {
+            tx.commit().await.context(DatabaseSnafu {
+                message: "allocate_initial_extent commit",
+            })?;
+            return Ok(InitialExtentAllocation::AlreadyAllocated { current_epoch });
+        }
+
+        if let Some(old) =
+            Self::lock_transition_tx(&mut tx, stream_id, Epoch(0), super::TransitionKind::Advance)
+                .await?
+        {
+            if old.activation != super::ActivationState::Pending || old.new_extent_id.is_some() {
+                tx.commit().await.context(DatabaseSnafu {
+                    message: "allocate_initial_extent commit",
+                })?;
+                return Ok(InitialExtentAllocation::AlreadyAllocated { current_epoch });
+            }
+            Self::apply_activation_cas_tx(
+                &mut tx,
+                &old,
+                super::ActivationState::Superseded,
+                Some(None),
+                None,
+                0,
+                "initial_extent_allocated",
+                "allocate_initial_extent",
+            )
+            .await?;
+        }
+
+        let new_epoch = Epoch(1);
+        let initial_extent_id = ExtentId(1);
+        let trim_offset = stream_row.get::<u64, _>("trim_offset");
+        let producer_state = stream_row
+            .get::<Option<Vec<u8>>, _>("producer_state")
+            .filter(|v| !v.is_empty())
+            .map(bytes::Bytes::from);
+
+        sqlx::query("UPDATE stream SET epoch = 1 WHERE stream_id = ?")
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "allocate_initial_extent update stream epoch",
+            })?;
+
+        sqlx::query(
+            "INSERT INTO stream_sequence (stream_id, next_extent_id) VALUES (?, 1) \
+             ON DUPLICATE KEY UPDATE next_extent_id = GREATEST(next_extent_id, 1)",
+        )
+        .bind(stream_id.0)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "allocate_initial_extent update stream_sequence",
+        })?;
+
+        sqlx::query(
+            "INSERT INTO extent (stream_id, extent_id, start_offset, end_offset, state, epoch) VALUES (?, ?, 0, 0, ?, 1)",
+        )
+        .bind(stream_id.0)
+        .bind(initial_extent_id.0 as i64)
+        .bind(ExtentState::Mutable.as_u8())
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "allocate_initial_extent insert extent",
+        })?;
+
+        for (addr, role) in nodes {
+            sqlx::query(
+                "INSERT IGNORE INTO stream_replica (stream_id, epoch, node_addr, role, node_incarnation) \
+                 VALUES (?, 1, ?, ?, COALESCE((SELECT incarnation_id FROM node WHERE addr = ? AND state IN (?, ?) LIMIT 1), 0))",
+            )
+            .bind(stream_id.0)
+            .bind(addr)
+            .bind(*role)
+            .bind(addr)
+            .bind(NodeState::Alive.as_u8())
+            .bind(NodeState::Draining.as_u8())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "allocate_initial_extent insert stream_replica",
+            })?;
+        }
+
+        let transition = Self::insert_transition_tx(
+            &mut tx,
+            stream_id,
+            new_epoch,
+            super::TransitionKind::Advance,
+            None,
+            Some(initial_extent_id),
+            super::ActivationState::Pending,
+            super::Phase2State::NotApplicable,
+            "allocate_initial_extent",
+        )
+        .await?
+        .ok_or_else(|| {
+            InternalSnafu {
+                message: format!("failed to insert Epoch(1) transition for stream {stream_id}"),
+            }
+            .build()
+        })?;
+
+        tx.commit().await.context(DatabaseSnafu {
+            message: "allocate_initial_extent commit",
+        })?;
+
+        Ok(InitialExtentAllocation::Allocated {
+            epoch: new_epoch,
+            extent_id: initial_extent_id,
+            allocated: Box::new(AllocatedTransition {
+                transition,
+                bootstrap: EpochBootstrap {
+                    timestamp_floor_ms: 0,
+                    trim_offset,
+                    producer_state,
+                },
+            }),
+        })
+    }
+
+    /// Collect all live replica addresses across any epoch (including never-Ready
+    /// `Pending` epochs) and all flushed S3 keys for `DeleteStream`.
+    pub async fn get_stream_cleanup_targets(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<StreamCleanupTargets, StorageError> {
+        let key_rows = sqlx::query(
+            "SELECT DISTINCT s3_key FROM extent \
+             WHERE stream_id = ? AND s3_key IS NOT NULL AND s3_key != ''",
+        )
+        .bind(stream_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_stream_cleanup_targets (s3_keys)",
+        })?;
+        let s3_keys: Vec<String> = key_rows
+            .into_iter()
+            .filter_map(|r| r.get::<Option<String>, _>("s3_key"))
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        let rep_rows = sqlx::query(
+            "SELECT DISTINCT r.node_addr, r.node_incarnation, \
+                    COALESCE(n.state, 0) AS node_state, \
+                    n.incarnation_id AS current_incarnation \
+             FROM stream_replica r \
+             LEFT JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
+             WHERE r.stream_id = ?",
+        )
+        .bind(NodeState::Alive.as_u8())
+        .bind(NodeState::Draining.as_u8())
+        .bind(stream_id.0)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_stream_cleanup_targets (replicas)",
+        })?;
+
+        let mut alive_replica_addrs = Vec::new();
+        let mut seen = HashSet::new();
+        for r in rep_rows {
+            let state_val = r.get::<i8, _>("node_state") as u8;
+            let node_state = NodeState::from_u8(state_val).unwrap_or(NodeState::Unspecified);
+            let replica_inc = r.get::<u64, _>("node_incarnation");
+            let current_inc = r.get::<Option<u64>, _>("current_incarnation").unwrap_or(0);
+            let incarnation_matches = replica_inc == 0 || replica_inc == current_inc;
+            if matches!(node_state, NodeState::Alive | NodeState::Draining) && incarnation_matches {
+                let addr: String = r.get("node_addr");
+                if seen.insert(addr.clone()) {
+                    alive_replica_addrs.push(addr);
+                }
+            }
+        }
+
+        Ok(StreamCleanupTargets {
+            alive_replica_addrs,
+            s3_keys,
+        })
+    }
+
     /// Get a stream by ID.
     pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
@@ -324,7 +637,7 @@ impl MySqlMetadataBackend {
                         NOW(3) \
                     ) AS last_activity_age_secs \
              FROM stream s \
-             WHERE NOT EXISTS ( \
+             WHERE s.epoch > 0 AND NOT EXISTS ( \
                  SELECT 1 FROM extent e \
                  WHERE e.stream_id = s.stream_id AND e.state = ? \
              ) \

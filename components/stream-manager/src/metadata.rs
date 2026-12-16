@@ -16,11 +16,11 @@ pub use raft::RaftMetadataBackend;
 pub use types::{
     ActivationState, AllocatedTransition, AllocationSnapshot, ClusterInventorySnapshot,
     DrainSafetyStatus, EpochBootstrap, EpochSealResult, EpochTransitionEventRow,
-    EpochTransitionRow, ExtentRow, InitialActivation, LeaderEndpoint,
+    EpochTransitionRow, ExtentRow, InitialActivation, InitialExtentAllocation, LeaderEndpoint,
     MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealContext,
-    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamReplicaRow, StreamRow,
-    TransitionAxis, TransitionKind, can_transition, can_transition_activation,
-    can_transition_phase2,
+    SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamCleanupTargets,
+    StreamReplicaRow, StreamRow, TransitionAxis, TransitionKind, can_transition,
+    can_transition_activation, can_transition_phase2,
 };
 
 #[derive(Clone)]
@@ -152,10 +152,63 @@ impl MetadataStore {
         }
     }
 
+    pub async fn create_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+    ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => {
+                m.create_stream(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                )
+                .await
+            }
+            MetadataBackend::Raft(r) => {
+                r.create_stream(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                )
+                .await
+            }
+        }
+    }
+
+    pub async fn allocate_initial_extent(
+        &self,
+        stream_id: StreamId,
+        nodes: &[(String, u8)],
+    ) -> Result<InitialExtentAllocation, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.allocate_initial_extent(stream_id, nodes).await,
+            MetadataBackend::Raft(r) => r.allocate_initial_extent(stream_id, nodes).await,
+        }
+    }
+
     pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => m.delete_stream(stream_id).await,
             MetadataBackend::Raft(r) => r.delete_stream(stream_id).await,
+        }
+    }
+
+    pub async fn get_stream_cleanup_targets(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<StreamCleanupTargets, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_stream_cleanup_targets(stream_id).await,
+            MetadataBackend::Raft(r) => r.get_stream_cleanup_targets(stream_id).await,
         }
     }
 

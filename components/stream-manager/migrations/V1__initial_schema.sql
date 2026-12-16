@@ -9,7 +9,7 @@ CREATE TABLE stream (
     enable_extent_pool   TINYINT UNSIGNED NOT NULL DEFAULT 0,
     storage_class        TINYINT UNSIGNED NOT NULL DEFAULT 0,
     timestamp_type       TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    epoch                INT NOT NULL DEFAULT 1,
+    epoch                INT NOT NULL DEFAULT 0,
     trim_offset          BIGINT UNSIGNED NOT NULL DEFAULT 0,
     producer_state       MEDIUMBLOB NULL,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),

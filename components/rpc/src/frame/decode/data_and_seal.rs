@@ -316,11 +316,6 @@ pub(super) fn decode(meta: &fb::FrameMetadata<'_>) -> Option<Result<VariableHead
             VariableHeader::CreateStreamResp {
                 request_id: m.request_id(),
                 stream_id: StreamId(m.stream_id()),
-                extent_id: ExtentId(m.extent_id()),
-                epoch: Epoch(m.epoch()),
-                primary_addr: Bytes::copy_from_slice(
-                    m.primary_addr().unwrap_or_default().as_bytes(),
-                ),
             }
         }
         fb::Message::CreateStreamRespError => {
