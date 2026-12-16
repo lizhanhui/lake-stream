@@ -290,7 +290,7 @@ table CmdPruneExpiredMetadata {
     batch_size: uint32;
 }
 
-table CmdFailActivation {
+table CmdRecordActivationFailure {
     stream_id: uint32;
     epoch: uint32;
     kind: ubyte;
@@ -347,7 +347,7 @@ union RaftCommandPayload {
     CmdRecordExtentFlushed,
     CmdReconcileExtents,
     CmdPruneExpiredMetadata,
-    CmdFailActivation,
+    CmdRecordActivationFailure,
     CmdSupersedeActivation,
     CmdMarkReadyIfCurrent,
     CmdCompletePhase2,

@@ -550,13 +550,13 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     en.stop().await;
 }
 
-/// Explicit epoch-transition state machine: a transition seeded in
-/// `RegisterFailed` (crashed claim owner) and one abandoned in `Registering`
-/// (expired lease) are both driven to `Ready` by the reconciler path taken
-/// on a stale seal, with the full timeline visible in the event log.
+/// Explicit epoch-transition state machine: a `Pending` transition with a
+/// recorded registration failure and an abandoned `Pending` transition (from a
+/// crashed SM) are both driven to `Ready` by the reconciler path taken on a
+/// stale seal, with the full timeline visible in the event log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
+async fn reconciler_recovers_pending_and_failed_activation_transitions() {
     use stream_manager::metadata::{ActivationState, Phase2State, TransitionAxis, TransitionKind};
 
     support::init_logging("warn");
@@ -601,7 +601,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
         .unwrap();
     assert_eq!(r0.offset, Offset(0));
 
-    // ── Case 1: Pending -> fail_activation (crashed driver) -> Ready ──
+    // ── Case 1: Pending -> record_activation_failure (crashed driver) -> Ready ──
     let (res, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
@@ -637,7 +637,7 @@ async fn reconciler_recovers_register_failed_and_expired_claim_transitions() {
     assert_eq!(row.phase2, Phase2State::Pending);
 
     assert!(
-        meta.fail_activation(
+        meta.record_activation_failure(
             &row,
             "simulated register boom",
             "register_failed",
@@ -1031,7 +1031,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
     ));
 
     // A 5000-char registration error is stored bounded to VARCHAR(1024)
-    // instead of failing the fail_activation CAS in strict mode.
+    // instead of failing the record_activation_failure CAS in strict mode.
     let row = meta
         .get_advance_transition(s1, Epoch(2))
         .await
@@ -1039,7 +1039,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         .unwrap();
     let long_error = "x".repeat(5000);
     assert!(
-        meta.fail_activation(&row, &long_error, "register_failed", "test-driver")
+        meta.record_activation_failure(&row, &long_error, "register_failed", "test-driver")
             .await
             .unwrap()
     );
@@ -1080,15 +1080,12 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
     en.stop().await;
 }
 
-/// Regression: a `RegisterFailed` transition pointing at a dead replica must
-/// be superseded onto surviving alive nodes even when
-/// `heartbeat_check_interval_ms < REGISTERING_LEASE_MS` (previously
-/// `fail_activation` reset `lease_updated_at`, causing `grace_expired` to stay
-/// false on every short heartbeat tick and livelocking forever). Also verifies
-/// that `Superseded` and `Ready` pending Phase 2 rows commit promptly.
+/// Regression: a `Pending` transition pointing at a dead replica must be
+/// superseded onto surviving alive nodes promptly even on short heartbeat
+/// ticks, and both `Superseded` and `Ready` pending Phase 2 rows must commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn register_failed_on_dead_replica_supersedes_with_short_heartbeat_interval() {
+async fn pending_transition_on_dead_replica_supersedes_with_short_heartbeat_interval() {
     use stream_manager::metadata::{ActivationState, Phase2State};
 
     support::init_logging("warn");
@@ -1096,7 +1093,7 @@ async fn register_failed_on_dead_replica_supersedes_with_short_heartbeat_interva
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        heartbeat_check_interval_ms: 250, // < REGISTERING_LEASE_MS (1200ms)
+        heartbeat_check_interval_ms: 250,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
     };

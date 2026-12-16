@@ -111,10 +111,8 @@ impl TransitionKind {
 /// Activation axis of an epoch transition: whether the successor extent is
 /// registered on all replicas and visible to clients.
 ///
-/// Discriminants preserve wire/storage compatibility (`0 = NotApplicable`,
-/// `1 = Pending`, `4 = Ready`, `5 = Superseded`). With per-`StreamId`
-/// sequential execution (`StreamGate`) inside the Single-Leader SM, intra-SM
-/// lease/claim states (`Allocated`/`Registering`) are unnecessary; failed
+/// With per-`StreamId` sequential execution (`StreamGate`) inside the
+/// Single-Leader SM, intra-SM lease/claim states are unnecessary; failed
 /// registration attempts remain in `Pending` with incremented
 /// `register_attempts` and recorded `last_error`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +128,8 @@ impl ActivationState {
         match self {
             Self::NotApplicable => 0,
             Self::Pending => 1,
-            Self::Ready => 4,
-            Self::Superseded => 5,
+            Self::Ready => 2,
+            Self::Superseded => 3,
         }
     }
 
@@ -139,8 +137,8 @@ impl ActivationState {
         match v {
             0 => Some(Self::NotApplicable),
             1 => Some(Self::Pending),
-            4 => Some(Self::Ready),
-            5 => Some(Self::Superseded),
+            2 => Some(Self::Ready),
+            3 => Some(Self::Superseded),
             _ => None,
         }
     }
@@ -276,13 +274,9 @@ pub struct EpochTransitionRow {
     pub phase2_version: u32,
     pub updated_age_secs: i64,
     pub updated_age_ms: i64,
-    /// Age since the transition row was created (`created_at`), used for the
-    /// initial allocation grace window before superseding a freshly allocated
-    /// epoch.
+    /// Age since the transition row was created (`created_at`).
     pub created_age_ms: i64,
-    /// Age of the active registration claim (`lease_updated_at`). Updated only
-    /// on transition into `Registering` (never on Phase 2 or `RegisterFailed`),
-    /// so it tracks the registration lease age without resetting on failure.
+    /// Legacy age derived from `lease_updated_at` (set on insert, never mutated).
     pub lease_age_ms: i64,
 }
 

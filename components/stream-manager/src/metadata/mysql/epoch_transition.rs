@@ -494,9 +494,11 @@ impl MySqlMetadataBackend {
                     TIMESTAMPDIFF(MICROSECOND, created_at, NOW(3)) DIV 1000 AS created_age_ms, \
                     TIMESTAMPDIFF(MICROSECOND, lease_updated_at, NOW(3)) DIV 1000 AS lease_age_ms \
              FROM epoch_transition \
-             WHERE activation_state = 1 OR phase2_state = 1 \
+             WHERE activation_state = ? OR phase2_state = ? \
              ORDER BY updated_at ASC LIMIT ?",
         )
+        .bind(ActivationState::Pending.as_u8())
+        .bind(Phase2State::Pending.as_u8())
         .bind(limit)
         .fetch_all(&self.pool)
         .await
@@ -596,11 +598,12 @@ impl MySqlMetadataBackend {
         let row = sqlx::query(
             "SELECT EXISTS ( \
                  SELECT 1 FROM epoch_transition \
-                 WHERE stream_id = ? AND epoch = ? AND kind = 0 AND activation_state = 4 \
+                 WHERE stream_id = ? AND epoch = ? AND kind = 0 AND activation_state = ? \
              ) AS ready",
         )
         .bind(stream_id.0)
         .bind(epoch.0 as i32)
+        .bind(ActivationState::Ready.as_u8())
         .fetch_one(&self.pool)
         .await
         .context(DatabaseSnafu {
@@ -635,7 +638,7 @@ impl MySqlMetadataBackend {
     /// Record a failed registration attempt on a `Pending` transition (stays
     /// `Pending`, increments `register_attempts` + `activation_version`, stores
     /// the error). Returns `false` on CAS miss.
-    pub async fn fail_activation(
+    pub async fn record_activation_failure(
         &self,
         row: &EpochTransitionRow,
         error: &str,
@@ -643,16 +646,16 @@ impl MySqlMetadataBackend {
         actor: &str,
     ) -> Result<bool, StorageError> {
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "fail_activation acquire",
+            message: "record_activation_failure acquire",
         })?;
         let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "fail_activation begin",
+            message: "record_activation_failure begin",
         })?;
         let Some(locked) =
             Self::lock_transition_tx(&mut tx, row.stream_id, row.epoch, row.kind).await?
         else {
             tx.commit().await.context(DatabaseSnafu {
-                message: "fail_activation commit",
+                message: "record_activation_failure commit",
             })?;
             return Ok(false);
         };
@@ -660,7 +663,7 @@ impl MySqlMetadataBackend {
             || locked.activation != ActivationState::Pending
         {
             tx.commit().await.context(DatabaseSnafu {
-                message: "fail_activation commit",
+                message: "record_activation_failure commit",
             })?;
             return Ok(false);
         }
@@ -676,7 +679,7 @@ impl MySqlMetadataBackend {
         )
         .await?;
         tx.commit().await.context(DatabaseSnafu {
-            message: "fail_activation commit",
+            message: "record_activation_failure commit",
         })?;
         Ok(ok)
     }
@@ -1030,6 +1033,15 @@ mod tests {
     #[test]
     fn activation_table_allows_only_lifecycle_edges() {
         use ActivationState::*;
+        assert_eq!(
+            [
+                NotApplicable.as_u8(),
+                Pending.as_u8(),
+                Ready.as_u8(),
+                Superseded.as_u8(),
+            ],
+            [0, 1, 2, 3]
+        );
         let legal = [(Pending, Ready), (Pending, Superseded), (Pending, Pending)];
         for from in [NotApplicable, Pending, Ready, Superseded] {
             for to in [NotApplicable, Pending, Ready, Superseded] {

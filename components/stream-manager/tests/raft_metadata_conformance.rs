@@ -141,7 +141,17 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     assert_eq!(row.stream_id, sid);
     assert_eq!(row.replication_factor, 2);
 
-    // 3. Epoch transition dual-axis CAS: Pending -> Pending (fail_activation) -> Ready.
+    // 3. Epoch transition dual-axis CAS: Pending -> Pending (record_activation_failure) -> Ready.
+    // Verify ActivationState discriminants are 0, 1, 2, 3 in declaration order.
+    assert_eq!(
+        [
+            ActivationState::NotApplicable.as_u8(),
+            ActivationState::Pending.as_u8(),
+            ActivationState::Ready.as_u8(),
+            ActivationState::Superseded.as_u8(),
+        ],
+        [0, 1, 2, 3]
+    );
     // Unready extent is hidden from client discovery.
     assert!(
         store
@@ -161,14 +171,14 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
 
     assert!(
         store
-            .fail_activation(&t1, "en unreachable", "reg_err", "sm-1")
+            .record_activation_failure(&t1, "en unreachable", "reg_err", "sm-1")
             .await
             .unwrap()
     );
     // Stale CAS version must miss.
     assert!(
         !store
-            .fail_activation(&t1, "stale retry", "reg_err", "sm-2")
+            .record_activation_failure(&t1, "stale retry", "reg_err", "sm-2")
             .await
             .unwrap()
     );

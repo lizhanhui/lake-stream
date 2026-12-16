@@ -208,7 +208,7 @@ impl StreamManagerStore {
                 }
                 if !self
                     .store
-                    .fail_activation(row, &e.to_string(), "register_failed", actor)
+                    .record_activation_failure(row, &e.to_string(), "register_failed", actor)
                     .await?
                 {
                     self.metrics

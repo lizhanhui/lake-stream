@@ -96,30 +96,34 @@ impl StreamGate {
     }
 
     /// Try to acquire exclusive sequential access for `stream_id` without
-    /// waiting. Returns `None` immediately if another mutator holds or is
-    /// actively queued on `stream_id` (used by background `reconcile_sweep` to
-    /// skip streams currently being driven by an active RPC).
+    /// waiting. Returns `None` immediately if the lock for `stream_id` is
+    /// currently held (used by background `reconcile_sweep` to skip streams
+    /// currently being driven by an active RPC).
     pub fn try_acquire(&self, stream_id: StreamId) -> Option<StreamPermit> {
         let shard = Arc::clone(self.shard_for(stream_id));
-        let mutex = {
-            let mut map = shard.lock();
-            if let Some(existing) = map.get(&stream_id).and_then(Weak::upgrade) {
-                existing
-            } else {
-                let fresh = Arc::new(AsyncMutex::new(()));
-                map.insert(stream_id, Arc::downgrade(&fresh));
-                fresh
-            }
+        let attempt = {
+            let mutex = {
+                let mut map = shard.lock();
+                if let Some(existing) = map.get(&stream_id).and_then(Weak::upgrade) {
+                    existing
+                } else {
+                    let fresh = Arc::new(AsyncMutex::new(()));
+                    map.insert(stream_id, Arc::downgrade(&fresh));
+                    fresh
+                }
+            };
+            mutex.try_lock_owned()
         };
-        match mutex.try_lock_owned() {
+        match attempt {
             Ok(guard) => Some(StreamPermit {
                 stream_id,
                 guard: Some(guard),
                 shard,
             }),
             Err(_) => {
-                // `try_lock_owned` already dropped our `Arc`; clean up if no
-                // other strong reference remains.
+                // `mutex` was moved into `try_lock_owned` and dropped before
+                // returning `Err`, so `strong_count() == 0` accurately detects
+                // a holder that dropped concurrently in this window.
                 let mut map = shard.lock();
                 if map
                     .get(&stream_id)
@@ -199,6 +203,27 @@ mod tests {
             .try_acquire(StreamId(7))
             .expect("try_acquire must succeed once previous permit drops");
         drop(p2);
+        assert_eq!(gate.active_entries(), 0);
+    }
+
+    #[tokio::test]
+    async fn try_acquire_failure_and_concurrent_drop_leaves_zero_entries() {
+        let gate = StreamGate::new();
+        for _ in 0..64 {
+            let permit = gate.acquire(StreamId(99)).await;
+            let g_try = gate.clone();
+            let dropper = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drop(permit);
+            });
+            let _ = g_try.try_acquire(StreamId(99));
+            dropper.await.unwrap();
+            assert_eq!(gate.active_entries(), 0);
+        }
+        // Subsequent acquire still works cleanly and leaves 0 entries after drop.
+        let p = gate.acquire(StreamId(99)).await;
+        assert_eq!(gate.active_entries(), 1);
+        drop(p);
         assert_eq!(gate.active_entries(), 0);
     }
 }

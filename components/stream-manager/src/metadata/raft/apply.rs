@@ -977,11 +977,11 @@ fn dispatch_command(
                 .ok_or("missing CmdPruneExpiredMetadata")?;
             apply_prune_expired_metadata(ctx, cmd.retention_secs(), cmd.batch_size())
         }
-        fb::RaftCommandPayload::CmdFailActivation => {
+        fb::RaftCommandPayload::CmdRecordActivationFailure => {
             let cmd = stamped
-                .payload_as_cmd_fail_activation()
-                .ok_or("missing CmdFailActivation")?;
-            apply_fail_activation(ctx, cmd)
+                .payload_as_cmd_record_activation_failure()
+                .ok_or("missing CmdRecordActivationFailure")?;
+            apply_record_activation_failure(ctx, cmd)
         }
         fb::RaftCommandPayload::CmdSupersedeActivation => {
             let cmd = stamped
@@ -2040,9 +2040,9 @@ fn apply_prune_expired_metadata(
     Ok(RaftResponse::GcStats(stats))
 }
 
-fn apply_fail_activation(
+fn apply_record_activation_failure(
     ctx: &mut ApplyCtx<'_>,
-    cmd: fb::CmdFailActivation<'_>,
+    cmd: fb::CmdRecordActivationFailure<'_>,
 ) -> Result<RaftResponse, String> {
     let sid = StreamId(cmd.stream_id());
     let epoch = Epoch(cmd.epoch());

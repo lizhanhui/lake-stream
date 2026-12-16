@@ -909,7 +909,7 @@ pub fn build_cmd_prune_expired_metadata(
     )
 }
 
-pub fn build_cmd_fail_activation(
+pub fn build_cmd_record_activation_failure(
     now_ms: u64,
     row: &EpochTransitionRow,
     error: &str,
@@ -920,9 +920,9 @@ pub fn build_cmd_fail_activation(
     let err_off = b.create_string(error);
     let reason_off = b.create_string(reason);
     let actor_off = b.create_string(actor);
-    let cmd = fb::CmdFailActivation::create(
+    let cmd = fb::CmdRecordActivationFailure::create(
         &mut b,
-        &fb::CmdFailActivationArgs {
+        &fb::CmdRecordActivationFailureArgs {
             stream_id: row.stream_id.0,
             epoch: row.epoch.0,
             kind: row.kind.as_u8(),
@@ -935,7 +935,7 @@ pub fn build_cmd_fail_activation(
     finish_stamped(
         b,
         now_ms,
-        fb::RaftCommandPayload::CmdFailActivation,
+        fb::RaftCommandPayload::CmdRecordActivationFailure,
         cmd.as_union_value(),
     )
 }
