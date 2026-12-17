@@ -273,6 +273,7 @@ class SshExecutor:
         )
         if self.dry_run:
             return
+        lp = lp.resolve()
         if not lp.is_file():
             raise SshError(f"local file not found for sync: {lp}")
 
@@ -362,12 +363,23 @@ class SshExecutor:
         effective_cmd = f"taskset -c {shlex.quote(cpu_pin)} {cmd}" if cpu_pin else cmd
         parent = str(Path(log_path).parent)
         pid_parent = str(Path(pid_path).parent)
+        # Non-interactive bash waits for background children before exiting, so a
+        # plain ``cmd &`` keeps the SSH session open until the daemon dies (and
+        # the client timeout then orphans it). ``setsid -f`` double-forks: the
+        # parent returns immediately and the daemon is reparented to init.
+        inner = f"echo $$ > {shlex.quote(pid_path)}; exec {effective_cmd}"
         launch = (
             f"mkdir -p {shlex.quote(parent)} {shlex.quote(pid_parent)} && "
-            f"nohup {effective_cmd} > {shlex.quote(log_path)} 2>&1 < /dev/null & "
-            f"echo $! > {shlex.quote(pid_path)}"
+            f"setsid -f bash -c {shlex.quote(inner)} "
+            f"> {shlex.quote(log_path)} 2>&1 < /dev/null"
         )
         self.run(host, launch, env=env, secret_env=secret_env, check=True)
+        if not self.dry_run:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if self.is_pid_alive(host, pid_path):
+                    break
+                time.sleep(0.05)
         tp = TrackedProcess(host=host, name=name, pid_path=pid_path, log_path=log_path)
         self.tracked_processes.append(tp)
         return tp

@@ -294,23 +294,34 @@ class CargoBuilder:
             raise RuntimeError(f"cargo command failed (rc={proc.returncode}): {' '.join(cmd)}")
 
     def _find_bench_binary(self, bench_name: str) -> Path:
-        deps_dir = self.target_dir / "release" / "deps"
+        """Locate a ``cargo bench --no-run`` executable.
+
+        ``harness = false`` benches land in ``release/build/<pkg>/<hash>/out/``,
+        not ``release/deps``. The ``release/<name>`` symlink can point at an
+        older fingerprint, so the newest executable file wins.
+        """
+        release_dir = self.target_dir / "release"
         if self.dry_run:
-            return deps_dir / f"{bench_name}-dryrun"
+            return release_dir / "deps" / f"{bench_name}-dryrun"
         prefix = f"{bench_name}-"
         candidates: list[Path] = []
-        if deps_dir.is_dir():
-            for p in deps_dir.iterdir():
+        search_roots = [release_dir / "deps", release_dir / "build"]
+        for root in search_roots:
+            if not root.is_dir():
+                continue
+            for p in root.rglob(f"{prefix}*"):
                 if (
-                    p.name.startswith(prefix)
-                    and p.is_file()
+                    p.is_file()
+                    and not p.is_symlink()
+                    and p.name.startswith(prefix)
                     and not p.name.endswith(".d")
                     and os.access(p, os.X_OK)
                 ):
                     candidates.append(p)
         if not candidates:
             raise FileNotFoundError(
-                f"compiled bench binary for '{bench_name}' not found under {deps_dir}"
+                f"compiled bench binary for '{bench_name}' not found under "
+                f"{release_dir / 'deps'} or {release_dir / 'build'}"
             )
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return candidates[0]
@@ -721,10 +732,14 @@ class ClusterManager:
             leaders: list[tuple[HostSpec, int]] = []
             for sm in sms:
                 metrics = scrape_remote_metrics(self.ssh, sm, sm.sm_health_port)
-                is_leader = sum_metric(metrics, "sm_raft_is_leader") or sum_metric(
-                    metrics, "sm_is_leader"
+                is_leader = sum_metric(metrics, "sm_is_leader") or sum_metric(
+                    metrics, "sm_raft_is_leader"
                 )
-                term = int(sum_metric(metrics, "sm_raft_current_term") or 1)
+                term = int(
+                    sum_metric(metrics, "sm_raft_term")
+                    or sum_metric(metrics, "sm_raft_current_term")
+                    or 0
+                )
                 if is_leader >= 1.0:
                     leaders.append((sm, term))
             if len(leaders) == 1:
@@ -770,6 +785,21 @@ class ClusterManager:
             for br in self.inv.brokers():
                 self.wait_http_ok(br, br.broker_health_port, "/readyz", timeout_secs=30.0)
 
+    def _kill_workdir_daemons(self) -> None:
+        """SIGTERM any daemon whose executable lives under this harness install.
+
+        ``setsid`` failures and older launcher shells can leave an untracked
+        process holding the listen port. The pattern hides the slash so
+        ``pkill -f`` does not match its own command line.
+        """
+        for host in self.inv.hosts:
+            needle = host.work_dir + "/bi[n]/"
+            self.ssh.run(
+                host,
+                f"pkill -TERM -f {shlex.quote(needle)} || true",
+                check=False,
+            )
+
     def stop_cluster(self, *, fetch_logs_dir: Path | None = None) -> None:
         """Stop all tracked daemons and optionally download logs."""
         if fetch_logs_dir is not None and not self.ssh.dry_run:
@@ -781,6 +811,7 @@ class ClusterManager:
                     fetch_logs_dir / f"{tp.name}.log",
                 )
         self.ssh.stop_all_tracked(grace_secs=5.0)
+        self._kill_workdir_daemons()
         if self._current_backend == "raft":
             for sm in self.inv.stream_managers():
                 self.ssh.run(sm, f"rm -rf {shlex.quote(self.raft_dir(sm))}", check=False)
