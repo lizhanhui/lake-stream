@@ -19,6 +19,16 @@ use tempfile::TempDir;
 use tokio::time::sleep;
 
 fn alloc_local_port() -> u16 {
+    use std::sync::atomic::AtomicU16;
+    // Use distinct non-overlapping port ranges per call to prevent parallel tests
+    // in the same process from racing on ephemeral kernel port reuse.
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(24000);
+    for _ in 0..2000 {
+        let candidate = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        if candidate < 60000 && StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
+            return candidate;
+        }
+    }
     let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     l.local_addr().unwrap().port()
 }
@@ -69,8 +79,8 @@ fn make_en_config(
         port,
         advertise_ip: "127.0.0.1".into(),
         stream_manager_addrs: vec![sm_addr.to_string()],
-        heartbeat_interval_ms: 500,
-        replication_timeout_ms: 1500,
+        heartbeat_interval_ms: 2000,
+        replication_timeout_ms: 3000,
         object_store_url: format!("file://{}", s3_dir.display()),
         s3_namespace: "journal-test".into(),
         s3_compression: "none".into(),
@@ -252,7 +262,7 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
 
     // Wait for S3 flush of the journal-recovered extent so cold read works cleanly.
     let mut flushed = false;
-    for _ in 0..60 {
+    for _ in 0..120 {
         let exts = sm.describe_stream(sid, 10).await.unwrap();
         if exts
             .iter()

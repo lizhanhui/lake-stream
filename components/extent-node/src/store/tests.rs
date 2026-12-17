@@ -1,6 +1,7 @@
 mod arena_budget_and_eviction;
 mod basic_and_register;
 mod extra_cases;
+mod journal_s3;
 mod query_offset_and_idempotent;
 mod quorum_rollover_and_shutdown;
 mod replication_and_concurrency;

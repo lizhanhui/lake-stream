@@ -69,7 +69,7 @@ impl ExtentNodeStore {
                     let cur_primary_standalone = snap
                         .view
                         .primary_replica_at(cur_epoch)
-                        .map(|ri| ri.is_standalone());
+                        .map(|ri| ri.is_standalone() && !snap.view.storage_class.uses_journal());
                     let hwm = match cur_primary_standalone {
                         Some(standalone) => stream.quorum_committed_offset_from_snapshot(
                             cur_epoch,
@@ -345,7 +345,8 @@ impl ExtentNodeStore {
                     "stream epoch is sealed on this extent node",
                 );
             }
-            let offset = stream.quorum_committed_offset(cur_epoch, replica.is_standalone());
+            let bypass_ack = replica.is_standalone() && !stream.storage_class().uses_journal();
+            let offset = stream.quorum_committed_offset(cur_epoch, bypass_ack);
             return Frame::new(
                 VariableHeader::QueryOffsetResp {
                     request_id,
@@ -357,7 +358,10 @@ impl ExtentNodeStore {
         }
 
         let offset = match self.primary_replica_at(stream_id, cur_epoch) {
-            Some(replica) => stream.quorum_committed_offset(cur_epoch, replica.is_standalone()),
+            Some(replica) => stream.quorum_committed_offset(
+                cur_epoch,
+                replica.is_standalone() && !stream.storage_class().uses_journal(),
+            ),
             None => stream.max_offset(),
         };
 
@@ -444,7 +448,7 @@ impl ExtentNodeStore {
             }
             return match stream.lookup_timestamp_primary(
                 epoch,
-                replica.is_standalone(),
+                replica.is_standalone() && !stream.storage_class().uses_journal(),
                 min_offset,
                 timestamp_ms,
             ) {

@@ -352,6 +352,7 @@ fn high_watermark_triggers_reclaim_callback_and_queued_bytes_caps_overqueueing()
         max_batch_bytes: 64 * 1024,
         direct_io: true,
         reclaim_high_watermark_ratio: 0.80,
+        ..JournalConfig::default()
     };
 
     let sink = Arc::new(RecordingSink::default());
@@ -411,4 +412,227 @@ fn high_watermark_triggers_reclaim_callback_and_queued_bytes_caps_overqueueing()
     );
 
     engine.shutdown();
+}
+
+#[test]
+fn persisted_tail_blocks_wrap_overwrite_before_superblock_durable() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("persisted-tail.ring");
+    let cfg = JournalConfig {
+        path: path.clone(),
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 16,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+
+    let sink = Arc::new(RecordingSink::default());
+    let (engine, _) = JournalEngine::open_and_replay(cfg.clone(), Arc::clone(&sink)).unwrap();
+
+    // Write 120 x 32 KiB extents (~3.84 MiB > 1.9x ring), unpinning older extents
+    // while keeping the newest 8 extents pinned — WITHOUT calling shutdown() before
+    // simulating an abrupt crash read from the on-disk superblock.
+    for eid in 1..=120u32 {
+        loop {
+            match engine.submit(make_append(1, 1, eid, eid as u64, 30 * 1024)) {
+                Ok(()) => break,
+                Err(JournalError::RingFull { .. }) => {
+                    // Triggered while superblock checkpoint is in flight; brief yield lets it land.
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(other) => panic!("unexpected submit error: {other}"),
+            }
+        }
+        engine.flush_sync().unwrap();
+        if eid > 8 {
+            engine.unpin_extent(StreamId(1), ExtentId(eid - 8));
+        }
+    }
+    engine.flush_sync().unwrap();
+
+    // Simulate crash by scanning directly from the CURRENT on-disk ping-pong superblock
+    // BEFORE graceful shutdown writes a final superblock.
+    let raw_file = OpenOptions::new().read(true).open(&path).unwrap();
+    let sb = crate::replay::load_or_init_superblock(&raw_file, 2 * 1024 * 1024).unwrap();
+    let outcome = crate::replay::scan_from_tail(&raw_file, sb, 64 * 1024).unwrap();
+    let mut eids: Vec<u32> = outcome
+        .batches
+        .iter()
+        .flat_map(|b| b.records.iter())
+        .map(|r| r.stream_extent().1.0)
+        .collect();
+    eids.sort_unstable();
+    eids.dedup();
+    for expected in 113..=120u32 {
+        assert!(
+            eids.contains(&expected),
+            "pinned extent {expected} must be visible from persisted superblock without shutdown (got {eids:?})"
+        );
+    }
+
+    engine.shutdown();
+}
+
+#[test]
+fn linked_fsync_fallback_without_rwf_dsync_completes_durably_and_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("linked-fsync.ring");
+    let cfg = JournalConfig {
+        path: path.clone(),
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 16,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        force_disable_rwf_dsync: true,
+        ..JournalConfig::default()
+    };
+
+    let sink = Arc::new(RecordingSink::default());
+    let (engine, _) = JournalEngine::open_and_replay(cfg.clone(), Arc::clone(&sink)).unwrap();
+    for eid in 1..=90u32 {
+        loop {
+            match engine.submit(make_append(7, 1, eid, eid as u64, 30 * 1024)) {
+                Ok(()) => break,
+                Err(JournalError::RingFull { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(other) => panic!("unexpected submit error: {other}"),
+            }
+        }
+        engine.flush_sync().unwrap();
+        if eid > 5 {
+            engine.unpin_extent(StreamId(7), ExtentId(eid - 5));
+        }
+    }
+    engine.flush_sync().unwrap();
+    assert!(sink.fatal_errors.lock().unwrap().is_empty());
+    assert_eq!(sink.durable.lock().unwrap().get(&(7, 1)).copied(), Some(90));
+    engine.shutdown();
+
+    // Reopen and verify tail extents survive wrap + superblock linked-fsync replay.
+    let sink2 = Arc::new(RecordingSink::default());
+    let (engine2, batches) = JournalEngine::open_and_replay(cfg, sink2).unwrap();
+    let eids: Vec<u32> = batches
+        .iter()
+        .flat_map(|b| b.records.iter())
+        .map(|r| r.stream_extent().1.0)
+        .collect();
+    for expected in 86..=90u32 {
+        assert!(
+            eids.contains(&expected),
+            "extent {expected} must replay cleanly under linked Fsync fallback (got {eids:?})"
+        );
+    }
+    engine2.shutdown();
+}
+
+#[test]
+fn atomic_reserve_prevents_concurrent_ring_full_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reserve-race.ring");
+    let cfg = JournalConfig {
+        path,
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 16,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+
+    let sink = Arc::new(RecordingSink::default());
+    let (engine, _) = JournalEngine::open_and_replay(cfg, sink).unwrap();
+
+    // Fill ring until only ~1 x 32 KiB slot remains.
+    let mut next_eid = 1u32;
+    while engine.reserve(32 * 1024, 32 * 1024).is_ok() {
+        if engine
+            .submit(make_append(1, 1, next_eid, next_eid as u64, 30 * 1024))
+            .is_err()
+        {
+            break;
+        }
+        engine.flush_sync().unwrap();
+        next_eid += 1;
+        // Stop once room for 2 x 32 KiB is gone but 1 x 32 KiB still fits.
+        if engine.reserve(64 * 1024, 32 * 1024).is_err() {
+            break;
+        }
+    }
+
+    // Reserve the last 32 KiB slot: a second concurrent reserve MUST fail with RingFull.
+    let res_a = engine
+        .reserve(32 * 1024, 32 * 1024)
+        .expect("single remaining 32 KiB slot must succeed");
+    assert!(
+        matches!(
+            engine.reserve(32 * 1024, 32 * 1024),
+            Err(JournalError::RingFull { .. })
+        ),
+        "second concurrent reserve must fail closed with RingFull while first holds reservation"
+    );
+
+    // Dropping reservation A releases queued_bytes so a subsequent reserve succeeds.
+    drop(res_a);
+    let res_b = engine
+        .reserve(32 * 1024, 32 * 1024)
+        .expect("dropping reservation must restore queued_bytes");
+    drop(res_b);
+    engine.shutdown();
+}
+
+#[test]
+fn replay_rejects_mismatched_ring_size_and_recovers_larger_than_max_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replay-config.ring");
+    let cfg_large = JournalConfig {
+        path: path.clone(),
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 8,
+        max_batch_bytes: 256 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+
+    let sink = Arc::new(RecordingSink::default());
+    let (engine, _) = JournalEngine::open_and_replay(cfg_large, sink).unwrap();
+    engine.submit(make_append(9, 1, 1, 0, 128 * 1024)).unwrap();
+    engine.flush_sync().unwrap();
+    engine.shutdown();
+
+    // 1. Mismatched ring size must fail startup with InvalidConfig instead of silently scanning.
+    let cfg_wrong_size = JournalConfig {
+        path: path.clone(),
+        size_bytes: 4 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 8,
+        max_batch_bytes: 256 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let sink_wrong = Arc::new(RecordingSink::default());
+    assert!(
+        matches!(
+            JournalEngine::open_and_replay(cfg_wrong_size, sink_wrong),
+            Err(JournalError::InvalidConfig { .. })
+        ),
+        "mismatched superblock ring_data_bytes must fail closed"
+    );
+
+    // 2. Lowered max_batch_bytes (64 KiB < 128 KiB on-disk batch) must still replay cleanly.
+    let cfg_smaller_batch = JournalConfig {
+        path,
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let sink_small = Arc::new(RecordingSink::default());
+    let (engine2, batches) = JournalEngine::open_and_replay(cfg_smaller_batch, sink_small).unwrap();
+    assert_eq!(
+        batches.len(),
+        1,
+        "replay must dynamically grow read buffer instead of truncating on larger on-disk batch"
+    );
+    engine2.shutdown();
 }

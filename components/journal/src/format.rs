@@ -207,6 +207,19 @@ pub enum JournalRecord {
 }
 
 impl JournalRecord {
+    /// Fixed serialized byte length of [`JournalRecord::InitExtent`].
+    pub const INIT_EXTENT_ENCODED_LEN: usize = 39;
+
+    /// Exact serialized byte length of [`JournalRecord::AppendEntries`] given
+    /// `raw_entries_len` and `sequence_count`.
+    #[inline]
+    pub const fn append_entries_encoded_len(
+        raw_entries_len: usize,
+        sequence_count: usize,
+    ) -> usize {
+        53 + sequence_count * 14 + raw_entries_len
+    }
+
     pub fn stream_extent(&self) -> (StreamId, ExtentId) {
         match self {
             Self::InitExtent {

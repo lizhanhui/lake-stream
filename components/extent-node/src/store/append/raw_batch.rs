@@ -162,15 +162,6 @@ impl ExtentNodeStore {
         let is_standalone = replica.is_standalone();
         let uses_journal = view.storage_class.uses_journal();
         let needs_ack_queue = !is_standalone || uses_journal;
-        if uses_journal && let Err((code, msg)) = self.check_journal_writable(raw_payload.len()) {
-            let err =
-                Frame::append_ack_error(request_id, stream_id, epoch, ExtentId(0), code, &msg);
-            if let Some(ref tx) = response_tx {
-                let _ = tx.try_send(err);
-                return (None, false);
-            }
-            return (Some(err), false);
-        }
         let has_idempotent_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
         let now_ms = if has_idempotent_seqs {
             unix_now_ms()
@@ -344,6 +335,33 @@ impl ExtentNodeStore {
             }
         }
 
+        let journal_reservation = if uses_journal {
+            match self
+                .estimate_chunked_journal_batch(&eff_payload, eff_entry_count, has_idempotent_seqs)
+                .and_then(|(total_enc, max_single)| {
+                    self.reserve_journal_bytes(total_enc, max_single)
+                }) {
+                Ok(r) => Some(r),
+                Err((code, msg)) => {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        code,
+                        &msg,
+                    );
+                    if let Some(ref tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, false);
+                    }
+                    return (Some(err), false);
+                }
+            }
+        } else {
+            None
+        };
+
         let log_append_ts = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => 0,
@@ -431,6 +449,62 @@ impl ExtentNodeStore {
 
         stream.raise_timestamp_floor(batch_result.max_timestamp_ms);
 
+        let base_offset = batch_result.base_offset;
+        let last_offset = base_offset.0 + (batch_result.offset_span - 1) as u64;
+
+        // Initialize AckQueue BEFORE submitting to the local journal so fast
+        // `on_journal_durable` callbacks never observe `ack_queue == None`.
+        if needs_ack_queue {
+            let _ = stream.init_ack_queue(
+                epoch,
+                replica.required_secondary_acks(),
+                self.replication_timeout,
+            );
+        }
+
+        // Submit pre-reserved journal records BEFORE committing producer sequence
+        // or enqueueing PendingAck so a reactor error fails closed explicitly.
+        if let Some(journal_res) = journal_reservation {
+            let mut j_recs = Vec::with_capacity(4);
+            if let Some(init_rec) = self.build_journal_init_record(
+                stream,
+                &view,
+                extent_id,
+                epoch,
+                replica.replication_factor,
+            ) {
+                j_recs.push(init_rec);
+            }
+            let raw_slice = arena_slice.clone().unwrap_or_default();
+            let seqs_slice: &[EntrySequence] = if has_idempotent_seqs {
+                eff_sequences
+            } else {
+                &[]
+            };
+            let submit_res = self
+                .push_chunked_journal_append_records(
+                    &mut j_recs,
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    base_offset.0,
+                    batch_result.byte_pos,
+                    &raw_slice,
+                    batch_result.entry_count,
+                    seqs_slice,
+                )
+                .and_then(|()| self.submit_journal_reserved(journal_res, j_recs));
+            if let Err((code, msg)) = submit_res {
+                let err =
+                    Frame::append_ack_error(request_id, stream_id, epoch, extent_id, code, &msg);
+                if let Some(ref tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return (None, false);
+                }
+                return (Some(err), false);
+            }
+        }
+
         if has_idempotent_seqs {
             stream.record_producer_batch_committed_with_state(
                 state,
@@ -452,8 +526,6 @@ impl ExtentNodeStore {
         self.metrics
             .record_primary_append(eff_entry_count as u64, payload_bytes);
 
-        let base_offset = batch_result.base_offset;
-        let last_offset = base_offset.0 + (batch_result.offset_span - 1) as u64;
         let (ack_base_offset, ack_offset_span, ack_timestamp_ms, override_base) =
             match prefix_override {
                 Some((first_base, prefix_span, prefix_ts)) => (
@@ -529,32 +601,9 @@ impl ExtentNodeStore {
                     created_at: now,
                     received_at,
                 });
-            }
-
-            if uses_journal {
-                self.maybe_submit_journal_init_extent(
-                    stream,
-                    &view,
-                    extent_id,
-                    epoch,
-                    replica.replication_factor,
-                );
-                self.submit_journal_record(journal::JournalRecord::AppendEntries {
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    start_offset: base_offset.0,
-                    max_offset: last_offset,
-                    start_byte_pos: batch_result.byte_pos,
-                    entry_count: batch_result.entry_count,
-                    offset_span: batch_result.offset_span,
-                    sequences: if has_idempotent_seqs {
-                        eff_sequences.to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                    raw_entries: arena_slice.clone().unwrap_or_default(),
-                });
+                if uses_journal {
+                    aq.try_drain_quorum();
+                }
             }
 
             if view.has_secondaries() {

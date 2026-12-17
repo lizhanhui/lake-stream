@@ -263,6 +263,9 @@ async fn seal_extent_node_pooled(
         })?;
 
     if resp.is_error_response() {
+        if resp.error_code() == ErrorCode::UnknownStream as u16 {
+            return Err(common::errors::UnknownStreamSnafu { stream_id }.build());
+        }
         let msg = resp.error_message().to_string();
         return Err(InternalSnafu {
             message: format!("ExtentNode {addr} rejected Seal: {msg}"),

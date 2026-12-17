@@ -27,6 +27,7 @@ use crate::{CompletionSink, EngineCmd, JournalStats};
 
 const SUPERBLOCK_CHECKPOINT_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 const RECLAIM_NORMAL_COOLDOWN: Duration = Duration::from_secs(2);
+const RECLAIM_URGENT_COOLDOWN: Duration = Duration::from_millis(200);
 const RECLAIM_MAX_PER_WAVE: usize = 32;
 
 pub(crate) struct PortableInitParams<C: CompletionSink> {
@@ -84,10 +85,38 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
         as u64;
     let mut persisted_tail_lsn = superblock.tail_lsn;
     let mut tail_lsn = superblock.tail_lsn;
+    let sb_checkpoint_delta =
+        SUPERBLOCK_CHECKPOINT_DELTA_BYTES.min((ring_bytes / 4).max(BLOCK_SIZE as u64));
     let mut buf = AlignedBuf::new_zeroed(max_batch_bytes);
     let mut sb_buf = AlignedBuf::new_zeroed(BLOCK_SIZE);
     let mut pad_buf = AlignedBuf::new_zeroed(BLOCK_SIZE);
     let mut pending: VecDeque<(JournalRecord, u64)> = VecDeque::new();
+
+    let persist_superblock = |file: &File,
+                              superblock: &mut Superblock,
+                              sb_buf: &mut AlignedBuf,
+                              new_tail: u64,
+                              persisted_tail_lsn: &mut u64,
+                              tail_lsn_atomic: &AtomicU64|
+     -> bool {
+        if new_tail <= *persisted_tail_lsn {
+            return true;
+        }
+        superblock.superblock_seq = superblock.superblock_seq.saturating_add(1);
+        superblock.tail_lsn = new_tail;
+        superblock.encode_into(sb_buf);
+        if let Err(e) = file
+            .write_all_at(sb_buf, superblock.physical_offset())
+            .and_then(|()| file.sync_data())
+        {
+            warn!("portable journal superblock write failed: {e}");
+            false
+        } else {
+            *persisted_tail_lsn = new_tail;
+            tail_lsn_atomic.store(new_tail, Ordering::Release);
+            true
+        }
+    };
 
     loop {
         let first = match rx.recv() {
@@ -114,13 +143,21 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
                 } => {
                     tail_lsn =
                         tail_lsn.max(tracker.unpin_extent(stream_id, extent_id, next_write_lsn));
-                    tail_lsn_atomic.store(tail_lsn, Ordering::Release);
                 }
                 EngineCmd::UnpinStream { stream_id } => {
                     tail_lsn = tail_lsn.max(tracker.unpin_stream(stream_id, next_write_lsn));
-                    tail_lsn_atomic.store(tail_lsn, Ordering::Release);
                 }
                 EngineCmd::TriggerReclaim => {
+                    if tail_lsn > persisted_tail_lsn {
+                        let _ = persist_superblock(
+                            &file,
+                            &mut superblock,
+                            &mut sb_buf,
+                            tail_lsn,
+                            &mut persisted_tail_lsn,
+                            &tail_lsn_atomic,
+                        );
+                    }
                     let targets = tracker.collect_reclaim_candidates(
                         next_write_lsn,
                         Instant::now(),
@@ -140,15 +177,63 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
         }
 
         while !pending.is_empty() && !impaired.load(Ordering::Acquire) {
+            let first_rec_aligned =
+                align_up_4k(BATCH_HEADER_SIZE + pending.front().unwrap().0.encoded_len());
+            let ring_off = next_write_lsn % ring_bytes;
+            let pad_est = if ring_off + (first_rec_aligned as u64) > ring_bytes {
+                ring_bytes - ring_off
+            } else {
+                0
+            };
+            if next_write_lsn.saturating_sub(persisted_tail_lsn)
+                + pad_est
+                + (first_rec_aligned as u64)
+                > ring_bytes
+            {
+                if tail_lsn > persisted_tail_lsn {
+                    let _ = persist_superblock(
+                        &file,
+                        &mut superblock,
+                        &mut sb_buf,
+                        tail_lsn,
+                        &mut persisted_tail_lsn,
+                        &tail_lsn_atomic,
+                    );
+                }
+                if next_write_lsn.saturating_sub(persisted_tail_lsn)
+                    + pad_est
+                    + (first_rec_aligned as u64)
+                    > ring_bytes
+                {
+                    let targets = tracker.collect_reclaim_candidates(
+                        next_write_lsn,
+                        Instant::now(),
+                        RECLAIM_URGENT_COOLDOWN,
+                        RECLAIM_MAX_PER_WAVE,
+                    );
+                    if !targets.is_empty() {
+                        stats
+                            .reclaim_triggers_total
+                            .fetch_add(targets.len() as u64, Ordering::Relaxed);
+                        sink.on_reclaim_needed(&targets);
+                    }
+                    break;
+                }
+            }
+
             let started = Instant::now();
             let mut off = BATCH_HEADER_SIZE;
             let mut rec_count = 0u32;
             let mut notifs: SmallVec<[(StreamId, Epoch, ExtentId, u64); 8]> = SmallVec::new();
             let mut pins: SmallVec<[(StreamId, ExtentId); 8]> = SmallVec::new();
+            let max_room = ring_bytes
+                .saturating_sub(next_write_lsn.saturating_sub(persisted_tail_lsn) + pad_est)
+                as usize;
+            let batch_cap = max_batch_bytes.min(max_room);
 
             let mut popped_reserved = 0u64;
             while let Some((front, _)) = pending.front() {
-                if off + front.encoded_len() > max_batch_bytes {
+                if off + front.encoded_len() > batch_cap {
                     if rec_count == 0 {
                         if let Some((_, rb)) = pending.pop_front() {
                             queued_bytes_atomic.fetch_sub(rb, Ordering::AcqRel);
@@ -235,9 +320,19 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             stats
                 .bytes_written_total
                 .fetch_add(aligned_bytes as u64, Ordering::Relaxed);
-            let used_after = next_write_lsn.saturating_sub(tail_lsn);
+            let used_after = next_write_lsn.saturating_sub(persisted_tail_lsn);
             stats.used_bytes.store(used_after, Ordering::Relaxed);
             if used_after >= high_watermark_bytes {
+                if tail_lsn > persisted_tail_lsn {
+                    let _ = persist_superblock(
+                        &file,
+                        &mut superblock,
+                        &mut sb_buf,
+                        tail_lsn,
+                        &mut persisted_tail_lsn,
+                        &tail_lsn_atomic,
+                    );
+                }
                 let reclaim_horizon = next_write_lsn
                     .saturating_sub(usable_ring_bytes.saturating_sub(reclaim_free_target_bytes));
                 let targets = tracker.collect_reclaim_candidates(
@@ -258,24 +353,27 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             }
         }
 
-        if tail_lsn.saturating_sub(persisted_tail_lsn) >= SUPERBLOCK_CHECKPOINT_DELTA_BYTES
-            || (shutdown_ack.is_some() && tail_lsn > persisted_tail_lsn)
+        if !impaired.load(Ordering::Acquire)
+            && (tail_lsn.saturating_sub(persisted_tail_lsn) >= sb_checkpoint_delta
+                || (shutdown_ack.is_some() && tail_lsn > persisted_tail_lsn))
         {
-            superblock.superblock_seq = superblock.superblock_seq.saturating_add(1);
-            superblock.tail_lsn = tail_lsn;
-            superblock.encode_into(&mut sb_buf);
-            if let Err(e) = file
-                .write_all_at(&sb_buf, superblock.physical_offset())
-                .and_then(|()| file.sync_data())
-            {
-                warn!("portable journal superblock write failed: {e}");
-            } else {
-                persisted_tail_lsn = tail_lsn;
-            }
+            let _ = persist_superblock(
+                &file,
+                &mut superblock,
+                &mut sb_buf,
+                tail_lsn,
+                &mut persisted_tail_lsn,
+                &tail_lsn_atomic,
+            );
         }
 
+        let waiter_res = if impaired.load(Ordering::Acquire) {
+            Err("portable journal engine impaired".to_string())
+        } else {
+            Ok(())
+        };
         for w in waiters {
-            let _ = w.send(Ok(()));
+            let _ = w.send(waiter_res.clone());
         }
         if let Some(ack) = shutdown_ack {
             let _ = ack.send(());

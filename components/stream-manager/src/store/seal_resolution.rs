@@ -276,10 +276,15 @@ impl StreamManagerStore {
         let mut secondary_ps_candidates: Vec<(u64, Option<Bytes>)> = Vec::new();
         let mut merged_preds: std::collections::BTreeMap<u32, (u64, u64, u64, u64)> =
             std::collections::BTreeMap::new();
+        // Track whether every Secondary affirmatively reported `UnknownStream`
+        // (proving volatile RAM was lost across all Secondaries, i.e. full-cluster
+        // power loss — not a transient RPC timeout or live partition).
+        let mut all_secondaries_unknown_stream = !secondary_replicas.is_empty();
 
         for (addr, role, result) in &seal_results {
             match result {
                 Ok(reply) => {
+                    all_secondaries_unknown_stream = false;
                     info!(
                         "Secondary {addr} reports extent={} offset={} for stream {:?}",
                         reply.extent_id, reply.end_offset, stream_id
@@ -317,6 +322,9 @@ impl StreamManagerStore {
                     }
                 }
                 Err(e) => {
+                    if !matches!(e, StorageError::UnknownStream { .. }) {
+                        all_secondaries_unknown_stream = false;
+                    }
                     warn!("Failed to seal Secondary ExtentNode {addr} (role={role}): {e}");
                     failed_addrs.push(addr.clone());
                 }
@@ -327,9 +335,11 @@ impl StreamManagerStore {
             match resolve_secondary_seal_quorum(rf, &secondary_resps) {
                 Ok(res) => res,
                 Err(quorum_err) => {
-                    if let Some(reply) = journal_primary_fallback.take() {
+                    if all_secondaries_unknown_stream
+                        && let Some(reply) = journal_primary_fallback.take()
+                    {
                         info!(
-                            "Secondary quorum unavailable for RF={} stream {} epoch {} (full-cluster reboot); \
+                            "All Secondaries reported UnknownStream for RF={} stream {} epoch {} (full-cluster reboot); \
                              recovering authoritatively from Primary journal (extent={}, offset={})",
                             rf, stream_id, epoch, reply.extent_id, reply.end_offset
                         );

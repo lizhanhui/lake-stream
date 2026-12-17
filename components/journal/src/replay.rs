@@ -140,6 +140,17 @@ pub(crate) fn open_device(
             })?
             .len();
         let target_len = if existing_len >= min_total {
+            if configured_size_bytes > 0
+                && align_down_4k_u64(configured_size_bytes) != align_down_4k_u64(existing_len)
+            {
+                return Err(JournalError::InvalidConfig {
+                    message: format!(
+                        "configured journal size ({} bytes) does not match existing journal file ({} bytes)",
+                        align_down_4k_u64(configured_size_bytes),
+                        align_down_4k_u64(existing_len)
+                    ),
+                });
+            }
             existing_len
         } else if configured_size_bytes >= min_total {
             align_down_4k_u64(configured_size_bytes)
@@ -218,6 +229,15 @@ pub(crate) fn load_or_init_superblock(
     };
 
     if let Some(sb) = latest {
+        if sb.ring_data_bytes != ring_data_bytes {
+            return Err(JournalError::InvalidConfig {
+                message: format!(
+                    "journal superblock ring_data_bytes ({}) does not match device/config ({ring_data_bytes}); \
+                     refusing to open with mismatched ring geometry",
+                    sb.ring_data_bytes
+                ),
+            });
+        }
         return Ok(sb);
     }
 
@@ -286,11 +306,19 @@ pub(crate) fn scan_from_tail(
             break;
         }
         let payload_len = hdr.payload_bytes as usize;
+        const MAX_REPLAY_BATCH_BYTES: usize = 64 * 1024 * 1024;
         if BATCH_HEADER_SIZE + payload_len > aligned
-            || aligned > buf_cap
+            || aligned > MAX_REPLAY_BATCH_BYTES
             || ring_off + (aligned as u64) > ring_bytes
         {
             break;
+        }
+        if aligned > read_buf.len() {
+            // An earlier run wrote a batch larger than the current `max_batch_bytes`
+            // config: grow the aligned replay buffer so recovery never silently truncates.
+            let mut grown = AlignedBuf::new_zeroed(aligned);
+            grown[..BLOCK_SIZE].copy_from_slice(&read_buf[..BLOCK_SIZE]);
+            read_buf = grown;
         }
 
         if aligned > BLOCK_SIZE {

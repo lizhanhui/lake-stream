@@ -53,6 +53,9 @@ pub struct JournalConfig {
     /// so they seal and flush to S3 before `write_index` wraps onto `tail_lsn`.
     /// Default: `0.80` (80%).
     pub reclaim_high_watermark_ratio: f64,
+    /// Force the non-`RWF_DSYNC` linked-`Fsync(DATASYNC)` fallback path even when
+    /// the kernel supports `RWF_DSYNC` (used for testing). Default: `false`.
+    pub force_disable_rwf_dsync: bool,
 }
 
 impl Default for JournalConfig {
@@ -64,6 +67,7 @@ impl Default for JournalConfig {
             max_batch_bytes: 512 * 1024, // 512 KiB
             direct_io: true,
             reclaim_high_watermark_ratio: 0.80,
+            force_disable_rwf_dsync: false,
         }
     }
 }
@@ -128,6 +132,36 @@ pub(crate) enum EngineCmd {
     TriggerReclaim,
     FlushSync(Sender<Result<(), String>>),
     Shutdown(Sender<()>),
+}
+
+/// RAII reservation of `queued_bytes` acquired before RAM mutation so concurrent
+/// Primary appends cannot race past `check_writable` and fail in `submit()`.
+/// Dropping without calling [`JournalEngine::submit_reserved_batch`] releases the
+/// reserved bytes automatically.
+pub struct JournalReservation<'a> {
+    engine: &'a JournalEngine,
+    reserved_bytes: u64,
+}
+
+impl<'a> JournalReservation<'a> {
+    /// Combine two reservations against the same engine into one RAII handle.
+    #[inline]
+    pub fn merge(&mut self, mut other: Self) {
+        debug_assert!(std::ptr::eq(self.engine, other.engine));
+        self.reserved_bytes = self.reserved_bytes.saturating_add(other.reserved_bytes);
+        other.reserved_bytes = 0;
+    }
+}
+
+impl Drop for JournalReservation<'_> {
+    fn drop(&mut self) {
+        if self.reserved_bytes > 0 {
+            self.engine
+                .queued_bytes
+                .fetch_sub(self.reserved_bytes, Ordering::AcqRel);
+            self.reserved_bytes = 0;
+        }
+    }
 }
 
 /// Handle to the running ring-buffer journal reactor thread.
@@ -205,6 +239,7 @@ impl JournalEngine {
                 io_depth,
                 max_batch_bytes,
                 reclaim_high_watermark_ratio,
+                force_disable_rwf_dsync: config.force_disable_rwf_dsync,
                 tracker,
                 rx,
                 wakeup: Arc::clone(&wakeup),
@@ -296,94 +331,156 @@ impl JournalEngine {
     /// Fast fail-closed admission check called by Primary append paths *before*
     /// mutating the RAM arena, ensuring `RingFull` / impaired disk never advances
     /// offsets in RAM without a durable journal slot.
-    pub fn check_writable(&self, approx_payload_bytes: usize) -> Result<(), JournalError> {
+    /// Maximum serialized byte length of a single [`JournalRecord`] that fits
+    /// inside one `max_batch_bytes` DMA buffer (`max_batch_bytes - BATCH_HEADER_SIZE`).
+    #[inline]
+    pub fn max_record_encoded_bytes(&self) -> usize {
+        self.max_batch_bytes.saturating_sub(BATCH_HEADER_SIZE)
+    }
+
+    /// Atomically reserve capacity in `queued_bytes` for one or more journal records
+    /// whose total serialized size is `total_encoded_bytes` (with the largest single
+    /// record no bigger than `max_single_record_bytes`).
+    ///
+    /// Callers hold the returned [`JournalReservation`] while mutating RAM, then hand
+    /// it to [`Self::submit_reserved_batch`]. If the caller returns early without
+    /// submitting, `Drop` releases the reserved bytes.
+    pub fn reserve(
+        &self,
+        total_encoded_bytes: usize,
+        max_single_record_bytes: usize,
+    ) -> Result<JournalReservation<'_>, JournalError> {
         if self.is_impaired() {
             return Err(JournalError::ReactorClosed {
                 message: "journal engine is impaired by a prior disk I/O error".to_string(),
             });
         }
-        let max_payload = self.max_batch_bytes.saturating_sub(BATCH_HEADER_SIZE);
-        let rec_overhead = 64usize;
-        let est_len = approx_payload_bytes.saturating_add(rec_overhead);
-        if est_len > max_payload {
+        let max_payload = self.max_record_encoded_bytes();
+        if max_single_record_bytes > max_payload {
             return Err(JournalError::RecordTooLarge {
-                record_bytes: est_len,
+                record_bytes: max_single_record_bytes,
                 max_bytes: max_payload,
             });
         }
-        let needed = format::align_up_4k(BATCH_HEADER_SIZE + est_len) as u64;
-        let head = self.head_lsn.load(Ordering::Acquire);
-        let tail = self.tail_lsn.load(Ordering::Acquire);
-        let queued = self.queued_bytes.load(Ordering::Acquire);
-        let used = head.saturating_sub(tail).saturating_add(queued);
+        let needed = format::align_up_4k(BATCH_HEADER_SIZE + total_encoded_bytes) as u64;
         let safety_needed = needed.saturating_add(self.max_batch_bytes as u64);
-        if used.saturating_add(safety_needed) > self.ring_data_bytes {
-            let _ = self.tx.try_send(EngineCmd::TriggerReclaim);
-            self.wake_reactor();
-            return Err(JournalError::RingFull {
-                used_bytes: used,
-                capacity_bytes: self.ring_data_bytes,
-                needed_bytes: needed,
+        let reserve_bytes = needed;
+
+        loop {
+            let head = self.head_lsn.load(Ordering::Acquire);
+            let persisted_tail = self.tail_lsn.load(Ordering::Acquire);
+            let queued = self.queued_bytes.load(Ordering::Acquire);
+            let used = head.saturating_sub(persisted_tail).saturating_add(queued);
+            if used.saturating_add(safety_needed) > self.ring_data_bytes {
+                let _ = self.tx.try_send(EngineCmd::TriggerReclaim);
+                self.wake_reactor();
+                return Err(JournalError::RingFull {
+                    used_bytes: used,
+                    capacity_bytes: self.ring_data_bytes,
+                    needed_bytes: needed,
+                });
+            }
+            if self
+                .queued_bytes
+                .compare_exchange_weak(
+                    queued,
+                    queued.saturating_add(reserve_bytes),
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(JournalReservation {
+                    engine: self,
+                    reserved_bytes: reserve_bytes,
+                });
+            }
+        }
+    }
+
+    /// Fast fail-closed admission check verifying that the ring buffer has room
+    /// for `approx_payload_bytes` (plus worst-case `AppendEntries` + `InitExtent`
+    /// metadata) without holding a reservation. Prefer [`Self::reserve`] when
+    /// mutating RAM before calling [`Self::submit_reserved_batch`].
+    pub fn check_writable(&self, approx_payload_bytes: usize) -> Result<(), JournalError> {
+        let est_single = JournalRecord::append_entries_encoded_len(approx_payload_bytes, 1);
+        let est_total = est_single.saturating_add(JournalRecord::INIT_EXTENT_ENCODED_LEN);
+        let _res = self.reserve(est_total, est_single)?;
+        Ok(())
+    }
+
+    /// Submit a sequence of Primary journal records backed by an existing
+    /// [`JournalReservation`] acquired before RAM mutation.
+    ///
+    /// Transfers the reserved `queued_bytes` budget directly to the reactor without
+    /// racing another admission check. Fails only if the reactor is impaired/closed
+    /// or a record exceeds `max_record_encoded_bytes()`.
+    pub fn submit_reserved_batch(
+        &self,
+        mut reservation: JournalReservation<'_>,
+        records: impl IntoIterator<Item = JournalRecord>,
+    ) -> Result<(), JournalError> {
+        if self.is_impaired() {
+            return Err(JournalError::ReactorClosed {
+                message: "journal engine is impaired by a prior disk I/O error".to_string(),
             });
         }
+        let max_payload = self.max_record_encoded_bytes();
+        let recs: Vec<JournalRecord> = records.into_iter().collect();
+        if recs.is_empty() {
+            return Ok(());
+        }
+        for rec in &recs {
+            let rec_len = rec.encoded_len();
+            if rec_len > max_payload {
+                return Err(JournalError::RecordTooLarge {
+                    record_bytes: rec_len,
+                    max_bytes: max_payload,
+                });
+            }
+        }
+
+        let mut remaining_reserved = reservation.reserved_bytes;
+        let last_idx = recs.len() - 1;
+        for (idx, record) in recs.into_iter().enumerate() {
+            let share = if idx == last_idx {
+                remaining_reserved
+            } else {
+                let s = (record.encoded_len() as u64).min(remaining_reserved);
+                remaining_reserved -= s;
+                s
+            };
+            if self
+                .tx
+                .send(EngineCmd::Submit {
+                    record,
+                    reserved_bytes: share,
+                })
+                .is_err()
+            {
+                reservation.reserved_bytes = remaining_reserved.saturating_add(share);
+                return Err(JournalError::ReactorClosed {
+                    message: "journal reactor channel closed".to_string(),
+                });
+            }
+            if idx == last_idx {
+                remaining_reserved = 0;
+            }
+        }
+        reservation.reserved_bytes = 0;
+        self.wake_reactor();
         Ok(())
     }
 
     /// Submit a single Primary journal record non-blockingly to the reactor.
     ///
-    /// Performs fast fail-closed capacity & record-size checks before enqueueing so
-    /// a full ring buffer returns `JournalError::RingFull` immediately without
-    /// risking overwriting un-flushed data.
+    /// Atomically reserves capacity in `queued_bytes` before enqueueing so a full
+    /// ring buffer returns `JournalError::RingFull` immediately without risking
+    /// overwriting un-flushed data.
     pub fn submit(&self, record: JournalRecord) -> Result<(), JournalError> {
-        if self.is_impaired() {
-            return Err(JournalError::ReactorClosed {
-                message: "journal engine is impaired by a prior disk I/O error".to_string(),
-            });
-        }
         let rec_len = record.encoded_len();
-        let max_payload = self.max_batch_bytes.saturating_sub(BATCH_HEADER_SIZE);
-        if rec_len > max_payload {
-            return Err(JournalError::RecordTooLarge {
-                record_bytes: rec_len,
-                max_bytes: max_payload,
-            });
-        }
-        let needed = format::align_up_4k(BATCH_HEADER_SIZE + rec_len) as u64;
-        let head = self.head_lsn.load(Ordering::Acquire);
-        let tail = self.tail_lsn.load(Ordering::Acquire);
-        let queued = self.queued_bytes.load(Ordering::Acquire);
-        let used = head.saturating_sub(tail).saturating_add(queued);
-        // Reserve one extra max_batch_bytes of wrap headroom for fast-path safety.
-        let safety_needed = needed.saturating_add(self.max_batch_bytes as u64);
-        if used.saturating_add(safety_needed) > self.ring_data_bytes {
-            let _ = self.tx.try_send(EngineCmd::TriggerReclaim);
-            self.wake_reactor();
-            return Err(JournalError::RingFull {
-                used_bytes: used,
-                capacity_bytes: self.ring_data_bytes,
-                needed_bytes: needed,
-            });
-        }
-        // Account for exact encoded payload bytes waiting in the MPSC channel.
-        let reserved_bytes = rec_len as u64;
-        self.queued_bytes
-            .fetch_add(reserved_bytes, Ordering::AcqRel);
-        if self
-            .tx
-            .send(EngineCmd::Submit {
-                record,
-                reserved_bytes,
-            })
-            .is_err()
-        {
-            self.queued_bytes
-                .fetch_sub(reserved_bytes, Ordering::AcqRel);
-            return Err(JournalError::ReactorClosed {
-                message: "journal reactor channel closed".to_string(),
-            });
-        }
-        self.wake_reactor();
-        Ok(())
+        let reservation = self.reserve(rec_len, rec_len)?;
+        self.submit_reserved_batch(reservation, std::iter::once(record))
     }
 
     /// Unpin a flushed/obsolete `(stream_id, extent_id)` so ring-buffer tail space
