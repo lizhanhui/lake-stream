@@ -12,7 +12,8 @@ use crate::aligned_buf::AlignedBuf;
 use crate::error::{IoSnafu, JournalError};
 use crate::format::{
     BATCH_HEADER_SIZE, BATCH_MAGIC, BLOCK_SIZE, BatchHeader, JournalRecord, MIN_RING_DATA_BYTES,
-    PAD_WRAP_MAGIC, RING_DATA_OFFSET, Superblock, align_down_4k_u64, decode_batch_records,
+    PAD_WRAP_MAGIC, RING_DATA_OFFSET, Superblock, align_down_4k_u64, crc32c_checksum,
+    decode_batch_records,
 };
 
 /// One valid, CRC-verified batch recovered from disk on startup.
@@ -303,7 +304,7 @@ pub(crate) fn scan_from_tail(
         }
 
         let payload = &read_buf[BATCH_HEADER_SIZE..BATCH_HEADER_SIZE + payload_len];
-        if crc32c::crc32c(payload) != hdr.payload_crc32c {
+        if crc32c_checksum(payload) != hdr.payload_crc32c {
             // Torn multi-sector write at crash boundary: stop replay cleanly here.
             break;
         }

@@ -40,6 +40,12 @@ pub const fn align_down_4k_u64(n: u64) -> u64 {
     n & !((BLOCK_SIZE as u64) - 1)
 }
 
+/// Hardware-accelerated SIMD CRC32C (Castagnoli / iSCSI) checksum via `crc-fast`.
+#[inline]
+pub(crate) fn crc32c_checksum(data: &[u8]) -> u32 {
+    crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, data) as u32
+}
+
 /// Ping-pong 4 KiB superblock persisted at physical offset `0` (slot 0) or `4096` (slot 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Superblock {
@@ -65,7 +71,7 @@ impl Superblock {
         dst[24..32].copy_from_slice(&self.ring_data_bytes.to_le_bytes());
         dst[32..40].copy_from_slice(&self.superblock_seq.to_le_bytes());
         dst[40..48].copy_from_slice(&self.tail_lsn.to_le_bytes());
-        let crc = crc32c::crc32c(&dst[0..SUPERBLOCK_USED_BYTES]);
+        let crc = crc32c_checksum(&dst[0..SUPERBLOCK_USED_BYTES]);
         dst[48..52].copy_from_slice(&crc.to_le_bytes());
     }
 
@@ -86,7 +92,7 @@ impl Superblock {
             return None;
         }
         let stored_crc = u32::from_le_bytes(src[48..52].try_into().ok()?);
-        if crc32c::crc32c(&src[0..SUPERBLOCK_USED_BYTES]) != stored_crc {
+        if crc32c_checksum(&src[0..SUPERBLOCK_USED_BYTES]) != stored_crc {
             return None;
         }
         let ring_data_bytes = u64::from_le_bytes(src[24..32].try_into().ok()?);
@@ -126,7 +132,7 @@ impl BatchHeader {
         dst[16..20].copy_from_slice(&self.aligned_bytes.to_le_bytes());
         dst[20..24].copy_from_slice(&self.record_count.to_le_bytes());
         dst[24..28].copy_from_slice(&self.payload_crc32c.to_le_bytes());
-        let hcrc = crc32c::crc32c(&dst[0..28]);
+        let hcrc = crc32c_checksum(&dst[0..28]);
         dst[28..32].copy_from_slice(&hcrc.to_le_bytes());
     }
 
@@ -135,7 +141,7 @@ impl BatchHeader {
             return None;
         }
         let stored_hcrc = u32::from_le_bytes(src[28..32].try_into().ok()?);
-        if crc32c::crc32c(&src[0..28]) != stored_hcrc {
+        if crc32c_checksum(&src[0..28]) != stored_hcrc {
             return None;
         }
         let magic = u32::from_le_bytes(src[0..4].try_into().ok()?);
