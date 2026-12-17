@@ -356,6 +356,8 @@ impl ExtentNodeStore {
         s
     }
 
+    /// Returns `true` if this extent's metadata reconciliation succeeded (no retry
+    /// needed), or `false` if a transient lookup/enqueue failure requires retrying.
     async fn reconcile_one_recovered_extent(
         &self,
         stream_id: StreamId,
@@ -363,7 +365,7 @@ impl ExtentNodeStore {
         eid: ExtentId,
         resolution: SmExtentResolution,
         allow_unpin_absent: bool,
-    ) {
+    ) -> bool {
         match resolution {
             SmExtentResolution::Found(sm_ext) if sm_ext.state == ExtentState::Flushed => {
                 let stream_opt = { self.streams.pin().get(&stream_id).cloned() };
@@ -387,6 +389,7 @@ impl ExtentNodeStore {
                         .await;
                 }
                 self.unpin_journal_extent(stream_id, eid);
+                true
             }
             SmExtentResolution::Found(sm_ext)
                 if sm_ext.state == ExtentState::Immutable
@@ -412,26 +415,36 @@ impl ExtentNodeStore {
                         (present, present && stream.start_flush(eid))
                     })
                     .unwrap_or((false, false));
-                if should_enqueue
-                    && let Some(ref tx) = self.flush_tx
-                    && tx
-                        .try_send(FlushRequest {
-                            stream_id,
-                            extent_id: eid,
-                            start_offset: sm_ext.start_offset,
-                            end_offset: sm_ext.end_offset,
-                            epoch: sm_ext.epoch,
-                            check_exists_before_put: true,
-                        })
-                        .is_err()
-                    && let Some(s) = self.streams.pin().get(&stream_id)
-                {
-                    s.finish_flush(eid);
+                if should_enqueue {
+                    if let Some(ref tx) = self.flush_tx {
+                        if tx
+                            .try_send(FlushRequest {
+                                stream_id,
+                                extent_id: eid,
+                                start_offset: sm_ext.start_offset,
+                                end_offset: sm_ext.end_offset,
+                                epoch: sm_ext.epoch,
+                                check_exists_before_put: true,
+                            })
+                            .is_err()
+                        {
+                            if let Some(s) = self.streams.pin().get(&stream_id) {
+                                s.finish_flush(eid);
+                            }
+                            return false;
+                        }
+                    } else {
+                        if let Some(s) = self.streams.pin().get(&stream_id) {
+                            s.finish_flush(eid);
+                        }
+                        return false;
+                    }
                 } else if !has_local && allow_unpin_absent {
                     // We hold no local RAM copy to upload for this older extent;
                     // unpin only if allowed so another replica/DR can handle it.
                     self.unpin_journal_extent(stream_id, eid);
                 }
+                true
             }
             SmExtentResolution::Found(sm_ext)
                 if sm_ext.state != ExtentState::Mutable
@@ -439,149 +452,212 @@ impl ExtentNodeStore {
             {
                 // Confirmed empty sealed extent in SM — no user data to lose.
                 self.unpin_journal_extent(stream_id, eid);
+                true
             }
             SmExtentResolution::ConfirmedAbsent if allow_unpin_absent => {
                 // Confirmed absent/superseded in SM (not a truncated window).
                 self.unpin_journal_extent(stream_id, eid);
+                true
             }
-            SmExtentResolution::Found(_)
-            | SmExtentResolution::ConfirmedAbsent
-            | SmExtentResolution::TransientUnknown => {
-                // Still Mutable in SM or metadata resolution was incomplete — keep pin.
+            SmExtentResolution::TransientUnknown => {
+                // Metadata lookup failed transiently — keep pin and retry on next wave.
+                false
+            }
+            SmExtentResolution::Found(_) | SmExtentResolution::ConfirmedAbsent => {
+                // Still Mutable in SM or waiting on Phase 1 SealPrepare — keep pin.
+                true
             }
         }
     }
 
-    /// Background reconciliation spawned after `Connect`: queries `StreamManager`
-    /// for each journal-recovered stream so extents from epochs SM has *already*
-    /// sealed/flushed during downtime are clamped, uploaded to S3 if still
-    /// `Immutable`, or unpinned immediately if already `Flushed` or deleted.
+    /// Background reconciliation spawned after `Connect`: persistently queries
+    /// `StreamManager` across reconnects with bounded backoff until every
+    /// journal-recovered stream/extent is reconciled (clamped + uploaded to S3
+    /// if `Immutable`, unpinned if `Flushed`/deleted, or handed off to Phase 1
+    /// `SealExtentNodePrepare`), terminating cleanly on node shutdown.
     pub(crate) async fn reconcile_recovered_journal_streams(
         store: Arc<Self>,
         sm_addrs: Vec<String>,
         recovered: Vec<RecoveredJournalStream>,
+        mut shutdown_rx: tokio::sync::broadcast::Receiver<()>,
     ) {
         if sm_addrs.is_empty() || recovered.is_empty() {
             return;
         }
         // Brief pause to let initial Connect complete and SM observe our new incarnation.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        let mut sm_client = None;
-        for attempt in 0..10u32 {
-            for addr in &sm_addrs {
-                if let Ok(c) = client::StreamClient::connect(addr).await {
-                    sm_client = Some(c);
-                    break;
-                }
-            }
-            if sm_client.is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(250 * (attempt as u64 + 1))).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            _ = shutdown_rx.recv() => return,
         }
-        let Some(sm) = sm_client else {
-            warn!("journal post-connect reconciliation: unable to connect to StreamManager");
-            return;
-        };
 
-        for item in recovered {
-            match sm
-                .describe_stream(item.stream_id, RECONCILE_DESCRIBE_WINDOW)
-                .await
-            {
-                Err(StorageError::UnknownStream { .. }) => {
-                    info!(
-                        "journal reconcile: stream {} no longer exists in SM — dropping and unpinning",
-                        item.stream_id
-                    );
-                    store.unpin_journal_stream(item.stream_id);
-                }
-                Ok(sm_extents) => {
-                    let window_truncated = sm_extents.len() >= RECONCILE_DESCRIBE_WINDOW as usize;
-                    let max_sm_epoch = sm_extents.iter().map(|e| e.epoch.0).max().unwrap_or(0);
-                    let sm_by_eid: BTreeMap<u32, &ExtentInfo> =
-                        sm_extents.iter().map(|e| (e.extent_id, e)).collect();
+        let mut pending = recovered;
+        let mut sm_client: Option<client::StreamClient> = None;
+        let mut sm_addr_idx = 0usize;
+        let mut backoff = Duration::from_millis(250);
+        const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
-                    // Reconcile every older-epoch extent (upload if still Immutable in
-                    // SM, or unpin once confirmed Flushed/empty/absent).
-                    for (older_epoch, eid) in item.older_epoch_extents {
-                        let res = resolve_sm_extent(
-                            &sm,
-                            item.stream_id,
-                            eid,
-                            &sm_by_eid,
-                            window_truncated,
-                        )
-                        .await;
-                        store
-                            .reconcile_one_recovered_extent(
-                                item.stream_id,
-                                older_epoch,
-                                eid,
-                                res,
-                                true,
-                            )
-                            .await;
+        while !pending.is_empty() {
+            if sm_client.is_none() {
+                let n = sm_addrs.len();
+                for offset in 0..n {
+                    let idx = (sm_addr_idx + offset) % n;
+                    if let Ok(c) = client::StreamClient::connect(&sm_addrs[idx]).await {
+                        sm_client = Some(c);
+                        sm_addr_idx = idx;
+                        break;
                     }
+                }
+                if sm_client.is_none() {
+                    warn!(
+                        "journal post-connect reconciliation: unable to connect to StreamManager ({} stream(s) still pending); retrying in {backoff:?}",
+                        pending.len()
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = shutdown_rx.recv() => return,
+                    }
+                    backoff = (backoff * 2).min(MAX_BACKOFF);
+                    continue;
+                }
+            }
 
-                    if max_sm_epoch <= item.epoch.0 {
-                        // SM has not yet advanced past our recovered epoch: unpin any
-                        // earlier extents already Flushed before the crash, while
-                        // keeping unflushed extents intact for Phase 1 SealPrepare.
-                        for eid in item.extent_ids {
+            let sm = sm_client.as_ref().unwrap();
+            let mut next_pending = Vec::new();
+            let mut drop_conn = false;
+
+            for item in std::mem::take(&mut pending) {
+                match sm
+                    .describe_stream(item.stream_id, RECONCILE_DESCRIBE_WINDOW)
+                    .await
+                {
+                    Err(StorageError::UnknownStream { .. }) => {
+                        info!(
+                            "journal reconcile: stream {} no longer exists in SM — dropping and unpinning",
+                            item.stream_id
+                        );
+                        store.unpin_journal_stream(item.stream_id);
+                    }
+                    Ok(sm_extents) => {
+                        let window_truncated =
+                            sm_extents.len() >= RECONCILE_DESCRIBE_WINDOW as usize;
+                        let max_sm_epoch = sm_extents.iter().map(|e| e.epoch.0).max().unwrap_or(0);
+                        let sm_by_eid: BTreeMap<u32, &ExtentInfo> =
+                            sm_extents.iter().map(|e| (e.extent_id, e)).collect();
+
+                        let mut remaining_older = Vec::new();
+                        for (older_epoch, eid) in item.older_epoch_extents {
                             let res = resolve_sm_extent(
-                                &sm,
+                                sm,
                                 item.stream_id,
                                 eid,
                                 &sm_by_eid,
                                 window_truncated,
                             )
                             .await;
-                            if let SmExtentResolution::Found(ref info) = res
-                                && info.state == ExtentState::Flushed
-                            {
-                                store
+                            let resolved = store
+                                .reconcile_one_recovered_extent(
+                                    item.stream_id,
+                                    older_epoch,
+                                    eid,
+                                    res,
+                                    true,
+                                )
+                                .await;
+                            if !resolved {
+                                remaining_older.push((older_epoch, eid));
+                            }
+                        }
+
+                        let mut remaining_latest = Vec::new();
+                        if max_sm_epoch <= item.epoch.0 {
+                            for eid in item.extent_ids {
+                                let res = resolve_sm_extent(
+                                    sm,
+                                    item.stream_id,
+                                    eid,
+                                    &sm_by_eid,
+                                    window_truncated,
+                                )
+                                .await;
+                                match res {
+                                    SmExtentResolution::Found(ref info)
+                                        if info.state == ExtentState::Flushed =>
+                                    {
+                                        let _ = store
+                                            .reconcile_one_recovered_extent(
+                                                item.stream_id,
+                                                item.epoch,
+                                                eid,
+                                                res,
+                                                false,
+                                            )
+                                            .await;
+                                    }
+                                    SmExtentResolution::TransientUnknown => {
+                                        remaining_latest.push(eid);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else {
+                            for eid in item.extent_ids {
+                                let res = resolve_sm_extent(
+                                    sm,
+                                    item.stream_id,
+                                    eid,
+                                    &sm_by_eid,
+                                    window_truncated,
+                                )
+                                .await;
+                                let resolved = store
                                     .reconcile_one_recovered_extent(
                                         item.stream_id,
                                         item.epoch,
                                         eid,
                                         res,
-                                        false,
+                                        true,
                                     )
                                     .await;
+                                if !resolved {
+                                    remaining_latest.push(eid);
+                                }
                             }
                         }
-                        continue;
-                    }
 
-                    for eid in item.extent_ids {
-                        let res = resolve_sm_extent(
-                            &sm,
-                            item.stream_id,
-                            eid,
-                            &sm_by_eid,
-                            window_truncated,
-                        )
-                        .await;
-                        store
-                            .reconcile_one_recovered_extent(
-                                item.stream_id,
-                                item.epoch,
-                                eid,
-                                res,
-                                true,
-                            )
-                            .await;
+                        if !remaining_older.is_empty() || !remaining_latest.is_empty() {
+                            next_pending.push(RecoveredJournalStream {
+                                stream_id: item.stream_id,
+                                epoch: item.epoch,
+                                extent_ids: remaining_latest,
+                                older_epoch_extents: remaining_older,
+                            });
+                        }
                     }
-                }
-                Err(e) => {
-                    warn!(
-                        "journal reconcile: DescribeStream({}) failed: {e}",
-                        item.stream_id
-                    );
+                    Err(e) => {
+                        warn!(
+                            "journal reconcile: DescribeStream({}) failed (will retry): {e}",
+                            item.stream_id
+                        );
+                        drop_conn = true;
+                        next_pending.push(item);
+                    }
                 }
             }
+
+            if drop_conn {
+                sm_client = None;
+                sm_addr_idx = (sm_addr_idx + 1) % sm_addrs.len();
+            }
+
+            if next_pending.is_empty() {
+                break;
+            }
+            pending = next_pending;
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = shutdown_rx.recv() => return,
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
 }

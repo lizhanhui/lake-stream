@@ -50,19 +50,23 @@ pub(super) async fn poll_refreshed_route_or_seal<D, S, DF, SF>(
 ) -> Result<(bool, Option<StorageError>), StorageError>
 where
     D: FnMut() -> DF,
-    DF: Future<Output = Result<StreamRoute, StorageError>>,
+    DF: Future<Output = Result<Option<StreamRoute>, StorageError>>,
     S: FnMut() -> SF,
     SF: Future<Output = Result<(bool, Option<StorageError>), StorageError>>,
 {
     loop {
         match describe().await {
-            Ok(refreshed)
+            Ok(Some(refreshed))
                 if refreshed.epoch != route.epoch
                     || refreshed.primary_addr != route.primary_addr =>
             {
                 return Ok((true, None));
             }
-            Ok(_) => {
+            Ok(Some(_)) | Ok(None) => {
+                // Either the route has not moved yet, or SM only returned an
+                // Immutable/SealedOnly predecessor while the successor epoch is
+                // still Pending. Poll briefly, then drive `sm.seal()` so SM
+                // activates/reopens the successor.
                 let now = Instant::now();
                 if now >= deadline {
                     return seal().await;
@@ -85,7 +89,8 @@ where
 /// - Hedged reads across live replicas for tail-latency tolerance.
 pub struct ClusterClient {
     sm_addrs: Vec<String>,
-    sm_client: Mutex<Option<Arc<StreamClient>>>,
+    sm_next_idx: std::sync::atomic::AtomicUsize,
+    sm_client: Mutex<Option<(Arc<StreamClient>, usize)>>,
     en_pool: Mutex<HashMap<String, Arc<StreamClient>>>,
     routes: Mutex<HashMap<StreamId, StreamRoute>>,
     connect_timeout: Duration,
@@ -98,6 +103,7 @@ impl ClusterClient {
     pub fn new(sm_addrs: Vec<String>) -> Self {
         Self {
             sm_addrs,
+            sm_next_idx: std::sync::atomic::AtomicUsize::new(0),
             sm_client: Mutex::new(None),
             en_pool: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
@@ -121,30 +127,65 @@ impl ClusterClient {
     }
 
     pub(super) async fn get_sm_client(&self) -> Result<Arc<StreamClient>, StorageError> {
+        self.get_sm_client_with_deadline(None).await
+    }
+
+    pub(super) async fn get_sm_client_with_deadline(
+        &self,
+        deadline: Option<Instant>,
+    ) -> Result<Arc<StreamClient>, StorageError> {
         {
             let mut slot = self.sm_client.lock().await;
-            if let Some(existing) = slot.as_ref() {
+            if let Some((existing, idx)) = slot.as_ref() {
                 if !existing.is_closed() {
                     return Ok(Arc::clone(existing));
                 }
+                let next = (*idx + 1) % self.sm_addrs.len().max(1);
+                self.sm_next_idx
+                    .store(next, std::sync::atomic::Ordering::Relaxed);
                 *slot = None;
             }
         }
+        if self.sm_addrs.is_empty() {
+            return Err(NetworkSnafu {
+                message: "no StreamManager addresses configured",
+            }
+            .build());
+        }
+        let n = self.sm_addrs.len();
+        let start = self.sm_next_idx.load(std::sync::atomic::Ordering::Relaxed) % n;
         let mut last_err = None;
-        for addr in &self.sm_addrs {
-            match StreamClient::connect_with_timeouts(
-                addr,
-                self.connect_timeout,
-                self.request_timeout,
-            )
-            .await
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            let connect_timeout = match deadline {
+                Some(dl) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(NetworkSnafu {
+                            message: "StreamManager connect timed out",
+                        }
+                        .build());
+                    }
+                    self.connect_timeout.min(rem)
+                }
+                None => self.connect_timeout,
+            };
+            let addr = &self.sm_addrs[idx];
+            match StreamClient::connect_with_timeouts(addr, connect_timeout, self.request_timeout)
+                .await
             {
                 Ok(c) => {
                     let arc = Arc::new(c);
-                    *self.sm_client.lock().await = Some(Arc::clone(&arc));
+                    *self.sm_client.lock().await = Some((Arc::clone(&arc), idx));
+                    self.sm_next_idx
+                        .store(idx, std::sync::atomic::Ordering::Relaxed);
                     return Ok(arc);
                 }
-                Err(e) => last_err = Some(e),
+                Err(e) => {
+                    self.sm_next_idx
+                        .store((idx + 1) % n, std::sync::atomic::Ordering::Relaxed);
+                    last_err = Some(e);
+                }
             }
         }
         Err(last_err.unwrap_or_else(|| {
@@ -156,7 +197,34 @@ impl ClusterClient {
     }
 
     pub(super) async fn invalidate_sm_client(&self) {
-        *self.sm_client.lock().await = None;
+        let mut slot = self.sm_client.lock().await;
+        let n = self.sm_addrs.len().max(1);
+        if let Some((_, idx)) = slot.take() {
+            self.sm_next_idx
+                .store((idx + 1) % n, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.sm_next_idx
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Invalidate the cached SM client only if it is still `failed`, advancing
+    /// `sm_next_idx` past the failed endpoint so the next attempt tries a peer.
+    pub(super) async fn invalidate_sm_client_if(&self, failed: &Arc<StreamClient>) {
+        let mut slot = self.sm_client.lock().await;
+        let n = self.sm_addrs.len().max(1);
+        if let Some((cur, idx)) = slot.as_ref()
+            && Arc::ptr_eq(cur, failed)
+        {
+            let next = (*idx + 1) % n;
+            *slot = None;
+            self.sm_next_idx
+                .store(next, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn sm_retry_attempts(&self) -> usize {
+        self.sm_addrs.len().max(2)
     }
 
     /// Get or create a pooled `StreamClient` for the given ExtentNode address.
@@ -260,33 +328,17 @@ impl ClusterClient {
         &self,
         stream_id: StreamId,
     ) -> Result<Option<StreamRoute>, StorageError> {
-        let sm = self.get_sm_client().await?;
-        let extents = match sm.describe_stream(stream_id, 1).await {
-            Ok(e) => e,
-            Err(StorageError::Network { .. }) => {
-                self.invalidate_sm_client().await;
-                let sm = self.get_sm_client().await?;
-                sm.describe_stream(stream_id, 1).await?
-            }
-            Err(e) => return Err(e),
+        let extents = self.describe_stream(stream_id, 1).await?;
+        let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable) else {
+            return Ok(None);
         };
-        let Some(target) = extents
+        let Some(primary) = target
+            .replicas
             .iter()
-            .find(|e| e.state == ExtentState::Mutable)
-            .or_else(|| extents.first())
+            .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
         else {
             return Ok(None);
         };
-        let primary = target
-            .replicas
-            .iter()
-            .find(|r| r.role == 0)
-            .ok_or_else(|| {
-                InternalSnafu {
-                    message: format!("no primary replica for stream {stream_id}"),
-                }
-                .build()
-            })?;
         let route = StreamRoute {
             epoch: target.epoch,
             primary_addr: primary.node_addr.clone(),
@@ -307,8 +359,9 @@ impl ClusterClient {
         })
     }
 
-    /// Wait until `stream_id` has a ready primary route published by StreamManager
-    /// (up to `timeout`), caching the route and returning `(ExtentId, Epoch, primary_addr)`.
+    /// Wait until `stream_id` has a ready writable primary route (`ExtentState::Mutable`
+    /// with a live Primary) published by StreamManager (up to `timeout`), caching
+    /// the route and returning `(ExtentId, Epoch, primary_addr)`.
     pub async fn wait_stream_ready_with_timeout(
         &self,
         stream_id: StreamId,
@@ -316,22 +369,60 @@ impl ClusterClient {
     ) -> Result<(ExtentId, Epoch, String), StorageError> {
         let deadline = Instant::now() + timeout;
         let mut delay = Duration::from_millis(2);
+        let timeout_err = || {
+            InternalSnafu {
+                message: format!(
+                    "timed out waiting for stream {stream_id} to become ready after {}ms",
+                    timeout.as_millis()
+                ),
+            }
+            .build()
+        };
         loop {
-            let sm = self.get_sm_client().await?;
-            let extents = match sm.describe_stream(stream_id, 1).await {
-                Ok(e) => e,
-                Err(StorageError::Network { .. }) => {
-                    self.invalidate_sm_client().await;
-                    let sm = self.get_sm_client().await?;
-                    sm.describe_stream(stream_id, 1).await?
+            if Instant::now() >= deadline {
+                return Err(timeout_err());
+            }
+            let mut extents_opt = None;
+            let attempts = self.sm_retry_attempts();
+            for attempt in 0..attempts {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(timeout_err());
                 }
-                Err(e) => return Err(e),
-            };
-            if let Some(target) = extents
-                .iter()
-                .find(|e| e.state == ExtentState::Mutable)
-                .or_else(|| extents.first())
-                && let Some(primary) = target.replicas.iter().find(|r| r.role == 0)
+                let sm = match self.get_sm_client_with_deadline(Some(deadline)).await {
+                    Ok(c) => c,
+                    Err(_) if Instant::now() >= deadline => return Err(timeout_err()),
+                    Err(e) if attempt + 1 < attempts => {
+                        let _ = e;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let rpc_rem = deadline.saturating_duration_since(Instant::now());
+                if rpc_rem.is_zero() {
+                    return Err(timeout_err());
+                }
+                match sm.describe_stream_with_timeout(stream_id, 1, rpc_rem).await {
+                    Ok(e) => {
+                        extents_opt = Some(e);
+                        break;
+                    }
+                    Err(StorageError::Network { .. }) if Instant::now() >= deadline => {
+                        self.invalidate_sm_client_if(&sm).await;
+                        return Err(timeout_err());
+                    }
+                    Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                        self.invalidate_sm_client_if(&sm).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(extents) = extents_opt
+                && let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
+                && let Some(primary) = target
+                    .replicas
+                    .iter()
+                    .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
             {
                 let route = StreamRoute {
                     epoch: target.epoch,
@@ -346,13 +437,7 @@ impl ClusterClient {
             }
             let now = Instant::now();
             if now >= deadline {
-                return Err(InternalSnafu {
-                    message: format!(
-                        "timed out waiting for stream {stream_id} to become ready after {}ms",
-                        timeout.as_millis()
-                    ),
-                }
-                .build());
+                return Err(timeout_err());
             }
             let sleep_for = delay.min(deadline - now);
             tokio::time::sleep(sleep_for).await;
@@ -475,7 +560,7 @@ impl ClusterClient {
         let outcome = poll_refreshed_route_or_seal(
             route,
             Instant::now() + ROUTE_VISIBILITY_WAIT,
-            || self.refresh_route(stream_id),
+            || self.try_refresh_route(stream_id),
             || self.seal_and_update_route(stream_id, route),
         )
         .await?;
@@ -516,9 +601,9 @@ mod route_poll_tests {
                 let n = describes.fetch_add(1, Ordering::SeqCst);
                 async move {
                     if n == 0 {
-                        Ok(route(1, "old"))
+                        Ok(Some(route(1, "old")))
                     } else {
-                        Ok(route(2, "new"))
+                        Ok(Some(route(2, "new")))
                     }
                 }
             },
@@ -542,7 +627,7 @@ mod route_poll_tests {
         let outcome = poll_refreshed_route_or_seal(
             &route(1, "old"),
             Instant::now(),
-            || async { Ok(route(1, "old")) },
+            || async { Ok(Some(route(1, "old"))) },
             || {
                 seals.fetch_add(1, Ordering::SeqCst);
                 async { Ok((true, None)) }
@@ -554,6 +639,24 @@ mod route_poll_tests {
         assert!(outcome.0);
         assert!(outcome.1.is_none());
         assert_eq!(seals.load(Ordering::SeqCst), 1);
+
+        // `Ok(None)` (e.g. only Immutable predecessor visible while successor is Pending)
+        // must also drive `sm.seal()` once the visibility window elapses.
+        let seals_none = AtomicUsize::new(0);
+        let outcome_none = poll_refreshed_route_or_seal(
+            &route(1, "old"),
+            Instant::now(),
+            || async { Ok(None) },
+            || {
+                seals_none.fetch_add(1, Ordering::SeqCst);
+                async { Ok((true, None)) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(outcome_none.0);
+        assert!(outcome_none.1.is_none());
+        assert_eq!(seals_none.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

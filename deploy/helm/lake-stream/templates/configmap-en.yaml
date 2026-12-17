@@ -88,4 +88,10 @@ data:
     otlp_metrics_endpoint = {{ .Values.extentNode.observability.otlpMetricsEndpoint | quote }}
     metrics_export_interval_secs = {{ .Values.extentNode.observability.metricsExportIntervalSecs | int64 }}
     EOF
+    {{- if and .Values.extentNode.journal.path .Values.extentNode.journal.persistence.enabled }}
+    if [ ! -d {{ .Values.extentNode.journal.persistence.mountPath | quote }} ]; then
+      echo "ERROR: expected persistent journal mount at {{ .Values.extentNode.journal.persistence.mountPath }}" >&2
+      exit 1
+    fi
+    {{- end }}
     exec /app/extent-node --config /tmp/config.toml

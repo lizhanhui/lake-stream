@@ -151,6 +151,16 @@ impl StreamClient {
         stream_id: StreamId,
         count: u32,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
+        self.describe_stream_with_timeout(stream_id, count, self.request_timeout)
+            .await
+    }
+
+    pub(crate) async fn describe_stream_with_timeout(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<ExtentInfo>, StorageError> {
         let req = Frame::new(
             VariableHeader::DescribeStream {
                 request_id: self.alloc_request_id(),
@@ -160,7 +170,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_request_with_timeout(req, timeout).await?;
         Self::check_error(&resp)?;
         let extents = match resp.variable_header {
             VariableHeader::DescribeStreamResp { extents, .. } => extents,
@@ -559,12 +569,40 @@ impl StreamClient {
         let deadline = std::time::Instant::now() + timeout;
         let mut delay = std::time::Duration::from_millis(2);
         loop {
-            let extents = self.describe_stream(stream_id, 1).await?;
-            if let Some(target) = extents
-                .iter()
-                .find(|e| e.state == ExtentState::Mutable)
-                .or_else(|| extents.first())
-                && let Some(primary) = target.replicas.iter().find(|r| r.role == 0)
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(InternalSnafu {
+                    message: format!(
+                        "timed out waiting for stream {stream_id} to become ready after {}ms",
+                        timeout.as_millis()
+                    ),
+                }
+                .build());
+            }
+            let remaining = deadline - now;
+            let extents = match self
+                .describe_stream_with_timeout(stream_id, 1, remaining)
+                .await
+            {
+                Ok(e) => e,
+                Err(StorageError::Network { .. }) if std::time::Instant::now() >= deadline => {
+                    return Err(InternalSnafu {
+                        message: format!(
+                            "timed out waiting for stream {stream_id} to become ready after {}ms",
+                            timeout.as_millis()
+                        ),
+                    }
+                    .build());
+                }
+                Err(e) => return Err(e),
+            };
+            // Write readiness requires an active `Mutable` extent with a live Primary
+            // (never falling back to an `Immutable` predecessor while a successor is Pending).
+            if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
+                && let Some(primary) = target
+                    .replicas
+                    .iter()
+                    .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
             {
                 self.cache_primary(stream_id, &primary.node_addr).await;
                 return Ok((

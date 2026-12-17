@@ -286,7 +286,6 @@ dependencies = [
  "sqlx",
  "tokio",
  "toml",
- "tower-service",
  "urlencoding",
  "uuid",
 ]

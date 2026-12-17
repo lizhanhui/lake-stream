@@ -1094,4 +1094,64 @@ mod stream_gate_regressions {
         task1.abort();
         backend.shutdown().await;
     }
+
+    /// Issue 06 regression: replacing an unready `StorageClass::JournalS3` epoch
+    /// must enforce `journal_enabled` Primary eligibility and refuse to commit a
+    /// replacement onto RAM-only nodes when no journal-capable node is available.
+    #[tokio::test]
+    async fn replace_unready_journal_s3_epoch_refuses_ram_only_primary() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (j_addr, _j_hits, j_task) = spawn_mock_en(0).await;
+        let (ram1_addr, ram1_hits, ram1_task) = spawn_mock_en(0).await;
+        let (ram2_addr, ram2_hits, ram2_task) = spawn_mock_en(0).await;
+
+        meta.register_node_with_capabilities("en-j", &j_addr, 5000, "az-1", "pg-1", 1, true)
+            .await
+            .unwrap();
+        meta.register_node_with_capabilities(
+            "en-ram-1", &ram1_addr, 5000, "az-2", "pg-1", 1, false,
+        )
+        .await
+        .unwrap();
+        meta.register_node_with_capabilities(
+            "en-ram-2", &ram2_addr, 5000, "az-3", "pg-1", 1, false,
+        )
+        .await
+        .unwrap();
+
+        let (sid, eid1, _) = meta
+            .create_stream_with_initial_extent(
+                "journal-s3-unready-replace",
+                2,
+                StorageClass::JournalS3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(j_addr.clone(), 0), (ram1_addr.clone(), 1)],
+                Epoch(1),
+                InitialActivation::Pending,
+            )
+            .await
+            .unwrap();
+
+        // Mark the sole journal-capable node Dead so only RAM-only nodes remain Alive.
+        meta.mark_node_dead("en-j").await.unwrap();
+
+        let store = StreamManagerStore::new(meta.clone());
+        let permit = store.stream_gate.acquire(sid).await;
+        let res = store
+            .try_replace_unready_epoch_locked(&permit, sid, Epoch(1), eid1, 0)
+            .await;
+        assert!(
+            res.is_err(),
+            "JournalS3 unready-epoch replacement must refuse RAM-only primary placement, got {res:?}"
+        );
+        assert_eq!(ram1_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(ram2_hits.load(Ordering::SeqCst), 0);
+
+        j_task.abort();
+        ram1_task.abort();
+        ram2_task.abort();
+        backend.shutdown().await;
+    }
 }

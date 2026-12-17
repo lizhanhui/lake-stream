@@ -31,14 +31,14 @@ use tokio::time::Instant;
 use crate::store::{ExtentNodeStore, ExtentUpdate};
 
 /// Static registration metadata sent by an ExtentNode in `Connect`.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct NodeRegistration {
     pub(super) node_id: String,
     pub(super) advertise_addr: String,
     pub(super) availability_zone: String,
     pub(super) placement_group: String,
     pub(super) incarnation_id: u64,
-    pub(super) journal_enabled: bool,
+    pub(super) journal_enabled: AtomicBool,
 }
 
 struct SessionState {
@@ -67,6 +67,39 @@ impl StreamManagerSession {
             if id != 0 {
                 return id;
             }
+        }
+    }
+
+    pub(super) fn update_journal_enabled(&self, enabled: bool) -> bool {
+        self.registration
+            .journal_enabled
+            .swap(enabled, Ordering::AcqRel)
+            != enabled
+    }
+
+    /// Re-send `Connect` over the active session (or reconnect) to advertise a
+    /// live capability change such as withdrawing `journal_enabled` after a fatal
+    /// disk error.
+    pub(super) async fn resync_capabilities(&self) {
+        let connect_frame = Frame::new(
+            VariableHeader::Connect {
+                request_id: self.alloc_request_id(),
+                node_id: self.registration.node_id.clone(),
+                addr: self.registration.advertise_addr.clone(),
+                heartbeat_interval_ms: self.heartbeat_interval_ms,
+                availability_zone: self.registration.availability_zone.clone(),
+                placement_group: self.registration.placement_group.clone(),
+                incarnation_id: self.registration.incarnation_id,
+                journal_enabled: self.registration.journal_enabled.load(Ordering::Acquire),
+            },
+            None,
+        );
+        let timeout = self.request_timeout.max(Duration::from_secs(5));
+        if let Err(e) = self
+            .send_request_with_timeout(connect_frame, timeout, true)
+            .await
+        {
+            warn!("failed to resync node capabilities via Connect: {e}");
         }
     }
 
@@ -131,7 +164,7 @@ impl StreamManagerSession {
                         availability_zone: self.registration.availability_zone.clone(),
                         placement_group: self.registration.placement_group.clone(),
                         incarnation_id: self.registration.incarnation_id,
-                        journal_enabled: self.registration.journal_enabled,
+                        journal_enabled: self.registration.journal_enabled.load(Ordering::Acquire),
                     },
                     None,
                 );
@@ -387,7 +420,7 @@ impl StreamManagerClient {
             availability_zone,
             placement_group,
             incarnation_id: generate_incarnation_id(),
-            journal_enabled: store.has_journal(),
+            journal_enabled: AtomicBool::new(store.has_healthy_journal()),
         };
 
         let session = Arc::new(StreamManagerSession {

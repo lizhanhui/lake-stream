@@ -82,6 +82,10 @@ pub struct ExtentNodeStore {
     /// replication error). Their journal pins are preserved rather than unpinned
     /// by `handle_journal_reclaim` until resolved.
     pub(crate) corrupt_journal_streams: parking_lot::Mutex<std::collections::HashSet<StreamId>>,
+    /// Signaled when the local journal suffers a fatal disk I/O error so
+    /// `StreamManagerClient` immediately re-sends `Connect(journal_enabled = false)`
+    /// to withdraw `JournalS3` Primary placement eligibility.
+    pub(crate) journal_impaired_notify: Arc<tokio::sync::Notify>,
     /// Channel to send ExtentUpdate notifications to SM (Primary only).
     /// The SM connection task receives these and sends UPDATE_EXTENT frames.
     pub(crate) update_tx: Option<Sender<ExtentUpdate>>,
@@ -186,6 +190,7 @@ impl ExtentNodeStore {
             journal: OnceLock::new(),
             reclaim_tx: OnceLock::new(),
             corrupt_journal_streams: parking_lot::Mutex::new(std::collections::HashSet::new()),
+            journal_impaired_notify: Arc::new(tokio::sync::Notify::new()),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             last_snapshot_appends: AtomicU64::new(0),
@@ -358,6 +363,31 @@ impl ExtentNodeStore {
         }
     }
 
+    /// Finalize local RAM/journal state for an extent **after** StreamManager
+    /// confirms `UpdateExtentFlushed` (or directly in standalone unit tests with
+    /// no SM update channel): marks the extent `Flushed` (making it evictable),
+    /// releases its local journal pin, and resumes any waiting deferred successors.
+    pub(crate) async fn confirm_extent_flushed(&self, stream_id: StreamId, extent_id: ExtentId) {
+        let stream_for_mark = self.streams.pin().get(&stream_id).cloned();
+        if let Some(stream) = stream_for_mark {
+            stream.clear_partial_flushed(extent_id);
+            let _ = self
+                .submit_stream_op_inline(
+                    &stream,
+                    |state| stream.mark_extent_flushed_with_state(state, extent_id, None),
+                    |reply| StreamOps::MarkExtentFlushed {
+                        extent_id,
+                        expected_epoch: None,
+                        reply,
+                    },
+                )
+                .await;
+        }
+        self.unpin_journal_extent(stream_id, extent_id);
+        self.try_resume_deferred_successors_after_flush(stream_id)
+            .await;
+    }
+
     #[inline]
     pub fn journal(&self) -> Option<&Arc<journal::JournalEngine>> {
         self.journal.get()
@@ -366,6 +396,17 @@ impl ExtentNodeStore {
     #[inline]
     pub fn has_journal(&self) -> bool {
         self.journal.get().is_some()
+    }
+
+    /// True iff a local journal is configured AND healthy (not impaired by disk I/O failure).
+    #[inline]
+    pub fn has_healthy_journal(&self) -> bool {
+        self.journal.get().is_some_and(|j| !j.is_impaired())
+    }
+
+    #[inline]
+    pub(crate) fn journal_impaired_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.journal_impaired_notify)
     }
 
     #[inline]
@@ -657,16 +698,24 @@ impl ExtentNodeStore {
     }
 
     /// Called by [`ExtentNodeJournalSink`] if the underlying disk reports a fatal I/O error:
-    /// immediately fail pending `JournalS3` ACKs so clients fail fast and trigger SM failover.
+    /// immediately fence local `JournalS3` Primary epochs, fail pending ACKs so clients
+    /// fail over cleanly to healthy peers, and wake `StreamManagerClient` to re-register
+    /// with `journal_enabled = false`.
     pub(crate) fn on_journal_fatal_error(&self, message: &str) {
         let guard = self.streams.pin();
-        for (_sid, stream) in guard.iter() {
-            if stream.storage_class().uses_journal()
-                && let Some(aq) = stream.ack_queue()
-            {
-                aq.fail_all_pending_with_code(ErrorCode::InternalError, message);
+        for (&sid, stream) in guard.iter() {
+            if stream.storage_class().uses_journal() {
+                let ep = stream.epoch();
+                if stream.view().primary_replica_at(ep).is_some() {
+                    stream.mark_epoch_sealed(ep);
+                    self.mark_epoch_sealed(sid, ep);
+                }
+                if let Some(aq) = stream.ack_queue() {
+                    aq.fail_all_pending_with_code(ErrorCode::EpochSealed, message);
+                }
             }
         }
+        self.journal_impaired_notify.notify_waiters();
     }
 
     /// Configure the hard node-level arena memory budget in bytes (`0` = unlimited).

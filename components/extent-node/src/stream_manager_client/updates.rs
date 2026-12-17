@@ -393,25 +393,36 @@ impl StreamManagerClient {
                 epoch_active,
                 ..
             } if request_id == req_id => {
-                if let ExtentUpdate::Sealed {
-                    stream_id,
-                    sealed_extent_id,
-                    start_offset,
-                    end_offset,
-                    epoch,
-                    ..
-                } = update
-                {
-                    store.mark_extent_sm_seal_acked(*stream_id, *sealed_extent_id);
-                    if epoch_active {
-                        store.enqueue_acked_flush(
-                            *stream_id,
-                            *sealed_extent_id,
-                            *start_offset,
-                            *end_offset,
-                            *epoch,
-                        );
+                match update {
+                    ExtentUpdate::Sealed {
+                        stream_id,
+                        sealed_extent_id,
+                        start_offset,
+                        end_offset,
+                        epoch,
+                        ..
+                    } => {
+                        store.mark_extent_sm_seal_acked(*stream_id, *sealed_extent_id);
+                        if epoch_active {
+                            store.enqueue_acked_flush(
+                                *stream_id,
+                                *sealed_extent_id,
+                                *start_offset,
+                                *end_offset,
+                                *epoch,
+                            );
+                        }
                     }
+                    ExtentUpdate::Flushed {
+                        stream_id,
+                        extent_id,
+                        ..
+                    } => {
+                        // Metadata commit confirmed by StreamManager: now safe to mark
+                        // the local extent Flushed (evictable) and release journal pin.
+                        store.confirm_extent_flushed(*stream_id, *extent_id).await;
+                    }
+                    ExtentUpdate::Progress { .. } => {}
                 }
                 Ok(())
             }
@@ -423,6 +434,15 @@ impl StreamManagerClient {
                 let msg = resp.error_message().to_string();
                 if matches!(error_code, ErrorCode::UnknownStream | ErrorCode::EpochStale) {
                     warn!("SM rejected {desc} permanently ({error_code:?}): {msg}");
+                    if error_code == ErrorCode::UnknownStream
+                        && let ExtentUpdate::Flushed {
+                            stream_id,
+                            extent_id,
+                            ..
+                        } = update
+                    {
+                        store.confirm_extent_flushed(*stream_id, *extent_id).await;
+                    }
                     Ok(())
                 } else {
                     warn!("SM returned retryable error for {desc} ({error_code:?}): {msg}");

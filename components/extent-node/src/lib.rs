@@ -272,11 +272,13 @@ impl ExtentNode {
         if !recovered_journal_streams.is_empty() && !config.stream_manager_addrs.is_empty() {
             let rec_store = Arc::clone(&store);
             let rec_sm_addrs = config.stream_manager_addrs.clone();
+            let rec_shutdown = shutdown_tx.subscribe();
             task_handles.push(tokio::spawn(async move {
                 ExtentNodeStore::reconcile_recovered_journal_streams(
                     rec_store,
                     rec_sm_addrs,
                     recovered_journal_streams,
+                    rec_shutdown,
                 )
                 .await;
             }));

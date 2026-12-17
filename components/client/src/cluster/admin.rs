@@ -7,15 +7,16 @@ use crate::LookupTimestampOutcome;
 impl ClusterClient {
     /// Delete a stream via StreamManager and remove its cached route.
     pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
-        for attempt in 0..2 {
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
             let sm = self.get_sm_client().await?;
             match sm.delete_stream(stream_id).await {
                 Ok(()) => {
                     self.routes.lock().await.remove(&stream_id);
                     return Ok(());
                 }
-                Err(StorageError::Network { .. }) if attempt == 0 => {
-                    self.invalidate_sm_client().await;
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -27,22 +28,20 @@ impl ClusterClient {
     }
 
     /// Resolve `name` to its `StreamId` and opportunistically cache the Primary route
-    /// when a ready extent is already published.
+    /// when a ready writable extent is already published.
     ///
     /// Returns [`StorageError::UnknownStream`] only when `name` does not exist.
     pub async fn describe_stream_by_name(&self, name: &str) -> Result<StreamId, StorageError> {
-        for attempt in 0..2 {
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
             let sm = self.get_sm_client().await?;
             match sm.describe_stream_by_name(name, 1).await {
                 Ok((stream_id, extents)) => {
-                    if let Some(target) = extents
-                        .iter()
-                        .find(|e| e.state == ExtentState::Mutable)
-                        .or_else(|| extents.first())
+                    if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
                         && let Some(primary) = target
                             .replicas
                             .iter()
-                            .find(|r| r.role == common::types::ROLE_PRIMARY)
+                            .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
                     {
                         self.routes.lock().await.insert(
                             stream_id,
@@ -54,8 +53,8 @@ impl ClusterClient {
                     }
                     return Ok(stream_id);
                 }
-                Err(StorageError::Network { .. }) if attempt == 0 => {
-                    self.invalidate_sm_client().await;
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -72,16 +71,28 @@ impl ClusterClient {
         stream_id: StreamId,
         count: u32,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
-        for attempt in 0..2 {
-            let sm = self.get_sm_client().await?;
-            match sm.describe_stream(stream_id, count).await {
+        let deadline = std::time::Instant::now() + self.request_timeout;
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
+            let sm = self.get_sm_client_with_deadline(Some(deadline)).await?;
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(common::errors::NetworkSnafu {
+                    message: "RPC request timeout",
+                }
+                .build());
+            }
+            match sm
+                .describe_stream_with_timeout(stream_id, count, remaining)
+                .await
+            {
                 Ok(extents) => {
                     if let Some(latest) = extents.first()
                         && latest.state == ExtentState::Mutable
                         && let Some(primary) = latest
                             .replicas
                             .iter()
-                            .find(|r| r.role == common::types::ROLE_PRIMARY)
+                            .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
                     {
                         self.routes.lock().await.insert(
                             stream_id,
@@ -93,8 +104,8 @@ impl ClusterClient {
                     }
                     return Ok(extents);
                 }
-                Err(StorageError::Network { .. }) if attempt == 0 => {
-                    self.invalidate_sm_client().await;
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
                 }
                 Err(e) => return Err(e),
             }

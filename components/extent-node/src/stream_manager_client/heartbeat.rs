@@ -38,14 +38,27 @@ impl StreamManagerClient {
         let interval_duration = Duration::from_millis((heartbeat_interval_ms as u64).max(1));
         let mut heartbeat_interval = tokio::time::interval(interval_duration);
         heartbeat_interval.tick().await; // consume immediate first tick
+        let journal_impaired_notify = store.journal_impaired_notify();
 
         loop {
+            let mut journal_capability_changed = false;
             tokio::select! {
                 _ = heartbeat_interval.tick() => {}
+                _ = journal_impaired_notify.notified() => {
+                    journal_capability_changed = true;
+                }
                 _ = &mut shutdown_rx => {
                     session.send_disconnect().await;
                     return;
                 }
+            }
+
+            // Withdraw `journal_enabled` immediately on StreamManager if the local
+            // journal became impaired so no new `JournalS3` placements route here.
+            if session.update_journal_enabled(store.has_healthy_journal())
+                || journal_capability_changed
+            {
+                session.resync_capabilities().await;
             }
 
             let (appends, bytes_written, active_count) = store.snapshot_metrics();

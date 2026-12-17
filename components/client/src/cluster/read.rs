@@ -11,6 +11,13 @@ impl ClusterClient {
     /// Read up to `max_entries` entries starting at logical `offset` (floor-aligned),
     /// seamlessly spanning across extent boundaries until `max_entries` entries have
     /// been collected or the active tail is reached.
+    ///
+    /// **Consistency note:** For active (`ExtentState::Mutable`) extents, `read` /
+    /// `read_bytes` hedges across live replicas to minimize tail latency, and an
+    /// active Secondary serves up to its local replicated frontier rather than the
+    /// Primary's quorum or `JournalS3` disk watermark. Callers that require strict
+    /// quorum- and journal-bounded reads on active extents (such as Kafka `Fetch`)
+    /// must use [`Self::read_extent_bounded`].
     pub async fn read(
         &self,
         stream_id: StreamId,

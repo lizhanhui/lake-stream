@@ -400,8 +400,12 @@ CLIENT        PRIMARY             SECONDARY_1          SECONDARY_2 (RF=3)
 
 ### Read Path
 
-- **Hot data** (active/sealed-in-memory extents): Read from any replica.
+- **Hot data** (active/sealed-in-memory extents):
+  - `ClusterClient::read` / `read_bytes` hedges across live replicas for low tail latency; active Secondary replicas serve up to their local replicated frontier (which may observe an entry before the Primary's quorum or `JournalS3` disk watermark completes).
+  - `ClusterClient::read_extent_bounded` pins active (`Mutable`) extent reads strictly to the Primary so responses and `high_watermark` are bounded by `quorum_committed_offset` (`min(quorum_offset, journal_durable_offset)` for `JournalS3`).
 - **Cold data** (flushed extents): Read from S3 via read cache.
+
+**Delivery semantics**: Plain `ClusterClient::append` / `append_entry` requests carry `EntrySequence::NONE` and retry on network failures, providing **at-least-once** delivery (a lost ACK after Primary commit can duplicate the entry). Callers needing **exactly-once** deduplication across retries and epoch failovers supply monotonic `EntrySequence` metadata enforced natively by the Primary `ExtentNode`'s `ProducerStateTable`.
 
 ### Extent-Node Concurrency: Stream-Level Pipelined Group Commit
 
