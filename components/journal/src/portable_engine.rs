@@ -19,7 +19,7 @@ use crate::aligned_buf::AlignedBuf;
 use crate::error::JournalError;
 use crate::format::{
     BATCH_HEADER_SIZE, BATCH_MAGIC, BLOCK_SIZE, BatchHeader, JournalRecord, PAD_WRAP_MAGIC,
-    RING_DATA_OFFSET, Superblock, align_up_4k,
+    RING_DATA_OFFSET, Superblock, align_up_4k, crc32c_checksum,
 };
 use crate::tracker::ExtentPinTracker;
 use crate::{CompletionSink, EngineCmd, JournalStats};
@@ -170,7 +170,7 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
                 payload_bytes: payload_bytes as u32,
                 aligned_bytes: aligned_bytes as u32,
                 record_count: rec_count,
-                payload_crc32c: crc32c::crc32c(&buf[BATCH_HEADER_SIZE..off]),
+                payload_crc32c: crc32c_checksum(&buf[BATCH_HEADER_SIZE..off]),
             };
             hdr.encode_into(&mut buf[..BATCH_HEADER_SIZE]);
 

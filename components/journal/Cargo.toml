@@ -8,7 +8,7 @@ license = { workspace = true }
 [dependencies]
 common = { path = "../common" }
 bytes = { workspace = true }
-crc32c = { workspace = true }
+crc-fast = { workspace = true }
 crossbeam-channel = { workspace = true }
 libc = "0.2"
 log = { workspace = true }

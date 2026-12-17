@@ -59,6 +59,9 @@ fn make_append(sid: u32, epoch: u32, eid: u32, offset: u64, payload_len: usize) 
 
 #[test]
 fn format_superblock_and_batch_header_round_trip() {
+    // Verify canonical RFC 3720 CRC32C (Castagnoli / iSCSI) check value via crc-fast SIMD.
+    assert_eq!(crate::format::crc32c_checksum(b"123456789"), 0xE306_9283);
+
     let sb = Superblock {
         ring_data_bytes: 16 * 1024 * 1024,
         superblock_seq: 7,

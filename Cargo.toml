@@ -55,6 +55,7 @@ lz4 = { version = "1.23.1" }
 flatbuffers = "25.2.10"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "gzip", "snappy", "lz4", "zstd"] }
 crc32c = "0.6"
+crc-fast = "1.10"
 uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1"
 arc-swap = "1.9"
