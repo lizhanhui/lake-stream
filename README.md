@@ -22,7 +22,7 @@ The core storage engine uses a **pre-allocated contiguous arena** with a **pipel
 - **Interleaved 4 KiB byte-sparse dual index (`SparseExtentIndex`)** — heap-allocated `Box<[(AtomicU64, AtomicU64)]>` (32 KiB for 8 MiB extents, 1 MiB max for 256 MiB extents, 1 ns `reset()`, zero `mmap`/VMAs) serving floor-aligned offset lookups (`O(log S)` + `<= 4 KiB` walk, `0` scan steps for `>= 4 KiB` batches) and lock-free timestamp lookups (`O(log S)` when monotonic, `<= 2` spans / `<= 8 KiB` worst-case scan under out-of-order `CreateTime`).
 - **Bounded zero-copy reads & isolated `unsafe` boundary (`extent/arena.rs`)** — `Extent` is split into a lock-free read-only handle (`Extent`: `Clone + Send + Sync`, zero `Mutex`) and an exclusive writer (`ExtentWriter`: `Send`, `!Sync`, owning the incremental `crc32fast::Hasher` with zero locking). All raw demand-paged allocation and `OwnedArenaSlice` views (strictly bounded to `[start..end) <= committed_bytes`, never aliasing unwritten tail bytes) are encapsulated inside `extent/arena.rs` — the sole `unsafe` module in the workspace — with `Arc::get_mut` (`Acquire`) exclusivity enforced before arena recycling (`ExtentWriter::reset()`). Supports `max_offset` / `max_bytes` byte-budgeted reads (`ClusterClient::read_bytes`).
 - **RocksDB-style v4 SST S3 flush** — sealed extents are encoded into byte-targeted `128 KiB` Data Blocks (auto-bypassing compression for incompressible/pre-compressed payloads; `zstd`/`lz4`/`none`) with 5-byte block trailers, dual sparse indices (`OffsetIndexBlock` + per-block max `TimeIndexBlock`), and a fixed 128-byte EOF footer enabling 1-IOPS suffix prefetch and bounded cold reads/lookups (`<= 1`–`2` Data Block GETs). Multipart upload for large extents (parallel part uploads with per-part retry).
-- **Per-stream StorageClass** — S3 (durable, eviction only after flush) or Memory (ephemeral, eviction on cache limit). S3 backpressure redirects writes to healthy nodes when flush is blocked.
+- **Per-stream `StorageClass` (`S3` / `Memory` / `JournalS3`)** — `S3` (0, default: replicated RAM + durable S3 flush), `Memory` (1: ephemeral RAM, evicts on cache limit), or **`JournalS3` (2: financial-grade `RPO = 0`)** backed by a standalone `io_uring` ring-buffer journal (`components/journal`: `WriteFixed` + `O_DIRECT` + `RWF_DSYNC`, SIMD `crc-fast` CRC32C, dual ping-pong 4 KiB superblocks) on Primary `ExtentNode`s with **zero overhead on `Memory`/`S3` streams and Secondaries**, lazy `InitExtent` on first append, and **proactive 80% high-watermark tail seal-and-flush reclamation** (`SealReason::JournalReclaim`) so quiet streams flush to S3 before ring wrap (see [docs/plan/storage-class-journal-s3.md](docs/plan/storage-class-journal-s3.md) and [docs/plan/journal-proactive-reclaim.md](docs/plan/journal-proactive-reclaim.md)). S3 backpressure redirects writes to healthy nodes when flush is blocked.
 
 ### Broadcast Replication
 
@@ -49,7 +49,7 @@ Inspired by WAS, **epochs** are sealed while **extents** transition through thre
 - **Consistency** is resolved on the immutable extent / sealed epoch (backward-looking).
 - **Availability** is provided by the new mutable extent (forward-looking).
 - The system never blocks writes to achieve consistency.
-- Triggers include size threshold, time interval, node failure, or arena-full (with a two-stage backpressure grace period before failover).
+- Triggers include size threshold, time interval, node failure, arena-full (with a two-stage backpressure grace period before failover), or proactive `JournalS3` ring high-watermark reclamation (`SealReason::JournalReclaim`).
 
 ### Why Rust?
 
@@ -131,7 +131,7 @@ Lake Stream borrows proven streaming-storage primitives from **WAS** (append-onl
 
 | Dimension | WAS / Pangu 2.0 / Tectonic | Lake Stream |
 |---|---|---|
-| **Storage node durability** | Local SSD/disk-backed storage nodes; in-place restarts preserve chunks on disk. | **Pure volatile RAM** for hot data + **S3** for cold durability (no local WAL/NVMe). In-place restarts are detected via per-process `incarnation_id` and fail closed (`UnknownStream`) on seal. |
+| **Storage node durability** | Local SSD/disk-backed storage nodes; in-place restarts preserve chunks on disk. | **Pure volatile RAM + S3** by default (`StorageClass::S3`/`Memory`), plus opt-in per-stream **`StorageClass::JournalS3`** (Primary-only `io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC` local ring-buffer journal surviving simultaneous full-cluster power loss with `RPO = 0`, zero overhead on non-journal streams). Volatile restarts are detected via per-process `incarnation_id` and fail closed (`UnknownStream`) on seal unless recovered from journal. |
 | **Replication & tail latency** | **WAS**: fail-stop chain replication. **Tectonic**: client-driven parallel replication / RS erasure coding. **Pangu 2.0**: heavyweight client-driven majority-quorum **Chasing** (`2/3` writes buffered in client RAM), **Non-stop write**, and **Backup (hedged) reads**. | **Thin-client Primary-driven broadcast majority quorum** (`RF=3` ACKs on `Primary + 1 of 2 Secondaries`, 1× client→Primary upload instead of 3× client fan-out) + **hedged multi-replica reads** (`ClusterClient::read`). |
 | **Extent creation & rollover** | Master allocates every extent/chunk and persists the sealed length before the next chunk opens (Pangu prefetches chunks speculatively). | **Local ~10 µs within-epoch rollover** (zero append stall) with **off-path quorum-gated seal & S3 flush** (`PendingSealBarrier` ensures every `Immutable`/`Flushed` row exists on a write quorum). |
 | **Replica initialization** | Eager replica open across all participating storage nodes before writes begin. | **Declarative `CreateStream` (`Epoch(0)` spec) + parallel eager `RegisterExtent`** (`join_all`, 1 cold-path RTT) across Primary + all Secondaries driven by `StreamController` before flipping `epoch_transition` to `ActivationState::Ready`; `ForwardInitExtent` restricted strictly to within-epoch rollovers. |
@@ -233,8 +233,11 @@ lake-stream/
 │   ├── rpc/                        # Custom TCP wire protocol (FlatBuffers metadata, frame, codec, writev)
 │   ├── server/                     # Server infrastructure (RequestHandler, ServerBuilder)
 │   ├── client/                     # StreamClient for Extent Node & Stream Manager
+│   ├── journal/                    # Standalone io_uring (WriteFixed+O_DIRECT+RWF_DSYNC) ring-buffer journal
+│   │                               # for StorageClass::JournalS3 (ping-pong superblocks, crc-fast CRC32C,
+│   │                               # ExtentPinTracker high-watermark tail reclamation, crash replay)
 │   ├── extent-node/                # Pipelined group commit arena, stream, native idempotent dedup,
-│   │                               # replication, S3 codec (v4 SST), S3 flusher (multipart, DR flush), watermark
+│   │                               # replication, JournalS3 reclaim worker, S3 codec (v4 SST), S3 flusher, watermark
 │   ├── stream-manager/             # Pluggable metadata store (MySQL / OpenRaft+RocksDB), StreamGate,
 │   │                               # allocator, seal-and-new, ControllerManager (Node/Stream/GcController)
 │   ├── broker-core/                # Stateless broker catalog, BindingStore, AdaptiveTrieGeneralization (ATG),
@@ -327,9 +330,10 @@ lsctl --broker-addr 127.0.0.1:9092 binding set iot.home --clear
 # Unit tests across all workspace crates
 cargo test --workspace --lib
 
-# Modular Kafka & MQTT (incl. exchange forwarding) integration tests
+# Modular Kafka, MQTT (incl. exchange forwarding), & JournalS3 durability integration tests
 cargo test --test kafka
 cargo test --test mqtt
+cargo test --test journal_s3_durability
 
 # Full test suite
 cargo test
@@ -340,6 +344,9 @@ cargo test
 ```bash
 # Micro-benchmark (store handle_frame path)
 cargo bench -p extent-node --bench store_append
+
+# Standalone io_uring ring-buffer journal multi-wrap benchmark (O_DIRECT + RWF_DSYNC)
+cargo bench -p journal --bench journal_uring
 
 # Loopback RF=2 pipeline benchmark (configurable payload & duration)
 BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=30 cargo bench --bench pipeline_append
@@ -368,6 +375,7 @@ KAFKA_BOOTSTRAP_SERVERS=127.0.0.1:9092 BENCH_RF=3 BENCH_MODE=both BENCH_BATCH_BY
 | 3 | S3 flush: chunk-compressed codec (zstd/lz4), background flusher on Primary, ForwardFlushed broadcast, UpdateExtentFlushed notification, per-stream StorageClass (S3/Memory), S3 backpressure, multipart upload, DR flush (SM delegates all secondaries on Primary outage), S3 cold reads with LRU cache | Done |
 | 4 | Unified Stateless Broker (`lake-broker`) — Kafka Protocol: `InitProducerId` (`v0–v5`), `Produce` (`v3–v12`) with native Primary `ExtentNode` idempotent 5-batch deduplication & `Seal-and-New` state handoff, `Fetch` (`v4–v13`) with `< 1 ms` cross-broker wakeup, `ListOffsets`/`Metadata`/`Admin` (`AlterConfigs`, `IncrementalAlterConfigs`), Classic Consumer Groups over MySQL, zero-decompression `RecordBatch` v2 pass-through, `PartitionExtentCache`, VIP coordinator forwarding, stock Apache Kafka Java SDK (`3.7`/`4.x`) & `confluent-kafka` E2E verification | Done |
 | 5 | Unified Stateless Broker (`lake-broker`) — MQTT 3.1.1/5.0 & Exchange Forwarding: custom zero-copy codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, unified MySQL/OceanBase `MqttStateStore` (`broker_mqtt_*`, `broker_sub_route`), paginated wildcard Retained, crash-safe Wills & dead-broker recovery, cross-node ClientID takeover & Persistent Session replay, `$share` subscriptions, `BrokerMesh` subscription routing, 1:1 shared streams, `mqtt.bindings`/`mqtt.partition.key` exchange forwarding, pipelined QoS 0, `lsctl binding` CLI, and `rumqttc` + Kafka cross-protocol E2E verification | Done |
+| 6 | Financial-Grade Local Primary Journal (`StorageClass::JournalS3`) & Proactive Tail Reclamation: standalone `components/journal` crate (`io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC` reactor, dual ping-pong 4 KiB superblocks, SIMD `crc-fast` CRC32C, portable fallback), Primary-only `AckQueue` disk+quorum gating (`0` overhead on `Memory`/`S3`/Secondaries), `journal_enabled` allocator placement, full-cluster power-loss crash replay & reconciliation, lazy `InitExtent` on first append, proactive 80% high-watermark tail seal-and-flush worker (`SealReason::JournalReclaim`, `en_journal_reclaim_triggers_total`), and multi-wrap durability E2E verification | Done |
 
 ## Contributing
 

@@ -21,6 +21,7 @@ The unit of replication and the unit of S3 flush. A stream is composed of an ord
 **Storage Class** — Each stream has a `storage_class` property set at creation time:
 - **S3** (0, default): Sealed extents are uploaded to S3 by the Primary. Eviction from memory only after the extent is flushed (uploaded). Data is durable in S3.
 - **Memory** (1): Sealed extents are NOT uploaded to S3. Eviction happens when the `cache_extents` limit is reached — oldest sealed extents are dropped from memory. Data is lost after eviction (acceptable for ephemeral/transient workloads).
+- **JournalS3** (2): Financial-grade `RPO = 0` durability combining `S3` cold storage with a **Primary-only local `io_uring` ring-buffer journal** (`components/journal`: `WriteFixed` + `O_DIRECT` + `RWF_DSYNC`, SIMD `crc-fast` CRC32C). Client ACKs gate on both write quorum and local Primary `RWF_DSYNC` durability (`min(quorum_offset, journal_durable_offset)`), surviving simultaneous full-cluster power loss before S3 flush while imposing **zero disk overhead** on `Memory`/`S3` streams and Secondaries. Stream Manager places `JournalS3` streams exclusively on `journal_enabled` ExtentNodes, and proactive 80% high-watermark tail reclamation (`SealReason::JournalReclaim`) seals and flushes quiet streams to S3 before the ring wraps (see [docs/plan/storage-class-journal-s3.md](plan/storage-class-journal-s3.md) and [docs/plan/journal-proactive-reclaim.md](plan/journal-proactive-reclaim.md)).
 
 **Timestamp Type** — Each stream has an immutable `timestamp_type` policy set at creation time (mirroring Kafka's `message.timestamp.type`):
 - **LogAppendTime** (0, default): Primary always stamps monotonic server time (`max(unix_now_ms(), stream.last_timestamp_ms)`, seeded across epochs from `MAX(extent.max_timestamp)`), overwriting any client-supplied value.
@@ -172,7 +173,8 @@ Leadership is elected via OpenRaft consensus in `raft` mode or a single-row leas
 |-----------|----------|------|
 | **Storage Service (lake-stream)** | Rust | Dedicated process. Extent nodes, stream manager, broadcast replication, S3 flush/read. |
 | **Stream Manager** | Rust | Metadata coordinator within storage service. Manages stream->extent mappings, seal/allocate, offset translation. MySQL client for metadata persistence. |
-| **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). |
+| **Extent Node** | Rust | Holds in-memory extent replicas. Participates in broadcast replication (Primary broadcasts, Secondaries ACK). Optionally attaches a local `components/journal` ring-buffer reactor for `StorageClass::JournalS3` Primaries and runs the non-blocking proactive tail-reclamation worker. |
+| **Journal (`components/journal`)** | Rust | Standalone `io_uring` (`WriteFixed` + `O_DIRECT` + `RWF_DSYNC`) circular ring-buffer WAL for `StorageClass::JournalS3` Primaries (with portable non-Linux fallback). Manages dual ping-pong 4 KiB CRC32C superblocks, 4 KiB-aligned `JournalBatch` frames with SIMD `crc-fast` checksums, `ExtentPinTracker` high-watermark tail reclamation, and crash-boundary replay. |
 | **S3 Flusher** | Rust | Background task on Primary Extent Node. Enqueues autonomous uploads only after quorum drain (`PendingSealBarrier`) and SM `UpdateExtentAck { epoch_active: true }` (or SM-directed `SealExtentNodeCommit` / DR `FlushExtent`). Encodes sealed extents with chunk compression and uploads to object storage via `object_store` (automatic multipart for large objects across S3/COS/MinIO, GCS, Azure Blob, local FS, and in-memory backends), retrying indefinitely with exponential backoff capped at 30s (HEAD check on retry to skip if a peer already uploaded) and draining queued flushes deterministically on `SIGTERM` within `shutdown_flush_timeout_secs`. Notifies SM via ACKed `UpdateExtentFlushed` RPC (SM enforces strict `Sealed → Flushed` and delivers ACKed `ForwardFlushed` to alive replicas). |
 | **S3 Reader** | Rust | Statelessly fetches flushed extents from S3 via range reads (`s3_key`) with an O(1) bounded `lru::LruCache`. |
 | **Unified Broker (`lake-broker`)** | Rust | Stateless multi-protocol TCP broker (`broker-core` + `protocol-kafka` + `protocol-mqtt` + `kv-store`) serving Apache Kafka (`9092`) and MQTT 3.1.1/5.0 (`1883`) over a single shared `Arc<BrokerContext>` with `BrokerMesh` (`9093`), `AdaptiveTrieGeneralization`, zero-decompression `RecordBatch v2` pass-through, and zero-bridge cross-protocol routing. |
@@ -238,7 +240,17 @@ lake-stream/                           (Workspace root)
     ├── client/                        -- Client library (depends: common, rpc)
     │   └── src/lib.rs                 -- StreamClient (single connection) + ClusterClient (pooled router)
     │
-    ├── extent-node/                   -- Extent Node library (depends: common, rpc, server, client)
+    ├── journal/                       -- Standalone local ring-buffer journal for StorageClass::JournalS3 (depends: common, io-uring, crc-fast)
+    │   └── src/
+    │       ├── lib.rs                 -- JournalConfig, JournalEngine, CompletionSink (on_stream_durable, on_reclaim_needed), queued_bytes accounting
+    │       ├── format.rs              -- Dual ping-pong 4 KiB Superblock, 4 KiB-aligned BatchHeader / PadWrap, JournalRecord, SIMD crc-fast CRC32C
+    │       ├── tracker.rs             -- ExtentPinTracker (tail_lsn advancement + collect_reclaim_candidates with per-extent cooldown)
+    │       ├── replay.rs              -- Crash-safe tail-to-head ring scanner & torn-write CRC32C truncation
+    │       ├── uring_engine.rs        -- Linux io_uring WriteFixed + O_DIRECT + RWF_DSYNC reactor (eventfd wakeup, OOO CQE prefix, high-watermark reclaim)
+    │       ├── portable_engine.rs     -- Non-Linux pread/pwrite/fdatasync fallback reactor
+    │       └── error.rs               -- Typed JournalError (RingFull, RecordTooLarge, ReactorClosed, Io)
+    │
+    ├── extent-node/                   -- Extent Node library (depends: common, rpc, server, client, journal)
     │   └── src/
     │       ├── lib.rs                 -- run(): Extent Node bootstrap, heartbeat to Stream Manager
     │       ├── extent.rs & extent/    -- Split Extent (lock-free Sync reader) + !Sync ExtentWriter (zero Mutex), write.rs, replicate.rs, SparseExtentIndex, and encapsulated unsafe arena.rs
@@ -283,6 +295,7 @@ lake-stream/                           (Workspace root)
 ```
 src/bin/extent-node.rs ──> extent-node (lib) ──┬──> server ──┬──> common
                                                │             └──> rpc ──> common
+                                               ├──> journal ──> common
                                                └──> client ──┬──> common
                                                              └──> rpc ──> common
 
@@ -304,7 +317,8 @@ src/bin/lake-broker.rs ──┬──> protocol-kafka ──┐
 | **rpc** | lib | Custom TCP wire protocol: frame codec, payload helpers. |
 | **server** | lib | Server infrastructure: RequestHandler trait with deferred response support, connection accept loop. |
 | **client** | lib | Client for talking to Extent Node and Stream Manager: append/read messages, seal/create streams. Used by Extent Node (keepalive heartbeat to Stream Manager), Stream Manager (seal commands to Extent Nodes), and `lake-broker` (`ClusterClient`). |
-| **extent-node** | lib | Extent Node logic. Holds in-memory extent replicas, participates in broadcast replication over sharded per-stream FIFO TCP channels (`downstream_conns_per_peer`, default 4), receives watermark ACKs, computes quorum + `PendingSealBarrier` drains, and serves APPEND/READ/SEAL requests. Primary runs a concurrent background S3 flusher (`s3_flush_concurrency`, default 4; off-lock `spawn_blocking` encoding, indefinite retry, S3 HEAD dedup) triggered after SM `UpdateExtentAck` and notifies Stream Manager via ACKed `UpdateExtentFlushed` (SM then delivers ACKed `ForwardFlushed` to alive replicas). Handles DR flush requests from SM when Primary is dead. Uses client to heartbeat to Stream Manager. Built into a binary via `src/bin/extent-node.rs`. |
+| **journal** | lib | Standalone local `io_uring` (`WriteFixed` + `O_DIRECT` + `RWF_DSYNC`) circular ring-buffer journal for `StorageClass::JournalS3` Primaries (with portable non-Linux fallback). Provides ping-pong 4 KiB CRC32C superblocks, 4 KiB-aligned group-committed `JournalBatch` frames, `ExtentPinTracker` tail management & high-watermark reclaim discovery, and crash replay. |
+| **extent-node** | lib | Extent Node logic. Holds in-memory extent replicas, participates in broadcast replication over sharded per-stream FIFO TCP channels (`downstream_conns_per_peer`, default 4), receives watermark ACKs, computes quorum + `PendingSealBarrier` drains, and serves APPEND/READ/SEAL requests. For `StorageClass::JournalS3` Primaries, lazily emits `InitExtent` on first append, gates client ACKs on local `journal` `RWF_DSYNC` + quorum, and runs a non-blocking reclaim worker (`SealReason::JournalReclaim`). Primary runs a concurrent background S3 flusher (`s3_flush_concurrency`, default 4; off-lock `spawn_blocking` encoding, indefinite retry, S3 HEAD dedup) triggered after SM `UpdateExtentAck` and notifies Stream Manager via ACKed `UpdateExtentFlushed` (SM then delivers ACKed `ForwardFlushed` to alive replicas). Handles DR flush requests from SM when Primary is dead. Uses client to heartbeat to Stream Manager. Built into a binary via `src/bin/extent-node.rs`. |
 | **stream-manager** | lib | Stream Manager logic. Manages stream->extent mappings, orchestrates seal-and-new, allocates extents across Extent Nodes, persists metadata to MySQL. Uses client to issue seal/allocate to Extent Nodes. Built into a binary via `src/bin/stream-manager.rs`. |
 | **broker-core** | lib | Protocol-agnostic unified broker engine (`BrokerContext`) shared symmetrically by Kafka and MQTT adapters: `TopicCatalog`, `BindingStore`, `AdaptiveTrieGeneralization`, `BrokerMesh`, `ClusterSubRouter`, `PublishRouter`, `PartitionLogManager`, `GroupCoordinator`, and `ProducerIdAllocator`. |
 | **protocol-kafka** | lib | Apache Kafka TCP wire protocol server (19 APIs including `InitProducerId`, `Produce`, `Fetch`, `AlterConfigs`, `IncrementalAlterConfigs`, Classic Consumer Groups with VIP forwarding) plus reusable `KafkaAdminClient` for `lsctl binding`. |
@@ -331,6 +345,7 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `snafu` + `snafu-virtstack` | Domain error types with virtual stack trace formatting |
 | `serde` + `toml` | Configuration file deserialization (TOML format) |
 | `crc32fast` | CRC32 checksums for extent data integrity (replication + S3) |
+| `io-uring` + `crc-fast` | Linux `io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC` ring-buffer journal reactor and SIMD-accelerated CRC32C (`Crc32Iscsi`) batch/superblock checksums (`components/journal`) |
 | `zstd` | Zstandard compression for S3 extent chunks |
 | `lz4` | LZ4 compression for S3 extent chunks (alternative to zstd) |
 | `kafka-protocol` + `crc32c` | Kafka TCP wire protocol framing and hardware-accelerated `RecordBatch v2` CRC32C validation/patching |
@@ -379,7 +394,7 @@ CLIENT        PRIMARY             SECONDARY_1          SECONDARY_2 (RF=3)
 
 **In-order ACK guarantee**: Primary never ACKs offset N to a client before all offsets < N have reached quorum. This ensures clients observe a consistent, gap-free commit sequence.
 
-**Durability**: Pure in-memory N-way replication (no local WAL). With RF=2, data survives any single node failure. Higher RF tolerates more simultaneous failures. Acceptable trade-off given frequent S3 flush intervals.
+**Durability**: Default `StorageClass::S3` / `Memory` streams use pure in-memory N-way replication (no local WAL): with `RF = 2`, data survives any single node failure, and frequent S3 flushes bound the data-at-risk window. Streams created with **`StorageClass::JournalS3`** additionally persist every Primary append to a local `io_uring` ring-buffer journal (`WriteFixed` + `O_DIRECT` + `RWF_DSYNC`) and gate client ACKs on `min(quorum_offset, journal_durable_offset)` inside `AckQueue`, achieving **`RPO = 0`** even across simultaneous full-cluster power loss while keeping `Memory`/`S3` streams and Secondaries 100% free of disk I/O.
 
 **Deferred ACK**: The Primary's request handler returns `None` (no immediate response) for client APPEND requests. The WatermarkHandler, running on the Primary's connection read task for each Secondary, sends AppendAck responses through a per-connection channel (`response_tx`) when the quorum offset advances past pending client offsets.
 
@@ -574,6 +589,20 @@ For planned restarts (rolling software upgrades) and cloud Spot / Preemptible VM
 | Time | 30-60 seconds | Bounds data-at-risk window |
 | Node failure | Immediate | Seal-and-new |
 | Extent full | Immediate (Primary-driven) | Arena exhausted; Primary proactively seals and notifies Stream Manager |
+| Journal high-watermark (`SealReason::JournalReclaim`) | 80% of usable ring (`ring_data_bytes - max_batch_bytes`) | Proactively seals and flushes tail-pinning `JournalS3` extents to S3 before circular ring wrap, preventing cross-stream `RingFull` stalls even when `flush_interval_secs` is large or disabled |
+
+### Local Primary Journal (`StorageClass::JournalS3`) & Proactive Tail Reclamation
+
+For financial and zero-data-loss workloads, `StorageClass::JournalS3` adds a dedicated circular ring-buffer WAL (`components/journal`) on `journal_enabled` `ExtentNode`s (see [docs/plan/storage-class-journal-s3.md](plan/storage-class-journal-s3.md) and [docs/plan/journal-proactive-reclaim.md](plan/journal-proactive-reclaim.md)):
+
+- **On-disk ring layout**: Dual alternating 4 KiB CRC32C ping-pong superblocks (`0x0000`, `0x1000`, tracking monotonic `superblock_seq` and `tail_lsn`) followed by a circular data region of 4 KiB-aligned `JournalBatch` frames (`BatchHeader` + packed `InitExtent`/`AppendEntries`/`SealExtent` records + SIMD `crc-fast` CRC32C) and `PadWrap` markers at ring wrap boundaries.
+- **Linux `io_uring` reactor (`en-journal-uring`)**: Dedicated thread with pre-registered fixed DMA buffers (`WriteFixed` + `O_DIRECT` + `RWF_DSYNC`, probing fallback to linked `WriteFixed + Fsync(DATASYNC)`), `eventfd` + `PollAdd` wakeup with `SeqCst` barrier, out-of-order CQE contiguous `durable_lsn` prefix tracking, and a portable pread/pwrite/fdatasync fallback on non-Linux hosts.
+- **Primary-only & lazy `InitExtent`**: Only Primary `JournalS3` extents write to the journal (`Memory`, `S3`, and all Secondaries bypass it with zero overhead). `InitExtent` is emitted lazily alongside the first `AppendEntries` via `Extent::take_needs_journal_init()` so empty/idle `JournalS3` extents write 0 bytes and never pin `tail_lsn`.
+- **Fail-closed capacity & proactive tail reclamation**:
+  - `JournalEngine::check_writable` and `submit` account for both persisted ring usage and in-channel `queued_bytes` against `ring_data_bytes - max_batch_bytes`, failing closed with `JournalError::RingFull` (`ErrorCode::ResourceExhausted`) rather than ever overwriting unflushed tail data.
+  - Once ring usage reaches `reclaim_high_watermark_ratio` (`0.80` default) of usable ring capacity (or urgently upon `RingFull` / `EngineCmd::TriggerReclaim`), `ExtentPinTracker::collect_reclaim_candidates` selects oldest tail-pinning `(StreamId, ExtentId)` entries in ascending `first_lsn` order with per-extent cooldown deduplication (`2 s` normal / `200 ms` urgent) and hands them off non-blockingly (`try_send` on bounded channel `reclaim_tx`) to an `ExtentNode` Tokio reclaim worker.
+  - The worker seals non-empty `Mutable` extents via `StreamOps::JournalReclaim` / `SealReason::JournalReclaim` (preserving `next_extent_capacity` and bypassing `flush_interval`), re-enqueues `Immutable` extents into `S3Flusher`, and directly unpins absent/`Flushed`/empty extents. Once `UpdateExtentFlushed` completes, `unpin_extent` advances `tail_lsn` and checkpoints the ping-pong superblock ahead of `write_index`. Reclaim waves are exported via `en_journal_reclaim_triggers_total` (Prometheus & OTLP).
+- **Crash recovery & reconciliation**: On restart, `ExtentNode` replays valid journal batches from `tail_lsn` until the first CRC32C/sequence boundary, reconstructs recovered extents in RAM (`recovered_from_journal`), reports them during `Connect` / Phase 1 `SealExtentNodePrepare`, and reconciles against Stream Manager (flushing authoritative recovered extents to S3 or unpinning already-flushed/superseded extents).
 
 ### S3 Object Layout
 
@@ -803,6 +832,11 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
   - Custom bounds-checked zero-copy MQTT 3.1.1 / 5.0 codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, two-tier broker-aggregated subscription routing over `BrokerMesh` with live-incarnation fencing and verified CRC32 anti-entropy snapshot sync, and unified MySQL / OceanBase `MqttStateStore` for wildcard Retained messages, crash-safe Wills, cross-node ClientID takeover, Persistent Sessions, QoS 2 failover dedup, and `$share` subscriptions.
   - Bidirectional zero-bridge routing: 1:1 shared stream mapping (`home.room.23 <-> home/room/23`), exchange-like multi-filter MQTT -> Kafka forwarding (`mqtt.bindings`, `mqtt.partition.key`) managed via Kafka Admin APIs and `lsctl binding`, pipelined QoS 0 forwarding, and `< 1 ms` cross-broker `Fetch` wakeup.
 
+### Phase 5: Financial-Grade Local Primary Journal (`StorageClass::JournalS3`) & Proactive Tail Reclamation
+- Standalone `components/journal` crate with Linux `io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC` reactor, dual ping-pong 4 KiB CRC32C superblocks, 4 KiB-aligned group-committed `JournalBatch` frames with SIMD `crc-fast` CRC32C, `PadWrap` wrap markers, and non-Linux portable fallback.
+- Primary-only `AckQueue` gating (`min(quorum_offset, journal_durable_offset)`) with zero journal I/O on `Memory`/`S3` streams and Secondaries, `journal_enabled` node capability advertisement and allocator filtering, full-cluster simultaneous power-loss crash replay & reconciliation (`recovered_from_journal`).
+- Lazy `InitExtent` emission on first append, exact `queued_bytes` backpressure accounting, proactive 80% high-watermark tail reclamation (`ExtentPinTracker::collect_reclaim_candidates`, `SealReason::JournalReclaim`, non-blocking `reclaim_tx` worker, `en_journal_reclaim_triggers_total`), and multi-wrap durability E2E verification (`tests/journal_s3_durability.rs`).
+
 ## Key Design Decisions
 
 | Decision | Choice | Rationale |
@@ -812,7 +846,7 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 | RPC protocol | Length-field + FlatBuffers metadata + zero-copy bulk payload | Evolvable schema, verifier-backed safety, zero-copy broadcast forwarding |
 | Object storage API | `object_store` (S3, GCS, Azure, Local FS, Memory) | Multi-cloud parity (AWS S3, Tencent COS, MinIO, GCS, Azure Blob) plus hermetic local/in-memory testing |
 | Replication protocol | Broadcast replication with quorum ACK | O(1) hop latency (vs O(N) for chain), tolerates minority failures, simple parallel fan-out |
-| Durability before S3 | Pure in-memory N-way (typically 2-way) | Low latency; single-node failure tolerated; S3 flush bounds risk |
+| Durability before S3 | Pure in-memory N-way (`S3`/`Memory`), plus opt-in Primary `io_uring` ring-buffer journal (`JournalS3`) with proactive 80% high-watermark tail reclamation | Low latency and zero local disk overhead by default; per-stream `JournalS3` delivers `RPO = 0` across simultaneous full-cluster power loss without cross-stream `RingFull` stalls (see [docs/plan/storage-class-journal-s3.md](plan/storage-class-journal-s3.md) and [docs/plan/journal-proactive-reclaim.md](plan/journal-proactive-reclaim.md)) |
 | Stream concurrency | Stream-level pipelined group commit with leader election, lock-free arena with 4 KiB byte-sparse dual index (`SparseExtentIndex`) for floor-aligned variable-stride reads & timestamp lookups | Single active writer per stream eliminates cache-line bouncing; extent-full transition is inline (no re-election); followers delegate via channel; batch drain amortizes cost; no mutex on hot path |
 | Stream Manager metadata store | Pluggable MySQL / OceanBase (`sqlx`) or embedded OpenRaft 0.10 + RocksDB (`raft`) | Supports both shared relational DB and zero-external-DB self-contained Raft metadata behind one `MetadataStore` facade |
 | Stream Manager control model | Single-Leader + per-`StreamId` `StreamGate` + Kubernetes-style `ControllerManager` (`NodeController`, `StreamController`, `GcController`) | Eliminates intra-SM lock/lease races, makes `CreateStream` and `IsolateNode`/`UnisolateNode` purely declarative with zero rollback races, and isolates `CreateStream` placement from slow failovers (see [docs/plan/stream-manager-gate.md](plan/stream-manager-gate.md), [docs/plan/create-stream.md](plan/create-stream.md), [docs/plan/controller.md](plan/controller.md)) |
@@ -824,7 +858,7 @@ See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/pla
 
 ## Related Documentation & Reference Papers
 
-- **Design Plans (`docs/plan/`)**: [stream-manager-gate.md](plan/stream-manager-gate.md), [create-stream.md](plan/create-stream.md), [controller.md](plan/controller.md), [adaptive-capacity.md](plan/adaptive-capacity.md), [pipeline.md](plan/pipeline.md), [metadata.md](plan/metadata.md), [kafka-testing.md](plan/kafka-testing.md), [explicit-epoch-state-machine.md](plan/explicit-epoch-state-machine.md), [observability.md](plan/observability.md)
+- **Design Plans (`docs/plan/`)**: [stream-manager-gate.md](plan/stream-manager-gate.md), [create-stream.md](plan/create-stream.md), [controller.md](plan/controller.md), [adaptive-capacity.md](plan/adaptive-capacity.md), [pipeline.md](plan/pipeline.md), [metadata.md](plan/metadata.md), [kafka-testing.md](plan/kafka-testing.md), [explicit-epoch-state-machine.md](plan/explicit-epoch-state-machine.md), [observability.md](plan/observability.md), [storage-class-journal-s3.md](plan/storage-class-journal-s3.md), [journal-proactive-reclaim.md](plan/journal-proactive-reclaim.md)
 - **Verification & Test Reports (`docs/testing/`)**: [profiling.md](testing/profiling.md) ([history](testing/profiling-history.md)), [sla.md](testing/sla.md) ([history](testing/sla-history.md)), [chaos-testing.md](testing/chaos-testing.md) ([history](testing/chaos-testing-history.md)), [stream-density.md](testing/stream-density.md)
 - **Reference Papers (`docs/papers/`)**: [windows-azure-storage.pdf](papers/windows-azure-storage.pdf) ([slides](papers/windows-azure-storage.pptx)), [fast23-li-qiang_more.pdf](papers/fast23-li-qiang_more.pdf), [fast21-pan.pdf](papers/fast21-pan.pdf), [TheTailAtScale.pdf](papers/TheTailAtScale.pdf), [memory-direct-reclaim-latency.pdf](papers/memory-direct-reclaim-latency.pdf), [memory-reclaim.pdf](papers/memory-reclaim.pdf)
 - **Historical Archive (`docs/archive/`)**: [failover-latency.md](archive/failover-latency.md) and archived issue reviews
