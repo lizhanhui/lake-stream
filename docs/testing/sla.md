@@ -6,7 +6,7 @@ Section 3.4 is the current re-run: the same 12-case matrix on **`v0.24.0` (`deve
 
 For earlier baselines (`v0.17.0` / `9a01e1b`, `b4480d8`, `b2da499`, `v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix progression, see [docs/testing/sla-history.md](sla-history.md). The `v0.23.0` tables in section 3 stay in place as the previous single-backend baseline.
 
-Section 6 defines the `JournalS3` RPO suite `J1`–`J3`. It checks `RPO = 0` at `RF = 1`, `RF = 2`, and `RF = 3` after every ExtentNode is `SIGKILL`ed before S3 flush. That section is the suite contract; pass counts come from a later harness run ([docs/plan/journal-s3-rpo.md](../plan/journal-s3-rpo.md)).
+Section 6 defines the `JournalS3` RPO suite `J1`–`J3` and records the **`2026-12-17` run on `tx.dev` / `tx2.dev` / `tx3.dev`** (`test/journal-s3-rpo @ 8e4fbdb`): **6 / 6 PASS**, `0 / 2,304` pre-kill acknowledged records lost ([docs/plan/journal-s3-rpo.md](../plan/journal-s3-rpo.md)).
 
 ---
 
@@ -21,9 +21,9 @@ Section 6 defines the `JournalS3` RPO suite `J1`–`J3`. It checks `RPO = 0` at 
 | **Single StreamManager crash** | Multi-SM (`>= 2` instances) + HA MySQL | **0 records** | StreamManager is stateless (all metadata in MySQL); data plane writes continue autonomously during SM failover. |
 | **Simultaneous majority / full-cluster RAM loss** (`>= RF/2 + 1` nodes lost concurrently) | `RF >= 2`, `StorageClass::S3` | **`<= flush_interval_secs`** (default **60 s**; tunable to **10–30 s**) | Active extents reside in replicated RAM without local WAL; time-based sealing (`flush_interval_secs`) and size-based rollovers (`min_extent_capacity`–`max_extent_capacity`) bound the unflushed S3 window. |
 | **Single ExtentNode crash** | `RF = 1`, `StorageClass::S3` | **`<= flush_interval_secs`** (default **60 s**) | No secondary replica; unflushed active extent is lost on abrupt crash (graceful `SIGTERM` seals and drains to S3 within `shutdown_flush_timeout_secs`). Not recommended for zero-RPO workloads. |
-| **Single ExtentNode crash / power loss** (`SIGKILL`) | `RF = 1`, `StorageClass::JournalS3` | **0 records** | Client ACK waits for Primary `RWF_DSYNC`. Restart replays the local ring. StreamManager accepts the recovered end offset on the `RF = 1` fast path, then flushes that extent to S3. **Suite `J1`.** |
-| **Simultaneous data-plane power loss** (every ExtentNode `SIGKILL` before S3 flush; StreamManager metadata stays up) | `RF = 2`, `StorageClass::JournalS3` | **0 records** | Secondaries answer `UnknownStream`. StreamManager seals at the Primary `recovered_from_journal` end offset and flushes to S3. **Suite `J2`.** |
-| **Simultaneous data-plane power loss** (every ExtentNode `SIGKILL` before S3 flush; StreamManager metadata stays up) | `RF = 3`, `StorageClass::JournalS3` | **0 records** | Same Primary-journal fallback as `RF = 2` once every Secondary reports `UnknownStream`. **Suite `J3`.** |
+| **Single ExtentNode crash / power loss** (`SIGKILL`) | `RF = 1`, `StorageClass::JournalS3` | **0 records** | Client ACK waits for Primary `RWF_DSYNC`. Restart replays the local ring. StreamManager accepts the recovered end offset on the `RF = 1` fast path, then flushes that extent to S3. **Verified: `0 / 768` pre-kill ACKed records lost in `J1` (MySQL + Raft, `8e4fbdb`).** |
+| **Simultaneous data-plane power loss** (every ExtentNode `SIGKILL` before S3 flush; StreamManager metadata stays up) | `RF = 2`, `StorageClass::JournalS3` | **0 records** | Secondaries answer `UnknownStream`. StreamManager seals at the Primary `recovered_from_journal` end offset and flushes to S3. **Verified: `0 / 768` pre-kill ACKed records lost in `J2` (MySQL + Raft, `8e4fbdb`).** |
+| **Simultaneous data-plane power loss** (every ExtentNode `SIGKILL` before S3 flush; StreamManager metadata stays up) | `RF = 3`, `StorageClass::JournalS3` | **0 records** | Same Primary-journal fallback as `RF = 2` once every Secondary reports `UnknownStream`. **Verified: `0 / 768` pre-kill ACKed records lost in `J3` (MySQL + Raft, `8e4fbdb`).** |
 
 > **Fail-closed safety guarantee:** If fewer than `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` surviving secondaries respond during a Primary outage (e.g., 2 of 3 nodes down under `RF = 3`), StreamManager refuses to seal and advance the epoch rather than risking silent data loss. `StorageClass::JournalS3` full data-plane reboot is the path where every Secondary answers `UnknownStream` and the restarted Primary answers `recovered_from_journal`: StreamManager then seals at the journal end offset (`J2`, `J3`). `RF = 1` accepts that Primary response directly (`J1`).
 
@@ -337,3 +337,36 @@ python3 scripts/run_cluster_tests.py run \
   --suite sla --backend both --cases J1,J2,J3 \
   --out artifacts/journal-rpo
 ```
+
+### 6.4 Empirical Results (`2026-12-17`, `tx.dev` / `tx2.dev` / `tx3.dev`, **6 / 6 PASS**)
+
+Ran `J1`–`J3` on `test/journal-s3-rpo @ 8e4fbdb` through `scripts/run_cluster_tests.py` (`artifacts/journal-rpo`). Release binaries, both metadata backends, shared Silo on `tx.dev` (`http://9.134.132.135:9000`, bucket `lake-stream-test`). Each ExtentNode journal is `{work_dir}/journal/{node_id}.ring` on `/data/lake-stream-harness` (64 MiB). Suite time after the release build was **106.4 s**.
+
+Each case creates 3 `JournalS3` streams, ACKs 128 × 1 KiB records per stream while every extent is still `Mutable` (`flush_interval_secs = 0`), `SIGKILL`s all three ExtentNodes, restarts them on the same ring files, and reads the log back after the recovered extent is `Flushed`.
+
+**Aggregate integrity (6 cases):**
+
+| | |
+|---|---:|
+| Pre-kill ACKed records | `2,304 / 2,304` |
+| Post-recovery appends | `90 / 90` |
+| Verified records | `2,394 / 2,394` |
+| Missing ACKed | **0** |
+| Corrupt / offset gaps | **0 / 0** |
+| Sealed extents flushed to S3 | **18 / 18** |
+
+#### MySQL
+
+| ID | RF | Pre-kill ACKed | Post-recovery | Verified | Missing / Corrupt / Gaps | Flushed | Case time | Result |
+|---|---:|---:|---:|---:|---|---:|---:|---|
+| **J1** | 1 | 384 | 15 | 399 | 0 / 0 / 0 | 3 / 3 | 8.0 s | **PASS** |
+| **J2** | 2 | 384 | 15 | 399 | 0 / 0 / 0 | 3 / 3 | 8.4 s | **PASS** |
+| **J3** | 3 | 384 | 15 | 399 | 0 / 0 / 0 | 3 / 3 | 7.9 s | **PASS** |
+
+#### Raft + RocksDB
+
+| ID | RF | Pre-kill ACKed | Post-recovery | Verified | Missing / Corrupt / Gaps | Flushed | Case time | Result |
+|---|---:|---:|---:|---:|---|---:|---:|---|
+| **J1** | 1 | 384 | 15 | 399 | 0 / 0 / 0 | 3 / 3 | 7.5 s | **PASS** |
+| **J2** | 2 | 384 | 15 | 399 | 0 / 0 / 0 | 3 / 3 | 7.8 s | **PASS** |
+| **J3** | 3 | 384 | 15 | 399 | 0 / 0 / 0 | 3 / 3 | 7.8 s | **PASS** |
