@@ -636,3 +636,58 @@ fn replay_rejects_mismatched_ring_size_and_recovers_larger_than_max_batch() {
     );
     engine2.shutdown();
 }
+
+#[test]
+fn portable_engine_fallback_wraps_and_replays_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("portable-fallback.ring");
+    let cfg = JournalConfig {
+        path,
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        force_portable_engine: true,
+        ..JournalConfig::default()
+    };
+
+    let sink = Arc::new(RecordingSink::default());
+    let (engine, _) = JournalEngine::open_and_replay(cfg.clone(), Arc::clone(&sink)).unwrap();
+    for eid in 1..=100u32 {
+        loop {
+            match engine.submit(make_append(11, 1, eid, eid as u64, 30 * 1024)) {
+                Ok(()) => break,
+                Err(JournalError::RingFull { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(other) => panic!("unexpected submit error: {other}"),
+            }
+        }
+        engine.flush_sync().unwrap();
+        if eid > 6 {
+            engine.unpin_extent(StreamId(11), ExtentId(eid - 6));
+        }
+    }
+    engine.flush_sync().unwrap();
+    assert!(sink.fatal_errors.lock().unwrap().is_empty());
+    assert_eq!(
+        sink.durable.lock().unwrap().get(&(11, 1)).copied(),
+        Some(100)
+    );
+    engine.shutdown();
+
+    let sink2 = Arc::new(RecordingSink::default());
+    let (engine2, batches) = JournalEngine::open_and_replay(cfg, sink2).unwrap();
+    let eids: Vec<u32> = batches
+        .iter()
+        .flat_map(|b| b.records.iter())
+        .map(|r| r.stream_extent().1.0)
+        .collect();
+    for expected in 95..=100u32 {
+        assert!(
+            eids.contains(&expected),
+            "portable fallback extent {expected} must survive wrap-around replay (got {eids:?})"
+        );
+    }
+    engine2.shutdown();
+}

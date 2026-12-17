@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common::types::{Epoch, ExtentId, StreamId};
 use crossbeam_channel::Receiver;
-use io_uring::{IoUring, opcode, squeue, types};
+use io_uring::{IoUring, Probe, opcode, squeue, types};
 use log::{error, info, warn};
 use quanta::Instant;
 use smallvec::SmallVec;
@@ -145,7 +145,6 @@ pub(crate) struct UringInitParams<C: CompletionSink> {
     pub(crate) io_depth: usize,
     pub(crate) max_batch_bytes: usize,
     pub(crate) reclaim_high_watermark_ratio: f64,
-    pub(crate) force_disable_rwf_dsync: bool,
     pub(crate) tracker: ExtentPinTracker,
     pub(crate) rx: Receiver<EngineCmd>,
     pub(crate) wakeup: Arc<ReactorWakeup>,
@@ -178,28 +177,143 @@ fn probe_rwf_dsync(file: &File, sb: &Superblock) -> bool {
     rc == BLOCK_SIZE as isize
 }
 
+/// Synchronously probed `io_uring` instance + aligned DMA buffers ready to move
+/// into the `en-journal-uring` reactor thread.
+///
+/// Field drop order matters: `ring` MUST drop before `buffers` so the kernel
+/// unregisters fixed buffers before their heap allocations are freed.
+pub(crate) struct PreparedUring {
+    ring: IoUring,
+    buffers: Vec<AlignedBuf>,
+    rwf_dsync_supported: bool,
+    fixed_buffers_registered: bool,
+    fixed_files_registered: bool,
+}
+
+impl PreparedUring {
+    /// Probe kernel `io_uring` availability, required opcodes via `io_uring::Probe`,
+    /// `RWF_DSYNC` support, and fixed buffer/file registration.
+    ///
+    /// Returns `None` when `io_uring` is blocked (e.g., container seccomp `EPERM` /
+    /// `ENOSYS`) or missing required opcodes on this kernel, allowing the caller to
+    /// fall back seamlessly to [`crate::portable_engine`].
+    pub(crate) fn probe(
+        file: &File,
+        superblock: &Superblock,
+        io_depth: usize,
+        max_batch_bytes: usize,
+        force_disable_rwf_dsync: bool,
+    ) -> Option<Self> {
+        let rwf_dsync_supported = !force_disable_rwf_dsync && probe_rwf_dsync(file, superblock);
+        if !rwf_dsync_supported {
+            warn!(
+                "RWF_DSYNC disabled or unsupported on journal backing filesystem; using io_uring write + linked Fsync(DATASYNC)"
+            );
+        }
+
+        let ring_entries = ((io_depth * 3) + 16).next_power_of_two().max(64) as u32;
+        let ring = match IoUring::new(ring_entries) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(
+                    "io_uring_setup failed ({e}; e.g. seccomp EPERM/ENOSYS or low memlock); \
+                     falling back to portable pwrite+fdatasync journal reactor"
+                );
+                return None;
+            }
+        };
+
+        // Probe kernel opcode support upfront via `IORING_REGISTER_PROBE`.
+        let mut probe = Probe::new();
+        let (supports_write_fixed, supports_write, supports_fsync, supports_poll_add) = match ring
+            .submitter()
+            .register_probe(&mut probe)
+        {
+            Ok(()) => (
+                probe.is_supported(opcode::WriteFixed::CODE),
+                probe.is_supported(opcode::Write::CODE),
+                probe.is_supported(opcode::Fsync::CODE),
+                probe.is_supported(opcode::PollAdd::CODE),
+            ),
+            Err(e) => {
+                warn!(
+                    "io_uring register_probe unavailable ({e}); assuming baseline opcodes and letting registration verify"
+                );
+                (true, true, true, true)
+            }
+        };
+
+        if !supports_poll_add
+            || (!supports_write_fixed && !supports_write)
+            || (!rwf_dsync_supported && !supports_fsync)
+        {
+            warn!(
+                "io_uring kernel lacks required journal opcodes \
+                 (poll_add={supports_poll_add}, write_fixed={supports_write_fixed}, \
+                 write={supports_write}, fsync={supports_fsync}, rwf_dsync={rwf_dsync_supported}); \
+                 falling back to portable pwrite+fdatasync journal reactor"
+            );
+            return None;
+        }
+
+        // Allocate `io_depth` data DMA buffers + 1 pad-wrap buffer + 1 superblock buffer.
+        let mut buffers: Vec<AlignedBuf> = Vec::with_capacity(io_depth + 2);
+        for _ in 0..io_depth {
+            buffers.push(AlignedBuf::new_zeroed(max_batch_bytes));
+        }
+        buffers.push(AlignedBuf::new_zeroed(BLOCK_SIZE)); // pad_buf_idx
+        buffers.push(AlignedBuf::new_zeroed(BLOCK_SIZE)); // sb_buf_idx
+
+        let fixed_buffers_registered = if supports_write_fixed {
+            let iovecs: Vec<libc::iovec> = buffers.iter().map(AlignedBuf::as_iovec).collect();
+            // SAFETY: `buffers` lives inside `PreparedUring` and drops AFTER `ring`.
+            match unsafe { ring.submitter().register_buffers(&iovecs) } {
+                Ok(()) => true,
+                Err(e) => {
+                    if !supports_write {
+                        warn!(
+                            "io_uring register_buffers failed ({e}) and Write opcode is unsupported; \
+                             falling back to portable pwrite+fdatasync journal reactor"
+                        );
+                        return None;
+                    }
+                    warn!(
+                        "io_uring register_buffers failed ({e}; check RLIMIT_MEMLOCK / ulimit -l); \
+                         falling back to io_uring Write with 4 KiB-aligned buffers"
+                    );
+                    false
+                }
+            }
+        } else {
+            false
+        };
+
+        let fixed_files_registered = match ring.submitter().register_files(&[file.as_raw_fd()]) {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("io_uring register_files failed ({e}); falling back to direct fd");
+                false
+            }
+        };
+
+        Some(Self {
+            ring,
+            buffers,
+            rwf_dsync_supported,
+            fixed_buffers_registered,
+            fixed_files_registered,
+        })
+    }
+}
+
 pub(crate) fn spawn_uring_reactor<C: CompletionSink>(
+    prepared: PreparedUring,
     params: UringInitParams<C>,
 ) -> Result<JoinHandle<()>, JournalError> {
-    let rwf_dsync_supported =
-        !params.force_disable_rwf_dsync && probe_rwf_dsync(&params.file, &params.superblock);
-    if !rwf_dsync_supported {
-        warn!(
-            "RWF_DSYNC disabled or unsupported on journal backing filesystem; using io_uring WriteFixed + linked Fsync(DATASYNC)"
-        );
-    }
-
-    // Verify IoUring creation synchronously so caller fails fast if io_uring is blocked by seccomp.
-    let ring_entries = ((params.io_depth * 3) + 16).next_power_of_two().max(64) as u32;
-    let ring = IoUring::new(ring_entries).map_err(|e| JournalError::Io {
-        op: "create io_uring",
-        source: e,
-    })?;
-
     let handle = thread::Builder::new()
         .name("en-journal-uring".to_string())
         .spawn(move || {
-            run_reactor(ring, params, rwf_dsync_supported);
+            run_reactor(prepared, params);
         })
         .map_err(|e| JournalError::Io {
             op: "spawn en-journal-uring thread",
@@ -208,11 +322,15 @@ pub(crate) fn spawn_uring_reactor<C: CompletionSink>(
     Ok(handle)
 }
 
-fn run_reactor<C: CompletionSink>(
-    mut ring: IoUring,
-    params: UringInitParams<C>,
-    rwf_dsync_supported: bool,
-) {
+fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitParams<C>) {
+    let PreparedUring {
+        mut ring,
+        mut buffers,
+        rwf_dsync_supported,
+        fixed_buffers_registered,
+        fixed_files_registered,
+    } = prepared;
+
     let UringInitParams {
         file,
         mut superblock,
@@ -220,7 +338,6 @@ fn run_reactor<C: CompletionSink>(
         io_depth,
         max_batch_bytes,
         reclaim_high_watermark_ratio,
-        force_disable_rwf_dsync: _,
         mut tracker,
         rx,
         wakeup,
@@ -244,32 +361,9 @@ fn run_reactor<C: CompletionSink>(
     let mut persisted_tail_lsn = superblock.tail_lsn;
     let mut tail_lsn = superblock.tail_lsn;
 
-    // Allocate `io_depth` data DMA buffers + 1 pad-wrap buffer + 1 superblock buffer.
     let pad_buf_idx = io_depth as u16;
     let sb_buf_idx = (io_depth + 1) as u16;
-    let mut buffers: Vec<AlignedBuf> = Vec::with_capacity(io_depth + 2);
-    for _ in 0..io_depth {
-        buffers.push(AlignedBuf::new_zeroed(max_batch_bytes));
-    }
-    buffers.push(AlignedBuf::new_zeroed(BLOCK_SIZE)); // pad_buf_idx
-    buffers.push(AlignedBuf::new_zeroed(BLOCK_SIZE)); // sb_buf_idx
-
-    let iovecs: Vec<libc::iovec> = buffers.iter().map(AlignedBuf::as_iovec).collect();
-    // SAFETY: `buffers` lives for the entire lifetime of `ring` in this thread and is
-    // never reallocated or moved before `ring` drops at function exit.
-    let reg_bufs = unsafe { ring.submitter().register_buffers(&iovecs) };
-    if let Err(e) = reg_bufs {
-        error!("io_uring register_buffers failed: {e}");
-        impaired.store(true, Ordering::Release);
-        sink.on_fatal_io_error(&format!("io_uring register_buffers failed: {e}"));
-        return;
-    }
-    if let Err(e) = ring.submitter().register_files(&[file.as_raw_fd()]) {
-        error!("io_uring register_files failed: {e}");
-        impaired.store(true, Ordering::Release);
-        sink.on_fatal_io_error(&format!("io_uring register_files failed: {e}"));
-        return;
-    }
+    let raw_fd = file.as_raw_fd();
 
     let mut free_slots: VecDeque<usize> = (0..io_depth).collect();
     let mut in_flight: BTreeMap<usize, InFlightBatch> = BTreeMap::new();
@@ -540,6 +634,7 @@ fn run_reactor<C: CompletionSink>(
                 let pad_ud = PAD_WRAP_FLAG | (pad_lsn & PAD_LSN_MASK);
                 if let Err(e) = push_write_sqe(
                     &mut ring,
+                    raw_fd,
                     pad_buf.as_ptr(),
                     BLOCK_SIZE as u32,
                     pad_buf_idx,
@@ -547,6 +642,8 @@ fn run_reactor<C: CompletionSink>(
                     pad_ud,
                     pad_ud | FSYNC_FLAG,
                     rwf_dsync_supported,
+                    fixed_buffers_registered,
+                    fixed_files_registered,
                 ) {
                     error!("journal PadWrap SQ submission failed: {e}");
                     impaired.store(true, Ordering::Release);
@@ -590,6 +687,7 @@ fn run_reactor<C: CompletionSink>(
             let phys_off = RING_DATA_OFFSET + (batch_lsn % ring_bytes);
             if let Err(e) = push_write_sqe(
                 &mut ring,
+                raw_fd,
                 buf.as_ptr(),
                 aligned_bytes as u32,
                 slot_idx as u16,
@@ -597,6 +695,8 @@ fn run_reactor<C: CompletionSink>(
                 slot_idx as u64,
                 (slot_idx as u64) | FSYNC_FLAG,
                 rwf_dsync_supported,
+                fixed_buffers_registered,
+                fixed_files_registered,
             ) {
                 error!("journal WriteFixed SQ submission failed: {e}");
                 impaired.store(true, Ordering::Release);
@@ -680,6 +780,7 @@ fn run_reactor<C: CompletionSink>(
             superblock.encode_into(sb_buf);
             if let Err(e) = push_write_sqe(
                 &mut ring,
+                raw_fd,
                 sb_buf.as_ptr(),
                 BLOCK_SIZE as u32,
                 sb_buf_idx,
@@ -687,6 +788,8 @@ fn run_reactor<C: CompletionSink>(
                 SUPERBLOCK_WRITE_UD,
                 SUPERBLOCK_FSYNC_UD,
                 rwf_dsync_supported,
+                fixed_buffers_registered,
+                fixed_files_registered,
             ) {
                 error!("journal superblock SQ submission failed: {e}");
                 impaired.store(true, Ordering::Release);
@@ -962,6 +1065,7 @@ fn run_reactor<C: CompletionSink>(
 #[allow(clippy::too_many_arguments)]
 fn push_write_sqe(
     ring: &mut IoUring,
+    raw_fd: RawFd,
     ptr: *const u8,
     len: u32,
     buf_index: u16,
@@ -969,6 +1073,8 @@ fn push_write_sqe(
     write_user_data: u64,
     fsync_user_data: u64,
     rwf_dsync_supported: bool,
+    fixed_buffers_registered: bool,
+    fixed_files_registered: bool,
 ) -> Result<(), String> {
     let required_sqes = if rwf_dsync_supported { 1 } else { 2 };
     let sq_free = {
@@ -980,35 +1086,58 @@ fn push_write_sqe(
             .map_err(|e| format!("io_uring submit to free SQ slots failed: {e}"))?;
     }
 
-    if rwf_dsync_supported {
-        let sqe = opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
+    let rw_flags = if rwf_dsync_supported {
+        libc::RWF_DSYNC
+    } else {
+        0
+    };
+    let mut sqe = match (fixed_buffers_registered, fixed_files_registered) {
+        (true, true) => opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
             .offset(phys_offset)
-            .rw_flags(libc::RWF_DSYNC)
-            .build()
-            .user_data(write_user_data);
-        // SAFETY: `ptr` belongs to fixed registered buffer `buf_index` which remains
-        // exclusively owned by this in-flight slot until its CQE is reaped.
+            .rw_flags(rw_flags)
+            .build(),
+        (true, false) => opcode::WriteFixed::new(types::Fd(raw_fd), ptr, len, buf_index)
+            .offset(phys_offset)
+            .rw_flags(rw_flags)
+            .build(),
+        (false, true) => opcode::Write::new(types::Fixed(0), ptr, len)
+            .offset(phys_offset)
+            .rw_flags(rw_flags)
+            .build(),
+        (false, false) => opcode::Write::new(types::Fd(raw_fd), ptr, len)
+            .offset(phys_offset)
+            .rw_flags(rw_flags)
+            .build(),
+    }
+    .user_data(write_user_data);
+
+    if rwf_dsync_supported {
+        // SAFETY: `ptr` belongs to an aligned DMA buffer exclusively owned by this
+        // in-flight slot until its CQE is reaped.
         unsafe {
             ring.submission()
                 .push(&sqe)
-                .map_err(|_| "io_uring SQ full pushing WriteFixed(RWF_DSYNC)".to_string())?;
+                .map_err(|_| "io_uring SQ full pushing write(RWF_DSYNC)".to_string())?;
         }
     } else {
-        let sqe = opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
-            .offset(phys_offset)
-            .build()
-            .flags(squeue::Flags::IO_LINK)
-            .user_data(write_user_data);
-        let fsync_sqe = opcode::Fsync::new(types::Fixed(0))
-            .flags(types::FsyncFlags::DATASYNC)
-            .build()
-            .user_data(fsync_user_data);
-        // SAFETY: `ptr` belongs to fixed registered buffer `buf_index` owned until
-        // both the WriteFixed and linked Fsync CQEs are reaped.
+        sqe = sqe.flags(squeue::Flags::IO_LINK);
+        let fsync_sqe = if fixed_files_registered {
+            opcode::Fsync::new(types::Fixed(0))
+                .flags(types::FsyncFlags::DATASYNC)
+                .build()
+                .user_data(fsync_user_data)
+        } else {
+            opcode::Fsync::new(types::Fd(raw_fd))
+                .flags(types::FsyncFlags::DATASYNC)
+                .build()
+                .user_data(fsync_user_data)
+        };
+        // SAFETY: `ptr` belongs to an aligned DMA buffer exclusively owned until
+        // both the Write and linked Fsync CQEs are reaped.
         unsafe {
             let mut sq = ring.submission();
             sq.push(&sqe)
-                .map_err(|_| "io_uring SQ full pushing linked WriteFixed".to_string())?;
+                .map_err(|_| "io_uring SQ full pushing linked write".to_string())?;
             sq.push(&fsync_sqe)
                 .map_err(|_| "io_uring SQ full pushing linked Fsync".to_string())?;
         }

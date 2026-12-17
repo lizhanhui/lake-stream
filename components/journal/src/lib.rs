@@ -9,7 +9,6 @@
 mod aligned_buf;
 pub mod error;
 pub mod format;
-#[cfg(not(target_os = "linux"))]
 mod portable_engine;
 pub mod replay;
 mod tracker;
@@ -56,6 +55,9 @@ pub struct JournalConfig {
     /// Force the non-`RWF_DSYNC` linked-`Fsync(DATASYNC)` fallback path even when
     /// the kernel supports `RWF_DSYNC` (used for testing). Default: `false`.
     pub force_disable_rwf_dsync: bool,
+    /// Force the portable `pwrite` + `fdatasync` reactor even on Linux hosts with
+    /// `io_uring` support (used for testing or restricted environments). Default: `false`.
+    pub force_portable_engine: bool,
 }
 
 impl Default for JournalConfig {
@@ -68,6 +70,7 @@ impl Default for JournalConfig {
             direct_io: true,
             reclaim_high_watermark_ratio: 0.80,
             force_disable_rwf_dsync: false,
+            force_portable_engine: false,
         }
     }
 }
@@ -168,7 +171,7 @@ impl Drop for JournalReservation<'_> {
 pub struct JournalEngine {
     tx: Sender<EngineCmd>,
     #[cfg(target_os = "linux")]
-    wakeup: Arc<uring_engine::ReactorWakeup>,
+    wakeup: Option<Arc<uring_engine::ReactorWakeup>>,
     stats: Arc<JournalStats>,
     impaired: Arc<AtomicBool>,
     ring_data_bytes: u64,
@@ -231,31 +234,64 @@ impl JournalEngine {
 
         #[cfg(target_os = "linux")]
         let (wakeup, handle) = {
-            let wakeup = Arc::new(uring_engine::ReactorWakeup::new()?);
-            let handle = uring_engine::spawn_uring_reactor(uring_engine::UringInitParams {
-                file: dev.file,
-                superblock: outcome.superblock,
-                next_write_lsn: outcome.next_write_lsn,
-                io_depth,
-                max_batch_bytes,
-                reclaim_high_watermark_ratio,
-                force_disable_rwf_dsync: config.force_disable_rwf_dsync,
-                tracker,
-                rx,
-                wakeup: Arc::clone(&wakeup),
-                sink,
-                stats: Arc::clone(&stats),
-                impaired: Arc::clone(&impaired),
-                tail_lsn_atomic: Arc::clone(&tail_lsn),
-                head_lsn_atomic: Arc::clone(&head_lsn),
-                queued_bytes_atomic: Arc::clone(&queued_bytes),
-            })?;
-            (wakeup, handle)
+            let prepared = if config.force_portable_engine {
+                None
+            } else {
+                uring_engine::PreparedUring::probe(
+                    &dev.file,
+                    &outcome.superblock,
+                    io_depth,
+                    max_batch_bytes,
+                    config.force_disable_rwf_dsync,
+                )
+            };
+            if let Some(prepared) = prepared {
+                let wakeup = Arc::new(uring_engine::ReactorWakeup::new()?);
+                let handle = uring_engine::spawn_uring_reactor(
+                    prepared,
+                    uring_engine::UringInitParams {
+                        file: dev.file,
+                        superblock: outcome.superblock,
+                        next_write_lsn: outcome.next_write_lsn,
+                        io_depth,
+                        max_batch_bytes,
+                        reclaim_high_watermark_ratio,
+                        tracker,
+                        rx,
+                        wakeup: Arc::clone(&wakeup),
+                        sink,
+                        stats: Arc::clone(&stats),
+                        impaired: Arc::clone(&impaired),
+                        tail_lsn_atomic: Arc::clone(&tail_lsn),
+                        head_lsn_atomic: Arc::clone(&head_lsn),
+                        queued_bytes_atomic: Arc::clone(&queued_bytes),
+                    },
+                )?;
+                (Some(wakeup), handle)
+            } else {
+                let handle =
+                    portable_engine::spawn_portable_reactor(portable_engine::PortableInitParams {
+                        file: dev.file,
+                        superblock: outcome.superblock,
+                        next_write_lsn: outcome.next_write_lsn,
+                        max_batch_bytes,
+                        reclaim_high_watermark_ratio,
+                        tracker,
+                        rx,
+                        sink,
+                        stats: Arc::clone(&stats),
+                        impaired: Arc::clone(&impaired),
+                        tail_lsn_atomic: Arc::clone(&tail_lsn),
+                        head_lsn_atomic: Arc::clone(&head_lsn),
+                        queued_bytes_atomic: Arc::clone(&queued_bytes),
+                    })?;
+                (None, handle)
+            }
         };
 
         #[cfg(not(target_os = "linux"))]
         let handle = {
-            let _ = io_depth;
+            let _ = (io_depth, config.force_portable_engine);
             portable_engine::spawn_portable_reactor(portable_engine::PortableInitParams {
                 file: dev.file,
                 superblock: outcome.superblock,
@@ -294,7 +330,9 @@ impl JournalEngine {
     #[inline]
     fn wake_reactor(&self) {
         #[cfg(target_os = "linux")]
-        self.wakeup.wake();
+        if let Some(ref w) = self.wakeup {
+            w.wake();
+        }
     }
 
     /// Whether `O_DIRECT` is active on the underlying journal descriptor.
