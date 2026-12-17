@@ -17,6 +17,9 @@ use common::types::{EntrySequence, Epoch, ExtentId, ExtentPolicy, StreamId, Time
 pub const BLOCK_SIZE: usize = 4096;
 pub const RING_DATA_OFFSET: u64 = (BLOCK_SIZE * 2) as u64; // 8 KiB
 pub const MIN_RING_DATA_BYTES: u64 = 1024 * 1024; // 1 MiB minimum ring data region
+/// Hard format ceiling for a single 4 KiB-aligned `JournalBatch` enforced
+/// identically by admission (`JournalConfig::max_batch_bytes`) and startup replay.
+pub const MAX_JOURNAL_BATCH_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 pub const SUPERBLOCK_MAGIC: [u8; 8] = *b"LSJRNL01";
 pub const SUPERBLOCK_VERSION: u32 = 1;

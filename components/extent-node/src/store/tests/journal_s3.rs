@@ -360,9 +360,9 @@ fn journal_replay_rf2_not_standalone_tracks_older_epochs_and_fails_closed_on_cor
     assert_eq!(summary[0].epoch, Epoch(2));
     assert_eq!(summary[0].extent_ids, vec![ExtentId(2)]);
     assert_eq!(
-        summary[0].older_epoch_extent_ids,
-        vec![ExtentId(1)],
-        "older-epoch extents must be tracked for pin reconciliation"
+        summary[0].older_epoch_extents,
+        vec![(Epoch(1), ExtentId(1))],
+        "older-epoch extents must be tracked with their original epoch for pin reconciliation"
     );
     assert!(
         store.streams.pin().get(&StreamId(20)).is_none(),
@@ -377,4 +377,160 @@ fn journal_replay_rf2_not_standalone_tracks_older_epochs_and_fails_closed_on_cor
         !ri.is_standalone(),
         "replayed RF>=2 Primary must never be misclassified as standalone"
     );
+}
+
+#[tokio::test]
+async fn journal_replay_oom_allocation_failure_fails_closed_and_preserves_pins() {
+    // Tiny 4 KiB arena budget cannot allocate a 64 KiB replayed extent.
+    let store = Arc::new(ExtentNodeStore {
+        max_memory_bytes: 4096,
+        arena_budget: Arc::new(ArenaBudget::new(4096)),
+        ..ExtentNodeStore::new()
+    });
+    let mut good_raw = Vec::new();
+    good_raw.extend_from_slice(&4u32.to_be_bytes());
+    good_raw.extend_from_slice(&1000u64.to_be_bytes());
+    good_raw.extend_from_slice(&1u32.to_be_bytes());
+    good_raw.extend_from_slice(b"data");
+
+    let batches = vec![ReplayedBatch {
+        batch_lsn: 0,
+        end_lsn: 4096,
+        records: vec![
+            JournalRecord::InitExtent {
+                stream_id: StreamId(30),
+                epoch: Epoch(1),
+                extent_id: ExtentId(1),
+                start_offset: 0,
+                extent_capacity: 64 * 1024,
+                replication_factor: 1,
+                timestamp_type: TimestampType::LogAppendTime,
+                policy: ExtentPolicy {
+                    min_capacity: 64 * 1024,
+                    max_capacity: 64 * 1024,
+                    ..ExtentPolicy::default()
+                },
+            },
+            JournalRecord::AppendEntries {
+                stream_id: StreamId(30),
+                epoch: Epoch(1),
+                extent_id: ExtentId(1),
+                start_offset: 0,
+                max_offset: 0,
+                start_byte_pos: 0,
+                entry_count: 1,
+                offset_span: 1,
+                sequences: Vec::new(),
+                raw_entries: Bytes::from(good_raw),
+            },
+        ],
+    }];
+
+    let summary = store.apply_replayed_journal_batches(&batches);
+    assert!(
+        summary.is_empty(),
+        "OOM InitExtent failure must fail closed and exclude stream from recovered summary"
+    );
+    assert!(store.streams.pin().get(&StreamId(30)).is_none());
+    assert!(
+        store.is_corrupt_journal_stream(StreamId(30)),
+        "failed replay stream must be tracked so handle_journal_reclaim preserves its journal pins"
+    );
+}
+
+#[tokio::test]
+async fn journal_recovered_flag_is_scoped_to_recovered_epoch_only() {
+    let unique = format!(
+        "en-store-rec-epoch-{}-{}.ring",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let jpath = std::env::temp_dir().join(unique);
+    let store = Arc::new(ExtentNodeStore::new());
+    let sink = Arc::new(ExtentNodeJournalSink::new(&store));
+    let jcfg = JournalConfig {
+        path: jpath.clone(),
+        size_bytes: 4 * 1024 * 1024,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let (engine, _) = JournalEngine::open_and_replay(jcfg, sink).unwrap();
+    let engine = Arc::new(engine);
+    store.set_journal(Arc::clone(&engine));
+
+    let batches = vec![ReplayedBatch {
+        batch_lsn: 0,
+        end_lsn: 4096,
+        records: vec![JournalRecord::InitExtent {
+            stream_id: StreamId(55),
+            epoch: Epoch(1),
+            extent_id: ExtentId(1),
+            start_offset: 0,
+            extent_capacity: 64 * 1024,
+            replication_factor: 2,
+            timestamp_type: TimestampType::LogAppendTime,
+            policy: ExtentPolicy::default(),
+        }],
+    }];
+    let summary = store.apply_replayed_journal_batches(&batches);
+    assert_eq!(summary.len(), 1);
+
+    // Seal at recovered Epoch(1) reports recovered_from_journal = true.
+    let seal_ep1 = store
+        .handle_seal(Frame::new(
+            VariableHeader::SealExtentNodePrepare {
+                request_id: 1,
+                stream_id: StreamId(55),
+                epoch: Epoch(1),
+                extent_id_from: ExtentId(1),
+                start_offset: 0,
+            },
+            None,
+        ))
+        .await;
+    match seal_ep1.variable_header {
+        VariableHeader::SealExtentNodeResp {
+            recovered_from_journal,
+            ..
+        } => assert!(
+            recovered_from_journal,
+            "recovered epoch 1 must report recovered_from_journal=true"
+        ),
+        other => panic!("unexpected SealExtentNodeResp for epoch 1: {other:?}"),
+    }
+
+    // Register a live successor Epoch(2) on the same stream & node.
+    register_journals3_primary(&store, 55, 2, 2, 2, 64 * 1024).await;
+
+    // Sealing the live successor Epoch(2) must report recovered_from_journal = false!
+    let seal_ep2 = store
+        .handle_seal(Frame::new(
+            VariableHeader::SealExtentNodePrepare {
+                request_id: 2,
+                stream_id: StreamId(55),
+                epoch: Epoch(2),
+                extent_id_from: ExtentId(2),
+                start_offset: 0,
+            },
+            None,
+        ))
+        .await;
+    match seal_ep2.variable_header {
+        VariableHeader::SealExtentNodeResp {
+            recovered_from_journal,
+            ..
+        } => assert!(
+            !recovered_from_journal,
+            "live successor epoch 2 must NOT inherit recovered_from_journal from epoch 1"
+        ),
+        other => panic!("unexpected SealExtentNodeResp for epoch 2: {other:?}"),
+    }
+
+    engine.shutdown();
+    let _ = std::fs::remove_file(&jpath);
 }

@@ -306,12 +306,19 @@ pub(crate) fn scan_from_tail(
             break;
         }
         let payload_len = hdr.payload_bytes as usize;
-        const MAX_REPLAY_BATCH_BYTES: usize = 64 * 1024 * 1024;
-        if BATCH_HEADER_SIZE + payload_len > aligned
-            || aligned > MAX_REPLAY_BATCH_BYTES
-            || ring_off + (aligned as u64) > ring_bytes
-        {
+        if BATCH_HEADER_SIZE + payload_len > aligned || ring_off + (aligned as u64) > ring_bytes {
             break;
+        }
+        if aligned > crate::format::MAX_JOURNAL_BATCH_BYTES {
+            // A header with valid magic, CRC32C, and matching monotonic `batch_lsn`
+            // exceeds our hard replay batch ceiling — fail startup explicitly rather
+            // than treating it as a torn write and silently discarding later batches.
+            return Err(JournalError::InvalidConfig {
+                message: format!(
+                    "journal batch at LSN {scan_lsn} has aligned_bytes={aligned} exceeding format ceiling ({})",
+                    crate::format::MAX_JOURNAL_BATCH_BYTES
+                ),
+            });
         }
         if aligned > read_buf.len() {
             // An earlier run wrote a batch larger than the current `max_batch_bytes`

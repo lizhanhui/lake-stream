@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::types::{Epoch, ExtentId, ExtentState, Offset, ROLE_PRIMARY, StorageClass, StreamId};
+use common::errors::StorageError;
+use common::types::{
+    Epoch, ExtentId, ExtentInfo, ExtentState, Offset, ROLE_PRIMARY, StorageClass, StreamId,
+};
 use journal::{JournalRecord, ReplayedBatch};
 use log::{error, info, warn};
 use smallvec::SmallVec;
@@ -15,15 +18,52 @@ use crate::producer_state::ProducerStateTable;
 use crate::s3_flusher::FlushRequest;
 use crate::stream::Stream;
 
+const RECONCILE_DESCRIBE_WINDOW: u32 = 10_000;
+
 /// Summary of one `JournalS3` stream reconstructed on startup from the local ring-buffer.
 #[derive(Debug, Clone)]
 pub(crate) struct RecoveredJournalStream {
     pub(crate) stream_id: StreamId,
     pub(crate) epoch: Epoch,
     pub(crate) extent_ids: Vec<ExtentId>,
-    /// Extents from older epochs (`< epoch`) that also appeared in the replayed
-    /// journal tail and therefore remain pinned in `ExtentPinTracker` until reconciled.
-    pub(crate) older_epoch_extent_ids: Vec<ExtentId>,
+    /// Extents from older epochs (`< epoch`) alongside their original epoch so
+    /// post-`Connect` reconciliation can enqueue S3 flushes if still `Immutable`
+    /// in StreamManager or unpin once confirmed `Flushed`/absent.
+    pub(crate) older_epoch_extents: Vec<(Epoch, ExtentId)>,
+}
+
+enum SmExtentResolution {
+    Found(ExtentInfo),
+    ConfirmedAbsent,
+    TransientUnknown,
+}
+
+async fn resolve_sm_extent(
+    sm: &client::StreamClient,
+    stream_id: StreamId,
+    eid: ExtentId,
+    sm_by_eid: &BTreeMap<u32, &ExtentInfo>,
+    window_truncated: bool,
+) -> SmExtentResolution {
+    if let Some(info) = sm_by_eid.get(&eid.0) {
+        return SmExtentResolution::Found((*info).clone());
+    }
+    if !window_truncated {
+        return SmExtentResolution::ConfirmedAbsent;
+    }
+    // Metadata list hit the 10,000-extent window cap: resolve this exact extent ID
+    // directly so an unflushed extent outside the window is never prematurely unpinned.
+    match sm.describe_extent(stream_id, eid).await {
+        Ok(info) => SmExtentResolution::Found(info),
+        Err(StorageError::UnknownStream { .. }) => SmExtentResolution::ConfirmedAbsent,
+        Err(e) => {
+            warn!(
+                "journal reconcile: targeted DescribeExtent({}, {}) failed (keeping pin): {e}",
+                stream_id, eid
+            );
+            SmExtentResolution::TransientUnknown
+        }
+    }
 }
 
 impl ExtentNodeStore {
@@ -31,7 +71,7 @@ impl ExtentNodeStore {
     /// journal batches during `ExtentNode::start` (before serving RPCs or sending `Connect`).
     ///
     /// All recovered streams are fenced (`epoch_sealed = true`, `ExtentState::Immutable`,
-    /// `recovered_from_journal = true`) so they never accept new appends at the old epoch
+    /// `recovered_journal_epoch = epoch`) so they never accept new appends at the old epoch
     /// and cleanly participate in StreamManager Phase 1 `SealExtentNodePrepare` or
     /// post-`Connect` `DescribeStream` reconciliation.
     pub(crate) fn apply_replayed_journal_batches(
@@ -80,7 +120,7 @@ impl ExtentNodeStore {
                                 replica_addrs: Vec::new(),
                             });
                             let cap = (*extent_capacity).max(policy.min_capacity);
-                            let _ = stream.try_register_extent_with_role_with_state(
+                            if let Err(e) = stream.try_register_extent_with_role_with_state(
                                 state,
                                 *extent_id,
                                 Offset(*start_offset),
@@ -91,7 +131,13 @@ impl ExtentNodeStore {
                                 Some(SmallVec::new()),
                                 0,
                                 0,
-                            );
+                            ) {
+                                error!(
+                                    "journal replay: InitExtent registration stream={} epoch={} extent={} failed (failing closed): {e}",
+                                    stream_id, epoch, extent_id
+                                );
+                                corrupt_streams.insert(stream_id.0);
+                            }
                         });
                         recovered_extents
                             .entry((stream_id.0, epoch.0))
@@ -145,6 +191,12 @@ impl ExtentNodeStore {
                                         self.producer_id_expiration_ms,
                                     );
                                 }
+                            } else {
+                                error!(
+                                    "journal replay: AppendEntries stream={} epoch={} extent={} has no initialized writer (failing closed)",
+                                    stream_id, epoch, extent_id
+                                );
+                                corrupt_streams.insert(stream_id.0);
                             }
                         });
                         recovered_extents
@@ -194,7 +246,8 @@ impl ExtentNodeStore {
         // Fence every recovered stream/epoch and seal all recovered extents as Immutable
         // so live appends are rejected until SM seals & allocates Epoch(E + 1).
         // Streams that suffered a replay reconstruction error fail closed (removed from
-        // `self.streams` and NOT marked `recovered_from_journal`).
+        // `self.streams`, NOT marked recovered, and recorded in `corrupt_journal_streams`
+        // so their on-disk journal pins are preserved rather than unpinned by reclaim).
         let mut summary = Vec::new();
         for (sid_u32, latest_ep) in latest_epoch_by_stream {
             let sid = StreamId(sid_u32);
@@ -204,31 +257,37 @@ impl ExtentNodeStore {
                 .cloned()
                 .unwrap_or_default();
             let eids: Vec<ExtentId> = latest_set.iter().copied().map(ExtentId).collect();
-            let mut older_set: BTreeSet<u32> = BTreeSet::new();
+            let mut older_by_eid: BTreeMap<u32, u32> = BTreeMap::new();
             for ((s, ep), set) in &recovered_extents {
                 if *s == sid_u32 && *ep < latest_ep {
                     for &eid in set {
                         if !latest_set.contains(&eid) {
-                            older_set.insert(eid);
+                            older_by_eid
+                                .entry(eid)
+                                .and_modify(|prev| *prev = (*prev).max(*ep))
+                                .or_insert(*ep);
                         }
                     }
                 }
             }
-            let older_epoch_extent_ids: Vec<ExtentId> =
-                older_set.into_iter().map(ExtentId).collect();
+            let older_epoch_extents: Vec<(Epoch, ExtentId)> = older_by_eid
+                .into_iter()
+                .map(|(eid, ep)| (Epoch(ep), ExtentId(eid)))
+                .collect();
 
             if corrupt_streams.contains(&sid_u32) {
                 error!(
-                    "journal replay: stream {} failed reconstruction at epoch {} — dropping partial state to fail closed",
+                    "journal replay: stream {} failed reconstruction at epoch {} — dropping partial state and preserving journal pins to fail closed",
                     sid, epoch
                 );
+                self.mark_corrupt_journal_stream(sid);
                 let _ = self.streams.pin().remove(&sid);
                 self.mark_epoch_sealed(sid, epoch);
                 continue;
             }
 
             if let Some(stream) = self.streams.pin().get(&sid).cloned() {
-                stream.set_recovered_from_journal(true);
+                stream.set_recovered_journal_epoch(epoch);
                 stream.mark_epoch_sealed(epoch);
                 self.mark_epoch_sealed(sid, epoch);
                 stream.with_standalone_state(|state| {
@@ -245,6 +304,14 @@ impl ExtentNodeStore {
                             }
                         });
                     }
+                    for &(_, eid) in &older_epoch_extents {
+                        let _ = stream.seal_with_state(
+                            state,
+                            eid,
+                            None,
+                            self.producer_id_expiration_ms,
+                        );
+                    }
                 });
             }
 
@@ -253,13 +320,13 @@ impl ExtentNodeStore {
                 sid,
                 epoch,
                 eids.len(),
-                older_epoch_extent_ids.len(),
+                older_epoch_extents.len(),
             );
             summary.push(RecoveredJournalStream {
                 stream_id: sid,
                 epoch,
                 extent_ids: eids,
-                older_epoch_extent_ids,
+                older_epoch_extents,
             });
         }
 
@@ -287,6 +354,102 @@ impl ExtentNodeStore {
         }
         guard.insert(stream_id, Arc::clone(&s));
         s
+    }
+
+    async fn reconcile_one_recovered_extent(
+        &self,
+        stream_id: StreamId,
+        recovered_epoch: Epoch,
+        eid: ExtentId,
+        resolution: SmExtentResolution,
+        allow_unpin_absent: bool,
+    ) {
+        match resolution {
+            SmExtentResolution::Found(sm_ext) if sm_ext.state == ExtentState::Flushed => {
+                let stream_opt = { self.streams.pin().get(&stream_id).cloned() };
+                if let Some(stream) = stream_opt {
+                    let _ = self
+                        .submit_stream_op_inline(
+                            &stream,
+                            |state| {
+                                stream.mark_extent_flushed_with_state(
+                                    state,
+                                    eid,
+                                    Some(recovered_epoch),
+                                )
+                            },
+                            |reply| super::StreamOps::MarkExtentFlushed {
+                                extent_id: eid,
+                                expected_epoch: Some(recovered_epoch),
+                                reply,
+                            },
+                        )
+                        .await;
+                }
+                self.unpin_journal_extent(stream_id, eid);
+            }
+            SmExtentResolution::Found(sm_ext)
+                if sm_ext.state == ExtentState::Immutable
+                    && sm_ext.start_offset < sm_ext.end_offset =>
+            {
+                // Clamp any un-committed tail above SM's quorum seal point and
+                // upload to S3 (with check_exists_before_put = true) using the
+                // extent's authoritative epoch so both older-epoch and latest-epoch
+                // Immutable extents converge to Flushed and release their pins.
+                let (has_local, should_enqueue) = self
+                    .streams
+                    .pin()
+                    .get(&stream_id)
+                    .map(|stream| {
+                        let present = stream
+                            .with_extent(eid, |ext| {
+                                if ext.committed_offset() != sm_ext.end_offset {
+                                    ext.correct_seal_offset(sm_ext.end_offset);
+                                }
+                                ext.mark_flush_authorized();
+                            })
+                            .is_some();
+                        (present, present && stream.start_flush(eid))
+                    })
+                    .unwrap_or((false, false));
+                if should_enqueue
+                    && let Some(ref tx) = self.flush_tx
+                    && tx
+                        .try_send(FlushRequest {
+                            stream_id,
+                            extent_id: eid,
+                            start_offset: sm_ext.start_offset,
+                            end_offset: sm_ext.end_offset,
+                            epoch: sm_ext.epoch,
+                            check_exists_before_put: true,
+                        })
+                        .is_err()
+                    && let Some(s) = self.streams.pin().get(&stream_id)
+                {
+                    s.finish_flush(eid);
+                } else if !has_local && allow_unpin_absent {
+                    // We hold no local RAM copy to upload for this older extent;
+                    // unpin only if allowed so another replica/DR can handle it.
+                    self.unpin_journal_extent(stream_id, eid);
+                }
+            }
+            SmExtentResolution::Found(sm_ext)
+                if sm_ext.state != ExtentState::Mutable
+                    && sm_ext.start_offset >= sm_ext.end_offset =>
+            {
+                // Confirmed empty sealed extent in SM — no user data to lose.
+                self.unpin_journal_extent(stream_id, eid);
+            }
+            SmExtentResolution::ConfirmedAbsent if allow_unpin_absent => {
+                // Confirmed absent/superseded in SM (not a truncated window).
+                self.unpin_journal_extent(stream_id, eid);
+            }
+            SmExtentResolution::Found(_)
+            | SmExtentResolution::ConfirmedAbsent
+            | SmExtentResolution::TransientUnknown => {
+                // Still Mutable in SM or metadata resolution was incomplete — keep pin.
+            }
+        }
     }
 
     /// Background reconciliation spawned after `Connect`: queries `StreamManager`
@@ -323,8 +486,11 @@ impl ExtentNodeStore {
         };
 
         for item in recovered {
-            match sm.describe_stream(item.stream_id, 10_000).await {
-                Err(common::errors::StorageError::UnknownStream { .. }) => {
+            match sm
+                .describe_stream(item.stream_id, RECONCILE_DESCRIBE_WINDOW)
+                .await
+            {
+                Err(StorageError::UnknownStream { .. }) => {
                     info!(
                         "journal reconcile: stream {} no longer exists in SM — dropping and unpinning",
                         item.stream_id
@@ -332,138 +498,81 @@ impl ExtentNodeStore {
                     store.unpin_journal_stream(item.stream_id);
                 }
                 Ok(sm_extents) => {
+                    let window_truncated = sm_extents.len() >= RECONCILE_DESCRIBE_WINDOW as usize;
                     let max_sm_epoch = sm_extents.iter().map(|e| e.epoch.0).max().unwrap_or(0);
-                    let sm_by_eid: BTreeMap<u32, &common::types::ExtentInfo> =
+                    let sm_by_eid: BTreeMap<u32, &ExtentInfo> =
                         sm_extents.iter().map(|e| (e.extent_id, e)).collect();
 
-                    // Always unpin older-epoch extents that are already Flushed, empty,
-                    // or superseded in SM so pins from behind a lagging superblock tail
-                    // can never leak permanently.
-                    for eid in item.older_epoch_extent_ids {
-                        match sm_by_eid.get(&eid.0) {
-                            Some(sm_ext)
-                                if sm_ext.state == ExtentState::Immutable
-                                    && sm_ext.start_offset < sm_ext.end_offset =>
-                            {
-                                // Still Immutable in SM: only keep pinned if we have it
-                                // in RAM to upload, otherwise unpin immediately.
-                                let has_local =
-                                    store.streams.pin().get(&item.stream_id).is_some_and(|s| {
-                                        s.with_extent(eid, |_| true).unwrap_or(false)
-                                    });
-                                if !has_local {
-                                    store.unpin_journal_extent(item.stream_id, eid);
-                                }
-                            }
-                            _ => {
-                                store.unpin_journal_extent(item.stream_id, eid);
-                            }
-                        }
+                    // Reconcile every older-epoch extent (upload if still Immutable in
+                    // SM, or unpin once confirmed Flushed/empty/absent).
+                    for (older_epoch, eid) in item.older_epoch_extents {
+                        let res = resolve_sm_extent(
+                            &sm,
+                            item.stream_id,
+                            eid,
+                            &sm_by_eid,
+                            window_truncated,
+                        )
+                        .await;
+                        store
+                            .reconcile_one_recovered_extent(
+                                item.stream_id,
+                                older_epoch,
+                                eid,
+                                res,
+                                true,
+                            )
+                            .await;
                     }
 
                     if max_sm_epoch <= item.epoch.0 {
                         // SM has not yet advanced past our recovered epoch: unpin any
-                        // earlier extents that SM ALREADY marked Flushed before the crash,
-                        // while keeping unflushed extents intact for Phase 1 SealPrepare.
+                        // earlier extents already Flushed before the crash, while
+                        // keeping unflushed extents intact for Phase 1 SealPrepare.
                         for eid in item.extent_ids {
-                            if let Some(sm_ext) = sm_by_eid.get(&eid.0)
-                                && sm_ext.state == ExtentState::Flushed
+                            let res = resolve_sm_extent(
+                                &sm,
+                                item.stream_id,
+                                eid,
+                                &sm_by_eid,
+                                window_truncated,
+                            )
+                            .await;
+                            if let SmExtentResolution::Found(ref info) = res
+                                && info.state == ExtentState::Flushed
                             {
-                                let stream_opt =
-                                    { store.streams.pin().get(&item.stream_id).cloned() };
-                                if let Some(stream) = stream_opt {
-                                    let _ = store
-                                        .submit_stream_op_inline(
-                                            &stream,
-                                            |state| {
-                                                stream.mark_extent_flushed_with_state(
-                                                    state,
-                                                    eid,
-                                                    Some(item.epoch),
-                                                )
-                                            },
-                                            |reply| super::StreamOps::MarkExtentFlushed {
-                                                extent_id: eid,
-                                                expected_epoch: Some(item.epoch),
-                                                reply,
-                                            },
-                                        )
-                                        .await;
-                                }
-                                store.unpin_journal_extent(item.stream_id, eid);
+                                store
+                                    .reconcile_one_recovered_extent(
+                                        item.stream_id,
+                                        item.epoch,
+                                        eid,
+                                        res,
+                                        false,
+                                    )
+                                    .await;
                             }
                         }
                         continue;
                     }
 
                     for eid in item.extent_ids {
-                        match sm_by_eid.get(&eid.0) {
-                            Some(sm_ext) if sm_ext.state == ExtentState::Flushed => {
-                                let stream_opt =
-                                    { store.streams.pin().get(&item.stream_id).cloned() };
-                                if let Some(stream) = stream_opt {
-                                    let _ = store
-                                        .submit_stream_op_inline(
-                                            &stream,
-                                            |state| {
-                                                stream.mark_extent_flushed_with_state(
-                                                    state,
-                                                    eid,
-                                                    Some(item.epoch),
-                                                )
-                                            },
-                                            |reply| super::StreamOps::MarkExtentFlushed {
-                                                extent_id: eid,
-                                                expected_epoch: Some(item.epoch),
-                                                reply,
-                                            },
-                                        )
-                                        .await;
-                                }
-                                store.unpin_journal_extent(item.stream_id, eid);
-                            }
-                            Some(sm_ext)
-                                if sm_ext.state == ExtentState::Immutable
-                                    && sm_ext.start_offset < sm_ext.end_offset =>
-                            {
-                                // Clamp any un-committed tail above SM's quorum seal point
-                                // and upload to S3 (with check_exists_before_put = true).
-                                let should_enqueue = store
-                                    .streams
-                                    .pin()
-                                    .get(&item.stream_id)
-                                    .map(|stream| {
-                                        stream.with_extent(eid, |ext| {
-                                            if ext.committed_offset() != sm_ext.end_offset {
-                                                ext.correct_seal_offset(sm_ext.end_offset);
-                                            }
-                                            ext.mark_flush_authorized();
-                                        });
-                                        stream.start_flush(eid)
-                                    })
-                                    .unwrap_or(false);
-                                if should_enqueue
-                                    && let Some(ref tx) = store.flush_tx
-                                    && tx
-                                        .try_send(FlushRequest {
-                                            stream_id: item.stream_id,
-                                            extent_id: eid,
-                                            start_offset: sm_ext.start_offset,
-                                            end_offset: sm_ext.end_offset,
-                                            epoch: item.epoch,
-                                            check_exists_before_put: true,
-                                        })
-                                        .is_err()
-                                    && let Some(s) = store.streams.pin().get(&item.stream_id)
-                                {
-                                    s.finish_flush(eid);
-                                }
-                            }
-                            _ => {
-                                // Extent was empty or beyond SM's sealed epoch boundary: safe to unpin.
-                                store.unpin_journal_extent(item.stream_id, eid);
-                            }
-                        }
+                        let res = resolve_sm_extent(
+                            &sm,
+                            item.stream_id,
+                            eid,
+                            &sm_by_eid,
+                            window_truncated,
+                        )
+                        .await;
+                        store
+                            .reconcile_one_recovered_extent(
+                                item.stream_id,
+                                item.epoch,
+                                eid,
+                                res,
+                                true,
+                            )
+                            .await;
                     }
                 }
                 Err(e) => {
