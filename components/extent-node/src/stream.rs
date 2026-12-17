@@ -425,9 +425,10 @@ pub struct Stream {
     last_drop_log_ms: AtomicU64,
     suppressed_drop_logs: AtomicU64,
 
-    /// True when this stream was reconstructed from the local `JournalS3` ring-buffer
-    /// on ExtentNode startup and awaits epoch-fenced StreamManager reconciliation.
-    recovered_from_journal: AtomicBool,
+    /// Epoch reconstructed from the local `JournalS3` ring-buffer on ExtentNode
+    /// startup (`0` = none). Compared against the requested seal epoch so a live
+    /// successor epoch `E + 1` on the same node never leaks `recovered_from_journal`.
+    recovered_journal_epoch: AtomicU32,
 
     /// Optional weak back-reference to the owning `ExtentNodeStore` so abnormal
     /// `LeaderGuard` / `OwnedLeaderGuard` drops can spawn the real follower
@@ -481,19 +482,21 @@ impl Stream {
             arena_budget,
             last_drop_log_ms: AtomicU64::new(0),
             suppressed_drop_logs: AtomicU64::new(0),
-            recovered_from_journal: AtomicBool::new(false),
+            recovered_journal_epoch: AtomicU32::new(0),
             recovery_store: OnceLock::new(),
         }
     }
 
     #[inline]
-    pub fn is_recovered_from_journal(&self) -> bool {
-        self.recovered_from_journal.load(Ordering::Acquire)
+    pub fn is_recovered_from_journal_at(&self, epoch: Epoch) -> bool {
+        let ep = self.recovered_journal_epoch.load(Ordering::Acquire);
+        ep != 0 && ep == epoch.0
     }
 
     #[inline]
-    pub fn set_recovered_from_journal(&self, val: bool) {
-        self.recovered_from_journal.store(val, Ordering::Release);
+    pub fn set_recovered_journal_epoch(&self, epoch: Epoch) {
+        self.recovered_journal_epoch
+            .store(epoch.0, Ordering::Release);
     }
 
     /// Bind the node's per-core latency stats (called once when the stream is registered).

@@ -691,3 +691,68 @@ fn portable_engine_fallback_wraps_and_replays_cleanly() {
     }
     engine2.shutdown();
 }
+
+#[test]
+fn oversized_max_batch_bytes_config_and_on_disk_batch_fail_explicitly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("oversized-limit.ring");
+
+    // 1. Admission must reject max_batch_bytes above MAX_JOURNAL_BATCH_BYTES.
+    let cfg_too_big = JournalConfig {
+        path: path.clone(),
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 4,
+        max_batch_bytes: crate::MAX_JOURNAL_BATCH_BYTES + BLOCK_SIZE,
+        direct_io: false,
+        force_portable_engine: true,
+        ..JournalConfig::default()
+    };
+    let sink = Arc::new(RecordingSink::default());
+    assert!(
+        matches!(
+            JournalEngine::open_and_replay(cfg_too_big, sink),
+            Err(JournalError::InvalidConfig { .. })
+        ),
+        "max_batch_bytes exceeding format ceiling must be rejected upfront"
+    );
+
+    // 2. A valid-CRC on-disk header exceeding MAX_JOURNAL_BATCH_BYTES must return
+    //    Err(InvalidConfig) during replay rather than silently truncating to 0 batches.
+    let ring_data_bytes = 2 * 1024 * 1024u64 + (crate::MAX_JOURNAL_BATCH_BYTES as u64);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(RING_DATA_OFFSET + ring_data_bytes).unwrap();
+    let sb = Superblock {
+        ring_data_bytes,
+        superblock_seq: 0,
+        tail_lsn: 0,
+    };
+    let mut sb_blk = vec![0u8; BLOCK_SIZE];
+    sb.encode_into(&mut sb_blk);
+    file.write_all_at(&sb_blk, 0).unwrap();
+
+    let bad_aligned = (crate::MAX_JOURNAL_BATCH_BYTES + BLOCK_SIZE) as u32;
+    let hdr = BatchHeader {
+        magic: BATCH_MAGIC,
+        batch_lsn: 0,
+        payload_bytes: 64,
+        aligned_bytes: bad_aligned,
+        record_count: 1,
+        payload_crc32c: 0,
+    };
+    let mut blk = vec![0u8; BLOCK_SIZE];
+    hdr.encode_into(&mut blk[..BATCH_HEADER_SIZE]);
+    file.write_all_at(&blk, RING_DATA_OFFSET).unwrap();
+    file.sync_all().unwrap();
+
+    let res = crate::replay::scan_from_tail(&file, sb, 64 * 1024);
+    assert!(
+        matches!(res, Err(JournalError::InvalidConfig { .. })),
+        "valid-CRC on-disk batch exceeding MAX_JOURNAL_BATCH_BYTES must fail startup explicitly, got {res:?}"
+    );
+}

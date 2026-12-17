@@ -78,6 +78,10 @@ pub struct ExtentNodeStore {
     /// Non-blocking channel carrying proactive journal tail-reclamation `(StreamId, ExtentId)`
     /// requests from `en-journal-uring` to the ExtentNode reclaim task.
     pub(crate) reclaim_tx: OnceLock<Sender<(StreamId, ExtentId)>>,
+    /// Streams whose startup journal reconstruction failed (e.g. arena OOM or
+    /// replication error). Their journal pins are preserved rather than unpinned
+    /// by `handle_journal_reclaim` until resolved.
+    pub(crate) corrupt_journal_streams: parking_lot::Mutex<std::collections::HashSet<StreamId>>,
     /// Channel to send ExtentUpdate notifications to SM (Primary only).
     /// The SM connection task receives these and sends UPDATE_EXTENT frames.
     pub(crate) update_tx: Option<Sender<ExtentUpdate>>,
@@ -181,6 +185,7 @@ impl ExtentNodeStore {
             s3_client: OnceLock::new(),
             journal: OnceLock::new(),
             reclaim_tx: OnceLock::new(),
+            corrupt_journal_streams: parking_lot::Mutex::new(std::collections::HashSet::new()),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             last_snapshot_appends: AtomicU64::new(0),
@@ -299,6 +304,11 @@ impl ExtentNodeStore {
 
     /// Process a single proactive journal tail-reclamation target off the reactor thread.
     pub(crate) async fn handle_journal_reclaim(&self, stream_id: StreamId, extent_id: ExtentId) {
+        if self.is_corrupt_journal_stream(stream_id) {
+            // Preserve journal pins for streams that failed startup reconstruction
+            // rather than releasing un-reconstructed data on disk.
+            return;
+        }
         let (stream_opt, ext_state) = {
             let guard = self.streams.pin();
             match guard.get(&stream_id) {
@@ -356,6 +366,16 @@ impl ExtentNodeStore {
     #[inline]
     pub fn has_journal(&self) -> bool {
         self.journal.get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn mark_corrupt_journal_stream(&self, stream_id: StreamId) {
+        self.corrupt_journal_streams.lock().insert(stream_id);
+    }
+
+    #[inline]
+    pub(crate) fn is_corrupt_journal_stream(&self, stream_id: StreamId) -> bool {
+        self.corrupt_journal_streams.lock().contains(&stream_id)
     }
 
     #[inline]

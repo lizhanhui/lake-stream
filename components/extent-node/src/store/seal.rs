@@ -235,7 +235,7 @@ impl ExtentNodeStore {
                         first_timestamp_ms,
                         max_timestamp_ms,
                         producer_state,
-                        recovered_from_journal: stream.is_recovered_from_journal(),
+                        recovered_from_journal: stream.is_recovered_from_journal_at(epoch),
                     },
                     None,
                 );
@@ -285,7 +285,7 @@ impl ExtentNodeStore {
                         first_timestamp_ms,
                         max_timestamp_ms,
                         producer_state,
-                        recovered_from_journal: stream.is_recovered_from_journal(),
+                        recovered_from_journal: stream.is_recovered_from_journal_at(epoch),
                     },
                     None,
                 )
@@ -334,7 +334,7 @@ impl ExtentNodeStore {
                         first_timestamp_ms,
                         max_timestamp_ms,
                         producer_state,
-                        recovered_from_journal: stream.is_recovered_from_journal(),
+                        recovered_from_journal: stream.is_recovered_from_journal_at(epoch),
                     },
                     None,
                 )
@@ -836,7 +836,7 @@ impl ExtentNodeStore {
                             })
                             .unwrap_or(false)
                     });
-            if has_pending_pred || stream.is_recovered_from_journal() {
+            if has_pending_pred || stream.is_recovered_from_journal_at(epoch) {
                 was_primary_for_epoch = true;
             }
         }

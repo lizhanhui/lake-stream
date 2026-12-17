@@ -377,15 +377,15 @@ impl Allocator {
     }
 
     /// Score and fault-domain-select up to `desired` nodes from a pre-fetched
-    /// candidate pool (`alive`), preferring non-excluded, non-suspect nodes.
-    /// Used both by [`Self::pick_nodes_excluding`] and lazily as the concurrent-
-    /// isolation fallback in `SealMode::PlannedEvacuation` (ISO-10).
-    pub async fn select_from_candidates(
+    /// candidate pool (`alive`), preferring non-excluded, non-suspect nodes and
+    /// honoring `StorageClass::JournalS3` Primary eligibility.
+    pub async fn select_from_candidates_for_storage_class(
         &self,
         alive: Vec<NodeRow>,
         desired: usize,
         min_count: usize,
         exclude_addrs: &[String],
+        storage_class: StorageClass,
     ) -> Result<Vec<NodeRow>, StorageError> {
         if desired == 0 || min_count == 0 {
             return Err(InvalidRequestSnafu {
@@ -397,35 +397,37 @@ impl Allocator {
             self.store.get_all_node_metrics(),
             self.store.get_primary_counts_by_addr(),
         )?;
-        self.select_from_candidates_with_stats(
+        Self::select_from_candidates_with_stats_and_suspects(
+            &self.suspects,
             alive,
             &all_metrics,
             &primary_counts,
             desired,
             min_count,
             exclude_addrs,
+            storage_class.uses_journal(),
         )
     }
 
-    fn select_from_candidates_with_stats(
+    /// Score and fault-domain-select up to `desired` nodes from a pre-fetched
+    /// candidate pool (`alive`), preferring non-excluded, non-suspect nodes.
+    /// Used both by [`Self::pick_nodes_excluding`] and lazily as the concurrent-
+    /// isolation fallback in `SealMode::PlannedEvacuation` (ISO-10).
+    pub async fn select_from_candidates(
         &self,
         alive: Vec<NodeRow>,
-        all_metrics: &std::collections::HashMap<String, NodeMetrics>,
-        primary_counts: &std::collections::HashMap<String, u32>,
         desired: usize,
         min_count: usize,
         exclude_addrs: &[String],
     ) -> Result<Vec<NodeRow>, StorageError> {
-        Self::select_from_candidates_with_stats_and_suspects(
-            &self.suspects,
+        self.select_from_candidates_for_storage_class(
             alive,
-            all_metrics,
-            primary_counts,
             desired,
             min_count,
             exclude_addrs,
-            false,
+            StorageClass::S3,
         )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -849,5 +851,27 @@ mod tests {
         assert_eq!(all_j_snap.primary_counts.get("10.0.0.1:9801"), Some(&3));
         assert_eq!(all_j_snap.primary_counts.get("10.0.0.2:9801"), Some(&3));
         assert_eq!(all_j_snap.primary_counts.get("10.0.0.3:9801"), Some(&3));
+
+        // Planned-evacuation fallback path (`select_from_candidates_with_stats_and_suspects`
+        // with `require_journal_primary = true`) must reject a candidate pool where the sole
+        // journal-enabled node was excluded/drained and only RAM-only nodes survive.
+        let mut ram1 = make_node("ram-1", "az-a", "pg-1", "10.0.1.1:9801");
+        let mut ram2 = make_node("ram-2", "az-b", "pg-1", "10.0.1.2:9801");
+        ram1.journal_enabled = false;
+        ram2.journal_enabled = false;
+        let err = Allocator::select_from_candidates_with_stats_and_suspects(
+            &suspects,
+            vec![ram1, ram2],
+            &HashMap::new(),
+            &HashMap::new(),
+            3,
+            2,
+            &[],
+            true,
+        );
+        assert!(
+            err.is_err(),
+            "JournalS3 fallback selector must reject RAM-only candidate pools"
+        );
     }
 }

@@ -224,6 +224,9 @@ impl PreparedUring {
         };
 
         // Probe kernel opcode support upfront via `IORING_REGISTER_PROBE`.
+        // On kernels where `IORING_REGISTER_PROBE` is unavailable (e.g. Linux < 5.6
+        // returning EINVAL, which also lacks `IORING_OP_WRITE`), fall back directly
+        // to the portable reactor rather than assuming unsupported opcodes exist.
         let mut probe = Probe::new();
         let (supports_write_fixed, supports_write, supports_fsync, supports_poll_add) = match ring
             .submitter()
@@ -237,9 +240,10 @@ impl PreparedUring {
             ),
             Err(e) => {
                 warn!(
-                    "io_uring register_probe unavailable ({e}); assuming baseline opcodes and letting registration verify"
+                    "io_uring register_probe unavailable ({e}); cannot verify kernel opcodes safely — \
+                     falling back to portable pwrite+fdatasync journal reactor"
                 );
-                (true, true, true, true)
+                return None;
             }
         };
 
@@ -685,6 +689,11 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             }
 
             let phys_off = RING_DATA_OFFSET + (batch_lsn % ring_bytes);
+            let write_op_name = if fixed_buffers_registered {
+                "WriteFixed"
+            } else {
+                "Write"
+            };
             if let Err(e) = push_write_sqe(
                 &mut ring,
                 raw_fd,
@@ -698,9 +707,11 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 fixed_buffers_registered,
                 fixed_files_registered,
             ) {
-                error!("journal WriteFixed SQ submission failed: {e}");
+                error!("journal {write_op_name} SQ submission failed: {e}");
                 impaired.store(true, Ordering::Release);
-                sink.on_fatal_io_error(&format!("journal WriteFixed SQ submission failed: {e}"));
+                sink.on_fatal_io_error(&format!(
+                    "journal {write_op_name} SQ submission failed: {e}"
+                ));
                 free_slots.push_front(slot_idx);
                 break;
             }
@@ -940,9 +951,14 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                     if res >= 0 && (res as usize) == batch.expected_len {
                         batch.write_ok = true;
                     } else {
+                        let write_op_name = if fixed_buffers_registered {
+                            "WriteFixed"
+                        } else {
+                            "Write"
+                        };
                         let msg = if res < 0 {
                             format!(
-                                "journal WriteFixed failed: {}",
+                                "journal {write_op_name} failed: {}",
                                 std::io::Error::from_raw_os_error(-res)
                             )
                         } else {
@@ -988,6 +1004,11 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 // If `!batch.write_ok` on an fsync CQE, the WriteFixed failure was
                 // already reported and waiters failed; only report fresh fsync/write errors.
                 if !is_fsync_cqe || batch.write_ok {
+                    let write_op_name = if fixed_buffers_registered {
+                        "WriteFixed"
+                    } else {
+                        "Write"
+                    };
                     let msg = if is_fsync_cqe {
                         format!(
                             "journal linked fdatasync failed: {}",
@@ -995,7 +1016,7 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                         )
                     } else if res < 0 {
                         format!(
-                            "journal WriteFixed failed: {}",
+                            "journal {write_op_name} failed: {}",
                             std::io::Error::from_raw_os_error(-res)
                         )
                     } else {

@@ -28,7 +28,8 @@ use crossbeam_channel::Sender;
 
 pub use error::JournalError;
 pub use format::{
-    BATCH_HEADER_SIZE, BLOCK_SIZE, JournalRecord, MIN_RING_DATA_BYTES, RING_DATA_OFFSET,
+    BATCH_HEADER_SIZE, BLOCK_SIZE, JournalRecord, MAX_JOURNAL_BATCH_BYTES, MIN_RING_DATA_BYTES,
+    RING_DATA_OFFSET,
 };
 pub use replay::ReplayedBatch;
 use tracker::ExtentPinTracker;
@@ -198,6 +199,13 @@ impl JournalEngine {
         }
         let io_depth = config.io_depth.clamp(1, 256);
         let max_batch_bytes = format::align_up_4k(config.max_batch_bytes.max(BLOCK_SIZE * 2));
+        if max_batch_bytes > MAX_JOURNAL_BATCH_BYTES {
+            return Err(JournalError::InvalidConfig {
+                message: format!(
+                    "journal max_batch_bytes ({max_batch_bytes}) exceeds format limit ({MAX_JOURNAL_BATCH_BYTES})"
+                ),
+            });
+        }
 
         let dev = replay::open_device(&config.path, config.size_bytes, config.direct_io)?;
         let superblock = replay::load_or_init_superblock(&dev.file, dev.ring_data_bytes)?;

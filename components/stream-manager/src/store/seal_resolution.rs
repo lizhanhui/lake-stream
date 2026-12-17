@@ -367,11 +367,26 @@ impl StreamManagerStore {
                         .await
                         {
                             Ok(reply) => {
-                                info!(
-                                    "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={}",
-                                    stream_id, epoch, reply.extent_id, reply.end_offset
-                                );
-                                return build_primary_resolution(reply);
+                                if reply.recovered_from_journal
+                                    && rf >= 2
+                                    && !all_secondaries_unknown_stream
+                                {
+                                    warn!(
+                                        "Full-timeout Primary retry for RF={rf} stream {stream_id} epoch {epoch} \
+                                         returned recovered_from_journal=true while Secondaries did not all confirm \
+                                         UnknownStream; refusing un-replicated journal tail"
+                                    );
+                                } else {
+                                    info!(
+                                        "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={} (recovered_from_journal={})",
+                                        stream_id,
+                                        epoch,
+                                        reply.extent_id,
+                                        reply.end_offset,
+                                        reply.recovered_from_journal
+                                    );
+                                    return build_primary_resolution(reply);
+                                }
                             }
                             Err(e) => {
                                 warn!(

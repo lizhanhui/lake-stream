@@ -295,19 +295,26 @@ impl StreamManagerStore {
             } else {
                 quorum
             };
-            let available = if mode == SealMode::PlannedReexpand {
-                alive_nodes
-                    .iter()
-                    .filter(|n| !self.is_node_suspect(&n.addr))
-                    .count()
-            } else {
-                alive_nodes.len()
-            };
-            if available < min_required {
+            let eligible_nodes: Vec<&crate::metadata::NodeRow> =
+                if mode == SealMode::PlannedReexpand {
+                    alive_nodes
+                        .iter()
+                        .filter(|n| !self.is_node_suspect(&n.addr))
+                        .collect()
+                } else {
+                    alive_nodes.iter().collect()
+                };
+            let has_eligible_primary =
+                !storage_class.uses_journal() || eligible_nodes.iter().any(|n| n.journal_enabled);
+            if eligible_nodes.len() < min_required || !has_eligible_primary {
                 return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
                     configured_rf: replication_factor,
                     required_quorum: min_required,
-                    available_alive: available,
+                    available_alive: if has_eligible_primary {
+                        eligible_nodes.len()
+                    } else {
+                        0
+                    },
                 });
             }
             Some(alive_nodes)
@@ -468,11 +475,12 @@ impl StreamManagerStore {
                                 surviving.len()
                             );
                             self.allocator
-                                .select_from_candidates(
+                                .select_from_candidates_for_storage_class(
                                     surviving,
                                     replication_factor,
                                     quorum,
                                     &exclude_addrs,
+                                    storage_class,
                                 )
                                 .await
                                 .map_err(|_| alloc_err)?
