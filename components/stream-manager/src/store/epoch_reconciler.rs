@@ -612,10 +612,31 @@ impl StreamManagerStore {
     /// `StreamGate::try_acquire` per stream prior to pre-planning so active
     /// `seal` RPCs are skipped without consuming `AllocationSnapshot` counts.
     pub async fn reconcile_sweep(&self, limit: u32) -> Result<usize, StorageError> {
-        let Ok(_sweep_guard) = self.sweep_guard.try_lock() else {
+        let Ok(sweep_guard) = self.sweep_guard.try_lock() else {
+            self.sweep_rerun_requested.store(true, Ordering::SeqCst);
+            // Dekker double-check: if the previous holder already dropped
+            // `sweep_guard` and checked `sweep_rerun_requested == false` before
+            // our store, re-arm `transition_wake` now so the wakeup is never lost.
+            if let Ok(guard) = self.sweep_guard.try_lock() {
+                drop(guard);
+                if self.sweep_rerun_requested.swap(false, Ordering::SeqCst) {
+                    self.transition_wake().notify_one();
+                }
+            }
             return Ok(0);
         };
+        // Clear any stale rerun request captured before our `list_non_terminal_transitions`
+        // snapshot; any caller bouncing *after* this point will re-set it to `true`.
+        self.sweep_rerun_requested.store(false, Ordering::SeqCst);
+        let result = self.reconcile_sweep_locked(limit).await;
+        drop(sweep_guard);
+        if self.sweep_rerun_requested.swap(false, Ordering::SeqCst) {
+            self.transition_wake().notify_one();
+        }
+        result
+    }
 
+    async fn reconcile_sweep_locked(&self, limit: u32) -> Result<usize, StorageError> {
         let rows = self.store.list_non_terminal_transitions(limit).await?;
         let full_page = rows.len() >= limit as usize;
         const STUCK_THRESHOLD_SECS: i64 = 300;

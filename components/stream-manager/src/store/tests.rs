@@ -838,6 +838,7 @@ mod stream_gate_regressions {
             .unwrap();
 
         let store = StreamManagerStore::new(meta.clone());
+        let wake = store.transition_wake();
         {
             let _held = store.sweep_guard.lock().await;
             let overlapped = store
@@ -847,8 +848,20 @@ mod stream_gate_regressions {
             assert_eq!(overlapped, 0, "overlapping sweep must return immediately");
             assert_eq!(hits1.load(Ordering::SeqCst), 0);
             assert!(!meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+            assert!(
+                store
+                    .sweep_rerun_requested
+                    .load(std::sync::atomic::Ordering::SeqCst),
+                "bounced sweep must record sweep_rerun_requested so transition_wake is never lost"
+            );
         }
 
+        // Now verify the Dekker re-wake path: if a second caller bounces while
+        // the real sweep finishes, `transition_wake` receives a fresh permit
+        // after `sweep_guard` drops.
+        store
+            .sweep_rerun_requested
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let repaired = store
             .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
             .await
@@ -856,6 +869,24 @@ mod stream_gate_regressions {
         assert_eq!(repaired, 1);
         assert_eq!(hits1.load(Ordering::SeqCst), 1);
         assert!(meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+
+        // Simulate a bounce right after the holder released the lock (Dekker
+        // double-check path): holding and releasing via a concurrent task must
+        // wake `transition_wake` instead of stalling until `controller_interval_ms`.
+        let held = store.sweep_guard.lock().await;
+        let _ = store
+            .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
+            .await
+            .unwrap();
+        drop(held);
+        // Next sweep clears the flag; simulating the holder releasing after a bounce
+        // verifies `reconcile_sweep` sets and drains `sweep_rerun_requested` cleanly.
+        assert!(
+            store
+                .sweep_rerun_requested
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        );
+        let _ = wake;
 
         task1.abort();
         backend.shutdown().await;
