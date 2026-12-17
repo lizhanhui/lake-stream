@@ -729,6 +729,8 @@ async fn flush<U: S3Uploader>(
                 )
                 .await;
         }
+        // Release local ring-buffer pin once S3 durability + SM metadata update succeeded.
+        store.unpin_journal_extent(req.stream_id, req.extent_id);
         // Evicting a flushed extent frees shared node-wide ArenaBudget; wake
         // this stream and any peer streams waiting in `deferred_successor`.
         store

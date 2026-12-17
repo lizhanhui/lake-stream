@@ -569,6 +569,23 @@ pub struct ExtentNodeConfig {
     /// `(stream_id, epoch, phase, duration_us)` in the cold-path slow-event ring (`0` = disabled).
     /// Defaults to `1000` (1 ms).
     pub slow_append_threshold_us: u64,
+
+    /// Optional local block device (e.g. `/dev/nvme1n1`) or preallocated file path
+    /// for the `StorageClass::JournalS3` circular ring-buffer journal (`""` = disabled).
+    pub journal_path: String,
+
+    /// Size in bytes for a file-backed local journal (`10 GiB` default; `0` uses the
+    /// full size of an existing block device or file).
+    pub journal_size_bytes: u64,
+
+    /// Maximum concurrent in-flight `io_uring` `WriteFixed` operations (default: `64`).
+    pub journal_io_depth: usize,
+
+    /// Maximum 4 KiB-aligned group-commit batch buffer size in bytes (default: `512 KiB`).
+    pub journal_max_batch_bytes: usize,
+
+    /// Use `O_DIRECT` for the local journal (default: `true`; auto-falls back on `tmpfs`).
+    pub journal_direct_io: bool,
 }
 
 impl Default for ExtentNodeConfig {
@@ -617,6 +634,11 @@ impl Default for ExtentNodeConfig {
             producer_id_expiration_ms: DEFAULT_PRODUCER_ID_EXPIRATION_MS,
             stats_level: DEFAULT_STATS_LEVEL.to_string(),
             slow_append_threshold_us: DEFAULT_SLOW_THRESHOLD_US,
+            journal_path: String::new(),
+            journal_size_bytes: 10 * 1024 * 1024 * 1024,
+            journal_io_depth: 64,
+            journal_max_batch_bytes: 512 * 1024,
+            journal_direct_io: true,
         }
     }
 }

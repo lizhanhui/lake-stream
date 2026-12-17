@@ -436,6 +436,50 @@ pub fn init_otlp_metrics(
         |s| s.s3_flushed_bytes_total
     );
 
+    // Local io_uring journal (`StorageClass::JournalS3`)
+    obs_u64_counter!(
+        "en_journal_writes_total",
+        "Monotonic JournalS3 records written to local ring buffer",
+        "1",
+        |s| s.journal_writes_total
+    );
+    obs_u64_counter!(
+        "en_journal_bytes_written_total",
+        "Monotonic aligned bytes persisted to local ring buffer",
+        "By",
+        |s| s.journal_bytes_written_total
+    );
+    obs_u64_counter!(
+        "en_journal_batches_total",
+        "Monotonic group-commit batches persisted to local journal",
+        "1",
+        |s| s.journal_batches_total
+    );
+    obs_u64_gauge!(
+        "en_journal_inflight_io",
+        "Current in-flight io_uring journal writes",
+        "1",
+        |s| s.journal_inflight_io
+    );
+    obs_u64_gauge!(
+        "en_journal_used_bytes",
+        "Retained bytes in local journal ring buffer",
+        "By",
+        |s| s.journal_used_bytes
+    );
+    obs_u64_gauge!(
+        "en_journal_capacity_bytes",
+        "Usable ring capacity of local journal",
+        "By",
+        |s| s.journal_capacity_bytes
+    );
+    obs_u64_gauge!(
+        "en_journal_sync_duration_us",
+        "Max observed journal sync duration in microseconds",
+        "us",
+        |s| s.journal_sync_duration_us_max
+    );
+
     // CPU & TCP connections
     obs_u64_gauge!("en_cpu_cores", "Host logical CPU cores", "1", |s| s
         .cpu_cores);

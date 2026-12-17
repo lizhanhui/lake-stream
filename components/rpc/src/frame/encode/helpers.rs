@@ -18,6 +18,7 @@ pub(super) fn to_fb_storage_class(sc: StorageClass) -> fb::StorageClass {
     match sc {
         StorageClass::S3 => fb::StorageClass::S3,
         StorageClass::Memory => fb::StorageClass::Memory,
+        StorageClass::JournalS3 => fb::StorageClass::JournalS3,
     }
 }
 
@@ -110,6 +111,7 @@ pub(super) fn build_fb_node_detail<'a>(
             drain_safe: node.drain_safe,
             has_drain_mode: node.drain_mode.is_some(),
             drain_mode: to_fb_isolate_mode(node.drain_mode.unwrap_or_default()),
+            journal_enabled: node.journal_enabled,
         },
     )
 }

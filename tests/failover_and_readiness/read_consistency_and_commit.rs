@@ -359,6 +359,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                                     first_timestamp_ms: 1000,
                                     max_timestamp_ms: 1007,
                                     producer_state: None,
+                                    recovered_from_journal: false,
                                 },
                                 None,
                             );

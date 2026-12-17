@@ -265,6 +265,43 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         s.secondary_heals_ok_total
     );
 
+    // Local io_uring journal (`StorageClass::JournalS3`)
+    counter_u64!(
+        "en_journal_writes_total",
+        "Monotonic count of JournalS3 records submitted to the local io_uring ring buffer.",
+        s.journal_writes_total
+    );
+    counter_u64!(
+        "en_journal_bytes_written_total",
+        "Monotonic aligned bytes persisted to the local io_uring ring buffer.",
+        s.journal_bytes_written_total
+    );
+    counter_u64!(
+        "en_journal_batches_total",
+        "Monotonic count of group-commit batches persisted to the local journal.",
+        s.journal_batches_total
+    );
+    gauge_u64!(
+        "en_journal_inflight_io",
+        "Current concurrent in-flight io_uring WriteFixed operations.",
+        s.journal_inflight_io
+    );
+    gauge_u64!(
+        "en_journal_used_bytes",
+        "Current retained bytes in the local journal ring buffer awaiting S3 flush.",
+        s.journal_used_bytes
+    );
+    gauge_u64!(
+        "en_journal_capacity_bytes",
+        "Usable ring data capacity of the local journal in bytes.",
+        s.journal_capacity_bytes
+    );
+    gauge_u64!(
+        "en_journal_sync_duration_us",
+        "Maximum observed io_uring RWF_DSYNC batch completion duration in microseconds.",
+        s.journal_sync_duration_us_max
+    );
+
     // S3 flusher
     gauge_u64!(
         "en_s3_flush_in_flight",

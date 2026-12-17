@@ -30,6 +30,7 @@ impl StreamClient {
                 availability_zone: availability_zone.to_string(),
                 placement_group: placement_group.to_string(),
                 incarnation_id: 0,
+                journal_enabled: false,
             },
             None,
         );

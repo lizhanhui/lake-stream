@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use crate::metadata::{AllocationSnapshot, MetadataStore, NodeRow};
 use common::errors::{InvalidRequestSnafu, ResourceExhaustedSnafu, StorageError};
-use common::types::NodeMetrics;
+use common::types::{NodeMetrics, StorageClass};
 
 /// Safety TTL for suspect entries so decommissioned addresses cannot accumulate
 /// indefinitely in memory. Under the Single-Leader SM model, every `Connect` and
@@ -224,7 +224,18 @@ impl Allocator {
         desired: usize,
         min_count: usize,
     ) -> Result<Vec<NodeRow>, StorageError> {
-        self.pick_nodes_excluding(desired, min_count, &[]).await
+        self.pick_nodes_excluding_for_storage_class(desired, min_count, &[], StorageClass::S3)
+            .await
+    }
+
+    pub async fn pick_nodes_for_storage_class(
+        &self,
+        desired: usize,
+        min_count: usize,
+        storage_class: StorageClass,
+    ) -> Result<Vec<NodeRow>, StorageError> {
+        self.pick_nodes_excluding_for_storage_class(desired, min_count, &[], storage_class)
+            .await
     }
 
     /// Like [`pick_nodes`], but prefers alive nodes NOT in `exclude_addrs`
@@ -237,6 +248,26 @@ impl Allocator {
         min_count: usize,
         exclude_addrs: &[String],
     ) -> Result<Vec<NodeRow>, StorageError> {
+        self.pick_nodes_excluding_for_storage_class(
+            desired,
+            min_count,
+            exclude_addrs,
+            StorageClass::S3,
+        )
+        .await
+    }
+
+    /// Storage-class-aware variant of [`pick_nodes_excluding`]: for
+    /// [`StorageClass::JournalS3`], guarantees `picked[0]` (Primary) has
+    /// `journal_enabled == true` while allowing fault-domain-diverse Secondaries
+    /// on any `Alive` node.
+    pub async fn pick_nodes_excluding_for_storage_class(
+        &self,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+        storage_class: StorageClass,
+    ) -> Result<Vec<NodeRow>, StorageError> {
         if desired == 0 || min_count == 0 {
             return Err(InvalidRequestSnafu {
                 message: "replication_factor must be >= 1",
@@ -244,7 +275,13 @@ impl Allocator {
             .build());
         }
         let mut snapshot = self.store.get_allocation_snapshot().await?;
-        self.pick_from_snapshot(&mut snapshot, desired, min_count, exclude_addrs)
+        self.pick_from_snapshot_for_storage_class(
+            &mut snapshot,
+            desired,
+            min_count,
+            exclude_addrs,
+            storage_class,
+        )
     }
 
     /// Synchronously select up to `desired` nodes from a pre-fetched
@@ -261,21 +298,58 @@ impl Allocator {
         min_count: usize,
         exclude_addrs: &[String],
     ) -> Result<Vec<NodeRow>, StorageError> {
-        Self::pick_from_snapshot_with_suspects(
+        self.pick_from_snapshot_for_storage_class(
+            snapshot,
+            desired,
+            min_count,
+            exclude_addrs,
+            StorageClass::S3,
+        )
+    }
+
+    pub fn pick_from_snapshot_for_storage_class(
+        &self,
+        snapshot: &mut AllocationSnapshot,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+        storage_class: StorageClass,
+    ) -> Result<Vec<NodeRow>, StorageError> {
+        Self::pick_from_snapshot_with_suspects_and_class(
             &self.suspects,
             snapshot,
             desired,
             min_count,
             exclude_addrs,
+            storage_class,
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn pick_from_snapshot_with_suspects(
         suspects: &SuspectRegistry,
         snapshot: &mut AllocationSnapshot,
         desired: usize,
         min_count: usize,
         exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
+        Self::pick_from_snapshot_with_suspects_and_class(
+            suspects,
+            snapshot,
+            desired,
+            min_count,
+            exclude_addrs,
+            StorageClass::S3,
+        )
+    }
+
+    pub(crate) fn pick_from_snapshot_with_suspects_and_class(
+        suspects: &SuspectRegistry,
+        snapshot: &mut AllocationSnapshot,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+        storage_class: StorageClass,
     ) -> Result<Vec<NodeRow>, StorageError> {
         if desired == 0 || min_count == 0 {
             return Err(InvalidRequestSnafu {
@@ -291,6 +365,7 @@ impl Allocator {
             desired,
             min_count,
             exclude_addrs,
+            storage_class.uses_journal(),
         )?;
         if let Some(primary) = picked.first() {
             *snapshot
@@ -349,9 +424,11 @@ impl Allocator {
             desired,
             min_count,
             exclude_addrs,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn select_from_candidates_with_stats_and_suspects(
         suspects: &SuspectRegistry,
         alive: Vec<NodeRow>,
@@ -360,6 +437,7 @@ impl Allocator {
         desired: usize,
         min_count: usize,
         exclude_addrs: &[String],
+        require_journal_primary: bool,
     ) -> Result<Vec<NodeRow>, StorageError> {
         let non_excluded_non_suspect: Vec<NodeRow> = alive
             .iter()
@@ -368,7 +446,10 @@ impl Allocator {
             })
             .cloned()
             .collect();
-        let candidates: Vec<NodeRow> = if non_excluded_non_suspect.len() >= min_count {
+        let candidates: Vec<NodeRow> = if non_excluded_non_suspect.len() >= min_count
+            && (!require_journal_primary
+                || non_excluded_non_suspect.iter().any(|n| n.journal_enabled))
+        {
             non_excluded_non_suspect
         } else if !exclude_addrs.is_empty() {
             let non_excluded: Vec<NodeRow> = alive
@@ -376,7 +457,9 @@ impl Allocator {
                 .filter(|n| !exclude_addrs.iter().any(|ex| ex == &n.addr))
                 .cloned()
                 .collect();
-            if non_excluded.len() >= min_count {
+            if non_excluded.len() >= min_count
+                && (!require_journal_primary || non_excluded.iter().any(|n| n.journal_enabled))
+            {
                 non_excluded
             } else {
                 alive
@@ -405,6 +488,22 @@ impl Allocator {
             })
             .collect();
         scored.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        if require_journal_primary {
+            let Some(pos) = scored
+                .iter()
+                .position(|&(idx, _)| candidates[idx].journal_enabled)
+            else {
+                return Err(ResourceExhaustedSnafu {
+                    message: "JournalS3 stream requires at least 1 alive ExtentNode with journal_enabled=true".to_string(),
+                }
+                .build());
+            };
+            // Pin the best journal-enabled node to index 0 so it is chosen first as Primary,
+            // while preserving fault-domain diversity for the remaining Secondary replicas.
+            let best_journal = scored.remove(pos);
+            scored.insert(0, best_journal);
+        }
 
         Ok(Self::select_fault_domain_diverse(
             &candidates,
@@ -495,6 +594,7 @@ mod tests {
             availability_zone: az.into(),
             placement_group: pg.into(),
             incarnation_id: 1,
+            journal_enabled: false,
         }
     }
 
@@ -678,5 +778,76 @@ mod tests {
         assert_eq!(snapshot.primary_counts.get("10.0.0.1:9801"), Some(&3));
         assert_eq!(snapshot.primary_counts.get("10.0.0.2:9801"), Some(&3));
         assert_eq!(snapshot.primary_counts.get("10.0.0.3:9801"), Some(&3));
+    }
+
+    #[test]
+    fn journal_s3_placement_requires_journal_enabled_primary_and_allows_ram_secondaries() {
+        let suspects = SuspectRegistry::default();
+        let mut n1 = make_node("en-1", "10.0.0.1:9801", "az-1", "pg-1");
+        let mut n2 = make_node("en-2", "10.0.0.2:9801", "az-2", "pg-1");
+        let mut n3 = make_node("en-3", "10.0.0.3:9801", "az-3", "pg-1");
+
+        // Zero journal-enabled nodes -> JournalS3 fails closed with ResourceExhausted.
+        let mut no_j_snap = AllocationSnapshot {
+            alive_nodes: vec![n1.clone(), n2.clone(), n3.clone()],
+            node_metrics: HashMap::new(),
+            primary_counts: HashMap::new(),
+        };
+        assert!(
+            Allocator::pick_from_snapshot_with_suspects_and_class(
+                &suspects,
+                &mut no_j_snap,
+                3,
+                3,
+                &[],
+                StorageClass::JournalS3,
+            )
+            .is_err()
+        );
+
+        // Only en-2 has a local journal -> en-2 MUST be selected as Primary (index 0),
+        // while en-1 and en-3 serve as RAM-only Secondaries.
+        n2.journal_enabled = true;
+        let mut one_j_snap = AllocationSnapshot {
+            alive_nodes: vec![n1.clone(), n2.clone(), n3.clone()],
+            node_metrics: HashMap::new(),
+            primary_counts: HashMap::new(),
+        };
+        let picked = Allocator::pick_from_snapshot_with_suspects_and_class(
+            &suspects,
+            &mut one_j_snap,
+            3,
+            3,
+            &[],
+            StorageClass::JournalS3,
+        )
+        .expect("should place JournalS3 Primary on en-2");
+        assert_eq!(picked.len(), 3);
+        assert_eq!(picked[0].node_id, "en-2");
+        assert!(picked[0].journal_enabled);
+
+        // All 3 nodes journal-enabled -> Primaries still balance 3/3/3 across waves.
+        n1.journal_enabled = true;
+        n3.journal_enabled = true;
+        let mut all_j_snap = AllocationSnapshot {
+            alive_nodes: vec![n1, n2, n3],
+            node_metrics: HashMap::new(),
+            primary_counts: HashMap::new(),
+        };
+        for _ in 0..9 {
+            let p = Allocator::pick_from_snapshot_with_suspects_and_class(
+                &suspects,
+                &mut all_j_snap,
+                3,
+                3,
+                &[],
+                StorageClass::JournalS3,
+            )
+            .unwrap();
+            assert!(p[0].journal_enabled);
+        }
+        assert_eq!(all_j_snap.primary_counts.get("10.0.0.1:9801"), Some(&3));
+        assert_eq!(all_j_snap.primary_counts.get("10.0.0.2:9801"), Some(&3));
+        assert_eq!(all_j_snap.primary_counts.get("10.0.0.3:9801"), Some(&3));
     }
 }

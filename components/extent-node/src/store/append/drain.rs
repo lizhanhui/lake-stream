@@ -699,9 +699,11 @@ impl ExtentNodeStore {
             }
         }
 
+        let uses_journal = view.storage_class.uses_journal();
+        let needs_ack_queue = !is_standalone || uses_journal;
         let writer = state.active_writer_mut().unwrap();
         writer.publish_deferred(deferred);
-        if !is_standalone && !committed.is_empty() {
+        if needs_ack_queue && !committed.is_empty() {
             let first_bp = committed[0].byte_pos;
             let last = committed.last().unwrap();
             let end_bp = last.byte_pos + ENTRY_HEADER_SIZE as u64 + last.payload_len as u64;
@@ -724,7 +726,7 @@ impl ExtentNodeStore {
                     timestamp_ms,
                 } => {
                     let job = &jobs[job_idx];
-                    let already_quorum = is_standalone
+                    let already_quorum = (!uses_journal && is_standalone)
                         || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                     if already_quorum {
                         if let Some(ref tx) = job.response_tx {
@@ -792,7 +794,7 @@ impl ExtentNodeStore {
             self.metrics
                 .record_primary_append(committed.len() as u64, total_bytes);
 
-            if is_standalone {
+            if !needs_ack_queue {
                 for entry in &committed {
                     let job = &jobs[entry.job_idx];
                     if let Some(ref tx) = job.response_tx {
@@ -855,6 +857,28 @@ impl ExtentNodeStore {
                             received_at: job.received_at,
                         });
                     }
+                }
+                if uses_journal {
+                    let batch_extent_id = committed[0].extent_id;
+                    let last_c = committed.last().unwrap();
+                    let max_offset = last_c.offset.0 + (last_c.offset_span - 1) as u64;
+                    let j_seqs = if committed.iter().any(|e| e.sequence.is_enabled()) {
+                        committed.iter().map(|e| e.sequence).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    self.submit_journal_record(journal::JournalRecord::AppendEntries {
+                        stream_id,
+                        epoch,
+                        extent_id: batch_extent_id,
+                        start_offset: committed[0].offset.0,
+                        max_offset,
+                        start_byte_pos: committed[0].byte_pos,
+                        entry_count: committed.len() as u32,
+                        offset_span: batch_total_span,
+                        sequences: j_seqs,
+                        raw_entries: batch_arena_slice.clone().unwrap_or_default(),
+                    });
                 }
                 if view.has_secondaries() {
                     let batch_extent_id = committed[0].extent_id;

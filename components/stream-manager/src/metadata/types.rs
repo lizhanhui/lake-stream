@@ -433,6 +433,8 @@ pub struct NodeRow {
     pub placement_group: String,
     /// Current registration incarnation (populated by `get_alive_nodes`, 0 otherwise).
     pub incarnation_id: u64,
+    /// Whether this ExtentNode has an active local disk journal for `StorageClass::JournalS3`.
+    pub journal_enabled: bool,
 }
 
 /// Cluster-wide S3 rolling-update / drain safety snapshot (`CARBON-009`).

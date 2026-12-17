@@ -410,7 +410,12 @@ impl StreamManagerStore {
             }
             let nodes = match self
                 .allocator
-                .pick_nodes_excluding(replication_factor, quorum, &exclude_addrs)
+                .pick_nodes_excluding_for_storage_class(
+                    replication_factor,
+                    quorum,
+                    &exclude_addrs,
+                    storage_class,
+                )
                 .await
             {
                 Ok(fresh) => fresh,
@@ -492,7 +497,7 @@ impl StreamManagerStore {
                 effective_sealed_extent_id,
                 effective_end_offset,
             } => {
-                if primary_lost_state && storage_class == StorageClass::S3 {
+                if primary_lost_state && storage_class.uses_s3() {
                     self.flush_sealed_epoch_on_primary_loss(
                         &old_replicas,
                         stream_id,

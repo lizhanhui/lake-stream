@@ -28,7 +28,7 @@ impl MySqlMetadataBackend {
         let node_rows = if let Some(ref nid) = target_id {
             sqlx::query(
                 "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, \
-                        placement_group, incarnation_id, \
+                        placement_group, incarnation_id, journal_enabled, \
                         GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, last_heartbeat, NOW(3)), 0)) AS hb_age_us \
                  FROM node WHERE node_id = ?",
             )
@@ -38,7 +38,7 @@ impl MySqlMetadataBackend {
         } else {
             sqlx::query(
                 "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, \
-                        placement_group, incarnation_id, \
+                        placement_group, incarnation_id, journal_enabled, \
                         GREATEST(0, COALESCE(TIMESTAMPDIFF(MICROSECOND, last_heartbeat, NOW(3)), 0)) AS hb_age_us \
                  FROM node ORDER BY node_id ASC",
             )
@@ -181,7 +181,7 @@ impl MySqlMetadataBackend {
                INNER JOIN stream s ON e.stream_id = s.stream_id \
                LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-               WHERE s.storage_class = 0 \
+               WHERE s.storage_class IN (0, 2) \
                  AND e.state = ? \
                  AND e.start_offset < e.end_offset \
                GROUP BY e.stream_id, e.extent_id, e.epoch \
@@ -232,7 +232,7 @@ impl MySqlMetadataBackend {
                  INNER JOIN stream s ON e.stream_id = s.stream_id \
                  LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
                  LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-                 WHERE s.storage_class = 0 \
+                 WHERE s.storage_class IN (0, 2) \
                    AND e.state = ? \
                    AND e.start_offset < e.end_offset \
                  GROUP BY e.stream_id, e.extent_id \
@@ -277,7 +277,7 @@ impl MySqlMetadataBackend {
                INNER JOIN stream s ON e.stream_id = s.stream_id \
                LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-               WHERE s.storage_class = 0 \
+               WHERE s.storage_class IN (0, 2) \
                  AND e.state = ? \
                GROUP BY e.stream_id, e.extent_id, e.epoch, s.replication_factor \
                HAVING NOT EXISTS ( \
@@ -316,6 +316,11 @@ impl MySqlMetadataBackend {
             let availability_zone: String = r.get("availability_zone");
             let placement_group: String = r.get("placement_group");
             let incarnation_id: u64 = r.get("incarnation_id");
+            let journal_enabled = r
+                .try_get::<u8, _>("journal_enabled")
+                .or_else(|_| r.try_get::<i8, _>("journal_enabled").map(|v| v as u8))
+                .unwrap_or(0)
+                != 0;
             let hb_age_us = r.get::<i64, _>("hb_age_us").max(0) as u64;
             let last_heartbeat_age_ms = hb_age_us / 1000;
 
@@ -357,6 +362,7 @@ impl MySqlMetadataBackend {
                 unflushed_immutable_s3_count,
                 at_risk_immutable_s3_count,
                 drain_safe,
+                journal_enabled,
             });
         }
 
@@ -482,7 +488,7 @@ impl MySqlMetadataBackend {
                AND e.start_offset < e.end_offset \
                AND e.immutable_at IS NOT NULL \
                AND e.immutable_at < NOW(3) - INTERVAL ? SECOND \
-               AND s.storage_class = 0 \
+               AND s.storage_class IN (0, 2) \
                AND s.replication_factor >= 1 \
              ORDER BY e.immutable_at ASC",
         )
@@ -522,6 +528,11 @@ impl MySqlMetadataBackend {
             .try_get::<u64, _>("incarnation_id")
             .or_else(|_| r.try_get::<i64, _>("incarnation_id").map(|v| v as u64))
             .unwrap_or(0);
+        let journal_enabled = r
+            .try_get::<u8, _>("journal_enabled")
+            .or_else(|_| r.try_get::<i8, _>("journal_enabled").map(|v| v as u8))
+            .unwrap_or(0)
+            != 0;
         NodeRow {
             node_id: r.get("node_id"),
             addr: r.get("addr"),
@@ -531,6 +542,7 @@ impl MySqlMetadataBackend {
             availability_zone: r.get("availability_zone"),
             placement_group: r.get("placement_group"),
             incarnation_id,
+            journal_enabled,
         }
     }
 

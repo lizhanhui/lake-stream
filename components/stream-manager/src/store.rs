@@ -77,6 +77,7 @@ struct SealPrepareReply {
     max_timestamp_ms: u64,
     predecessors: Vec<common::types::ExtentSummary>,
     producer_state: Option<Bytes>,
+    recovered_from_journal: bool,
 }
 
 /// Authoritative result of sealing `(stream_id, epoch)` across Primary / Secondary quorum.
@@ -278,6 +279,7 @@ async fn seal_extent_node_pooled(
             first_timestamp_ms,
             max_timestamp_ms,
             producer_state,
+            recovered_from_journal,
             ..
         } => Ok(SealPrepareReply {
             extent_id,
@@ -287,6 +289,7 @@ async fn seal_extent_node_pooled(
             max_timestamp_ms,
             predecessors,
             producer_state,
+            recovered_from_journal,
         }),
         other => Err(InternalSnafu {
             message: format!(

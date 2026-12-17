@@ -1,5 +1,6 @@
 mod append;
 mod forward;
+mod journal_replay;
 mod read;
 mod register;
 mod seal;
@@ -72,6 +73,8 @@ pub struct ExtentNodeStore {
     /// S3 client for flushed extent storage (None when s3_bucket is empty).
     /// Initialized via `set_s3_client()` after construction (OnceLock for async init).
     pub(crate) s3_client: OnceLock<Arc<S3Client>>,
+    /// Optional local `io_uring` ring-buffer journal engine for `StorageClass::JournalS3` Primaries.
+    pub(crate) journal: OnceLock<Arc<journal::JournalEngine>>,
     /// Channel to send ExtentUpdate notifications to SM (Primary only).
     /// The SM connection task receives these and sends UPDATE_EXTENT frames.
     pub(crate) update_tx: Option<Sender<ExtentUpdate>>,
@@ -122,6 +125,40 @@ pub struct ExtentNodeStore {
     pub(crate) self_ref: OnceLock<std::sync::Weak<Self>>,
 }
 
+/// Bridges contiguous durable completions from `components/journal` back into
+/// `ExtentNodeStore` without creating an `Arc` cycle or coupling `journal` to `extent-node`.
+pub(crate) struct ExtentNodeJournalSink {
+    store: std::sync::Weak<ExtentNodeStore>,
+}
+
+impl ExtentNodeJournalSink {
+    pub(crate) fn new(store: &Arc<ExtentNodeStore>) -> Self {
+        Self {
+            store: Arc::downgrade(store),
+        }
+    }
+}
+
+impl journal::CompletionSink for ExtentNodeJournalSink {
+    fn on_stream_durable(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        max_offset: u64,
+    ) {
+        if let Some(store) = self.store.upgrade() {
+            store.on_journal_durable(stream_id, epoch, extent_id, max_offset);
+        }
+    }
+
+    fn on_fatal_io_error(&self, message: &str) {
+        if let Some(store) = self.store.upgrade() {
+            store.on_journal_fatal_error(message);
+        }
+    }
+}
+
 impl ExtentNodeStore {
     /// Create a new store in standalone mode (no replication) with default arena capacity.
     pub fn new() -> Self {
@@ -133,6 +170,7 @@ impl ExtentNodeStore {
             downstream: OnceLock::new(),
             urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
+            journal: OnceLock::new(),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             last_snapshot_appends: AtomicU64::new(0),
@@ -172,6 +210,117 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         for (_, stream) in guard.iter() {
             stream.set_recovery_store(weak.clone());
+        }
+    }
+
+    /// Attach the local ring-buffer [`journal::JournalEngine`] for `StorageClass::JournalS3`.
+    pub fn set_journal(&self, engine: Arc<journal::JournalEngine>) {
+        let _ = self.journal.set(engine);
+    }
+
+    #[inline]
+    pub fn journal(&self) -> Option<&Arc<journal::JournalEngine>> {
+        self.journal.get()
+    }
+
+    #[inline]
+    pub fn has_journal(&self) -> bool {
+        self.journal.get().is_some()
+    }
+
+    #[inline]
+    pub fn is_journal_impaired(&self) -> bool {
+        self.journal.get().is_some_and(|j| j.is_impaired())
+    }
+
+    /// Unpin a flushed extent from the local journal ring-buffer (no-op if unconfigured).
+    #[inline]
+    pub(crate) fn unpin_journal_extent(&self, stream_id: StreamId, extent_id: ExtentId) {
+        if let Some(j) = self.journal.get() {
+            j.unpin_extent(stream_id, extent_id);
+        }
+    }
+
+    /// Unpin all extents belonging to `stream_id` from the local journal ring-buffer.
+    #[inline]
+    pub(crate) fn unpin_journal_stream(&self, stream_id: StreamId) {
+        if let Some(j) = self.journal.get() {
+            j.unpin_stream(stream_id);
+        }
+    }
+
+    /// Validate that the local journal is configured, healthy, and has ring capacity
+    /// for `approx_payload_bytes` before mutating a `JournalS3` Primary's RAM arena.
+    #[inline]
+    pub(crate) fn check_journal_writable(
+        &self,
+        approx_payload_bytes: usize,
+    ) -> Result<(), (ErrorCode, String)> {
+        let Some(j) = self.journal.get() else {
+            return Err((
+                ErrorCode::ResourceExhausted,
+                "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
+            ));
+        };
+        j.check_writable(approx_payload_bytes).map_err(|e| match e {
+            journal::JournalError::RecordTooLarge { .. } => {
+                (ErrorCode::PayloadTooLarge, e.to_string())
+            }
+            journal::JournalError::RingFull { .. } => (ErrorCode::ResourceExhausted, e.to_string()),
+            other => (ErrorCode::InternalError, other.to_string()),
+        })
+    }
+
+    /// Submit a Primary-only journal record non-blockingly to the local `io_uring` reactor.
+    #[inline]
+    pub(crate) fn submit_journal_record(&self, record: journal::JournalRecord) {
+        if let Some(j) = self.journal.get()
+            && let Err(e) = j.submit(record)
+        {
+            warn!("journal submit failed: {e}");
+        }
+    }
+
+    /// Called by [`ExtentNodeJournalSink`] when the journal reactor advances contiguous
+    /// durability for `(stream_id, epoch, extent_id, max_offset)`.
+    pub(crate) fn on_journal_durable(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        max_offset: u64,
+    ) {
+        let ready_seals = {
+            let guard = self.streams.pin();
+            let Some(stream) = guard.get(&stream_id) else {
+                return;
+            };
+            let Some(aq) = stream.ack_queue() else {
+                return;
+            };
+            let (expired, ready_seals) = aq.update_journal_durable(epoch, extent_id, max_offset);
+            if expired > 0 {
+                self.metrics
+                    .ack_timeouts_total
+                    .fetch_add(expired as u64, Ordering::Relaxed);
+            }
+            ready_seals
+        };
+        for barrier in ready_seals {
+            self.complete_quorum_seal(barrier);
+        }
+    }
+
+    /// Called by [`ExtentNodeJournalSink`] if the underlying disk reports a fatal I/O error:
+    /// immediately fail pending `JournalS3` ACKs so clients fail fast and trigger SM failover.
+    pub(crate) fn on_journal_fatal_error(&self, message: &str) {
+        let guard = self.streams.pin();
+        for (_sid, stream) in guard.iter() {
+            if stream.storage_class().uses_journal()
+                && let Some(aq) = stream.ack_queue()
+            {
+                aq.fail_all_pending_with_code(ErrorCode::InternalError, message);
+            }
         }
     }
 
@@ -729,6 +878,18 @@ impl ExtentNodeStore {
         snap.s3_read_cache_chunks = cache_stats.cached_chunks as u64;
         snap.s3_read_cache_bytes = cache_stats.cached_bytes + cache_stats.cached_footer_bytes;
 
+        // Local io_uring journal stats (`StorageClass::JournalS3`)
+        if let Some(j) = self.journal.get() {
+            let js = j.stats();
+            snap.journal_writes_total = js.writes_total.load(Ordering::Relaxed);
+            snap.journal_bytes_written_total = js.bytes_written_total.load(Ordering::Relaxed);
+            snap.journal_batches_total = js.batches_total.load(Ordering::Relaxed);
+            snap.journal_inflight_io = js.inflight_io.load(Ordering::Relaxed);
+            snap.journal_used_bytes = js.used_bytes.load(Ordering::Relaxed);
+            snap.journal_capacity_bytes = js.capacity_bytes.load(Ordering::Relaxed);
+            snap.journal_sync_duration_us_max = js.sync_duration_us_max.load(Ordering::Relaxed);
+        }
+
         snap
     }
 
@@ -748,8 +909,10 @@ impl ExtentNodeStore {
                     return None;
                 }
                 let replica = role.primary_replica_at(epoch)?;
+                let is_unreplicated_no_journal =
+                    replica.is_standalone() && !role.storage_class.uses_journal();
                 let (extent_id, committed_offset) =
-                    stream.mutable_extent_quorum_progress(epoch, replica.is_standalone())?;
+                    stream.mutable_extent_quorum_progress(epoch, is_unreplicated_no_journal)?;
                 Some((*k, extent_id, committed_offset, epoch))
             })
             .collect()

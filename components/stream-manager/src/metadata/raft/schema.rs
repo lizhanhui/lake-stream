@@ -814,6 +814,7 @@ pub struct NodeRecord {
     pub availability_zone: String,
     pub placement_group: String,
     pub incarnation_id: u64,
+    pub journal_enabled: bool,
 }
 
 impl NodeRecord {
@@ -827,6 +828,7 @@ impl NodeRecord {
             availability_zone: self.availability_zone.clone(),
             placement_group: self.placement_group.clone(),
             incarnation_id: self.incarnation_id,
+            journal_enabled: self.journal_enabled,
         }
     }
 
@@ -854,6 +856,7 @@ impl NodeRecord {
                 incarnation_id: self.incarnation_id,
                 has_drain_mode: self.drain_mode.is_some(),
                 drain_mode: self.drain_mode.map_or(0, |m| m.as_u8()),
+                journal_enabled: self.journal_enabled,
             },
         );
         b.finish(root, None);
@@ -878,6 +881,7 @@ impl NodeRecord {
             availability_zone: t.availability_zone().unwrap_or_default().to_string(),
             placement_group: t.placement_group().unwrap_or_default().to_string(),
             incarnation_id: t.incarnation_id(),
+            journal_enabled: t.journal_enabled(),
         })
     }
 }

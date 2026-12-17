@@ -97,6 +97,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                                     first_timestamp_ms: 0,
                                     max_timestamp_ms: 0,
                                     producer_state: None,
+                                    recovered_from_journal: false,
                                 },
                                 None,
                             );
@@ -640,6 +641,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
                                     first_timestamp_ms: 0,
                                     max_timestamp_ms: 0,
                                     producer_state: None,
+                                    recovered_from_journal: false,
                                 },
                                 None,
                             );

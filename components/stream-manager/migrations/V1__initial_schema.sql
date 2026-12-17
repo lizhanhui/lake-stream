@@ -66,6 +66,7 @@ CREATE TABLE node (
     availability_zone     VARCHAR(128) NOT NULL DEFAULT '',
     placement_group       VARCHAR(128) NOT NULL DEFAULT '',
     incarnation_id        BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    journal_enabled       TINYINT UNSIGNED NOT NULL DEFAULT 0,
     INDEX idx_node_addr (addr)
 );
 

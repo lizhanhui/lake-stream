@@ -181,7 +181,7 @@ impl ExtentNodeStore {
         let primary_replica = view.primary_replica_at(epoch);
         let is_primary_for_epoch = primary_replica.is_some();
         let is_standalone_for_epoch = primary_replica.is_some_and(|r| r.is_standalone());
-        let is_s3 = view.storage_class == StorageClass::S3;
+        let is_s3 = view.storage_class.uses_s3();
         drop(view);
 
         let active_id = match stream.mutable_extent_at_epoch(epoch) {
@@ -235,6 +235,7 @@ impl ExtentNodeStore {
                         first_timestamp_ms,
                         max_timestamp_ms,
                         producer_state,
+                        recovered_from_journal: stream.is_recovered_from_journal(),
                     },
                     None,
                 );
@@ -284,6 +285,7 @@ impl ExtentNodeStore {
                         first_timestamp_ms,
                         max_timestamp_ms,
                         producer_state,
+                        recovered_from_journal: stream.is_recovered_from_journal(),
                     },
                     None,
                 )
@@ -332,6 +334,7 @@ impl ExtentNodeStore {
                         first_timestamp_ms,
                         max_timestamp_ms,
                         producer_state,
+                        recovered_from_journal: stream.is_recovered_from_journal(),
                     },
                     None,
                 )
@@ -645,6 +648,7 @@ impl ExtentNodeStore {
                 .await;
             drop(drained);
         }
+        self.unpin_journal_stream(stream_id);
 
         Frame::new(
             VariableHeader::DeleteStreamResp {
@@ -754,7 +758,7 @@ impl ExtentNodeStore {
 
         let view = stream.view();
         let cur_epoch = view.epoch;
-        let is_s3 = view.storage_class == StorageClass::S3;
+        let is_s3 = view.storage_class.uses_s3();
         let is_primary_now = view.primary_replica_at(epoch).is_some();
         drop(view);
 

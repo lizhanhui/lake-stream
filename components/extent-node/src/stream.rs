@@ -162,7 +162,7 @@ impl StreamView {
     pub(crate) fn is_s3_backpressured(&self) -> bool {
         self.max_extents > 0
             && self.extents.len() >= self.max_extents
-            && self.storage_class == StorageClass::S3
+            && self.storage_class.uses_s3()
             && self.extents.first().is_some_and(|e| !e.is_flushed())
     }
 
@@ -422,6 +422,10 @@ pub struct Stream {
     last_drop_log_ms: AtomicU64,
     suppressed_drop_logs: AtomicU64,
 
+    /// True when this stream was reconstructed from the local `JournalS3` ring-buffer
+    /// on ExtentNode startup and awaits epoch-fenced StreamManager reconciliation.
+    recovered_from_journal: AtomicBool,
+
     /// Optional weak back-reference to the owning `ExtentNodeStore` so abnormal
     /// `LeaderGuard` / `OwnedLeaderGuard` drops can spawn the real follower
     /// drainer instead of discarding queued work (PL-001 / PL-002).
@@ -474,8 +478,19 @@ impl Stream {
             arena_budget,
             last_drop_log_ms: AtomicU64::new(0),
             suppressed_drop_logs: AtomicU64::new(0),
+            recovered_from_journal: AtomicBool::new(false),
             recovery_store: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    pub fn is_recovered_from_journal(&self) -> bool {
+        self.recovered_from_journal.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_recovered_from_journal(&self, val: bool) {
+        self.recovered_from_journal.store(val, Ordering::Release);
     }
 
     /// Bind the node's per-core latency stats (called once when the stream is registered).

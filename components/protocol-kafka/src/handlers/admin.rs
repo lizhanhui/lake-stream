@@ -62,6 +62,7 @@ pub async fn handle_create_topics(
             topic.replication_factor
         };
 
+        let mut storage_class = ctx.config.default_storage_class_enum();
         let mut timestamp_type = ctx.config.default_timestamp_type_enum();
         let mut retention_ms = ctx.config.default_retention_ms;
         let mut max_message_bytes = ctx.config.max_message_bytes;
@@ -73,6 +74,18 @@ pub async fn handle_create_topics(
             let key = cfg.name.as_str();
             let val = cfg.value.as_ref().map(|v| v.as_str()).unwrap_or("");
             match key {
+                "storage.class" => match common::types::StorageClass::from_config_str(val) {
+                    Some(sc) => storage_class = sc,
+                    None => {
+                        config_error = Some((
+                            error_codes::INVALID_CONFIG,
+                            format!(
+                                "invalid storage.class '{val}' (expected: s3, memory, or journal_s3)"
+                            ),
+                        ));
+                        break;
+                    }
+                },
                 "message.timestamp.type" => match val {
                     "CreateTime" => timestamp_type = TimestampType::CreateTime,
                     "LogAppendTime" => timestamp_type = TimestampType::LogAppendTime,
@@ -193,7 +206,7 @@ pub async fn handle_create_topics(
             name: name.clone(),
             num_partitions,
             replication_factor,
-            storage_class: ctx.config.default_storage_class_enum(),
+            storage_class,
             timestamp_type,
             retention_ms,
             max_message_bytes,
@@ -220,6 +233,12 @@ pub async fn handle_create_topics(
                         CreatableTopicConfigs::default()
                             .with_name(StrBytes::from_static_str("cleanup.policy"))
                             .with_value(Some(StrBytes::from_static_str("delete")))
+                            .with_config_source(5),
+                        CreatableTopicConfigs::default()
+                            .with_name(StrBytes::from_static_str("storage.class"))
+                            .with_value(Some(StrBytes::from_static_str(
+                                info.storage_class.as_str(),
+                            )))
                             .with_config_source(5),
                         CreatableTopicConfigs::default()
                             .with_name(StrBytes::from_static_str("message.timestamp.type"))

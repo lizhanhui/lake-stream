@@ -105,6 +105,11 @@ pub(super) enum AckCtrl {
         secondary_index: u8,
         offset: u64,
     },
+    JournalDurable {
+        epoch: Epoch,
+        extent_id: ExtentId,
+        offset: u64,
+    },
     DrainOnly,
 }
 
@@ -125,6 +130,12 @@ pub struct AckQueue {
 
     /// Published `required_acks` for wait-free checks.
     required_acks_atomic: AtomicU32,
+
+    /// Whether this queue gates ACKs on Primary local-journal durability (`JournalS3`).
+    requires_journal_atomic: AtomicBool,
+
+    /// Published Primary local-journal durable offset (`u64::MAX` = not yet reported).
+    journal_offset_atomic: AtomicU64,
 
     /// Per-secondary published acknowledged offsets (`u64::MAX` = never reported).
     acked_atomic: [AtomicU64; MAX_SECONDARIES],
@@ -254,6 +265,8 @@ impl AckQueue {
             active_epoch: AtomicU64::new(0),
             quorum_offset_atomic: AtomicU64::new(NONE_U64),
             required_acks_atomic: AtomicU32::new(required_secondary_acks),
+            requires_journal_atomic: AtomicBool::new(false),
+            journal_offset_atomic: AtomicU64::new(NONE_U64),
             acked_atomic: std::array::from_fn(|_| AtomicU64::new(NONE_U64)),
             pending_seals_count: AtomicUsize::new(0),
             drainer_in_flight: AtomicU64::new(0),
@@ -267,6 +280,9 @@ impl AckQueue {
                 acked: [NONE_U64; MAX_SECONDARIES],
                 stall_observed_at: [None; MAX_SECONDARIES],
                 required_acks: required_secondary_acks,
+                requires_journal: false,
+                journal_extent: None,
+                journal_offset: NONE_U64,
                 replication_timeout,
             }),
             latency_stats: OnceLock::new(),
@@ -348,6 +364,18 @@ impl AckQueue {
                         if idx < MAX_SECONDARIES {
                             self.acked_atomic[idx].store(consumer.acked[idx], Ordering::Release);
                         }
+                        wm_updated = true;
+                    }
+                }
+                AckCtrl::JournalDurable {
+                    epoch,
+                    extent_id,
+                    offset,
+                } => {
+                    if self.is_active_at(epoch) && consumer.apply_journal_durable(extent_id, offset)
+                    {
+                        self.journal_offset_atomic
+                            .store(consumer.journal_offset, Ordering::Release);
                         wm_updated = true;
                     }
                 }
@@ -526,14 +554,23 @@ impl AckQueue {
     /// Activate this queue for a Primary assignment. A new epoch or quorum
     /// topology invalidates all old pending acknowledgments and watermarks.
     pub fn activate(&self, epoch: Epoch, required_acks: u32) {
+        self.activate_with_journal(epoch, required_acks, false);
+    }
+
+    /// Activate this queue for a Primary assignment with optional Primary local-journal
+    /// durability gating (`StorageClass::JournalS3`).
+    pub fn activate_with_journal(&self, epoch: Epoch, required_acks: u32, requires_journal: bool) {
         if self.is_active_at(epoch)
             && self.required_acks_atomic.load(Ordering::Acquire) == required_acks
+            && self.requires_journal_atomic.load(Ordering::Acquire) == requires_journal
         {
             return;
         }
 
         self.active_epoch.store(NONE_U64, Ordering::Release);
         self.quorum_offset_atomic.store(NONE_U64, Ordering::Release);
+        self.journal_offset_atomic
+            .store(NONE_U64, Ordering::Release);
         let mut guard = self.acquire_drainer_spin(false);
         let consumer = guard.consumer_mut();
         // Discard any stale queued control ops from the previous epoch.
@@ -547,9 +584,23 @@ impl AckQueue {
         }
         consumer.stall_observed_at = [None; MAX_SECONDARIES];
         consumer.required_acks = required_acks;
+        consumer.requires_journal = requires_journal;
+        consumer.journal_extent = None;
+        consumer.journal_offset = NONE_U64;
         self.required_acks_atomic
             .store(required_acks, Ordering::Release);
+        self.requires_journal_atomic
+            .store(requires_journal, Ordering::Release);
         self.active_epoch.store(epoch.0 as u64, Ordering::Release);
+        self.release_non_watermark_drainer(guard);
+    }
+
+    /// Fail all pending ACKs with a specific wire error code (e.g., fatal journal I/O error).
+    pub fn fail_all_pending_with_code(&self, code: ErrorCode, message: &str) {
+        let mut guard = self.acquire_drainer_spin(false);
+        let consumer = guard.consumer_mut();
+        consumer.fail_all_pending_with_code(code, message);
+        self.pending_seals_count.store(0, Ordering::Release);
         self.release_non_watermark_drainer(guard);
     }
 
@@ -701,6 +752,87 @@ impl AckQueue {
                 if idx < MAX_SECONDARIES {
                     self.acked_atomic[idx].store(consumer.acked[idx], Ordering::Release);
                 }
+            }
+            self.drain_ctrl_ops(consumer);
+            consumer.receive_pending();
+            let q = self.publish_quorum_state(consumer);
+            let (exp, _) = consumer.drain_quorum_with_max_expired(q, self.latency_stats());
+            total_expired += exp;
+            if !consumer.pending_seals.is_empty() {
+                consumer.drain_seal_barriers_into(q, &mut ready_seals);
+                self.pending_seals_count
+                    .store(consumer.pending_seals.len(), Ordering::Release);
+            }
+            if guard.try_release_or_continue().is_none() {
+                break;
+            }
+        }
+        (total_expired, ready_seals)
+    }
+
+    /// Record a cumulative Primary local-journal durable offset (`JournalS3`),
+    /// drain satisfied client ACKs, and return `(expired_count, ready_seal_barriers)`.
+    pub fn update_journal_durable(
+        &self,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        offset: u64,
+    ) -> (usize, SmallVec<[PendingSealBarrier; 2]>) {
+        if !self.is_active_at(epoch) {
+            return (0, SmallVec::new());
+        }
+
+        if let Some(guard) = self.try_acquire_drainer(true) {
+            return self.run_journal_drainer(guard, Some((epoch, extent_id, offset)));
+        }
+
+        if self.pending_seals_count.load(Ordering::Acquire) == 0
+            && self.active_drainer_is_watermark.load(Ordering::Acquire)
+        {
+            let _ = self.ctrl_tx.send(AckCtrl::JournalDurable {
+                epoch,
+                extent_id,
+                offset,
+            });
+            let prev = self.drainer_in_flight.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                #[cfg(debug_assertions)]
+                assert!(
+                    !self.consumer_borrowed.swap(true, Ordering::AcqRel),
+                    "AckQueue consumer double-borrowed"
+                );
+                self.active_drainer_is_watermark
+                    .store(true, Ordering::Release);
+                let guard = DrainerGuard {
+                    queue: self,
+                    claimed: 1,
+                    is_watermark: true,
+                };
+                return self.run_journal_drainer(guard, None);
+            }
+            return (0, SmallVec::new());
+        }
+
+        let guard = self.acquire_drainer_spin(true);
+        self.run_journal_drainer(guard, Some((epoch, extent_id, offset)))
+    }
+
+    fn run_journal_drainer(
+        &self,
+        mut guard: DrainerGuard<'_>,
+        mut initial: Option<(Epoch, ExtentId, u64)>,
+    ) -> (usize, SmallVec<[PendingSealBarrier; 2]>) {
+        let mut total_expired = 0usize;
+        let mut ready_seals: SmallVec<[PendingSealBarrier; 2]> = SmallVec::new();
+
+        loop {
+            let consumer = guard.consumer_mut();
+            if let Some((epoch, extent_id, offset)) = initial.take()
+                && self.is_active_at(epoch)
+                && consumer.apply_journal_durable(extent_id, offset)
+            {
+                self.journal_offset_atomic
+                    .store(consumer.journal_offset, Ordering::Release);
             }
             self.drain_ctrl_ops(consumer);
             consumer.receive_pending();

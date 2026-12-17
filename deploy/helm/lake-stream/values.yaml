@@ -118,6 +118,13 @@ extentNode:
     # Optional Kubernetes Secret injected via envFrom (e.g. AWS_ACCESS_KEY_ID,
     # AWS_SECRET_ACCESS_KEY, AWS_REGION, AWS_ENDPOINT_URL).
     existingSecret: ""
+  journal:
+    # Local block device or preallocated file path for StorageClass::JournalS3 ("" disables).
+    path: ""
+    sizeBytes: 10737418240
+    ioDepth: 64
+    maxBatchBytes: 524288
+    directIo: true
   observability:
     otlpEndpoint: ""
     otlpMetricsEndpoint: ""

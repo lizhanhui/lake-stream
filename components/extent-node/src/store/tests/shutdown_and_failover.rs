@@ -423,6 +423,7 @@ async fn stream_manager_session_fails_over_on_internal_error_and_honors_isolate_
                                 unflushed_immutable_s3_count: 0,
                                 at_risk_immutable_s3_count: 0,
                                 drain_safe: true,
+                                journal_enabled: false,
                             },
                         },
                         None,

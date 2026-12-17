@@ -30,6 +30,7 @@ parking_lot = { workspace = true }
 lru = { workspace = true }
 socket2 = "0.6"
 common = { path = "../common" }
+journal = { path = "../journal" }
 rpc = { path = "../rpc" }
 server = { path = "../server" }
 client = { path = "../client" }

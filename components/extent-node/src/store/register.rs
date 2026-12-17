@@ -265,6 +265,16 @@ impl ExtentNodeStore {
             return err_frame(ErrorCode::EpochStale, "epoch has already been sealed");
         }
 
+        if role == ROLE_PRIMARY
+            && storage_class.uses_journal()
+            && (!self.has_journal() || self.is_journal_impaired())
+        {
+            return err_frame(
+                ErrorCode::ResourceExhausted,
+                "ExtentNode cannot host JournalS3 Primary: local journal unconfigured or impaired",
+            );
+        }
+
         let prev_view = stream.view();
         let existed_at_same_epoch = prev_view
             .replica
@@ -383,6 +393,22 @@ impl ExtentNodeStore {
                 state,
                 decoded_producer_state.unwrap_or_default(),
             );
+        }
+
+        if ri.is_primary() && storage_class.uses_journal() {
+            let effective_cap = state
+                .active_writer_mut()
+                .map_or(policy.min_capacity, |w| w.capacity());
+            self.submit_journal_record(journal::JournalRecord::InitExtent {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset: start_offset.0,
+                extent_capacity: effective_cap,
+                replication_factor,
+                timestamp_type,
+                policy: *policy,
+            });
         }
 
         info!(

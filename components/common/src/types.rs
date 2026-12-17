@@ -250,6 +250,10 @@ pub enum StorageClass {
     /// Sealed extents stay in memory only. Evicted when cache_extents limit is hit.
     /// Data is lost after eviction (acceptable for ephemeral workloads).
     Memory = 1,
+    /// Primary ExtentNode persists every append to a local NVMe/EBS ring-buffer
+    /// journal (`io_uring` `O_DIRECT` + `RWF_DSYNC`) before acknowledging clients,
+    /// in addition to Secondary RAM replication and S3 flush durability.
+    JournalS3 = 2,
 }
 
 impl StorageClass {
@@ -257,12 +261,49 @@ impl StorageClass {
         match value {
             0 => Some(StorageClass::S3),
             1 => Some(StorageClass::Memory),
+            2 => Some(StorageClass::JournalS3),
             _ => None,
         }
     }
 
     pub fn as_u8(self) -> u8 {
         self as u8
+    }
+
+    /// Whether sealed extents of this class must be durably flushed to S3 before eviction.
+    #[inline]
+    pub const fn uses_s3(self) -> bool {
+        matches!(self, StorageClass::S3 | StorageClass::JournalS3)
+    }
+
+    /// Whether the Primary ExtentNode must persist appends to its local disk journal
+    /// before acknowledging clients.
+    #[inline]
+    pub const fn uses_journal(self) -> bool {
+        matches!(self, StorageClass::JournalS3)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            StorageClass::S3 => "s3",
+            StorageClass::Memory => "memory",
+            StorageClass::JournalS3 => "journal_s3",
+        }
+    }
+
+    pub fn from_config_str(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "s3" | "0" => Some(StorageClass::S3),
+            "memory" | "mem" | "1" => Some(StorageClass::Memory),
+            "journal_s3" | "journals3" | "journal-s3" | "2" => Some(StorageClass::JournalS3),
+            _ => None,
+        }
+    }
+}
+
+impl Display for StorageClass {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "{}", self.as_str())
     }
 }
 
@@ -435,6 +476,8 @@ pub struct NodeDetail {
     pub unflushed_immutable_s3_count: u32,
     pub at_risk_immutable_s3_count: u64,
     pub drain_safe: bool,
+    /// Whether this ExtentNode has a local disk journal active for `StorageClass::JournalS3`.
+    pub journal_enabled: bool,
 }
 
 impl NodeDetail {

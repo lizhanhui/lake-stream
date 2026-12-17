@@ -11,7 +11,7 @@
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use common::types::{Epoch, ExtentId, StorageClass, StreamId};
+use common::types::{Epoch, ExtentId, StreamId};
 use log::{error, warn};
 
 use crate::s3_flusher::FlushRequest;
@@ -86,7 +86,7 @@ impl ExtentNodeStore {
         let guard = self.streams.pin();
         let mut updates = Vec::new();
         for (stream_id, stream) in guard.iter() {
-            if stream.storage_class() != StorageClass::S3 {
+            if !stream.storage_class().uses_s3() {
                 continue;
             }
             let view = stream.view();
@@ -222,7 +222,7 @@ impl ExtentNodeStore {
                     let view = stream.view();
                     let epoch = view.epoch;
                     let replica = view.primary_replica_at(epoch)?;
-                    if !replica.is_standalone() || stream.storage_class() != StorageClass::S3 {
+                    if !replica.is_standalone() || !stream.storage_class().uses_s3() {
                         return None;
                     }
                     stream
@@ -312,7 +312,7 @@ impl ExtentNodeStore {
                         let epoch = view.epoch;
                         if view.is_epoch_sealed(epoch)
                             || self.is_epoch_sealed(*stream_id, epoch)
-                            || stream.storage_class() != StorageClass::S3
+                            || !stream.storage_class().uses_s3()
                         {
                             return false;
                         }
@@ -345,7 +345,7 @@ impl ExtentNodeStore {
                     let epoch = view.epoch;
                     if view.is_epoch_sealed(epoch)
                         || self.is_epoch_sealed(*stream_id, epoch)
-                        || stream.storage_class() != StorageClass::S3
+                        || !stream.storage_class().uses_s3()
                     {
                         return None;
                     }

@@ -31,6 +31,7 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
                 availability_zone: m.availability_zone().unwrap_or_default().to_string(),
                 placement_group: m.placement_group().unwrap_or_default().to_string(),
                 incarnation_id: m.incarnation_id(),
+                journal_enabled: m.journal_enabled(),
             }
         }
         fb::Message::ConnectAck => {
