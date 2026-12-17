@@ -38,6 +38,7 @@ pub(super) struct NodeRegistration {
     pub(super) availability_zone: String,
     pub(super) placement_group: String,
     pub(super) incarnation_id: u64,
+    pub(super) journal_enabled: bool,
 }
 
 struct SessionState {
@@ -130,6 +131,7 @@ impl StreamManagerSession {
                         availability_zone: self.registration.availability_zone.clone(),
                         placement_group: self.registration.placement_group.clone(),
                         incarnation_id: self.registration.incarnation_id,
+                        journal_enabled: self.registration.journal_enabled,
                     },
                     None,
                 );
@@ -385,6 +387,7 @@ impl StreamManagerClient {
             availability_zone,
             placement_group,
             incarnation_id: generate_incarnation_id(),
+            journal_enabled: store.has_journal(),
         };
 
         let session = Arc::new(StreamManagerSession {

@@ -326,6 +326,7 @@ fn roundtrip_node_management_frames() {
         unflushed_immutable_s3_count: 1,
         at_risk_immutable_s3_count: 0,
         drain_safe: false,
+        journal_enabled: true,
     };
 
     for target in [None, Some("en-1".to_string())] {

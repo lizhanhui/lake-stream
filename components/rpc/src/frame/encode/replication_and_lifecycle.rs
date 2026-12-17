@@ -22,6 +22,7 @@ pub(super) fn encode<'a>(
             availability_zone,
             placement_group,
             incarnation_id,
+            journal_enabled,
         } => {
             let node_id_off = fbb.create_string(node_id);
             let addr_off = fbb.create_string(addr);
@@ -40,6 +41,7 @@ pub(super) fn encode<'a>(
                         availability_zone: az_off,
                         placement_group: pg_off,
                         incarnation_id: *incarnation_id,
+                        journal_enabled: *journal_enabled,
                     },
                 )
                 .as_union_value(),

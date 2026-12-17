@@ -1,0 +1,27 @@
+[package]
+name = "journal"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+
+[dependencies]
+common = { path = "../common" }
+bytes = { workspace = true }
+crc32c = { workspace = true }
+crossbeam-channel = { workspace = true }
+libc = "0.2"
+log = { workspace = true }
+quanta = { workspace = true }
+smallvec = { workspace = true }
+snafu = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bench]]
+name = "journal_uring"
+harness = false

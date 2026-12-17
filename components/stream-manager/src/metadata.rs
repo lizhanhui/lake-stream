@@ -371,26 +371,51 @@ impl MetadataStore {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
+        self.register_node_with_capabilities(
+            node_id,
+            addr,
+            heartbeat_interval_ms,
+            availability_zone,
+            placement_group,
+            incarnation_id,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_node_with_capabilities(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+        incarnation_id: u64,
+        journal_enabled: bool,
+    ) -> Result<(), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
-                m.register_node_with_incarnation(
+                m.register_node_with_capabilities(
                     node_id,
                     addr,
                     heartbeat_interval_ms,
                     availability_zone,
                     placement_group,
                     incarnation_id,
+                    journal_enabled,
                 )
                 .await
             }
             MetadataBackend::Raft(r) => {
-                r.register_node_with_incarnation(
+                r.register_node_with_capabilities(
                     node_id,
                     addr,
                     heartbeat_interval_ms,
                     availability_zone,
                     placement_group,
                     incarnation_id,
+                    journal_enabled,
                 )
                 .await
             }

@@ -1,0 +1,504 @@
+//! End-to-end integration tests for `StorageClass::JournalS3` backed by
+//! `components/journal` (Linux `io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC`).
+//!
+//! Uses embedded single-node OpenRaft + RocksDB StreamManager and `file://`
+//! object store — zero external MySQL or S3 required.
+
+use std::net::TcpListener as StdTcpListener;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use bytes::Bytes;
+use client::{ClusterClient, StreamClient};
+use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
+use common::types::{ExtentPolicy, ExtentState, Offset, StorageClass};
+use extent_node::ExtentNode;
+use stream_manager::StreamManager;
+use tempfile::TempDir;
+use tokio::time::sleep;
+
+fn alloc_local_port() -> u16 {
+    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().unwrap().port()
+}
+
+async fn start_raft_sm(dir: &Path) -> (StreamManager, String) {
+    let rpc_port = alloc_local_port();
+    let raft_port = alloc_local_port();
+    let cfg = StreamManagerConfig {
+        bind_ip: "127.0.0.1".into(),
+        port: rpc_port,
+        advertise_ip: "127.0.0.1".into(),
+        metadata_backend: MetadataBackendKind::Raft,
+        raft_node_id: 1,
+        raft_port,
+        raft_data_dir: dir.join("sm-raft").to_string_lossy().to_string(),
+        raft_peers: vec![RaftPeerConfig {
+            node_id: 1,
+            raft_addr: format!("127.0.0.1:{raft_port}"),
+            rpc_addr: format!("127.0.0.1:{rpc_port}"),
+        }],
+        raft_heartbeat_interval_ms: 100,
+        raft_election_timeout_min_ms: 300,
+        raft_election_timeout_max_ms: 600,
+        controller_interval_ms: 250,
+        leadership_lease_duration_secs: 3,
+        ..StreamManagerConfig::default()
+    };
+    let sm = StreamManager::start(cfg).await;
+    let addr = sm.addr().to_string();
+    // Wait briefly for single-node Raft leader election.
+    sleep(Duration::from_millis(500)).await;
+    (sm, addr)
+}
+
+fn make_en_config(
+    node_id: &str,
+    port: u16,
+    az: &str,
+    sm_addr: &str,
+    s3_dir: &Path,
+    journal_path: Option<&Path>,
+) -> ExtentNodeConfig {
+    ExtentNodeConfig {
+        node_id: node_id.to_string(),
+        availability_zone: az.to_string(),
+        placement_group: "pg-1".to_string(),
+        bind_ip: "127.0.0.1".into(),
+        port,
+        advertise_ip: "127.0.0.1".into(),
+        stream_manager_addrs: vec![sm_addr.to_string()],
+        heartbeat_interval_ms: 500,
+        replication_timeout_ms: 1500,
+        object_store_url: format!("file://{}", s3_dir.display()),
+        s3_namespace: "journal-test".into(),
+        s3_compression: "none".into(),
+        flush_interval_secs: 300,
+        journal_path: journal_path
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        journal_size_bytes: 8 * 1024 * 1024, // 8 MiB ring for fast tests
+        journal_io_depth: 32,
+        journal_max_batch_bytes: 128 * 1024,
+        journal_direct_io: true,
+        ..ExtentNodeConfig::default()
+    }
+}
+
+async fn wait_nodes_alive(sm_addr: &str, expected: usize) {
+    let sm = StreamClient::connect(sm_addr).await.unwrap();
+    for _ in 0..40 {
+        if let Ok(nodes) = sm.describe_node(None).await {
+            let alive = nodes
+                .iter()
+                .filter(|n| n.state == common::types::NodeState::Alive)
+                .count();
+            if alive >= expected {
+                return;
+            }
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("timed out waiting for {expected} Alive ExtentNodes");
+}
+
+fn journal_writes(en: &ExtentNode) -> u64 {
+    en.store()
+        .journal()
+        .map_or(0, |j| j.stats().writes_total.load(Ordering::Relaxed))
+}
+
+#[tokio::test]
+async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+
+    let mut nodes = Vec::new();
+    for i in 1..=3usize {
+        let port = alloc_local_port();
+        let jpath = tmp.path().join(format!("en{i}.ring"));
+        let cfg = make_en_config(
+            &format!("en-{i}"),
+            port,
+            &format!("az-{i}"),
+            &sm_addr,
+            &s3_dir,
+            Some(&jpath),
+        );
+        nodes.push(ExtentNode::start(cfg).await);
+    }
+    wait_nodes_alive(&sm_addr, 3).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let policy = ExtentPolicy::default();
+
+    // 1. Memory + S3 streams must write ZERO records to any local journal.
+    for (name, sc) in [
+        ("mem-stream", StorageClass::Memory),
+        ("s3-stream", StorageClass::S3),
+    ] {
+        let sid = sm.create_stream(name, 3, sc, policy).await.unwrap();
+        sm.wait_stream_ready(sid).await.unwrap();
+        for seq in 0..25u64 {
+            cluster
+                .append(sid, Bytes::from(format!("{name}-{seq}")))
+                .await
+                .unwrap();
+        }
+    }
+    for en in &nodes {
+        assert_eq!(
+            journal_writes(en),
+            0,
+            "Memory and S3 streams must never write to local journal"
+        );
+    }
+
+    // 2. JournalS3 RF=3 stream: ONLY the Primary writes to its local journal;
+    //    both Secondaries write 0 records to their journals.
+    let jsid = sm
+        .create_stream("journal-rf3", 3, StorageClass::JournalS3, policy)
+        .await
+        .unwrap();
+    let (_, _, pri_addr) = sm.wait_stream_ready(jsid).await.unwrap();
+    for seq in 0..30u64 {
+        cluster
+            .append(jsid, Bytes::from(format!("j-rec-{seq}")))
+            .await
+            .unwrap();
+    }
+
+    let mut primary_writes = 0u64;
+    let mut secondary_writes = 0u64;
+    for en in &nodes {
+        let w = journal_writes(en);
+        if en.addr().to_string() == pri_addr {
+            primary_writes = w;
+        } else {
+            secondary_writes += w;
+        }
+    }
+    assert!(
+        primary_writes >= 31,
+        "Primary must journal InitExtent + all 30 appends (got {primary_writes})"
+    );
+    assert_eq!(
+        secondary_writes, 0,
+        "Secondaries must NEVER write JournalS3 records to local disk"
+    );
+
+    // Verify all 30 records are readable.
+    let records = cluster.read(jsid, Offset(0), 64).await.unwrap();
+    assert_eq!(records.len(), 30);
+    for (i, rec) in records.iter().enumerate() {
+        assert_eq!(rec.payload.as_ref(), format!("j-rec-{i}").as_bytes());
+    }
+
+    for en in nodes {
+        en.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3() {
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+
+    let port = alloc_local_port();
+    let jpath = tmp.path().join("en1-rf1.ring");
+    let cfg = make_en_config("en-1", port, "az-1", &sm_addr, &s3_dir, Some(&jpath));
+    let en = ExtentNode::start(cfg.clone()).await;
+    wait_nodes_alive(&sm_addr, 1).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sid = sm
+        .create_stream(
+            "fin-rf1",
+            1,
+            StorageClass::JournalS3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+
+    const N: u64 = 80;
+    for seq in 0..N {
+        let res = cluster
+            .append(sid, Bytes::from(format!("tx-rf1-{seq:04}")))
+            .await
+            .unwrap();
+        assert_eq!(res.offset.0, seq);
+    }
+
+    // Simulate abrupt power loss / SIGKILL (no graceful stop, no S3 flush!).
+    en.kill();
+    sleep(Duration::from_millis(150)).await;
+
+    // Restart ExtentNode on the same port and same local journal ring file.
+    let en_restarted = ExtentNode::start(cfg).await;
+    wait_nodes_alive(&sm_addr, 1).await;
+
+    // Trigger epoch seal (either client-driven or controller-driven) and verify RPO = 0.
+    let (new_ep, _) = sm.seal(sid, ep1).await.unwrap();
+    assert!(new_ep.0 > ep1.0);
+
+    // Wait for S3 flush of the journal-recovered extent so cold read works cleanly.
+    let mut flushed = false;
+    for _ in 0..60 {
+        let exts = sm.describe_stream(sid, 10).await.unwrap();
+        if exts
+            .iter()
+            .any(|e| e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == N)
+        {
+            flushed = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        flushed,
+        "recovered RF=1 JournalS3 extent must flush durably to S3 with end_offset={N}"
+    );
+
+    // Append post-recovery records at new epoch and verify full log 0..N+5!
+    for seq in N..N + 5 {
+        cluster
+            .append(sid, Bytes::from(format!("tx-rf1-{seq:04}")))
+            .await
+            .unwrap();
+    }
+
+    let mut read_back = Vec::new();
+    let mut cursor = 0u64;
+    while cursor < N + 5 {
+        let batch = cluster.read(sid, Offset(cursor), 32).await.unwrap();
+        assert!(!batch.is_empty(), "premature EOF at offset {cursor}");
+        for r in batch {
+            assert_eq!(r.offset.0, cursor);
+            assert_eq!(r.payload.as_ref(), format!("tx-rf1-{cursor:04}").as_bytes());
+            read_back.push(r.offset.0);
+            cursor += 1;
+        }
+    }
+    assert_eq!(read_back.len() as u64, N + 5);
+
+    en_restarted.stop().await;
+}
+
+#[tokio::test]
+async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+
+    let mut cfgs = Vec::new();
+    let mut nodes = Vec::new();
+    for i in 1..=3usize {
+        let port = alloc_local_port();
+        let jpath = tmp.path().join(format!("en{i}-cluster.ring"));
+        let cfg = make_en_config(
+            &format!("en-{i}"),
+            port,
+            &format!("az-{i}"),
+            &sm_addr,
+            &s3_dir,
+            Some(&jpath),
+        );
+        cfgs.push(cfg.clone());
+        nodes.push(ExtentNode::start(cfg).await);
+    }
+    wait_nodes_alive(&sm_addr, 3).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sid = sm
+        .create_stream(
+            "fin-rf3",
+            3,
+            StorageClass::JournalS3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+
+    const N: u64 = 100;
+    for seq in 0..N {
+        let res = cluster
+            .append(sid, Bytes::from(format!("tx-rf3-{seq:04}")))
+            .await
+            .unwrap();
+        assert_eq!(res.offset.0, seq);
+    }
+
+    // Simulate simultaneous full-cluster power loss: kill ALL 3 ExtentNodes at once!
+    for en in nodes {
+        en.kill();
+    }
+    sleep(Duration::from_millis(200)).await;
+
+    // Reboot all 3 ExtentNodes with their local journal files.
+    let mut restarted = Vec::new();
+    for cfg in cfgs {
+        restarted.push(ExtentNode::start(cfg).await);
+    }
+    wait_nodes_alive(&sm_addr, 3).await;
+
+    // Seal epoch 1: Secondary RAM is empty on all nodes, so SM must fall back to
+    // the Primary's `recovered_from_journal: true` response and recover all N records!
+    let (new_ep, _) = sm.seal(sid, ep1).await.unwrap();
+    assert!(new_ep.0 > ep1.0);
+
+    let mut flushed = false;
+    for _ in 0..60 {
+        let exts = sm.describe_stream(sid, 10).await.unwrap();
+        if exts
+            .iter()
+            .any(|e| e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == N)
+        {
+            flushed = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        flushed,
+        "full-cluster reboot must recover and flush all {N} ACKed RF=3 JournalS3 records to S3"
+    );
+
+    // Verify byte-for-byte read-back across 0..N + post-recovery appends!
+    for seq in N..N + 10 {
+        cluster
+            .append(sid, Bytes::from(format!("tx-rf3-{seq:04}")))
+            .await
+            .unwrap();
+    }
+
+    let mut cursor = 0u64;
+    while cursor < N + 10 {
+        let batch = cluster.read(sid, Offset(cursor), 32).await.unwrap();
+        assert!(!batch.is_empty(), "premature EOF at offset {cursor}");
+        for r in batch {
+            assert_eq!(r.offset.0, cursor);
+            assert_eq!(r.payload.as_ref(), format!("tx-rf3-{cursor:04}").as_bytes());
+            cursor += 1;
+        }
+    }
+
+    for en in restarted {
+        en.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles_journal() {
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+
+    let mut cfgs = Vec::new();
+    let mut nodes: Vec<Option<ExtentNode>> = Vec::new();
+    for i in 1..=3usize {
+        let port = alloc_local_port();
+        let jpath = tmp.path().join(format!("en{i}-single.ring"));
+        let cfg = make_en_config(
+            &format!("en-{i}"),
+            port,
+            &format!("az-{i}"),
+            &sm_addr,
+            &s3_dir,
+            Some(&jpath),
+        );
+        cfgs.push(cfg.clone());
+        nodes.push(Some(ExtentNode::start(cfg).await));
+    }
+    wait_nodes_alive(&sm_addr, 3).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sid = sm
+        .create_stream(
+            "fin-rf3-single",
+            3,
+            StorageClass::JournalS3,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (_, ep1, pri_addr) = sm.wait_stream_ready(sid).await.unwrap();
+
+    const N: u64 = 60;
+    for seq in 0..N {
+        cluster
+            .append(sid, Bytes::from(format!("single-{seq:04}")))
+            .await
+            .unwrap();
+    }
+
+    // Kill ONLY the Primary while both Secondaries remain alive in RAM.
+    let victim_idx = nodes
+        .iter()
+        .position(|n| n.as_ref().unwrap().addr().to_string() == pri_addr)
+        .expect("primary index");
+    nodes[victim_idx].take().unwrap().kill();
+
+    // Fail over via surviving Secondaries (while Primary is still down).
+    let (ep2, new_pri) = sm.seal(sid, ep1).await.unwrap();
+    assert!(ep2.0 > ep1.0);
+    assert_ne!(new_pri, pri_addr);
+
+    // Wait for Secondary DR flush to S3 to complete.
+    let mut flushed = false;
+    for _ in 0..60 {
+        let exts = sm.describe_stream(sid, 10).await.unwrap();
+        if exts
+            .iter()
+            .any(|e| e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == N)
+        {
+            flushed = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(flushed, "surviving Secondary must DR-flush extent 1 to S3");
+
+    // Append post-failover records on the new Primary.
+    for seq in N..N + 15 {
+        cluster
+            .append(sid, Bytes::from(format!("single-{seq:04}")))
+            .await
+            .unwrap();
+    }
+
+    // Restart the killed old Primary on its same journal file -> post-Connect
+    // reconciliation observes epoch already advanced & extent 1 Flushed, and
+    // unpins cleanly without corrupting or duplicating any data.
+    nodes[victim_idx] = Some(ExtentNode::start(cfgs[victim_idx].clone()).await);
+    wait_nodes_alive(&sm_addr, 3).await;
+    sleep(Duration::from_millis(600)).await;
+
+    let mut cursor = 0u64;
+    while cursor < N + 15 {
+        let batch = cluster.read(sid, Offset(cursor), 32).await.unwrap();
+        assert!(!batch.is_empty(), "premature EOF at offset {cursor}");
+        for r in batch {
+            assert_eq!(r.offset.0, cursor);
+            assert_eq!(r.payload.as_ref(), format!("single-{cursor:04}").as_bytes());
+            cursor += 1;
+        }
+    }
+
+    for en in nodes.into_iter().flatten() {
+        en.stop().await;
+    }
+}

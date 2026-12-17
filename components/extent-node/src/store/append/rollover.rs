@@ -50,8 +50,42 @@ impl ExtentNodeStore {
             self.producer_id_expiration_ms,
         );
         let seal_us = t0.elapsed().as_micros();
+        let view = stream.view();
         match &outcome {
             SealOutcome::RolledOver(n) => {
+                if view.storage_class.uses_journal() {
+                    let ps = stream
+                        .cached_sealed_producer_state(n.sealed_extent_id, n.end_offset)
+                        .flatten();
+                    self.submit_journal_record(journal::JournalRecord::SealExtent {
+                        stream_id,
+                        epoch: n.epoch,
+                        extent_id: n.sealed_extent_id,
+                        start_offset: n.start_offset,
+                        end_offset: n.end_offset,
+                        first_timestamp_ms: n.first_timestamp_ms,
+                        max_timestamp_ms: n.max_timestamp_ms,
+                        producer_state: ps,
+                    });
+                    let rf = view.replica.as_ref().map_or(1, |r| r.replication_factor);
+                    self.submit_journal_record(journal::JournalRecord::InitExtent {
+                        stream_id,
+                        epoch: n.epoch,
+                        extent_id: n.new_extent_id,
+                        start_offset: n.end_offset,
+                        extent_capacity: n.new_extent_capacity,
+                        replication_factor: rf,
+                        timestamp_type: view.timestamp_type,
+                        policy: common::types::ExtentPolicy {
+                            cache: view.max_extents as u16,
+                            min_capacity: view.min_extent_capacity,
+                            max_capacity: view.max_extent_capacity,
+                            scale_factor: view.growth_factor,
+                            enable_extent_pool: view.enable_extent_pool,
+                        },
+                    });
+                }
+                drop(view);
                 self.send_forward_checksum_on_stream(stream, stream_id, n.sealed_extent_id);
                 info!(
                     "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
@@ -65,9 +99,28 @@ impl ExtentNodeStore {
             }
             SealOutcome::SealedOnly {
                 sealed_extent_id,
+                start_offset,
                 end_offset,
-                ..
+                first_timestamp_ms,
+                max_timestamp_ms,
+                epoch,
             } => {
+                if view.storage_class.uses_journal() {
+                    let ps = stream
+                        .cached_sealed_producer_state(*sealed_extent_id, *end_offset)
+                        .flatten();
+                    self.submit_journal_record(journal::JournalRecord::SealExtent {
+                        stream_id,
+                        epoch: *epoch,
+                        extent_id: *sealed_extent_id,
+                        start_offset: *start_offset,
+                        end_offset: *end_offset,
+                        first_timestamp_ms: *first_timestamp_ms,
+                        max_timestamp_ms: *max_timestamp_ms,
+                        producer_state: ps,
+                    });
+                }
+                drop(view);
                 self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id);
                 warn!(
                     "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
@@ -270,7 +323,7 @@ impl ExtentNodeStore {
             let Some(replica) = view.primary_replica_at(barrier.epoch) else {
                 return;
             };
-            if replica.is_standalone() {
+            if replica.is_standalone() && !view.storage_class.uses_journal() {
                 Some(barrier)
             } else {
                 match stream.ack_queue() {

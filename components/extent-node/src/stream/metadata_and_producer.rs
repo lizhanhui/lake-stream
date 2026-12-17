@@ -490,7 +490,7 @@ impl Stream {
         if let Some(stats) = self.latency_stats.get() {
             queue.attach_latency_stats(Arc::clone(stats));
         }
-        queue.activate(epoch, required_acks);
+        queue.activate_with_journal(epoch, required_acks, self.storage_class().uses_journal());
         queue
     }
 

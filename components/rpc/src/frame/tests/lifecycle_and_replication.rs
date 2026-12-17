@@ -181,6 +181,7 @@ fn connect_with_topology_round_trip() {
             availability_zone: "ap-guangzhou-3".to_string(),
             placement_group: "pg-rack-2".to_string(),
             incarnation_id: 0xDEAD_BEEF_CAFE_0001,
+            journal_enabled: true,
         },
         None,
     );
@@ -197,9 +198,11 @@ fn connect_with_topology_round_trip() {
             availability_zone,
             placement_group,
             incarnation_id,
+            journal_enabled,
         } => {
             assert_eq!(*request_id, 7);
             assert_eq!(*incarnation_id, 0xDEAD_BEEF_CAFE_0001);
+            assert!(*journal_enabled);
             assert_eq!(node_id, "en-az1-pg2");
             assert_eq!(addr, "10.0.1.5:9801");
             assert_eq!(*heartbeat_interval_ms, 3000);

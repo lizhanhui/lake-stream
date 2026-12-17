@@ -88,6 +88,7 @@ table StoredNode {
     incarnation_id: uint64;
     has_drain_mode: bool = false;
     drain_mode: ubyte = 0;
+    journal_enabled: bool = false;
 }
 
 table StoredNodeMetrics {
@@ -209,6 +210,7 @@ table CmdRegisterNode {
     availability_zone: string;
     placement_group: string;
     incarnation_id: uint64;
+    journal_enabled: bool = false;
 }
 
 table CmdHeartbeatNode {

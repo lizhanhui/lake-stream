@@ -298,6 +298,7 @@ pub(super) fn encode<'a>(
             first_timestamp_ms,
             max_timestamp_ms,
             producer_state,
+            recovered_from_journal,
         } => {
             let preds_off = build_fb_extent_summaries(fbb, predecessors);
             let ps_off = build_fb_bytes(fbb, producer_state.as_ref());
@@ -316,6 +317,7 @@ pub(super) fn encode<'a>(
                         first_timestamp_ms: *first_timestamp_ms,
                         max_timestamp_ms: *max_timestamp_ms,
                         producer_state: ps_off,
+                        recovered_from_journal: *recovered_from_journal,
                     },
                 )
                 .as_union_value(),

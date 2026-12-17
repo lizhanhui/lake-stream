@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use common::types::{Epoch, ExtentId, StorageClass, StreamId};
+use common::types::{Epoch, ExtentId, StreamId};
 use futures_util::future;
 
 use super::{EnClientPool, StreamManagerStore};
@@ -138,7 +138,7 @@ impl StreamManagerStore {
         });
         if !primary_commit_succeeded
             && let Ok(Some(stream_row)) = store.get_stream(stream_id).await
-            && stream_row.storage_class == StorageClass::S3
+            && stream_row.storage_class.uses_s3()
         {
             let extents_to_flush: Vec<(ExtentId, u64, u64)> = match store
                 .get_immutable_extents_for_epoch(stream_id, epoch)

@@ -82,3 +82,11 @@ heartbeat_interval_ms = 5000
 
 # OTLP metrics export interval in seconds. Default: 5
 # metrics_export_interval_secs = 5
+
+# Optional local NVMe/EBS ring-buffer journal for `StorageClass::JournalS3` Primaries.
+# Leave `journal_path` empty to disable local journaling on this ExtentNode.
+# journal_path = "/data/lake-stream/journal.ring"
+# journal_size_bytes = 10737418240      # 10 GiB for files (0 = full block device)
+# journal_io_depth = 64                 # concurrent io_uring WriteFixed + RWF_DSYNC SQEs
+# journal_max_batch_bytes = 524288      # 512 KiB 4 KiB-aligned group-commit DMA slot
+# journal_direct_io = true              # O_DIRECT (auto-falls back on tmpfs)

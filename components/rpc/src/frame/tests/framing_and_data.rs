@@ -608,6 +608,7 @@ fn seal_extent_node_resp_round_trip() {
             first_timestamp_ms: 2_001,
             max_timestamp_ms: 3_000,
             producer_state: Some(Bytes::from_static(b"LSPS-snap")),
+            recovered_from_journal: true,
         },
         None,
     );

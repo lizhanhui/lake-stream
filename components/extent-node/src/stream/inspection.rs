@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass};
+use common::types::{Epoch, ExtentId, ExtentState, Offset};
 use rpc::frame::Frame;
 
 use super::pipeline::StreamWriterState;
@@ -336,7 +336,7 @@ impl Stream {
             return false;
         }
         let view = self.view.load();
-        if view.storage_class != StorageClass::S3 {
+        if !view.storage_class.uses_s3() {
             return false;
         }
         let extent = match view.extents.last() {
@@ -371,7 +371,7 @@ impl Stream {
             backpressured: view.deferred_successor.is_some() || view.is_s3_backpressured(),
             ..Default::default()
         };
-        let is_s3 = view.storage_class == StorageClass::S3;
+        let is_s3 = view.storage_class.uses_s3();
         for ext in &view.extents {
             stats.arena_active_bytes = stats
                 .arena_active_bytes
@@ -476,7 +476,7 @@ impl Stream {
             return false;
         }
         let view = self.view.load();
-        if view.storage_class != StorageClass::S3 {
+        if !view.storage_class.uses_s3() {
             return false;
         }
         let Some(oldest) = view.extents.first() else {
@@ -497,7 +497,7 @@ impl Stream {
         state: &mut StreamWriterState,
         ttl: Duration,
     ) -> usize {
-        if ttl.is_zero() || state.storage_class != StorageClass::S3 {
+        if ttl.is_zero() || !state.storage_class.uses_s3() {
             return 0;
         }
         let now = Instant::now();
@@ -556,7 +556,7 @@ impl Stream {
     /// flushed to S3: `(extent_id, start_offset, end_offset)`.
     pub fn unflushed_immutable_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
         let view = self.view.load();
-        if view.storage_class != StorageClass::S3 {
+        if !view.storage_class.uses_s3() {
             return Vec::new();
         }
         view.extents
@@ -619,7 +619,7 @@ impl Stream {
     /// Return all sealed unflushed extents in `epoch` regardless of quorum/SM-ACK flags.
     pub fn sm_reconciled_unflushed_extents(&self, epoch: Epoch) -> Vec<(ExtentId, u64, u64)> {
         let view = self.view.load();
-        if view.storage_class != StorageClass::S3 {
+        if !view.storage_class.uses_s3() {
             return Vec::new();
         }
         view.extents

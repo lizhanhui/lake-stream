@@ -1394,6 +1394,7 @@ fn apply_register_node(
         availability_zone: az.to_string(),
         placement_group: pg.to_string(),
         incarnation_id: inc,
+        journal_enabled: cmd.journal_enabled(),
     };
     ctx.put_node(old_state, &node);
     Ok(RaftResponse::Unit)

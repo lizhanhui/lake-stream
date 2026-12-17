@@ -232,6 +232,7 @@ pub(super) fn decode(meta: &fb::FrameMetadata<'_>) -> Option<Result<VariableHead
                 first_timestamp_ms: m.first_timestamp_ms(),
                 max_timestamp_ms: m.max_timestamp_ms(),
                 producer_state: from_fb_bytes(m.producer_state()),
+                recovered_from_journal: m.recovered_from_journal(),
             }
         }
         fb::Message::SealExtentNodeRespError => {

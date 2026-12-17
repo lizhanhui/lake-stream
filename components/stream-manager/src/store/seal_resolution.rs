@@ -115,6 +115,7 @@ impl StreamManagerStore {
             Missing,
             ConnectOrRpcError,
             TimedOut,
+            RecoveredFromJournal,
         }
 
         let build_primary_resolution =
@@ -190,6 +191,7 @@ impl StreamManagerStore {
             };
 
         let mut failed_addrs: Vec<String> = Vec::new();
+        let mut journal_primary_fallback: Option<SealPrepareReply> = None;
         let probe_failure = if let Some(ref addr) = primary_addr {
             match tokio::time::timeout(
                 primary_probe_timeout,
@@ -204,12 +206,24 @@ impl StreamManagerStore {
             )
             .await
             {
-                Ok(Ok(reply)) => {
+                Ok(Ok(reply)) if !reply.recovered_from_journal || rf == 1 => {
                     info!(
-                        "Primary {addr} reports committed extent={} offset={} for stream {} (fast path)",
-                        reply.extent_id, reply.end_offset, stream_id
+                        "Primary {addr} reports committed extent={} offset={} for stream {} (fast path, recovered_from_journal={})",
+                        reply.extent_id, reply.end_offset, stream_id, reply.recovered_from_journal
                     );
                     return build_primary_resolution(reply);
+                }
+                Ok(Ok(reply)) => {
+                    // Restarted RF>=2 Primary reconstructed this epoch from its local
+                    // JournalS3 disk ring-buffer: check surviving Secondaries first so
+                    // any un-replicated local tail is clamped on single-Primary restart,
+                    // while retaining `reply` as full-cluster-reboot fallback (RPO = 0).
+                    info!(
+                        "Primary {addr} reports journal-recovered extent={} offset={} for RF={} stream {}; checking Secondary quorum first",
+                        reply.extent_id, reply.end_offset, rf, stream_id
+                    );
+                    journal_primary_fallback = Some(reply);
+                    PrimaryProbeFailure::RecoveredFromJournal
                 }
                 Ok(Err(e)) => {
                     warn!(
@@ -313,6 +327,14 @@ impl StreamManagerStore {
             match resolve_secondary_seal_quorum(rf, &secondary_resps) {
                 Ok(res) => res,
                 Err(quorum_err) => {
+                    if let Some(reply) = journal_primary_fallback.take() {
+                        info!(
+                            "Secondary quorum unavailable for RF={} stream {} epoch {} (full-cluster reboot); \
+                             recovering authoritatively from Primary journal (extent={}, offset={})",
+                            rf, stream_id, epoch, reply.extent_id, reply.end_offset
+                        );
+                        return build_primary_resolution(reply);
+                    }
                     // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
                     // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
                     // the Primary once with the full RPC timeout.
@@ -379,7 +401,9 @@ impl StreamManagerStore {
         // Distinguish a slow live Primary (100ms probe timeout while still Alive at
         // the same process incarnation) from a Primary that died or restarted in-place.
         let primary_lost_state = match probe_failure {
-            PrimaryProbeFailure::ConnectOrRpcError | PrimaryProbeFailure::Missing => true,
+            PrimaryProbeFailure::ConnectOrRpcError
+            | PrimaryProbeFailure::Missing
+            | PrimaryProbeFailure::RecoveredFromJournal => true,
             PrimaryProbeFailure::TimedOut => {
                 match self
                     .store

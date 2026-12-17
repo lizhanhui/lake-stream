@@ -23,6 +23,7 @@ impl StreamManagerStore {
             availability_zone,
             placement_group,
             incarnation_id,
+            journal_enabled,
         ) = match &frame.variable_header {
             VariableHeader::Connect {
                 request_id,
@@ -32,6 +33,7 @@ impl StreamManagerStore {
                 availability_zone,
                 placement_group,
                 incarnation_id,
+                journal_enabled,
             } if !node_id.is_empty() && !addr.is_empty() => (
                 *request_id,
                 node_id.as_str(),
@@ -40,6 +42,7 @@ impl StreamManagerStore {
                 availability_zone.as_str(),
                 placement_group.as_str(),
                 *incarnation_id,
+                *journal_enabled,
             ),
             _ => {
                 return Frame::error_from_request(
@@ -53,13 +56,14 @@ impl StreamManagerStore {
 
         match self
             .store
-            .register_node_with_incarnation(
+            .register_node_with_capabilities(
                 node_id,
                 addr,
                 interval_ms,
                 availability_zone,
                 placement_group,
                 incarnation_id,
+                journal_enabled,
             )
             .await
         {

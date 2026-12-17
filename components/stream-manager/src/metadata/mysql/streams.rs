@@ -622,7 +622,7 @@ impl MySqlMetadataBackend {
             "SELECT s.stream_id, s.epoch, s.replication_factor, \
                     EXISTS (SELECT 1 FROM epoch_transition t \
                             WHERE t.stream_id = s.stream_id AND t.epoch = s.epoch AND t.kind = 1) AS epoch_sealed, \
-                    (s.storage_class = 0 AND EXISTS ( \
+                    (s.storage_class IN (0, 2) AND EXISTS ( \
                         SELECT 1 FROM extent es \
                         WHERE es.stream_id = s.stream_id AND es.state = ? \
                     )) AS has_immutable_s3, \

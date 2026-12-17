@@ -153,6 +153,38 @@ impl ExtentNode {
         let store = Arc::new(store_inner);
         store.bind_self_arc();
 
+        // Open and replay the local `io_uring` ring-buffer journal (if configured)
+        // BEFORE spawning StreamManagerClient (`Connect`) or accepting client TCP
+        // traffic so recovered `JournalS3` epochs are immediately visible to Phase 1
+        // `SealExtentNodePrepare` probes on restart.
+        let recovered_journal_streams = if !config.journal_path.is_empty() {
+            let jcfg = journal::JournalConfig {
+                path: std::path::PathBuf::from(&config.journal_path),
+                size_bytes: config.journal_size_bytes,
+                io_depth: config.journal_io_depth,
+                max_batch_bytes: config.journal_max_batch_bytes,
+                direct_io: config.journal_direct_io,
+            };
+            let sink = Arc::new(crate::store::ExtentNodeJournalSink::new(&store));
+            let (engine, batches) = journal::JournalEngine::open_and_replay(jcfg, sink)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to open ExtentNode journal at '{}': {e}",
+                        config.journal_path
+                    )
+                });
+            info!(
+                "local JournalS3 ring buffer initialized at {} (direct_io={}, replayed_batches={})",
+                config.journal_path,
+                engine.is_direct_io(),
+                batches.len()
+            );
+            store.set_journal(Arc::new(engine));
+            store.apply_replayed_journal_batches(&batches)
+        } else {
+            Vec::new()
+        };
+
         // Create DownstreamPool with back-reference to store (for inline watermark processing).
         let downstream = Arc::new(DownstreamPool::with_conns_per_peer(
             Arc::clone(&store),
@@ -218,6 +250,19 @@ impl ExtentNode {
             Duration::from_millis(config.request_timeout_ms),
             update_rx,
         );
+
+        if !recovered_journal_streams.is_empty() && !config.stream_manager_addrs.is_empty() {
+            let rec_store = Arc::clone(&store);
+            let rec_sm_addrs = config.stream_manager_addrs.clone();
+            task_handles.push(tokio::spawn(async move {
+                ExtentNodeStore::reconcile_recovered_journal_streams(
+                    rec_store,
+                    rec_sm_addrs,
+                    recovered_journal_streams,
+                )
+                .await;
+            }));
+        }
 
         // Initialize resource metrics exporters (Prometheus /metrics + OTLP/HTTP push).
         let metric_labels = NodeMetricLabels {
@@ -547,6 +592,11 @@ impl ExtentNode {
         self.metrics_addr
     }
 
+    /// Access the underlying [`ExtentNodeStore`] (diagnostics and tests).
+    pub fn store(&self) -> &Arc<ExtentNodeStore> {
+        &self.store
+    }
+
     /// Gracefully stop the ExtentNode:
     /// 1. Declaratively self-isolate via a single `IsolateNode(Panic)` RPC to
     ///    StreamManager while TCP ingress is STILL serving Phase 1/2 seal RPCs,
@@ -704,9 +754,13 @@ impl ExtentNode {
         }
         // 7. Drain pending UpdateExtentFlushed ACKs and close the update connection.
         self.stream_manager_client.stop_updates().await;
-        // 8. Abort downstream reader tasks (they block on TCP reads indefinitely).
+        // 8. Shut down local JournalS3 ring-buffer reactor cleanly (persists latest superblock).
+        if let Some(j) = self.store.journal() {
+            j.shutdown();
+        }
+        // 9. Abort downstream reader tasks (they block on TCP reads indefinitely).
         self.downstream.shutdown();
-        // 9. Flush and shut down OTLP metrics provider if enabled.
+        // 10. Flush and shut down OTLP metrics provider if enabled.
         if let Some(otlp) = self.otlp_metrics {
             otlp.shutdown();
         }

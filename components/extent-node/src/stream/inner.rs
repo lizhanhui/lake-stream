@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use common::types::{Epoch, ExtentId, Offset, StorageClass};
+use common::types::{Epoch, ExtentId, Offset};
 
 use super::pipeline::StreamWriterState;
 use super::{
@@ -16,7 +16,7 @@ impl StreamWriterState {
     pub(super) fn is_s3_backpressured(&self) -> bool {
         self.max_extents > 0
             && self.extents.len() >= self.max_extents
-            && self.storage_class == StorageClass::S3
+            && self.storage_class.uses_s3()
             && self.extents.first().is_some_and(|e| !e.is_flushed())
     }
 
@@ -227,7 +227,7 @@ impl StreamWriterState {
             }
             return to_drop;
         }
-        let is_s3 = self.storage_class == StorageClass::S3;
+        let is_s3 = self.storage_class.uses_s3();
         let mut evicted_writers = Vec::new();
         while self.extents.len() > max_after && self.extents.len() > 1 {
             if is_s3 && !self.extents[0].is_flushed() {

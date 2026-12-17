@@ -514,6 +514,7 @@ fn print_node_detail(n: &NodeDetail) {
         }
     );
     println!("Incarnation ID:        {}", n.incarnation_id);
+    println!("Journal Enabled:       {}", n.journal_enabled);
     println!("Heartbeat Interval:    {}ms", n.heartbeat_interval_ms);
     println!(
         "Last Heartbeat Age:    {}",

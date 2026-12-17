@@ -176,3 +176,81 @@ fn concurrent_drainers_do_not_double_borrow_the_consumer() {
     }
     assert_eq!(aq.quorum_offset(), Some(19_998));
 }
+
+#[test]
+fn journal_s3_rf1_and_rf3_gating_requires_both_disk_and_quorum() {
+    use tokio::sync::mpsc;
+
+    // 1. RF=1 JournalS3 (`required_acks = 0`, `requires_journal = true`):
+    //    must hold PendingAck until Primary journal completes.
+    let aq_rf1 = AckQueue::new(0);
+    aq_rf1.activate_with_journal(Epoch(1), 0, true);
+    let (tx1, mut rx1) = mpsc::channel(4);
+    aq_rf1.enqueue(PendingAck {
+        request_id: 1,
+        stream_id: StreamId(10),
+        response_tx: tx1,
+        assigned_offset: 5,
+        override_base_offset: None,
+        entry_count: 0,
+        offset_span: 1,
+        timestamp_ms: 100,
+        timestamp_type: common::types::TimestampType::LogAppendTime,
+        trim_offset: 0,
+        extent_id: ExtentId(1),
+        epoch: Epoch(1),
+        created_at: Instant::now(),
+        received_at: None,
+    });
+    aq_rf1.try_drain_quorum();
+    assert!(
+        rx1.try_recv().is_err(),
+        "RF=1 JournalS3 must not ACK before disk"
+    );
+
+    aq_rf1.update_journal_durable(Epoch(1), ExtentId(1), 5);
+    assert!(
+        rx1.try_recv().is_ok(),
+        "RF=1 JournalS3 must ACK once journal reaches offset 5"
+    );
+
+    // 2. RF=3 JournalS3 (`required_acks = 1`, `requires_journal = true`):
+    //    must wait for BOTH Secondary RAM quorum AND Primary disk.
+    let aq_rf3 = AckQueue::new(1);
+    aq_rf3.activate_with_journal(Epoch(1), 1, true);
+    let (tx3, mut rx3) = mpsc::channel(4);
+    aq_rf3.enqueue(PendingAck {
+        request_id: 2,
+        stream_id: StreamId(11),
+        response_tx: tx3,
+        assigned_offset: 10,
+        override_base_offset: None,
+        entry_count: 0,
+        offset_span: 1,
+        timestamp_ms: 100,
+        timestamp_type: common::types::TimestampType::LogAppendTime,
+        trim_offset: 0,
+        extent_id: ExtentId(1),
+        epoch: Epoch(1),
+        created_at: Instant::now(),
+        received_at: None,
+    });
+
+    // Secondary RAM watermark arrives first -> still must wait for Primary disk.
+    aq_rf3.update_watermark(Epoch(1), ExtentId(1), 0, 10);
+    assert!(
+        rx3.try_recv().is_err(),
+        "RF=3 JournalS3 must not ACK on RAM quorum alone"
+    );
+
+    // Primary disk reaches offset 9 -> still behind offset 10.
+    aq_rf3.update_journal_durable(Epoch(1), ExtentId(1), 9);
+    assert!(rx3.try_recv().is_err());
+
+    // Primary disk reaches offset 10 -> min(10, 10) == 10 -> ACK fires!
+    aq_rf3.update_journal_durable(Epoch(1), ExtentId(1), 10);
+    assert!(
+        rx3.try_recv().is_ok(),
+        "RF=3 JournalS3 must ACK once both RAM quorum and disk reach 10"
+    );
+}

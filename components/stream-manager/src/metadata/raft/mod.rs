@@ -1022,6 +1022,29 @@ impl RaftMetadataBackend {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
+        self.register_node_with_capabilities(
+            node_id,
+            addr,
+            heartbeat_interval_ms,
+            availability_zone,
+            placement_group,
+            incarnation_id,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_node_with_capabilities(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+        incarnation_id: u64,
+        journal_enabled: bool,
+    ) -> Result<(), StorageError> {
         let cmd = build_cmd_register_node(
             self.stamp_now_ms(),
             node_id,
@@ -1030,6 +1053,7 @@ impl RaftMetadataBackend {
             availability_zone,
             placement_group,
             incarnation_id,
+            journal_enabled,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::Unit => Ok(()),

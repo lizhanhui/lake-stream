@@ -163,6 +163,15 @@ pub struct ResourceMetricsSnapshot {
     pub s3_flushes_err_total: u64,
     pub s3_flushed_bytes_total: u64,
 
+    // ── Local Journal (`StorageClass::JournalS3`) ──
+    pub journal_writes_total: u64,
+    pub journal_bytes_written_total: u64,
+    pub journal_batches_total: u64,
+    pub journal_inflight_io: u64,
+    pub journal_used_bytes: u64,
+    pub journal_capacity_bytes: u64,
+    pub journal_sync_duration_us_max: u64,
+
     // ── CPU & Connections ──
     pub cpu_cores: u64,
     pub host_cpu_usage_ratio: f64,

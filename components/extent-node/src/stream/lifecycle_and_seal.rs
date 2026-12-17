@@ -66,7 +66,7 @@ impl Stream {
     /// completed (`!is_flushed()`), across both active and sealed epochs (`CARBON-005`).
     pub fn flush_authorized_extents(&self) -> Vec<(ExtentId, u64, u64, Epoch)> {
         let view = self.view.load();
-        if view.storage_class != StorageClass::S3 {
+        if !view.storage_class.uses_s3() {
             return Vec::new();
         }
         view.extents
@@ -106,7 +106,7 @@ impl Stream {
         current_epoch_standalone: bool,
     ) -> Vec<(ExtentId, u64, u64, u64, u64, Epoch)> {
         let view = self.view.load();
-        if view.storage_class != StorageClass::S3 {
+        if !view.storage_class.uses_s3() {
             return Vec::new();
         }
         let current_epoch = self.epoch();

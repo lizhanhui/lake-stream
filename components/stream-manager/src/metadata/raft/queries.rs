@@ -5,7 +5,7 @@ use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{
     Epoch, ExtentId, ExtentInfo, ExtentState, NodeDetail, NodeMetrics, NodeState, Offset,
-    ReplicaDetail, StorageClass, StreamId,
+    ReplicaDetail, StreamId,
 };
 use rocksdb::{DB, Direction, IteratorMode, Snapshot};
 
@@ -664,7 +664,7 @@ impl<'a> SnapReader<'a> {
         let immutable_s3_streams: HashSet<StreamId> = self
             .scan_hot_extents(ExtentState::Immutable)?
             .into_iter()
-            .filter(|h| h.storage_class == StorageClass::S3)
+            .filter(|h| h.storage_class.uses_s3())
             .map(|h| h.stream_id)
             .collect();
 
@@ -680,7 +680,7 @@ impl<'a> SnapReader<'a> {
             }
             let epoch_sealed = self.has_seal_only_transition(s.stream_id, s.epoch)?;
             let has_immutable_s3 =
-                s.storage_class == StorageClass::S3 && immutable_s3_streams.contains(&s.stream_id);
+                s.storage_class.uses_s3() && immutable_s3_streams.contains(&s.stream_id);
 
             let mut latest_ts = 0u64;
             for ext in self.list_stream_extents(s.stream_id)? {
@@ -802,7 +802,7 @@ impl<'a> SnapReader<'a> {
         };
         let mut out = Vec::new();
         for hot in self.scan_hot_extents(ExtentState::Immutable)? {
-            if hot.storage_class != StorageClass::S3 || hot.start_offset >= hot.end_offset {
+            if !hot.storage_class.uses_s3() || hot.start_offset >= hot.end_offset {
                 continue;
             }
             let hosted = self
@@ -836,7 +836,7 @@ impl<'a> SnapReader<'a> {
             .saturating_sub(threshold_secs.saturating_mul(1000));
         let mut rows: Vec<(u64, StaleExtentRow)> = Vec::new();
         for hot in self.scan_hot_extents(ExtentState::Immutable)? {
-            if hot.storage_class != StorageClass::S3 || hot.start_offset >= hot.end_offset {
+            if !hot.storage_class.uses_s3() || hot.start_offset >= hot.end_offset {
                 continue;
             }
             let Some(imm_at) = hot.immutable_at_ms else {
@@ -1453,7 +1453,7 @@ impl<'a> SnapReader<'a> {
 
         let mut at_risk_sealed = 0u64;
         for hot in self.scan_hot_extents(ExtentState::Immutable)? {
-            if hot.storage_class != StorageClass::S3 || hot.start_offset >= hot.end_offset {
+            if !hot.storage_class.uses_s3() || hot.start_offset >= hot.end_offset {
                 continue;
             }
             let mut alive_copies = 0u64;
@@ -1472,7 +1472,7 @@ impl<'a> SnapReader<'a> {
 
         let mut under_replicated_active = 0u64;
         for hot in self.scan_hot_extents(ExtentState::Mutable)? {
-            if hot.storage_class != StorageClass::S3 {
+            if !hot.storage_class.uses_s3() {
                 continue;
             }
             let Some(stream) = self.get_stream_rec(hot.stream_id)? else {
@@ -1570,7 +1570,7 @@ impl<'a> SnapReader<'a> {
 
             let rf = stream.replication_factor as i64;
             let quorum = (rf / 2) + 1;
-            if hot.storage_class == StorageClass::S3 {
+            if hot.storage_class.uses_s3() {
                 let ready = self.is_epoch_ready(hot.stream_id, hot.epoch)?;
                 if !ready || (rf >= 2 && strictly_alive_copies < quorum) {
                     global_degraded_active += 1;
@@ -1599,7 +1599,7 @@ impl<'a> SnapReader<'a> {
         let mut sole_owner_sealed: HashMap<String, u64> = HashMap::new();
 
         for hot in self.scan_hot_extents(ExtentState::Immutable)? {
-            if hot.storage_class != StorageClass::S3 || hot.start_offset >= hot.end_offset {
+            if !hot.storage_class.uses_s3() || hot.start_offset >= hot.end_offset {
                 continue;
             }
             let reps = self.list_replicas_for_epoch(hot.stream_id, hot.epoch)?;
@@ -1680,6 +1680,7 @@ impl<'a> SnapReader<'a> {
                 unflushed_immutable_s3_count,
                 at_risk_immutable_s3_count,
                 drain_safe,
+                journal_enabled: n.journal_enabled,
             });
         }
 
@@ -1708,7 +1709,7 @@ impl<'a> SnapReader<'a> {
         let is_epoch_ready = self.is_epoch_ready(stream_id, expected_epoch)?;
         let old_replicas = self.get_replicas(stream_id, expected_epoch)?;
         let has_unflushed_immutable_at_epoch =
-            if !has_active_extent && stream_rec.storage_class == StorageClass::S3 {
+            if !has_active_extent && stream_rec.storage_class.uses_s3() {
                 self.has_unflushed_immutable_extents_at_epoch(stream_id, expected_epoch)?
             } else {
                 false

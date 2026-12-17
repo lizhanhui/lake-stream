@@ -77,6 +77,8 @@ pub struct NodeRowWire {
     pub availability_zone: String,
     pub placement_group: String,
     pub incarnation_id: u64,
+    #[serde(default)]
+    pub journal_enabled: bool,
 }
 
 impl From<NodeRow> for NodeRowWire {
@@ -90,6 +92,7 @@ impl From<NodeRow> for NodeRowWire {
             availability_zone: n.availability_zone,
             placement_group: n.placement_group,
             incarnation_id: n.incarnation_id,
+            journal_enabled: n.journal_enabled,
         }
     }
 }
@@ -105,6 +108,7 @@ impl From<NodeRowWire> for NodeRow {
             availability_zone: n.availability_zone,
             placement_group: n.placement_group,
             incarnation_id: n.incarnation_id,
+            journal_enabled: n.journal_enabled,
         }
     }
 }
@@ -608,6 +612,7 @@ pub fn build_cmd_register_node(
     availability_zone: &str,
     placement_group: &str,
     incarnation_id: u64,
+    journal_enabled: bool,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(256);
     let nid = b.create_string(node_id);
@@ -623,6 +628,7 @@ pub fn build_cmd_register_node(
             availability_zone: Some(az),
             placement_group: Some(pg),
             incarnation_id,
+            journal_enabled,
         },
     );
     finish_stamped(

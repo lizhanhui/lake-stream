@@ -96,6 +96,7 @@ pub(super) fn from_fb_node_detail(n: fb::NodeDetail<'_>) -> NodeDetail {
         unflushed_immutable_s3_count: n.unflushed_immutable_s3_count(),
         at_risk_immutable_s3_count: n.at_risk_immutable_s3_count(),
         drain_safe: n.drain_safe(),
+        journal_enabled: n.journal_enabled(),
     }
 }
 

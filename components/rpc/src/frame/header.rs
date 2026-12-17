@@ -154,6 +154,9 @@ pub enum VariableHeader {
         max_timestamp_ms: u64,
         /// Optional encoded `ProducerStateTable` snapshot at `end_offset`.
         producer_state: Option<Bytes>,
+        /// True when the ExtentNode reconstructed this sealed epoch from its local
+        /// `JournalS3` disk ring-buffer on startup rather than live in-memory state.
+        recovered_from_journal: bool,
     },
     SealExtentNodeRespError {
         request_id: u32,
@@ -248,6 +251,8 @@ pub enum VariableHeader {
         /// Changes across in-place restarts on the same `(node_id, addr)` so SM
         /// can detect lost in-memory state immediately (ISSUE3-001).
         incarnation_id: u64,
+        /// Whether this ExtentNode has a local disk journal active for `StorageClass::JournalS3`.
+        journal_enabled: bool,
     },
     ConnectAck {
         request_id: u32,

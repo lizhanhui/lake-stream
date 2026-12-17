@@ -191,7 +191,11 @@ impl StreamManagerStore {
                         .build());
                     };
                     let rf = stream_row.replication_factor as usize;
-                    let nodes = match self.allocator.pick_nodes(rf, rf).await {
+                    let nodes = match self
+                        .allocator
+                        .pick_nodes_for_storage_class(rf, rf, stream_row.storage_class)
+                        .await
+                    {
                         Ok(n) => n,
                         Err(e) => {
                             let _ = self
@@ -730,8 +734,13 @@ impl StreamManagerStore {
                             Ok(Some(stream_row)) => {
                                 let rf = stream_row.replication_factor as usize;
                                 if let Ok(nodes) =
-                                    self.allocator
-                                        .pick_from_snapshot(&mut snapshot, rf, rf, &[])
+                                    self.allocator.pick_from_snapshot_for_storage_class(
+                                        &mut snapshot,
+                                        rf,
+                                        rf,
+                                        &[],
+                                        stream_row.storage_class,
+                                    )
                                 {
                                     let replicas = nodes
                                         .into_iter()

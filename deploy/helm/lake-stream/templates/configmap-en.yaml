@@ -78,6 +78,11 @@ data:
     s3_connect_timeout_secs = {{ .Values.extentNode.s3.connectTimeoutSecs | int64 }}
     s3_read_timeout_secs = {{ .Values.extentNode.s3.readTimeoutSecs | int64 }}
     s3_operation_attempt_timeout_secs = {{ .Values.extentNode.s3.operationAttemptTimeoutSecs | int64 }}
+    journal_path = {{ .Values.extentNode.journal.path | quote }}
+    journal_size_bytes = {{ .Values.extentNode.journal.sizeBytes | int64 }}
+    journal_io_depth = {{ .Values.extentNode.journal.ioDepth | int64 }}
+    journal_max_batch_bytes = {{ .Values.extentNode.journal.maxBatchBytes | int64 }}
+    journal_direct_io = {{ .Values.extentNode.journal.directIo }}
     metrics_port = {{ .Values.extentNode.metricsPort | int64 }}
     otlp_endpoint = {{ .Values.extentNode.observability.otlpEndpoint | quote }}
     otlp_metrics_endpoint = {{ .Values.extentNode.observability.otlpMetricsEndpoint | quote }}

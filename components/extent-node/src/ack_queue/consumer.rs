@@ -24,11 +24,18 @@ pub(super) struct AckQueueConsumer {
     pub(super) acked: [u64; MAX_SECONDARIES],
     pub(super) stall_observed_at: [Option<(u64, Instant)>; MAX_SECONDARIES],
     pub(super) required_acks: u32,
+    pub(super) requires_journal: bool,
+    pub(super) journal_extent: Option<ExtentId>,
+    pub(super) journal_offset: u64,
     pub(super) replication_timeout: Duration,
 }
 
 impl AckQueueConsumer {
     pub(super) fn fail_all_pending(&mut self, message: &str) {
+        self.fail_all_pending_with_code(ErrorCode::NotPrimary, message);
+    }
+
+    pub(super) fn fail_all_pending_with_code(&mut self, code: ErrorCode, message: &str) {
         self.receive_pending();
         self.pending_seals.clear();
         self.stall_observed_at = [None; MAX_SECONDARIES];
@@ -38,7 +45,7 @@ impl AckQueueConsumer {
                 ack.stream_id,
                 ack.epoch,
                 ack.extent_id,
-                ErrorCode::NotPrimary,
+                code,
                 message,
             );
             let _ = ack.response_tx.try_send(frame);
@@ -52,36 +59,69 @@ impl AckQueueConsumer {
         }
     }
 
-    /// Compute the quorum offset: the highest offset where at least
-    /// `required_acks` secondaries have confirmed.
+    /// Compute the effective committed offset:
+    /// - `S3` / `Memory` (`!requires_journal`): highest offset confirmed by at least
+    ///   `required_acks` secondaries (`None` when `required_acks == 0`).
+    /// - `JournalS3` (`requires_journal`):
+    ///   - `RF = 1` (`required_acks == 0`): Primary `journal_offset`.
+    ///   - `RF >= 2` (`required_acks >= 1`): `min(rep_quorum_offset, journal_offset)`
+    ///     so clients are ACKed only once **both** Primary disk and Secondary RAM quorum commit.
     #[inline]
     pub(super) fn compute_quorum_offset(&self) -> Option<u64> {
-        if self.required_acks == 0 {
-            return None; // RF=1, no quorum needed
-        }
-        let required = self.required_acks as usize;
+        let rep_offset = if self.required_acks == 0 {
+            None
+        } else {
+            let required = self.required_acks as usize;
+            let mut offsets = [0u64; MAX_SECONDARIES];
+            let mut count = 0;
+            for &value in self.acked.iter() {
+                if value != NONE_U64 {
+                    offsets[count] = value;
+                    count += 1;
+                }
+            }
+            if count < required {
+                None
+            } else if required == 1 {
+                Some(offsets[..count].iter().copied().max().unwrap_or(0))
+            } else {
+                let slice = &mut offsets[..count];
+                slice.sort_unstable_by(|a, b| b.cmp(a));
+                slice.get(required - 1).copied()
+            }
+        };
 
-        let mut offsets = [0u64; MAX_SECONDARIES];
-        let mut count = 0;
-        for &value in self.acked.iter() {
-            if value != NONE_U64 {
-                offsets[count] = value;
-                count += 1;
+        if !self.requires_journal {
+            return rep_offset;
+        }
+        let journal_opt = (self.journal_offset != NONE_U64).then_some(self.journal_offset);
+        if self.required_acks == 0 {
+            journal_opt
+        } else {
+            match (rep_offset, journal_opt) {
+                (Some(r), Some(j)) => Some(r.min(j)),
+                _ => None,
             }
         }
-        if count < required {
-            return None;
-        }
+    }
 
-        // Fast path for RF=2 / RF=3 (required=1): return the max.
-        if required == 1 {
-            return Some(offsets[..count].iter().copied().max().unwrap_or(0));
+    /// Record a Primary local-journal durable offset; returns `true` if `journal_offset` advanced.
+    #[inline]
+    pub(super) fn apply_journal_durable(&mut self, extent_id: ExtentId, offset: u64) -> bool {
+        if let Some(prev_extent) = self.journal_extent
+            && extent_id.0 < prev_extent.0
+        {
+            return false;
         }
-
-        // General case: sort descending, pick the required-th highest.
-        let slice = &mut offsets[..count];
-        slice.sort_unstable_by(|a, b| b.cmp(a));
-        slice.get(required - 1).copied()
+        if self.journal_offset != NONE_U64 && offset <= self.journal_offset {
+            if self.journal_extent.is_none_or(|prev| extent_id.0 > prev.0) {
+                self.journal_extent = Some(extent_id);
+            }
+            return false;
+        }
+        self.journal_extent = Some(extent_id);
+        self.journal_offset = offset;
+        true
     }
 
     /// Record a cumulative ACK from a secondary; returns `true` if `acked[idx]` changed.

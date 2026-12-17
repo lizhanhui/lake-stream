@@ -13,6 +13,7 @@ file_identifier "LSTR";
 enum StorageClass : ubyte {
     S3 = 0,
     Memory = 1,
+    JournalS3 = 2,
 }
 
 enum TimestampType : ubyte {
@@ -70,6 +71,7 @@ table NodeDetail {
     drain_safe: bool = false;
     has_drain_mode: bool = false;
     drain_mode: IsolateMode = Planned;
+    journal_enabled: bool = false;
 }
 
 table ReplicaDetail {
@@ -372,6 +374,7 @@ table SealExtentNodeResp {
     first_timestamp_ms: uint64 = 0;
     max_timestamp_ms: uint64 = 0;
     producer_state: [ubyte];
+    recovered_from_journal: bool = false;
 }
 
 table SealExtentNodeRespError {
@@ -447,6 +450,7 @@ table Connect {
     availability_zone: string;
     placement_group: string;
     incarnation_id: uint64 = 0;
+    journal_enabled: bool = false;
 }
 
 table ConnectAck {

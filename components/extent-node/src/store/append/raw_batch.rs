@@ -160,6 +160,17 @@ impl ExtentNodeStore {
         let ts_type = view.timestamp_type;
         let trim_offset = view.trim_offset;
         let is_standalone = replica.is_standalone();
+        let uses_journal = view.storage_class.uses_journal();
+        let needs_ack_queue = !is_standalone || uses_journal;
+        if uses_journal && let Err((code, msg)) = self.check_journal_writable(raw_payload.len()) {
+            let err =
+                Frame::append_ack_error(request_id, stream_id, epoch, ExtentId(0), code, &msg);
+            if let Some(ref tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, false);
+            }
+            return (Some(err), false);
+        }
         let has_idempotent_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
         let now_ms = if has_idempotent_seqs {
             unix_now_ms()
@@ -224,7 +235,7 @@ impl ExtentNodeStore {
                         .last()
                         .map(|e| e.id)
                         .unwrap_or(replica.extent_id);
-                    let already_quorum = is_standalone
+                    let already_quorum = (!uses_journal && is_standalone)
                         || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                     if already_quorum || response_tx.is_none() {
                         let ack = Frame::new(
@@ -355,7 +366,7 @@ impl ExtentNodeStore {
                 log_append_ts,
             ) {
                 Ok(res) => {
-                    let arena_slice = if is_standalone {
+                    let arena_slice = if !needs_ack_queue {
                         None
                     } else {
                         Some(ext.committed_slice(res.byte_pos, res.end_byte_pos))
@@ -459,7 +470,7 @@ impl ExtentNodeStore {
                 ),
             };
 
-        if is_standalone {
+        if !needs_ack_queue {
             let ack = Frame::new(
                 VariableHeader::AppendBatchAck {
                     request_id,
@@ -520,12 +531,13 @@ impl ExtentNodeStore {
                 });
             }
 
-            let forward_batch = Frame::new(
-                VariableHeader::ForwardBatch {
+            if uses_journal {
+                self.submit_journal_record(journal::JournalRecord::AppendEntries {
                     stream_id,
-                    extent_id,
                     epoch,
-                    start_offset: base_offset,
+                    extent_id,
+                    start_offset: base_offset.0,
+                    max_offset: last_offset,
                     start_byte_pos: batch_result.byte_pos,
                     entry_count: batch_result.entry_count,
                     offset_span: batch_result.offset_span,
@@ -534,15 +546,35 @@ impl ExtentNodeStore {
                     } else {
                         Vec::new()
                     },
-                },
-                arena_slice,
-            );
-            stream.send_forward_batch_with_init_view(
-                &view,
-                extent_id,
-                epoch,
-                std::iter::once(forward_batch),
-            );
+                    raw_entries: arena_slice.clone().unwrap_or_default(),
+                });
+            }
+
+            if view.has_secondaries() {
+                let forward_batch = Frame::new(
+                    VariableHeader::ForwardBatch {
+                        stream_id,
+                        extent_id,
+                        epoch,
+                        start_offset: base_offset,
+                        start_byte_pos: batch_result.byte_pos,
+                        entry_count: batch_result.entry_count,
+                        offset_span: batch_result.offset_span,
+                        sequences: if has_idempotent_seqs {
+                            eff_sequences.to_vec()
+                        } else {
+                            Vec::new()
+                        },
+                    },
+                    arena_slice,
+                );
+                stream.send_forward_batch_with_init_view(
+                    &view,
+                    extent_id,
+                    epoch,
+                    std::iter::once(forward_batch),
+                );
+            }
 
             (None, false)
         }

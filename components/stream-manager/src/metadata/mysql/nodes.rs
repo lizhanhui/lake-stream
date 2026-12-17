@@ -43,6 +43,29 @@ impl MySqlMetadataBackend {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
+        self.register_node_with_capabilities(
+            node_id,
+            addr,
+            heartbeat_interval_ms,
+            availability_zone,
+            placement_group,
+            incarnation_id,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_node_with_capabilities(
+        &self,
+        node_id: &str,
+        addr: &str,
+        heartbeat_interval_ms: u32,
+        availability_zone: &str,
+        placement_group: &str,
+        incarnation_id: u64,
+        journal_enabled: bool,
+    ) -> Result<(), StorageError> {
         // If another node_id previously owned this exact addr, mark that stale
         // registration Dead so addr -> Alive/Draining node mapping remains unique.
         sqlx::query(
@@ -63,8 +86,8 @@ impl MySqlMetadataBackend {
         // `drain_mode` and `state` MUST appear before `incarnation_id` so the conditionals
         // compare against the previously persisted `state` and `incarnation_id`.
         sqlx::query(
-            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, drain_mode, availability_zone, placement_group, incarnation_id) \
-             VALUES (?, ?, ?, NOW(3), ?, NULL, ?, ?, ?) \
+            "INSERT INTO node (node_id, addr, heartbeat_interval_ms, last_heartbeat, state, drain_mode, availability_zone, placement_group, incarnation_id, journal_enabled) \
+             VALUES (?, ?, ?, NOW(3), ?, NULL, ?, ?, ?, ?) \
              ON DUPLICATE KEY UPDATE addr = VALUES(addr), \
              heartbeat_interval_ms = VALUES(heartbeat_interval_ms), \
              last_heartbeat = NOW(3), \
@@ -72,7 +95,8 @@ impl MySqlMetadataBackend {
              state = IF(state = ? AND incarnation_id != 0 AND incarnation_id = VALUES(incarnation_id), state, VALUES(state)), \
              availability_zone = VALUES(availability_zone), \
              placement_group = VALUES(placement_group), \
-             incarnation_id = VALUES(incarnation_id)",
+             incarnation_id = VALUES(incarnation_id), \
+             journal_enabled = VALUES(journal_enabled)",
         )
         .bind(node_id)
         .bind(addr)
@@ -81,12 +105,13 @@ impl MySqlMetadataBackend {
         .bind(availability_zone)
         .bind(placement_group)
         .bind(incarnation_id)
+        .bind(u8::from(journal_enabled))
         .bind(NodeState::Draining.as_u8())
         .bind(NodeState::Draining.as_u8())
         .execute(&self.pool)
         .await
         .context(DatabaseSnafu {
-            message: "register_node_with_incarnation",
+            message: "register_node_with_capabilities",
         })?;
         Ok(())
     }
@@ -187,7 +212,7 @@ impl MySqlMetadataBackend {
     pub async fn get_alive_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group, \
-                    incarnation_id \
+                    incarnation_id, journal_enabled \
              FROM node WHERE state = ?",
         )
         .bind(NodeState::Alive.as_u8())
@@ -204,7 +229,7 @@ impl MySqlMetadataBackend {
     pub async fn get_draining_nodes(&self) -> Result<Vec<NodeRow>, StorageError> {
         let rows = sqlx::query(
             "SELECT node_id, addr, heartbeat_interval_ms, state, drain_mode, availability_zone, placement_group, \
-                    incarnation_id \
+                    incarnation_id, journal_enabled \
              FROM node WHERE state = ? ORDER BY node_id ASC",
         )
         .bind(NodeState::Draining.as_u8())
@@ -309,6 +334,11 @@ impl MySqlMetadataBackend {
                     availability_zone: r.get("availability_zone"),
                     placement_group: r.get("placement_group"),
                     incarnation_id: 0,
+                    journal_enabled: r
+                        .try_get::<u8, _>("journal_enabled")
+                        .or_else(|_| r.try_get::<i8, _>("journal_enabled").map(|v| v as u8))
+                        .unwrap_or(0)
+                        != 0,
                 }
             })
             .collect();
@@ -588,7 +618,7 @@ impl MySqlMetadataBackend {
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
              INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
              WHERE r.node_addr = ? \
-               AND s.storage_class = 0 \
+               AND s.storage_class IN (0, 2) \
                AND e.state = ? \
                AND e.start_offset < e.end_offset \
                AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \

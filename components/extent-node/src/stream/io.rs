@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
-use common::types::{Epoch, ExtentId, Offset, StorageClass, StreamRecord};
+use common::types::{Epoch, ExtentId, Offset, StreamRecord};
 use log::error;
 use rpc::frame::Frame;
 
@@ -562,7 +562,7 @@ impl Stream {
 
         let effective_trim = view.trim_offset.max(req_min_offset);
 
-        if view.storage_class == StorageClass::S3
+        if view.storage_class.uses_s3()
             && view.evicted.has_evicted_history
             && view.evicted.latest_evicted_end_offset > effective_trim
             && target_ts <= view.evicted.evicted_max_timestamp_ms

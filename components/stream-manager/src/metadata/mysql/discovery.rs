@@ -765,7 +765,7 @@ impl MySqlMetadataBackend {
             ),
         };
         let has_unflushed_immutable_at_epoch =
-            if !has_active_extent && stream.storage_class == common::types::StorageClass::S3 {
+            if !has_active_extent && stream.storage_class.uses_s3() {
                 self.has_unflushed_immutable_extents_at_epoch(stream_id, expected_epoch)
                     .await?
             } else {
