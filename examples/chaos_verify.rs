@@ -243,7 +243,13 @@ async fn main() {
         .expect("connect to StreamManager");
 
     let stream_id = match sm
-        .create_stream(&stream_name, rf, StorageClass::S3, policy)
+        .create_stream(
+            &stream_name,
+            rf,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            policy,
+        )
         .await
     {
         Ok(sid) => sid,

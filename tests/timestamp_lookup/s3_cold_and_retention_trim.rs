@@ -100,6 +100,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
             "kafka-cold-s3-timestamps",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 cache: 1,
                 min_capacity: 64 * 1024,
@@ -306,6 +307,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
             "ts-issue1-all-trimmed",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 cache: 1,
                 min_capacity: 64 * 1024,

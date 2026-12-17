@@ -41,6 +41,7 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
             "test-stateless-cold-read",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -155,6 +156,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
             "test-same-addr-restart-cold-read",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -313,6 +315,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
             "carbon003-rf2-resume",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -322,6 +325,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
             "carbon003-rf2-failover",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -425,6 +429,7 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
             "carbon003-rf3-failover",
             3,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

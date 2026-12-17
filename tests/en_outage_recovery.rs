@@ -120,6 +120,7 @@ async fn client_recovers_after_primary_killed() {
             "test-primary-outage",
             3,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -297,6 +298,7 @@ async fn client_recovers_after_secondary_killed() {
             "test-secondary-outage",
             3,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

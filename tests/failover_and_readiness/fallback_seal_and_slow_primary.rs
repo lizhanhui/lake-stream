@@ -476,6 +476,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
             "carbon001-rf2-s3-killed",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -545,6 +546,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
             "carbon001-rf3-mem-restarted",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

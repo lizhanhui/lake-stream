@@ -381,7 +381,8 @@ impl ClusterClient {
         })
     }
 
-    /// Declaratively create a stream (default [`TimestampType::LogAppendTime`]).
+    /// Declaratively create a stream with an explicit [`TimestampType`]
+    /// (`LogAppendTime` or `CreateTime`).
     ///
     /// Returns `StreamId` immediately once StreamManager persists the desired stream
     /// specification. Data-plane operations (`append`, `read`, `open`) and
@@ -391,30 +392,11 @@ impl ClusterClient {
         name: &str,
         replication_factor: u8,
         storage_class: StorageClass,
-        policy: ExtentPolicy,
-    ) -> Result<StreamId, StorageError> {
-        self.create_stream_with_timestamp_type(
-            name,
-            replication_factor,
-            storage_class,
-            TimestampType::LogAppendTime,
-            policy,
-        )
-        .await
-    }
-
-    /// Declaratively create a stream with an explicit [`TimestampType`]
-    /// (`LogAppendTime` or `CreateTime`).
-    pub async fn create_stream_with_timestamp_type(
-        &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
         let sm = self.get_sm_client().await?;
-        sm.create_stream_with_timestamp_type(
+        sm.create_stream(
             name,
             replication_factor,
             storage_class,

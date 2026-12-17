@@ -113,6 +113,7 @@ async fn multi_sm_leadership_failover() {
             "failover-test",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 min_capacity: 8 * 1024 * 1024,
                 max_capacity: 256 * 1024 * 1024,

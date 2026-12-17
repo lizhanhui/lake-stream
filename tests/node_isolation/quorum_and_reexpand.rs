@@ -48,7 +48,13 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     // `epoch_quorum = 2`, `rf_quorum = 3`).
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = cluster
-        .create_stream("c2-rf5", 5, StorageClass::Memory, ExtentPolicy::default())
+        .create_stream(
+            "c2-rf5",
+            5,
+            StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, ep, _) = cluster.wait_stream_ready(sid).await.unwrap();
@@ -178,6 +184,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
             "sla-rf3-sec-stop",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -188,6 +195,7 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
             "sla-rf3-pri-reexpand",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -379,6 +387,7 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
             "iso2-rf3-stream",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

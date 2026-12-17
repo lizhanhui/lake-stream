@@ -622,7 +622,7 @@ impl AdaptiveTrieGeneralization {
     async fn provision_atg_stream(&self, stream_name: &str) -> Result<StreamId, BrokerError> {
         match self
             .cluster_client
-            .create_stream_with_timestamp_type(
+            .create_stream(
                 stream_name,
                 self.replication_factor,
                 self.storage_class,

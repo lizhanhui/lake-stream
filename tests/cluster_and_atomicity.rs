@@ -48,6 +48,7 @@ async fn cluster_client_and_sm_atomicity() {
             "atomic-create-test",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -96,6 +97,7 @@ async fn cluster_client_and_sm_atomicity() {
             "cluster-routed-test",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -312,6 +314,7 @@ async fn topology_aware_connect_and_replica_spreading() {
             "topology-spread-rf3",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -376,6 +379,7 @@ async fn cluster_client_cold_route_append_does_not_deadlock() {
             "cold-route-stream",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

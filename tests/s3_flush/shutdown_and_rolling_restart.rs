@@ -46,6 +46,7 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
             "test-graceful-shutdown-s3-drain",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 min_capacity: 2048,
                 max_capacity: 2048,
@@ -198,6 +199,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             "carbon004-rf1-active-s3",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -264,6 +266,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
                 &format!("carbon004-dummy-{dummy}"),
                 1,
                 StorageClass::Memory,
+                common::types::TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
             )
             .await
@@ -287,6 +290,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
                 &format!("carbon004-rf2-failover-{attempt}"),
                 2,
                 StorageClass::S3,
+                common::types::TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
             )
             .await
@@ -481,6 +485,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
             "carbon009-rolling-restart-rf2",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

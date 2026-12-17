@@ -67,7 +67,7 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
         enable_extent_pool: false,
     };
     let stream_id = cluster
-        .create_stream_with_timestamp_type(
+        .create_stream(
             "kafka-create-time-stream",
             1,
             StorageClass::S3,
@@ -277,7 +277,7 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
     let stream_id = cluster
-        .create_stream_with_timestamp_type(
+        .create_stream(
             "rb-002-snapshot-stream",
             1,
             StorageClass::S3,
@@ -380,7 +380,7 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
     let stream_id = cluster
-        .create_stream_with_timestamp_type(
+        .create_stream(
             "crb-002-mem-ct0",
             1,
             StorageClass::Memory,

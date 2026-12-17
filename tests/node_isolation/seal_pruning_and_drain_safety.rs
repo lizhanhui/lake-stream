@@ -395,7 +395,13 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid_s3 = cluster
-        .create_stream("m1-rf3-s3", 3, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "m1-rf3-s3",
+            3,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, _, primary_addr) = cluster.wait_stream_ready(sid_s3).await.unwrap();
@@ -496,6 +502,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
             "m1-rf2-mem",
             2,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

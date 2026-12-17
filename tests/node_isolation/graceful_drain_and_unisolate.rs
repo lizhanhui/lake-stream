@@ -52,12 +52,24 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
 
     let cluster = Arc::new(ClusterClient::connect(&sm_addr).await.unwrap());
     let s_rf3 = cluster
-        .create_stream("iso-rf3", 3, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "iso-rf3",
+            3,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, ep_rf3, primary_rf3_addr) = cluster.wait_stream_ready(s_rf3).await.unwrap();
     let s_rf1 = cluster
-        .create_stream("iso-rf1", 1, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "iso-rf1",
+            1,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, ep_rf1, _) = cluster.wait_stream_ready(s_rf1).await.unwrap();
@@ -382,6 +394,7 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
             "crash-mid-drain",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -480,6 +493,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
             "sweep-test",
             2,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -581,7 +595,13 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = cluster
-        .create_stream("cc-retry", 1, StorageClass::Memory, ExtentPolicy::default())
+        .create_stream(
+            "cc-retry",
+            1,
+            StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (eid, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
@@ -681,7 +701,13 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
     //    (demoting the `Draining` historical Primary to `is_alive = false`).
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = cluster
-        .create_stream("g1-cold", 1, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "g1-cold",
+            1,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();

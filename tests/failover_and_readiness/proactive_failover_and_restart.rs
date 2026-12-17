@@ -61,6 +61,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
             "issue007-retry",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -146,6 +147,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
             "issue007-disconnect",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -270,6 +272,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
             "issue3-001-mem-client",
             2,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             small_policy,
         )
         .await
@@ -361,6 +364,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
             "issue3-001-s3-hb",
             3,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

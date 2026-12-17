@@ -67,6 +67,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
             "heal-concurrent",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -127,6 +128,7 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
             "heal-keep-primary",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -243,6 +245,7 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
             "heal-rf5-two-stalled",
             5,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -392,6 +395,7 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
             "rf2-fast-heal",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -545,6 +549,7 @@ async fn connect_incarnation_change_wakes_controller_immediately() {
             "wake-incarnation-rf2",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

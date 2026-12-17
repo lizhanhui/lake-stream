@@ -59,6 +59,7 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
             "mqtt-topic-telemetry",
             2,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -288,7 +289,7 @@ async fn read_bytes_respects_max_bytes_across_extents() {
         enable_extent_pool: false,
     };
     let stream_id = cluster
-        .create_stream_with_timestamp_type(
+        .create_stream(
             "crb-001-read-bytes",
             1,
             StorageClass::Memory,

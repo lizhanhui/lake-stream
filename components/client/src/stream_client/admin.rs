@@ -613,7 +613,13 @@ impl StreamClient {
             }
             Err(StorageError::UnknownStream { .. }) => {
                 let stream_id = match self
-                    .create_stream(stream_name, replication_factor, storage_class, policy)
+                    .create_stream(
+                        stream_name,
+                        replication_factor,
+                        storage_class,
+                        common::types::TimestampType::LogAppendTime,
+                        policy,
+                    )
                     .await
                 {
                     Ok(sid) => sid,
