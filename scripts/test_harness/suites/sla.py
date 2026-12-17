@@ -1,8 +1,9 @@
 """SLA Failover, RTO & RPO test suite (``docs/testing/sla.md``).
 
 Orchestrates ``examples/failover_bench.rs`` across the 12-case matrix
-(``A1``-``A8``, ``B1``-``B4``) on ``mysql`` and/or ``raft``, plus the 3-node
-Raft leader-kill election case (``RAFT_ELECTION``).
+(``A1``-``A8``, ``B1``-``B4``) on ``mysql`` and/or ``raft``, the JournalS3
+power-loss RPO cases (``J1``-``J3``, ``RF = 1, 2, 3``), plus the 3-node Raft
+leader-kill election case (``RAFT_ELECTION``).
 """
 
 from __future__ import annotations
@@ -36,6 +37,70 @@ class SlaScenario:
     heartbeat_interval_ms: int = 1000
     controller_interval_ms: int = 1000
     replication_timeout_ms: int = 500
+    secondary_heal_grace_secs: int = 5
+    storage_class: str = "s3"
+    enable_journal: bool = False
+    flush_interval_secs: int = 60
+
+
+# Bounded JournalS3 workload: 128 * 1 KiB stays under the bench's 4 MiB min capacity,
+# so time-based flush (disabled) and size-based rollover cannot seal before the kill.
+JOURNAL_RPO_STREAMS = 3
+JOURNAL_RPO_RECORDS = 128
+JOURNAL_RPO_POST_RECORDS = 5
+# Deadlines inside `failover_bench` power_loss mode. A seal can consume its full
+# deadline and still succeed, after which every stream may wait out the flush deadline.
+JOURNAL_RPO_SEAL_DEADLINE_SECS = 45
+JOURNAL_RPO_FLUSH_DEADLINE_SECS = 60
+JOURNAL_RPO_POST_SETTLE_SECS = 2
+_JOURNAL_RPO_APPEND_ATTEMPTS = 8
+_JOURNAL_RPO_APPEND_BACKOFF_SECS = 0.2
+
+
+def journal_rpo_verify_timeout_secs(
+    streams: int = JOURNAL_RPO_STREAMS,
+    post_records: int = JOURNAL_RPO_POST_RECORDS,
+    post_settle_secs: int = JOURNAL_RPO_POST_SETTLE_SECS,
+    seal_deadline_secs: int = JOURNAL_RPO_SEAL_DEADLINE_SECS,
+    flush_deadline_secs: int = JOURNAL_RPO_FLUSH_DEADLINE_SECS,
+) -> float:
+    """Seconds to wait after ``RESTART_START`` for the bench to print its own result.
+
+    Covers every stream's seal deadline, every stream's flush deadline, post-recovery
+    append retries, read-back, and a fixed margin. The bench exits as soon as it
+    finishes; this bound only stops a hang from being shorter than a real flush failure.
+    """
+    append_secs = (
+        streams * post_records * _JOURNAL_RPO_APPEND_ATTEMPTS * _JOURNAL_RPO_APPEND_BACKOFF_SECS
+    )
+    verify_secs = post_settle_secs + streams * 15
+    margin_secs = 30
+    return (
+        streams * seal_deadline_secs
+        + streams * flush_deadline_secs
+        + append_secs
+        + verify_secs
+        + margin_secs
+    )
+
+
+def journal_rpo_output_has_result(text: str) -> bool:
+    """True when the bench printed a summary the harness can classify."""
+    return "FAILOVER_BENCH_RESULT:" in text or "VERIFY_SUMMARY " in text
+
+
+def journal_rpo_case_ok(parsed: dict[str, Any], *, streams: int = JOURNAL_RPO_STREAMS) -> bool:
+    """RPO pass gate: no lost or corrupt ACKed records, and the recovered extents flushed."""
+    inv = parsed["invariants"]
+    return bool(
+        parsed["bench_pass"]
+        and inv["missing_acked"] == 0
+        and inv["corrupted"] == 0
+        and inv["offset_gaps"] == 0
+        and inv["live_corrupt"] == 0
+        and inv["pre_kill_acked"] > 0
+        and inv["flushed"] >= streams
+    )
 
 
 SLA_SCENARIOS: tuple[SlaScenario, ...] = (
@@ -113,6 +178,55 @@ SLA_SCENARIOS: tuple[SlaScenario, ...] = (
         heartbeat_interval_ms=5000,
         controller_interval_ms=3000,
     ),
+    # Profile J — JournalS3 RPO = 0 after every ExtentNode loses RAM.
+    # 30s heartbeat/controller + secondary_heal_grace_secs=0 so neither SM nor
+    # Primary HealReplica seals a half-stopped replica set from live RAM while
+    # SSH kills hosts. The bench seals only after every EN rejoins with a new incarnation.
+    SlaScenario(
+        "J1",
+        "JournalS3 RF=1 power loss of every ExtentNode -> journal replay RPO=0",
+        "J",
+        1,
+        "power_loss",
+        "KILL",
+        2.0,
+        heartbeat_interval_ms=30_000,
+        controller_interval_ms=30_000,
+        secondary_heal_grace_secs=0,
+        storage_class="journal_s3",
+        enable_journal=True,
+        flush_interval_secs=0,
+    ),
+    SlaScenario(
+        "J2",
+        "JournalS3 RF=2 power loss of every ExtentNode -> journal replay RPO=0",
+        "J",
+        2,
+        "power_loss",
+        "KILL",
+        2.0,
+        heartbeat_interval_ms=30_000,
+        controller_interval_ms=30_000,
+        secondary_heal_grace_secs=0,
+        storage_class="journal_s3",
+        enable_journal=True,
+        flush_interval_secs=0,
+    ),
+    SlaScenario(
+        "J3",
+        "JournalS3 RF=3 power loss of every ExtentNode -> journal replay RPO=0",
+        "J",
+        3,
+        "power_loss",
+        "KILL",
+        2.0,
+        heartbeat_interval_ms=30_000,
+        controller_interval_ms=30_000,
+        secondary_heal_grace_secs=0,
+        storage_class="journal_s3",
+        enable_journal=True,
+        flush_interval_secs=0,
+    ),
     # 3-node Raft leader election & failover
     SlaScenario(
         "RAFT_ELECTION",
@@ -139,6 +253,7 @@ def parse_failover_output(text: str) -> dict[str, Any]:
     streams: list[dict[str, Any]] = []
     idles: list[dict[str, Any]] = []
     verify: dict[str, int] = {}
+    journal_rpo: dict[str, Any] = {}
     bench_pass = False
 
     for raw in text.splitlines():
@@ -181,6 +296,15 @@ def parse_failover_output(text: str) -> dict[str, Any]:
                 "proactive_failover_ms": int(kv.get("proactive_failover_ms", 0)),
                 "post_write_ms": int(kv.get("post_write_ms", 0)),
             })
+        elif line.startswith("JOURNAL_RPO "):
+            kv = _parse_kv_line(line)
+            journal_rpo = {
+                "storage_class": kv.get("storage_class", ""),
+                "rf": int(kv.get("rf", 0)),
+                "streams": int(kv.get("streams", 0)),
+                "pre_kill_acked": int(kv.get("pre_kill_acked", 0)),
+                "post_recovery_appends": int(kv.get("post_recovery_appends", 0)),
+            }
         elif line.startswith("VERIFY_SUMMARY "):
             kv = _parse_kv_line(line)
             verify = {
@@ -207,6 +331,7 @@ def parse_failover_output(text: str) -> dict[str, Any]:
         "verified_acked": verify.get("verified_acked", 0),
         "sealed": verify.get("sealed", 0),
         "flushed": verify.get("flushed", 0),
+        "pre_kill_acked": journal_rpo.get("pre_kill_acked", 0),
     }
 
     if streams:
@@ -244,10 +369,15 @@ def parse_failover_output(text: str) -> dict[str, Any]:
         metrics["sealed_extents"] = float(verify["sealed"])
         metrics["flushed_extents"] = float(verify["flushed"])
 
+    if journal_rpo:
+        metrics["pre_kill_acked"] = float(journal_rpo["pre_kill_acked"])
+        metrics["post_recovery_appends"] = float(journal_rpo["post_recovery_appends"])
+
     return {
         "streams": streams,
         "idles": idles,
         "verify": verify,
+        "journal_rpo": journal_rpo,
         "metrics": metrics,
         "invariants": invariants,
         "bench_pass": bench_pass,
@@ -287,7 +417,12 @@ class SlaSuite(SuiteRunner):
                 case_id=s.case_id,
                 suite=cls.name,
                 description=s.description,
-                tags=(f"profile-{s.profile_name.lower()}", f"rf{s.rf}", s.mode),
+                tags=(
+                    f"profile-{s.profile_name.lower()}",
+                    f"rf{s.rf}",
+                    s.mode,
+                    *((s.storage_class,) if s.storage_class != "s3" else ()),
+                ),
             )
             for s in SLA_SCENARIOS
         ]
@@ -413,10 +548,228 @@ class SlaSuite(SuiteRunner):
         finally:
             self.cluster.stop_cluster(fetch_logs_dir=case_log_dir)
 
+    def _run_power_loss(self, spec: CaseSpec, backend: str) -> CaseResult:
+        """SIGKILL every ExtentNode, restart on the same journal rings, require RPO = 0."""
+        scenario = _SCENARIO_MAP[spec.case_id]
+        t0 = time.monotonic()
+        ens = self.cluster.inv.extent_nodes()
+        if len(ens) < scenario.rf:
+            return CaseResult(
+                case_id=spec.case_id,
+                suite=self.name,
+                backend=backend,
+                status=CaseStatus.SKIP,
+                duration_s=0.0,
+                details={
+                    "reason": f"requires >= {scenario.rf} extent_nodes (found {len(ens)})"
+                },
+            )
+
+        profile = ClusterProfile(
+            case_tag=f"sla_{backend}_{spec.case_id}",
+            heartbeat_interval_ms=scenario.heartbeat_interval_ms,
+            controller_interval_ms=scenario.controller_interval_ms,
+            replication_timeout_ms=scenario.replication_timeout_ms,
+            secondary_heal_grace_secs=scenario.secondary_heal_grace_secs,
+            flush_interval_secs=scenario.flush_interval_secs,
+            enable_journal=scenario.enable_journal,
+        )
+        case_log_dir = self.artifacts_dir / "logs" / f"sla-{backend}-{spec.case_id}"
+        driver_log_local = case_log_dir / "failover_bench.log"
+
+        try:
+            self.cluster.start_cluster(backend, profile)
+
+            driver = self.cluster.inv.driver()
+            run_dir = f"{driver.work_dir}/runs/sla-{backend}-{spec.case_id}"
+            topo_file = f"{run_dir}/topo.txt"
+            ready_file = f"{run_dir}/ready.txt"
+            phase_file = f"{run_dir}/phase.txt"
+            bench_log = f"{run_dir}/failover_bench.log"
+            bench_pid = f"{run_dir}/failover_bench.pid"
+            self.cluster.ssh.run(
+                driver,
+                f"rm -rf {shlex.quote(run_dir)} && mkdir -p {shlex.quote(run_dir)}",
+                check=True,
+            )
+
+            sm_addr = self.cluster.inv.stream_managers()[0].sm_addr
+            outage_secs = max(1.0, scenario.outage_secs * self.duration_scale)
+            bench_env = {
+                "STREAM_MANAGER_ADDR": sm_addr,
+                "FAILOVER_PREFIX": f"sla-{backend}-{spec.case_id.lower()}-{self.cluster.run_id}",
+                "FAILOVER_RF": str(scenario.rf),
+                "FAILOVER_STREAMS": str(JOURNAL_RPO_STREAMS),
+                "FAILOVER_MODE": "power_loss",
+                "FAILOVER_STORAGE_CLASS": scenario.storage_class,
+                "FAILOVER_RECORDS": str(JOURNAL_RPO_RECORDS),
+                "FAILOVER_POST_RECORDS": str(JOURNAL_RPO_POST_RECORDS),
+                "FAILOVER_SEAL_DEADLINE_SECS": str(JOURNAL_RPO_SEAL_DEADLINE_SECS),
+                "FAILOVER_FLUSH_DEADLINE_SECS": str(JOURNAL_RPO_FLUSH_DEADLINE_SECS),
+                "FAILOVER_TOPO_FILE": topo_file,
+                "FAILOVER_READY_FILE": ready_file,
+                "FAILOVER_PHASE_FILE": phase_file,
+                "FAILOVER_DURATION_SECS": "180",
+                "FAILOVER_POST_SETTLE_SECS": str(JOURNAL_RPO_POST_SETTLE_SECS),
+                "FAILOVER_PAYLOAD_BYTES": "1024",
+            }
+            self.cluster.ssh.start_background(
+                driver,
+                f"failover-bench-{spec.case_id}",
+                shlex.quote(self.cluster.bin_path(driver, "failover_bench")),
+                log_path=bench_log,
+                pid_path=bench_pid,
+                env=bench_env,
+            )
+
+            bench_finished = False
+            if not self.cluster.ssh.dry_run:
+                ready_deadline = time.monotonic() + 90.0
+                while time.monotonic() < ready_deadline:
+                    if self.cluster.ssh.remote_file_exists(driver, ready_file):
+                        break
+                    if not self.cluster.ssh.is_pid_alive(driver, bench_pid):
+                        bench_finished = True
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise RuntimeError(f"timed out waiting for {ready_file}")
+
+            if not bench_finished:
+                pre_kill_nodes = self.cluster.wait_extent_nodes_alive(
+                    backend,
+                    timeout_secs=30.0,
+                    require_journal_enabled=scenario.enable_journal,
+                )
+                pre_kill_incarnations = {
+                    str(n["node_id"]): int(n["incarnation_id"])
+                    for n in pre_kill_nodes
+                    if n.get("node_id") and isinstance(n.get("incarnation_id"), (int, float, str))
+                }
+
+                outage_ms = int(time.time() * 1000)
+                self.cluster.ssh.run(
+                    driver,
+                    f"printf '%s OUTAGE_START\\n' {outage_ms} >> {shlex.quote(phase_file)}",
+                    check=True,
+                )
+                # Send SIGKILL to every EN back-to-back before polling exits.
+                for en in ens:
+                    self.cluster.kill_extent_node(en, sig="KILL", wait_exit_secs=0.0)
+                if not self.cluster.ssh.dry_run:
+                    for en in ens:
+                        exit_deadline = time.monotonic() + 5.0
+                        pid_path = self.cluster.pid_path(en, "extent-node")
+                        while time.monotonic() < exit_deadline:
+                            if not self.cluster.ssh.is_pid_alive(en, pid_path):
+                                break
+                            time.sleep(0.1)
+                    time.sleep(outage_secs)
+
+                for en in ens:
+                    self.cluster.restart_extent_node(en)
+                # Require a fresh incarnation_id + journal_enabled on every EN so stale
+                # pre-kill Alive rows (30s heartbeat) cannot release RESTART_START early.
+                self.cluster.wait_extent_nodes_alive(
+                    backend,
+                    timeout_secs=60.0,
+                    previous_incarnations=pre_kill_incarnations,
+                    require_journal_enabled=scenario.enable_journal,
+                )
+
+                restart_ms = int(time.time() * 1000)
+                self.cluster.ssh.run(
+                    driver,
+                    f"printf '%s RESTART_START\\n' {restart_ms} >> {shlex.quote(phase_file)}",
+                    check=True,
+                )
+
+            timed_out_output = ""
+            if not self.cluster.ssh.dry_run and not bench_finished:
+                wait_deadline = time.monotonic() + journal_rpo_verify_timeout_secs()
+                while time.monotonic() < wait_deadline:
+                    if not self.cluster.ssh.is_pid_alive(driver, bench_pid):
+                        break
+                    time.sleep(0.3)
+                else:
+                    # Save the log before SIGKILL so a bench that already printed
+                    # VERIFY_SUMMARY is classified as FAIL instead of an empty ERROR.
+                    timed_out_output = self.cluster.ssh.read_remote_file(driver, bench_log)
+                    case_log_dir.mkdir(parents=True, exist_ok=True)
+                    driver_log_local.write_text(timed_out_output, encoding="utf-8")
+                    self.cluster.ssh.signal_pid(driver, bench_pid, "KILL")
+                    if not journal_rpo_output_has_result(timed_out_output):
+                        raise RuntimeError(
+                            "failover_bench timed out waiting for JournalS3 RPO verification"
+                        )
+
+            if self.cluster.ssh.dry_run:
+                pre_kill = JOURNAL_RPO_STREAMS * JOURNAL_RPO_RECORDS
+                post = JOURNAL_RPO_STREAMS * JOURNAL_RPO_POST_RECORDS
+                output = (
+                    f"JOURNAL_RPO storage_class={scenario.storage_class} rf={scenario.rf} "
+                    f"streams={JOURNAL_RPO_STREAMS} pre_kill_acked={pre_kill} "
+                    f"post_recovery_appends={post}\n"
+                    f"VERIFY_SUMMARY verified_acked={pre_kill + post} verified_unacked=0 "
+                    f"missing_acked=0 corrupted=0 gaps=0 sealed={JOURNAL_RPO_STREAMS} "
+                    f"flushed={JOURNAL_RPO_STREAMS}\n"
+                    "FAILOVER_BENCH_RESULT: PASS\n"
+                )
+            elif timed_out_output:
+                output = timed_out_output
+            else:
+                output = self.cluster.ssh.read_remote_file(driver, bench_log)
+            case_log_dir.mkdir(parents=True, exist_ok=True)
+            driver_log_local.write_text(output, encoding="utf-8")
+
+            parsed = parse_failover_output(output)
+            inv = parsed["invariants"]
+            if self.cluster.ssh.dry_run:
+                status = CaseStatus.PASS
+            else:
+                status = (
+                    CaseStatus.PASS if journal_rpo_case_ok(parsed) else CaseStatus.FAIL
+                )
+
+            return CaseResult(
+                case_id=spec.case_id,
+                suite=self.name,
+                backend=backend,
+                status=status,
+                duration_s=time.monotonic() - t0,
+                metrics=parsed["metrics"],
+                invariants=inv,
+                details={
+                    "rf": scenario.rf,
+                    "mode": scenario.mode,
+                    "signal": scenario.signal,
+                    "storage_class": scenario.storage_class,
+                    "victims": [en.name for en in ens],
+                    "journal": scenario.enable_journal,
+                    "streams": JOURNAL_RPO_STREAMS,
+                    "records_per_stream": JOURNAL_RPO_RECORDS,
+                },
+                log_path=str(driver_log_local),
+            )
+        except Exception as exc:
+            return CaseResult(
+                case_id=spec.case_id,
+                suite=self.name,
+                backend=backend,
+                status=CaseStatus.ERROR,
+                duration_s=time.monotonic() - t0,
+                error=str(exc),
+                log_path=str(driver_log_local) if driver_log_local.exists() else "",
+            )
+        finally:
+            self.cluster.stop_cluster(fetch_logs_dir=case_log_dir)
+
     def run_case(self, spec: CaseSpec, backend: str) -> CaseResult:
         scenario = _SCENARIO_MAP[spec.case_id]
         if scenario.mode == "raft_election":
             return self._run_raft_election(spec, backend)
+        if scenario.mode == "power_loss":
+            return self._run_power_loss(spec, backend)
 
         t0 = time.monotonic()
         ens = self.cluster.inv.extent_nodes()

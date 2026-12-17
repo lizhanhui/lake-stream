@@ -516,8 +516,12 @@ def render_run_markdown(run_doc: dict[str, Any]) -> str:
                 d = c.get("details", {})
                 p_rto = m.get("primary_write_rto_ms", m.get("primary_proactive_failover_ms", m.get("election_ms")))
                 s_rto = m.get("secondary_write_rto_ms", m.get("secondary_proactive_failover_ms"))
+                mode = d.get("mode", "—")
+                storage_class = d.get("storage_class")
+                if storage_class and storage_class != "s3":
+                    mode = f"{mode}/{storage_class}"
                 lines.append(
-                    f"| **{c['case_id']}** | {d.get('rf', '—')} | {d.get('mode', '—')} | "
+                    f"| **{c['case_id']}** | {d.get('rf', '—')} | {mode} | "
                     f"{_fmt_num(p_rto, ' ms', 0)} | {_fmt_num(s_rto, ' ms', 0)} | "
                     f"{_fmt_num(m.get('outage_read_rto_ms'), ' ms', 0)} | "
                     f"{_fmt_num(m.get('restart_write_gap_ms'), ' ms', 0)} | "

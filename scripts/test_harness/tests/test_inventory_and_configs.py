@@ -14,10 +14,12 @@ if str(_SCRIPTS_DIR) not in sys.path:
 
 from test_harness.cluster import (
     ClusterProfile,
+    nodes_meet_liveness,
     render_extent_node_toml,
     render_lake_broker_toml,
     render_stream_manager_toml,
 )
+from test_harness.suites.sla import SLA_SCENARIOS
 from test_harness.inventory import (
     InventoryError,
     load_env_file,
@@ -148,6 +150,7 @@ class InventoryAndConfigTests(unittest.TestCase):
         self.assertEqual(parsed_en["node_id"], "en-tx1")
         self.assertEqual(len(parsed_en["stream_manager_addrs"]), 3)
         self.assertEqual(parsed_en["s3_namespace"], "ns-run1-a1")
+        self.assertNotIn("journal_path", parsed_en)
         self.assertNotIn("aws_access_key_id", en_toml.lower())
         self.assertNotIn("aws_secret_access_key", en_toml.lower())
 
@@ -157,6 +160,80 @@ class InventoryAndConfigTests(unittest.TestCase):
         parsed_br = tomllib.loads(br_toml)
         self.assertEqual(parsed_br["broker_id"], 1)
         self.assertNotIn("mysql_password", parsed_br)
+
+    def test_journal_s3_extent_node_toml_sets_ring_and_disables_time_flush(self) -> None:
+        inv = load_inventory(CLUSTERS_DIR / "tx-3node.example.toml")
+        host = inv.extent_nodes()[0]
+        profile = ClusterProfile(
+            case_tag="j1",
+            enable_journal=True,
+            flush_interval_secs=0,
+            journal_size_bytes=64 * 1024 * 1024,
+            journal_io_depth=32,
+            journal_max_batch_bytes=128 * 1024,
+            journal_direct_io=True,
+        )
+        en_toml = render_extent_node_toml(inv, host, "mysql", profile, "ns-j1")
+        parsed = tomllib.loads(en_toml)
+        self.assertEqual(parsed["flush_interval_secs"], 0)
+        self.assertEqual(
+            parsed["journal_path"],
+            "/data/lake-stream-harness/journal/en-tx1.ring",
+        )
+        self.assertEqual(parsed["journal_size_bytes"], 64 * 1024 * 1024)
+        self.assertEqual(parsed["journal_io_depth"], 32)
+        self.assertEqual(parsed["journal_max_batch_bytes"], 128 * 1024)
+        self.assertIs(parsed["journal_direct_io"], True)
+        self.assertNotIn("aws_access_key_id", en_toml.lower())
+        self.assertNotIn("aws_secret_access_key", en_toml.lower())
+
+    def test_journal_rpo_scenarios_disable_heal_replica_and_liveness_checks_incarnation(
+        self,
+    ) -> None:
+        j_cases = {s.case_id: s for s in SLA_SCENARIOS if s.case_id in ("J1", "J2", "J3")}
+        self.assertEqual(set(j_cases), {"J1", "J2", "J3"})
+        for s in j_cases.values():
+            self.assertEqual(s.secondary_heal_grace_secs, 0)
+            self.assertEqual(s.flush_interval_secs, 0)
+            self.assertTrue(s.enable_journal)
+
+        prev = {"en-tx1": 101, "en-tx2": 102}
+        stale = [
+            {"node_id": "en-tx1", "state": "Alive", "incarnation_id": 101, "journal_enabled": True},
+            {"node_id": "en-tx2", "state": "Alive", "incarnation_id": 102, "journal_enabled": True},
+        ]
+        self.assertFalse(
+            nodes_meet_liveness(
+                stale, 2, previous_incarnations=prev, require_journal_enabled=True
+            )
+        )
+        partial = [
+            {"node_id": "en-tx1", "state": "Alive", "incarnation_id": 201, "journal_enabled": True},
+            {"node_id": "en-tx2", "state": "Alive", "incarnation_id": 102, "journal_enabled": True},
+        ]
+        self.assertFalse(
+            nodes_meet_liveness(
+                partial, 2, previous_incarnations=prev, require_journal_enabled=True
+            )
+        )
+        no_journal = [
+            {"node_id": "en-tx1", "state": "Alive", "incarnation_id": 201, "journal_enabled": True},
+            {"node_id": "en-tx2", "state": "Alive", "incarnation_id": 202, "journal_enabled": False},
+        ]
+        self.assertFalse(
+            nodes_meet_liveness(
+                no_journal, 2, previous_incarnations=prev, require_journal_enabled=True
+            )
+        )
+        fresh = [
+            {"node_id": "en-tx1", "state": "Alive", "incarnation_id": 201, "journal_enabled": True},
+            {"node_id": "en-tx2", "state": "Alive", "incarnation_id": 202, "journal_enabled": True},
+        ]
+        self.assertTrue(
+            nodes_meet_liveness(
+                fresh, 2, previous_incarnations=prev, require_journal_enabled=True
+            )
+        )
 
     def test_load_env_file_handles_quotes_and_export(self) -> None:
         with tempfile.TemporaryDirectory() as td:

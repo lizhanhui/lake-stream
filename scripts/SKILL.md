@@ -46,13 +46,14 @@ python3 scripts/run_cluster_tests.py list --suite sla --json
 
 | Suite | Cases | Driver Binary | Key Metrics & Invariants |
 |---|---|---|---|
-| `sla` | `A1`–`A8`, `B1`–`B4`, `RAFT_ELECTION` | `examples/failover_bench` | Write/Read RTO, restart gap, proactive failover ms, `missing_acked=0`, `corrupted=0`, `offset_gaps=0`, active `outage_write_errs=0` |
+| `sla` | `A1`–`A8`, `B1`–`B4`, `J1`–`J3`, `RAFT_ELECTION` | `examples/failover_bench` | Write/Read RTO, restart gap, proactive failover ms, `missing_acked=0`, `corrupted=0`, `offset_gaps=0`, active `outage_write_errs=0`. `J1`–`J3` are `JournalS3` power-loss RPO checks (`RF = 1, 2, 3`): `pre_kill_acked > 0` and every stream flushed |
 | `chaos` | `D1`–`D5`, `P1`–`P3`, `F1`–`F3`, `C1`–`C3`, `K1`–`K3`, `S1`, `M1`, `R1` | `examples/chaos_verify` + `blade` | Verified ACKed records, `max_zero_streak_s`, S3 flushed count, live-read corruption `0`, RPO `0` |
 | `density` | `EXP1`–`EXP6` (uniform), `S1`–`S5` (skewed) | `examples/stream_density_bench` | `ops_s`, `mb_s`, `p99_ms`, `peak_rss_gib`, `max_vma_count`, `arena_overshoot_bytes=0` |
 | `profiling` | `STORE_APPEND`, `PIPELINE_LOOPBACK_*`, `PIPELINE_CLUSTER_*`, `MULTI_STREAM_*`, `KAFKA_*` | `benches/*` (`store_append`, `pipeline_append*`, `concurrent_multi_stream_cluster`, `kafka_cluster`) | `ops_s`, `mb_s`, `avg_ms`/`p99_ms`/`p999_ms`, Kafka `e2e_p99_ms`, `0` errors |
 
 Backend auto-skip rules:
 - `RAFT_ELECTION` runs on `raft` with `>= 3` `stream_manager` hosts; auto-skips otherwise.
+- `J1`–`J3` run on both backends when the inventory has at least `RF` ExtentNodes. They enable a per-node journal ring (`{work_dir}/journal/{node_id}.ring`, wiped at case start and kept across restart) and `flush_interval_secs = 0`.
 - `K3` (MySQL outage) and `PIPELINE_LOOPBACK_*` run on `mysql`; auto-skip on `raft`.
 - `K2` requires `s3.k2_loop_host`, `k2_loop_endpoint`, and `k2_loop_dir` in the inventory; auto-skips otherwise.
 - `KAFKA_*` requires at least one host with role `broker`; auto-skips otherwise.

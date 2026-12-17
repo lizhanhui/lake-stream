@@ -10,7 +10,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[2]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from test_harness.suites.base import parse_duration_to_ms
+from test_harness.suites.base import CaseStatus, parse_duration_to_ms
 from test_harness.suites.chaos import parse_chaos_output
 from test_harness.suites.density import parse_density_output
 from test_harness.suites.profiling import (
@@ -18,7 +18,12 @@ from test_harness.suites.profiling import (
     parse_kafka_output,
     parse_pipeline_output,
 )
-from test_harness.suites.sla import parse_failover_output
+from test_harness.suites.sla import (
+    journal_rpo_case_ok,
+    journal_rpo_output_has_result,
+    journal_rpo_verify_timeout_secs,
+    parse_failover_output,
+)
 from test_harness.telemetry import parse_prometheus_text, sum_metric
 
 
@@ -61,6 +66,44 @@ FAILOVER_BENCH_RESULT: PASS
         self.assertTrue(idle["bench_pass"])
         self.assertEqual(idle["metrics"]["primary_proactive_failover_ms"], 1298.0)
         self.assertEqual(idle["metrics"]["secondary_proactive_failover_ms"], 236.0)
+
+    def test_parse_journal_rpo_summary(self) -> None:
+        sample = """
+JOURNAL_RPO storage_class=journal_s3 rf=2 streams=3 pre_kill_acked=384 post_recovery_appends=15
+VERIFY_SUMMARY verified_acked=399 verified_unacked=0 missing_acked=0 corrupted=0 gaps=0 sealed=3 flushed=3
+FAILOVER_BENCH_RESULT: PASS
+"""
+        parsed = parse_failover_output(sample)
+        self.assertTrue(parsed["bench_pass"])
+        self.assertEqual(parsed["journal_rpo"]["storage_class"], "journal_s3")
+        self.assertEqual(parsed["journal_rpo"]["rf"], 2)
+        self.assertEqual(parsed["metrics"]["pre_kill_acked"], 384.0)
+        self.assertEqual(parsed["metrics"]["post_recovery_appends"], 15.0)
+        self.assertEqual(parsed["invariants"]["pre_kill_acked"], 384)
+        self.assertEqual(parsed["invariants"]["missing_acked"], 0)
+        self.assertEqual(parsed["invariants"]["flushed"], 3)
+
+    def test_journal_rpo_wait_covers_seal_and_flush_deadlines(self) -> None:
+        wait = journal_rpo_verify_timeout_secs()
+        # 3 streams can each spend a full seal deadline and still succeed, then
+        # each spend a full flush deadline before the bench prints FAIL.
+        self.assertGreater(wait, 3 * (45 + 60))
+
+    def test_completed_flush_failure_is_fail_not_an_empty_error(self) -> None:
+        text = """
+FAIL stream=1 recovered extent did not flush with end_offset>=128
+JOURNAL_RPO storage_class=journal_s3 rf=1 streams=3 pre_kill_acked=384 post_recovery_appends=12
+VERIFY_SUMMARY verified_acked=384 verified_unacked=0 missing_acked=0 corrupted=0 gaps=0 sealed=3 flushed=0
+FAILOVER_BENCH_RESULT: FAIL
+"""
+        self.assertTrue(journal_rpo_output_has_result(text))
+        parsed = parse_failover_output(text)
+        self.assertFalse(parsed["bench_pass"])
+        self.assertEqual(parsed["metrics"]["post_recovery_appends"], 12.0)
+        self.assertEqual(parsed["invariants"]["pre_kill_acked"], 384)
+        self.assertFalse(journal_rpo_case_ok(parsed))
+        status = CaseStatus.PASS if journal_rpo_case_ok(parsed) else CaseStatus.FAIL
+        self.assertEqual(status, CaseStatus.FAIL)
 
     def test_parse_chaos_output(self) -> None:
         sample = """
