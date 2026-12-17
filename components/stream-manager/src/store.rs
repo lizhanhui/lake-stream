@@ -363,6 +363,12 @@ struct StaleFlushState {
     escalated: bool,
 }
 
+/// Maximum non-terminal `epoch_transition` rows reconciled concurrently per
+/// sweep wave (leaves headroom on the default 32-connection MySQL pool for
+/// leadership lease renewal and client RPCs while letting OpenRaft group-commit
+/// concurrent proposals into a single WAL sync).
+pub(crate) const TRANSITION_SWEEP_BATCH_SIZE: u32 = 24;
+
 /// The Stream Manager's request handler.
 #[derive(Clone)]
 pub struct StreamManagerStore {
@@ -387,6 +393,11 @@ pub struct StreamManagerStore {
     /// streams are never head-of-line blocked behind slow blackhole failovers or
     /// drains in `NodeController` / `GcController`.
     transition_wake: Arc<tokio::sync::Notify>,
+    /// Single-flight turnstile serializing [`Self::reconcile_sweep`] across
+    /// `spawn_transition_loop`, `reconcile_failures_and_transitions`, and
+    /// `reconcile_on_startup` so overlapping sweeps never double-drive Phase 2
+    /// rows, split `AllocationSnapshot` balancing, or exceed DB pool headroom.
+    pub(crate) sweep_guard: Arc<tokio::sync::Mutex<()>>,
     /// Per-`StreamId` sequential serializer eliminating intra-Leader concurrency
     /// on mutating stream lifecycle operations.
     pub(crate) stream_gate: stream_gate::StreamGate,
@@ -419,6 +430,7 @@ impl StreamManagerStore {
             node_addrs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             controller_wake: Arc::new(tokio::sync::Notify::new()),
             transition_wake: Arc::new(tokio::sync::Notify::new()),
+            sweep_guard: Arc::new(tokio::sync::Mutex::new(())),
             stream_gate: stream_gate::StreamGate::new(),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }

@@ -815,4 +815,252 @@ mod stream_gate_regressions {
         task3.abort();
         backend.shutdown().await;
     }
+
+    /// Single-flight `sweep_guard` turnstile ensures an overlapping
+    /// `reconcile_sweep` returns `Ok(0)` immediately without duplicating
+    /// Phase 2 RPCs or splitting wave balancing.
+    #[tokio::test]
+    async fn reconcile_sweep_turnstile_skips_overlapping_concurrent_sweep() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (addr1, hits1, task1) = spawn_mock_en(0).await;
+        meta.register_node("en-1", &addr1, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        let (sid, _tr) = meta
+            .create_stream(
+                "turnstile-stream",
+                1,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+
+        let store = StreamManagerStore::new(meta.clone());
+        {
+            let _held = store.sweep_guard.lock().await;
+            let overlapped = store
+                .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
+                .await
+                .unwrap();
+            assert_eq!(overlapped, 0, "overlapping sweep must return immediately");
+            assert_eq!(hits1.load(Ordering::SeqCst), 0);
+            assert!(!meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+        }
+
+        let repaired = store
+            .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(repaired, 1);
+        assert_eq!(hits1.load(Ordering::SeqCst), 1);
+        assert!(meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+
+        task1.abort();
+        backend.shutdown().await;
+    }
+
+    /// Holding a `StreamPermit` on a busy stream must skip it before wave
+    /// pre-planning so it does not consume `AllocationSnapshot::primary_counts`
+    /// and skew the remaining streams in the wave.
+    #[tokio::test]
+    async fn reconcile_sweep_skips_busy_stream_without_skewing_wave_primary_balance() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (addr1, _hits1, task1) = spawn_mock_en(0).await;
+        let (addr2, _hits2, task2) = spawn_mock_en(0).await;
+        let (addr3, _hits3, task3) = spawn_mock_en(0).await;
+
+        meta.register_node("en-1", &addr1, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("en-2", &addr2, 5000, "az-2", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("en-3", &addr3, 5000, "az-3", "pg-1")
+            .await
+            .unwrap();
+
+        let mut sids = Vec::with_capacity(7);
+        for i in 0..7 {
+            let (sid, _tr) = meta
+                .create_stream(
+                    &format!("busy-wave-{i}"),
+                    2,
+                    StorageClass::S3,
+                    TimestampType::LogAppendTime,
+                    ExtentPolicy::default(),
+                )
+                .await
+                .unwrap();
+            sids.push(sid);
+        }
+
+        let store = StreamManagerStore::new(meta.clone());
+        let busy_sid = sids[0];
+        let _busy_permit = store.stream_gate.acquire(busy_sid).await;
+
+        let repaired = store
+            .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
+            .await
+            .unwrap();
+        assert_eq!(repaired, 6);
+        assert!(!meta.is_epoch_ready(busy_sid, Epoch(1)).await.unwrap());
+
+        let mut primary_dist: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for &sid in &sids[1..] {
+            assert!(meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+            let reps = meta.get_replicas(sid, Epoch(1)).await.unwrap();
+            let pri = reps.iter().find(|r| r.role == 0).expect("primary");
+            *primary_dist.entry(pri.node_addr.clone()).or_insert(0) += 1;
+        }
+        assert_eq!(primary_dist.get(&addr1), Some(&2));
+        assert_eq!(primary_dist.get(&addr2), Some(&2));
+        assert_eq!(primary_dist.get(&addr3), Some(&2));
+
+        task1.abort();
+        task2.abort();
+        task3.abort();
+        backend.shutdown().await;
+    }
+
+    /// Under `StreamPermit`, a pre-planned `Epoch(0)` placement whose planned
+    /// replica became `Suspect` after the wave snapshot must be discarded in
+    /// favor of a fresh `Allocator::pick_nodes` selection on healthy peers.
+    #[tokio::test]
+    async fn drive_activation_discards_preplanned_suspect_replica_and_uses_healthy_nodes() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (addr1, hits1, task1) = spawn_mock_en(0).await;
+        let (addr2, hits2, task2) = spawn_mock_en(0).await;
+        let (addr3, hits3, task3) = spawn_mock_en(0).await;
+
+        meta.register_node("en-1", &addr1, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("en-2", &addr2, 5000, "az-2", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("en-3", &addr3, 5000, "az-3", "pg-1")
+            .await
+            .unwrap();
+
+        let (sid, tr0) = meta
+            .create_stream(
+                "suspect-preplan-stream",
+                2,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .unwrap();
+        let stream_row = meta.get_stream(sid).await.unwrap().unwrap();
+
+        let store = StreamManagerStore::new(meta.clone());
+        // Plan included en-1 before en-1 failed an RPC and became suspect.
+        let stale_plan = crate::store::epoch_reconciler::PreplannedInitialPlacement {
+            stream_row,
+            replicas: vec![(addr1.clone(), 0), (addr2.clone(), 1)],
+        };
+        store.mark_addrs_suspect(std::slice::from_ref(&addr1));
+
+        let permit = store.stream_gate.acquire(sid).await;
+        let outcome = store
+            .drive_transition_with_plan_locked(
+                &permit,
+                &tr0,
+                None,
+                Some(stale_plan),
+                "reconcile_sweep",
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::store::epoch_reconciler::DriveOutcome::Activated(_)
+        ));
+        assert!(meta.is_epoch_ready(sid, Epoch(1)).await.unwrap());
+        assert_eq!(
+            hits1.load(Ordering::SeqCst),
+            0,
+            "suspect en-1 must receive zero RegisterExtent RPCs"
+        );
+        assert_eq!(hits2.load(Ordering::SeqCst), 1);
+        assert_eq!(hits3.load(Ordering::SeqCst), 1);
+
+        let reps = meta.get_replicas(sid, Epoch(1)).await.unwrap();
+        assert!(reps.iter().all(|r| r.node_addr != addr1));
+
+        task1.abort();
+        task2.abort();
+        task3.abort();
+        backend.shutdown().await;
+    }
+
+    /// Dedup regression: a `Superseded` predecessor transition with pending
+    /// Phase 2 must NOT shadow a newer `Pending` successor activation for the
+    /// same stream inside the same `reconcile_sweep` wave.
+    #[tokio::test]
+    async fn reconcile_sweep_does_not_shadow_pending_successor_behind_superseded_phase2() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (addr1, hits1, task1) = spawn_mock_en(0).await;
+        meta.register_node("en-1", &addr1, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+
+        let (sid, eid1, _) = meta
+            .create_stream_with_initial_extent(
+                "superseded-phase2-dedup",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(addr1.clone(), 0)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+
+        // Advance Epoch(1) -> Epoch(2) as Pending with pending Phase 2 on eid1.
+        let (_seal2, alloc2) = meta
+            .bump_epoch_and_seal_allocate(
+                sid,
+                Epoch(1),
+                eid1,
+                10,
+                0,
+                0,
+                &[(addr1.clone(), 0)],
+                &[],
+                &common::producer_state::ProducerStateUpdate::Preserve,
+                InitialActivation::Pending,
+            )
+            .await
+            .unwrap();
+        let eid2 = alloc2.unwrap().transition.new_extent_id.unwrap();
+        // Supersede Epoch(2) -> Epoch(3) as Pending (Epoch(2) remains non-terminal
+        // because its phase2 is still Pending, and appears BEFORE Epoch(3) in the page).
+        let _ = meta
+            .bump_epoch_if_unready(sid, Epoch(2), eid2, 10, &[(addr1.clone(), 0)])
+            .await
+            .unwrap();
+
+        let store = StreamManagerStore::new(meta.clone());
+        let repaired = store
+            .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
+            .await
+            .unwrap();
+        assert!(repaired >= 1);
+        assert!(
+            meta.is_epoch_ready(sid, Epoch(3)).await.unwrap(),
+            "Pending Epoch(3) must not be shadowed by Superseded Epoch(2) with pending phase2"
+        );
+        assert_eq!(hits1.load(Ordering::SeqCst), 1);
+
+        task1.abort();
+        backend.shutdown().await;
+    }
 }

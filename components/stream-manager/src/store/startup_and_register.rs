@@ -45,7 +45,10 @@ impl StreamManagerStore {
         }
         // First drive any non-terminal epoch transitions left behind by a
         // previous SM crash or transient registration/Phase 2 failures.
-        match self.reconcile_sweep(16).await {
+        match self
+            .reconcile_sweep(crate::store::TRANSITION_SWEEP_BATCH_SIZE)
+            .await
+        {
             Ok(repaired) if repaired > 0 => {
                 info!("startup reconciliation: repaired {repaired} epoch transition(s)");
             }

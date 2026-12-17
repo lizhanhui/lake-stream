@@ -19,9 +19,24 @@ use crate::metadata::{
 
 /// Pre-planned `Epoch(0)` placement computed from a shared wave
 /// [`AllocationSnapshot`] inside [`StreamManagerStore::reconcile_sweep`].
-struct PreplannedInitialPlacement {
-    stream_row: StreamRow,
-    replicas: Vec<(String, u8)>,
+pub(super) struct PreplannedInitialPlacement {
+    pub(super) stream_row: StreamRow,
+    pub(super) replicas: Vec<(String, u8)>,
+}
+
+/// Work item prepared for a single [`StreamManagerStore::reconcile_sweep`] wave.
+enum SweepItem {
+    /// Terminal-activation row (`Ready`, `NotApplicable`, or `Superseded`) with
+    /// pending Phase 2 commit delivery; does not acquire `StreamGate`.
+    Phase2(EpochTransitionRow),
+    /// `ActivationState::Pending` row whose non-blocking `StreamPermit` has
+    /// already been acquired prior to wave pre-planning so busy streams never
+    /// consume `AllocationSnapshot::primary_counts`.
+    Activation {
+        row: EpochTransitionRow,
+        permit: StreamPermit,
+        preplanned: Option<PreplannedInitialPlacement>,
+    },
 }
 
 /// In-memory registration inputs carried directly from an atomic allocation
@@ -155,10 +170,17 @@ impl StreamManagerStore {
         }
 
         // Declarative stream creation: Epoch(0) with no extent yet. Reconciler
-        // picks initial replicas via Allocator (or reuses wave pre-planned picks),
-        // atomically allocates Epoch(1) + ExtentId(1), and immediately drives
-        // Epoch(1) registration under `permit`.
+        // picks initial replicas via Allocator (or reuses wave pre-planned picks
+        // when none of the planned replicas has since become suspect), atomically
+        // allocates Epoch(1) + ExtentId(1), and immediately drives Epoch(1)
+        // registration under `permit`.
         if row.epoch == Epoch(0) && row.new_extent_id.is_none() {
+            let preplanned = preplanned.filter(|plan| {
+                !plan
+                    .replicas
+                    .iter()
+                    .any(|(addr, _)| self.is_node_suspect(addr))
+            });
             let (stream_row, replicas) = match preplanned {
                 Some(plan) => (plan.stream_row, plan.replicas),
                 None => {
@@ -517,7 +539,7 @@ impl StreamManagerStore {
             .await
     }
 
-    async fn drive_transition_with_plan_locked(
+    pub(super) async fn drive_transition_with_plan_locked(
         &self,
         permit: &StreamPermit,
         row: &EpochTransitionRow,
@@ -577,13 +599,19 @@ impl StreamManagerStore {
         Ok(outcome)
     }
 
-    /// Sweep non-terminal transitions oldest-first.
+    /// Sweep non-terminal transitions least-recently-updated first (`ORDER BY updated_at ASC`).
     ///
-    /// Uses `StreamGate::try_acquire` per stream so the background sweep never
-    /// interferes with or stalls behind an active `seal` RPC on the same stream,
-    /// while driving declarative `Epoch(0)` placement, orphaned `Pending` rows,
-    /// and pending Phase 2 deliveries.
+    /// Protected by a single-flight turnstile (`sweep_guard.try_lock()`) so
+    /// overlapping callers (`spawn_transition_loop`, `reconcile_failures_and_transitions`,
+    /// `reconcile_on_startup`) never double-drive Phase 2 rows, split wave
+    /// balancing, or exceed DB pool headroom. Uses non-blocking
+    /// `StreamGate::try_acquire` per stream prior to pre-planning so active
+    /// `seal` RPCs are skipped without consuming `AllocationSnapshot` counts.
     pub async fn reconcile_sweep(&self, limit: u32) -> Result<usize, StorageError> {
+        let Ok(_sweep_guard) = self.sweep_guard.try_lock() else {
+            return Ok(0);
+        };
+
         let rows = self.store.list_non_terminal_transitions(limit).await?;
         let full_page = rows.len() >= limit as usize;
         const STUCK_THRESHOLD_SECS: i64 = 300;
@@ -627,80 +655,144 @@ impl StreamManagerStore {
             .epoch_transition_stuck_phase2_pending
             .store(stuck_phase2, Ordering::Relaxed);
 
-        // Deduplicate only `ActivationState::Pending` rows by `stream_id`
-        // (preserving oldest-first order) so two activation rows for the same
-        // stream never contend on `StreamGate` within one wave. Terminal-activation
-        // rows with pending Phase 2 (`Superseded`/`Ready`/`NotApplicable`) do not
-        // acquire `StreamGate` and must NEVER shadow a newer `Pending` successor
-        // activation (e.g., superseded Epoch(2) waiting for Epoch(3) to become Ready).
+        // Deduplicate `ActivationState::Pending` rows by `stream_id`, keeping the
+        // least-recently-updated row (`ORDER BY updated_at ASC`) so two activation
+        // rows for the same stream never contend on `StreamGate` within one wave.
+        // Terminal-activation rows with pending Phase 2 (`Superseded`/`Ready`/
+        // `NotApplicable`) do not acquire `StreamGate` and must NEVER shadow a newer
+        // `Pending` successor activation (e.g., superseded Epoch(2) waiting for
+        // Epoch(3) to become Ready).
+        //
+        // Acquire non-blocking `StreamPermit`s before wave pre-planning so streams
+        // currently owned by another mutator are skipped without consuming
+        // `AllocationSnapshot::primary_counts`.
         let mut seen_activation_streams = HashSet::with_capacity(rows.len());
-        let dedup_rows: Vec<EpochTransitionRow> = rows
-            .into_iter()
-            .filter(|r| {
-                if r.activation == ActivationState::Pending {
-                    seen_activation_streams.insert(r.stream_id)
-                } else {
-                    true
+        let mut items: Vec<Option<SweepItem>> = Vec::with_capacity(rows.len());
+        for row in rows {
+            if matches!(
+                row.activation,
+                ActivationState::NotApplicable
+                    | ActivationState::Ready
+                    | ActivationState::Superseded
+            ) {
+                if row.phase2 == Phase2State::Pending {
+                    items.push(Some(SweepItem::Phase2(row)));
                 }
-            })
-            .collect();
+                continue;
+            }
+            if row.activation != ActivationState::Pending {
+                continue;
+            }
+            if !seen_activation_streams.insert(row.stream_id) {
+                continue;
+            }
+            let Some(permit) = self.stream_gate.try_acquire(row.stream_id) else {
+                continue;
+            };
+            items.push(Some(SweepItem::Activation {
+                row,
+                permit,
+                preplanned: None,
+            }));
+        }
 
         // Pre-plan balanced Epoch(0) placements from a single AllocationSnapshot
         // so concurrent tasks in this wave spread Primaries evenly across nodes
         // while enabling OpenRaft WAL group-commit and MySQL pool pipelining.
-        let mut preplanned: Vec<Option<PreplannedInitialPlacement>> =
-            (0..dedup_rows.len()).map(|_| None).collect();
-        let epoch0_indices: Vec<usize> = dedup_rows
+        let epoch0_indices: Vec<usize> = items
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| {
-                (r.activation == ActivationState::Pending
-                    && r.epoch == Epoch(0)
-                    && r.new_extent_id.is_none())
-                .then_some(i)
+            .filter_map(|(i, item)| match item {
+                Some(SweepItem::Activation { row, .. })
+                    if row.epoch == Epoch(0) && row.new_extent_id.is_none() =>
+                {
+                    Some(i)
+                }
+                _ => None,
             })
             .collect();
 
-        if !epoch0_indices.is_empty()
-            && let Ok(mut snapshot) = self.store.get_allocation_snapshot().await
-        {
-            let stream_rows = future::join_all(
-                epoch0_indices
-                    .iter()
-                    .map(|&i| self.store.get_stream(dedup_rows[i].stream_id)),
-            )
-            .await;
+        let mut sequential_fallback = false;
+        if !epoch0_indices.is_empty() {
+            match self.store.get_allocation_snapshot().await {
+                Ok(mut snapshot) => {
+                    let stream_rows = future::join_all(epoch0_indices.iter().map(|&i| {
+                        let sid = match items[i].as_ref() {
+                            Some(SweepItem::Activation { row, .. }) => row.stream_id,
+                            _ => unreachable!(),
+                        };
+                        self.store.get_stream(sid)
+                    }))
+                    .await;
 
-            for (idx, stream_res) in epoch0_indices.into_iter().zip(stream_rows) {
-                let Ok(Some(stream_row)) = stream_res else {
-                    continue;
-                };
-                let rf = stream_row.replication_factor as usize;
-                if let Ok(nodes) = self
-                    .allocator
-                    .pick_from_snapshot(&mut snapshot, rf, rf, &[])
-                {
-                    let replicas = nodes
-                        .into_iter()
-                        .enumerate()
-                        .map(|(role, n)| (n.addr, role as u8))
-                        .collect();
-                    preplanned[idx] = Some(PreplannedInitialPlacement {
-                        stream_row,
-                        replicas,
-                    });
+                    for (idx, stream_res) in epoch0_indices.into_iter().zip(stream_rows) {
+                        match stream_res {
+                            Ok(Some(stream_row)) => {
+                                let rf = stream_row.replication_factor as usize;
+                                if let Ok(nodes) =
+                                    self.allocator
+                                        .pick_from_snapshot(&mut snapshot, rf, rf, &[])
+                                {
+                                    let replicas = nodes
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(role, n)| (n.addr, role as u8))
+                                        .collect();
+                                    if let Some(SweepItem::Activation { preplanned, .. }) =
+                                        items[idx].as_mut()
+                                    {
+                                        *preplanned = Some(PreplannedInitialPlacement {
+                                            stream_row,
+                                            replicas,
+                                        });
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                // Stream deleted concurrently; leave for normal handling.
+                            }
+                            Err(e) => {
+                                // Defer this stream to the next sweep instead of placing it
+                                // uncoordinated alongside in-memory primary_counts reservations.
+                                let sid = match items[idx].as_ref() {
+                                    Some(SweepItem::Activation { row, .. }) => row.stream_id,
+                                    _ => unreachable!(),
+                                };
+                                warn!(
+                                    "reconcile_sweep: get_stream({sid}) failed during wave pre-planning (deferring): {e}"
+                                );
+                                items[idx] = None;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "reconcile_sweep: get_allocation_snapshot failed ({e}); driving wave sequentially to preserve primary balance"
+                    );
+                    sequential_fallback = true;
                 }
             }
         }
 
-        let results = future::join_all(
-            dedup_rows
-                .into_iter()
-                .zip(preplanned)
-                .map(|(row, plan)| self.reconcile_single_transition(row, plan)),
-        )
-        .await;
-        let repaired = results.into_iter().filter(|ok| *ok).count();
+        let ready_items: Vec<SweepItem> = items.into_iter().flatten().collect();
+        let repaired = if sequential_fallback {
+            let mut count = 0usize;
+            for item in ready_items {
+                if self.reconcile_sweep_item(item).await {
+                    count += 1;
+                }
+            }
+            count
+        } else {
+            let results = future::join_all(
+                ready_items
+                    .into_iter()
+                    .map(|item| self.reconcile_sweep_item(item)),
+            )
+            .await;
+            results.into_iter().filter(|ok| *ok).count()
+        };
 
         // If the page was full and we made progress, re-wake the controller
         // immediately so burst stream creations (> `limit`) drain without waiting
@@ -711,33 +803,27 @@ impl StreamManagerStore {
         Ok(repaired)
     }
 
-    async fn reconcile_single_transition(
-        &self,
-        row: EpochTransitionRow,
-        preplanned: Option<PreplannedInitialPlacement>,
-    ) -> bool {
-        // Terminal-activation rows with pending Phase 2 (`SealOnly`, `Ready`,
-        // or `Superseded`): drive Phase 2 inline (one attempt) without needing
-        // `StreamGate`, since Phase 2 only touches an already-sealed `prev_epoch`.
-        if matches!(
-            row.activation,
-            ActivationState::NotApplicable | ActivationState::Ready | ActivationState::Superseded
-        ) && row.phase2 == Phase2State::Pending
-        {
-            if self.successor_visible(&row).await && self.drive_phase2_attempt(&row).await {
-                self.metrics
-                    .phase2_commits_repaired_total
-                    .fetch_add(1, Ordering::Relaxed);
-                return true;
+    async fn reconcile_sweep_item(&self, item: SweepItem) -> bool {
+        let (row, permit, preplanned) = match item {
+            // Terminal-activation rows with pending Phase 2 (`SealOnly`, `Ready`,
+            // or `Superseded`): drive Phase 2 inline (one attempt) without needing
+            // `StreamGate`, since Phase 2 only touches an already-sealed `prev_epoch`.
+            SweepItem::Phase2(row) => {
+                if self.successor_visible(&row).await && self.drive_phase2_attempt(&row).await {
+                    self.metrics
+                        .phase2_commits_repaired_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                return false;
             }
-            return false;
-        }
-
-        // Skip streams currently executing an active mutating operation on
-        // this Leader SM — their caller is already driving activation.
-        let Some(permit) = self.stream_gate.try_acquire(row.stream_id) else {
-            return false;
+            SweepItem::Activation {
+                row,
+                permit,
+                preplanned,
+            } => (row, permit, preplanned),
         };
+
         // Re-read under `permit` so we never act on a stale snapshot taken
         // before the prior mutator completed.
         let Ok(Some(fresh)) = self

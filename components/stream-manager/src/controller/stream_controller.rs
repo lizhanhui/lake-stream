@@ -26,15 +26,10 @@ use log::{info, warn};
 use super::{MAX_CONCURRENT_FAILOVERS, ReconcileContext};
 use crate::metadata::SealedOnlyStreamInfo;
 use crate::router::LeaderLeaseState;
-use crate::store::StreamManagerStore;
+use crate::store::{StreamManagerStore, TRANSITION_SWEEP_BATCH_SIZE};
 
 /// Cap degraded-RF re-expansions per pass to avoid cluster-wide failover bursts.
 const MAX_REEXPANSIONS_PER_TICK: usize = 4;
-
-/// Maximum non-terminal `epoch_transition` rows reconciled concurrently per
-/// sweep wave (matches default MySQL pool / bulk create concurrency and lets
-/// OpenRaft group-commit concurrent proposals into a single WAL sync).
-const TRANSITION_SWEEP_BATCH_SIZE: u32 = 32;
 
 /// Safety-net grace window (seconds) before `StreamController` proactively
 /// reopens an un-fenced (`epoch_sealed == false`) stream with healthy replicas
