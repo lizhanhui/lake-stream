@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::metadata::{MetadataStore, NodeRow};
+use crate::metadata::{AllocationSnapshot, MetadataStore, NodeRow};
 use common::errors::{InvalidRequestSnafu, ResourceExhaustedSnafu, StorageError};
 use common::types::NodeMetrics;
 
@@ -243,15 +243,62 @@ impl Allocator {
             }
             .build());
         }
-        let snapshot = self.store.get_allocation_snapshot().await?;
-        self.select_from_candidates_with_stats(
-            snapshot.alive_nodes,
+        let mut snapshot = self.store.get_allocation_snapshot().await?;
+        self.pick_from_snapshot(&mut snapshot, desired, min_count, exclude_addrs)
+    }
+
+    /// Synchronously select up to `desired` nodes from a pre-fetched
+    /// [`AllocationSnapshot`] and increment the chosen Primary's count inside
+    /// `snapshot.primary_counts`.
+    ///
+    /// Used by `reconcile_sweep` to plan a wave of concurrent `Epoch(0)`
+    /// placements from a single metadata read while spreading Primaries evenly
+    /// across all `Alive` ExtentNodes.
+    pub fn pick_from_snapshot(
+        &self,
+        snapshot: &mut AllocationSnapshot,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
+        Self::pick_from_snapshot_with_suspects(
+            &self.suspects,
+            snapshot,
+            desired,
+            min_count,
+            exclude_addrs,
+        )
+    }
+
+    pub(crate) fn pick_from_snapshot_with_suspects(
+        suspects: &SuspectRegistry,
+        snapshot: &mut AllocationSnapshot,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
+        if desired == 0 || min_count == 0 {
+            return Err(InvalidRequestSnafu {
+                message: "replication_factor must be >= 1",
+            }
+            .build());
+        }
+        let picked = Self::select_from_candidates_with_stats_and_suspects(
+            suspects,
+            snapshot.alive_nodes.clone(),
             &snapshot.node_metrics,
             &snapshot.primary_counts,
             desired,
             min_count,
             exclude_addrs,
-        )
+        )?;
+        if let Some(primary) = picked.first() {
+            *snapshot
+                .primary_counts
+                .entry(primary.addr.clone())
+                .or_insert(0) += 1;
+        }
+        Ok(picked)
     }
 
     /// Score and fault-domain-select up to `desired` nodes from a pre-fetched
@@ -294,10 +341,30 @@ impl Allocator {
         min_count: usize,
         exclude_addrs: &[String],
     ) -> Result<Vec<NodeRow>, StorageError> {
+        Self::select_from_candidates_with_stats_and_suspects(
+            &self.suspects,
+            alive,
+            all_metrics,
+            primary_counts,
+            desired,
+            min_count,
+            exclude_addrs,
+        )
+    }
+
+    fn select_from_candidates_with_stats_and_suspects(
+        suspects: &SuspectRegistry,
+        alive: Vec<NodeRow>,
+        all_metrics: &std::collections::HashMap<String, NodeMetrics>,
+        primary_counts: &std::collections::HashMap<String, u32>,
+        desired: usize,
+        min_count: usize,
+        exclude_addrs: &[String],
+    ) -> Result<Vec<NodeRow>, StorageError> {
         let non_excluded_non_suspect: Vec<NodeRow> = alive
             .iter()
             .filter(|n| {
-                !exclude_addrs.iter().any(|ex| ex == &n.addr) && !self.suspects.is_suspect(&n.addr)
+                !exclude_addrs.iter().any(|ex| ex == &n.addr) && !suspects.is_suspect(&n.addr)
             })
             .cloned()
             .collect();
@@ -576,5 +643,40 @@ mod tests {
         reg.clear_all();
         assert!(!reg.has_entries());
         assert!(!reg.is_suspect(&addr_b));
+    }
+
+    #[test]
+    fn pick_from_snapshot_balances_primaries_and_preserves_fault_domains() {
+        let suspects = SuspectRegistry::default();
+        let mut snapshot = AllocationSnapshot {
+            alive_nodes: vec![
+                make_node("en-1", "10.0.0.1:9801", "az-1", "pg-1"),
+                make_node("en-2", "10.0.0.2:9801", "az-2", "pg-1"),
+                make_node("en-3", "10.0.0.3:9801", "az-3", "pg-1"),
+            ],
+            node_metrics: HashMap::new(),
+            primary_counts: HashMap::new(),
+        };
+
+        let mut primary_dist: HashMap<String, usize> = HashMap::new();
+        for _ in 0..9 {
+            let picked =
+                Allocator::pick_from_snapshot_with_suspects(&suspects, &mut snapshot, 3, 3, &[])
+                    .expect("pick 3 replicas");
+            assert_eq!(picked.len(), 3);
+            let azs: std::collections::HashSet<&str> = picked
+                .iter()
+                .map(|n| n.availability_zone.as_str())
+                .collect();
+            assert_eq!(azs.len(), 3, "must spread replicas across all 3 AZs");
+            *primary_dist.entry(picked[0].addr.clone()).or_insert(0) += 1;
+        }
+
+        assert_eq!(primary_dist.get("10.0.0.1:9801"), Some(&3));
+        assert_eq!(primary_dist.get("10.0.0.2:9801"), Some(&3));
+        assert_eq!(primary_dist.get("10.0.0.3:9801"), Some(&3));
+        assert_eq!(snapshot.primary_counts.get("10.0.0.1:9801"), Some(&3));
+        assert_eq!(snapshot.primary_counts.get("10.0.0.2:9801"), Some(&3));
+        assert_eq!(snapshot.primary_counts.get("10.0.0.3:9801"), Some(&3));
     }
 }

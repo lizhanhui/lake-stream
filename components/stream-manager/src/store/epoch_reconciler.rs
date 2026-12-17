@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
 use common::errors::{InternalSnafu, StorageError, UnknownStreamSnafu};
@@ -5,6 +6,7 @@ use common::types::{
     Epoch, EpochTransitionEventInfo, EpochTransitionInfo, ErrorCode, ExtentId, ExtentPolicy,
     StreamConfig, StreamId,
 };
+use futures_util::future;
 use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
@@ -12,8 +14,15 @@ use super::StreamManagerStore;
 use super::stream_gate::StreamPermit;
 use crate::metadata::{
     ActivationState, EpochBootstrap, EpochTransitionRow, InitialExtentAllocation, Phase2State,
-    TransitionKind,
+    StreamRow, TransitionKind,
 };
+
+/// Pre-planned `Epoch(0)` placement computed from a shared wave
+/// [`AllocationSnapshot`] inside [`StreamManagerStore::reconcile_sweep`].
+struct PreplannedInitialPlacement {
+    stream_row: StreamRow,
+    replicas: Vec<(String, u8)>,
+}
 
 /// In-memory registration inputs carried directly from an atomic allocation
 /// (`create_stream` / `bump_epoch_*`) into
@@ -130,6 +139,7 @@ impl StreamManagerStore {
         permit: &StreamPermit,
         row: &EpochTransitionRow,
         reg_inputs: Option<RegInputs>,
+        preplanned: Option<PreplannedInitialPlacement>,
         actor: &str,
     ) -> Result<DriveOutcome, StorageError> {
         debug_assert_eq!(permit.stream_id(), row.stream_id);
@@ -145,31 +155,43 @@ impl StreamManagerStore {
         }
 
         // Declarative stream creation: Epoch(0) with no extent yet. Reconciler
-        // picks initial replicas via Allocator, atomically allocates Epoch(1) +
-        // ExtentId(1), and immediately drives Epoch(1) registration under `permit`.
+        // picks initial replicas via Allocator (or reuses wave pre-planned picks),
+        // atomically allocates Epoch(1) + ExtentId(1), and immediately drives
+        // Epoch(1) registration under `permit`.
         if row.epoch == Epoch(0) && row.new_extent_id.is_none() {
-            let Some(stream_row) = self.store.get_stream(row.stream_id).await? else {
-                return Err(UnknownStreamSnafu {
-                    stream_id: row.stream_id,
+            let (stream_row, replicas) = match preplanned {
+                Some(plan) => (plan.stream_row, plan.replicas),
+                None => {
+                    let Some(stream_row) = self.store.get_stream(row.stream_id).await? else {
+                        return Err(UnknownStreamSnafu {
+                            stream_id: row.stream_id,
+                        }
+                        .build());
+                    };
+                    let rf = stream_row.replication_factor as usize;
+                    let nodes = match self.allocator.pick_nodes(rf, rf).await {
+                        Ok(n) => n,
+                        Err(e) => {
+                            let _ = self
+                                .store
+                                .record_activation_failure(
+                                    row,
+                                    &e.to_string(),
+                                    "placement_failed",
+                                    actor,
+                                )
+                                .await;
+                            return Ok(DriveOutcome::Failed { err: e });
+                        }
+                    };
+                    let replicas: Vec<(String, u8)> = nodes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, n)| (n.addr.clone(), i as u8))
+                        .collect();
+                    (stream_row, replicas)
                 }
-                .build());
             };
-            let rf = stream_row.replication_factor as usize;
-            let nodes = match self.allocator.pick_nodes(rf, rf).await {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = self
-                        .store
-                        .record_activation_failure(row, &e.to_string(), "placement_failed", actor)
-                        .await;
-                    return Ok(DriveOutcome::Failed { err: e });
-                }
-            };
-            let replicas: Vec<(String, u8)> = nodes
-                .iter()
-                .enumerate()
-                .map(|(i, n)| (n.addr.clone(), i as u8))
-                .collect();
 
             match self
                 .store
@@ -491,8 +513,20 @@ impl StreamManagerStore {
         reg_inputs: Option<RegInputs>,
         actor: &str,
     ) -> Result<DriveOutcome, StorageError> {
+        self.drive_transition_with_plan_locked(permit, row, reg_inputs, None, actor)
+            .await
+    }
+
+    async fn drive_transition_with_plan_locked(
+        &self,
+        permit: &StreamPermit,
+        row: &EpochTransitionRow,
+        reg_inputs: Option<RegInputs>,
+        preplanned: Option<PreplannedInitialPlacement>,
+        actor: &str,
+    ) -> Result<DriveOutcome, StorageError> {
         let outcome = match self
-            .drive_activation_locked(permit, row, reg_inputs, actor)
+            .drive_activation_locked(permit, row, reg_inputs, preplanned, actor)
             .await
         {
             Ok(o) => o,
@@ -593,173 +627,81 @@ impl StreamManagerStore {
             .epoch_transition_stuck_phase2_pending
             .store(stuck_phase2, Ordering::Relaxed);
 
-        let mut repaired = 0usize;
-        for row in rows {
-            // Terminal-activation rows with pending Phase 2 (`SealOnly`, `Ready`,
-            // or `Superseded`): drive Phase 2 inline (one attempt) without needing
-            // `StreamGate`, since Phase 2 only touches an already-sealed `prev_epoch`.
-            if matches!(
-                row.activation,
-                ActivationState::NotApplicable
-                    | ActivationState::Ready
-                    | ActivationState::Superseded
-            ) && row.phase2 == Phase2State::Pending
-            {
-                if self.successor_visible(&row).await && self.drive_phase2_attempt(&row).await {
-                    self.metrics
-                        .phase2_commits_repaired_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    repaired += 1;
+        // Deduplicate only `ActivationState::Pending` rows by `stream_id`
+        // (preserving oldest-first order) so two activation rows for the same
+        // stream never contend on `StreamGate` within one wave. Terminal-activation
+        // rows with pending Phase 2 (`Superseded`/`Ready`/`NotApplicable`) do not
+        // acquire `StreamGate` and must NEVER shadow a newer `Pending` successor
+        // activation (e.g., superseded Epoch(2) waiting for Epoch(3) to become Ready).
+        let mut seen_activation_streams = HashSet::with_capacity(rows.len());
+        let dedup_rows: Vec<EpochTransitionRow> = rows
+            .into_iter()
+            .filter(|r| {
+                if r.activation == ActivationState::Pending {
+                    seen_activation_streams.insert(r.stream_id)
+                } else {
+                    true
                 }
-                continue;
-            }
+            })
+            .collect();
 
-            // Skip streams currently executing an active mutating operation on
-            // this Leader SM — their caller is already driving activation.
-            let Some(permit) = self.stream_gate.try_acquire(row.stream_id) else {
-                continue;
-            };
-            // Re-read under `permit` so we never act on a stale snapshot taken
-            // before the prior mutator completed.
-            let Ok(Some(fresh)) = self
-                .store
-                .get_transition(row.stream_id, row.epoch, row.kind)
-                .await
-            else {
-                continue;
-            };
-            if fresh.activation != ActivationState::Pending {
-                continue;
-            }
+        // Pre-plan balanced Epoch(0) placements from a single AllocationSnapshot
+        // so concurrent tasks in this wave spread Primaries evenly across nodes
+        // while enabling OpenRaft WAL group-commit and MySQL pool pipelining.
+        let mut preplanned: Vec<Option<PreplannedInitialPlacement>> =
+            (0..dedup_rows.len()).map(|_| None).collect();
+        let epoch0_indices: Vec<usize> = dedup_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                (r.activation == ActivationState::Pending
+                    && r.epoch == Epoch(0)
+                    && r.new_extent_id.is_none())
+                .then_some(i)
+            })
+            .collect();
 
-            // Never activate an unready epoch onto a Draining or Dead replica set —
-            // supersede it onto surviving Alive nodes instead, and never fall back
-            // to registering the unhealthy placement if replacement cannot proceed.
-            // Skip for Epoch(0) declarative specs (which have no replicas yet and
-            // are placed by `drive_transition_locked`).
-            if fresh.kind == TransitionKind::Advance && fresh.epoch.0 >= 1 {
-                let has_draining = self
-                    .store
-                    .has_draining_replica(fresh.stream_id, fresh.epoch)
-                    .await
-                    .unwrap_or(false);
-                let replicas_with_liveness = self
-                    .store
-                    .get_replicas_with_liveness(fresh.stream_id, fresh.epoch)
-                    .await
-                    .unwrap_or_default();
-                let has_dead = replicas_with_liveness.iter().any(|r| !r.is_alive);
-                if has_draining || has_dead {
-                    let replace_res = match self
-                        .store
-                        .get_latest_extent_at_epoch(fresh.stream_id, fresh.epoch)
-                        .await
-                    {
-                        Ok(Some(ext)) => {
-                            self.try_replace_unready_epoch_locked(
-                                &permit,
-                                fresh.stream_id,
-                                fresh.epoch,
-                                ext.extent_id,
-                                ext.start_offset,
-                            )
-                            .await
-                        }
-                        Ok(None) => Ok(None),
-                        Err(e) => Err(e),
-                    };
-                    match replace_res {
-                        Ok(Some(_)) => {
-                            repaired += 1;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                "reconcile_sweep: cannot replace unready stream {} epoch {} on draining/dead replica(s): {e}",
-                                fresh.stream_id, fresh.epoch
-                            );
-                            let _ = self
-                                .store
-                                .record_activation_failure(
-                                    &fresh,
-                                    &e.to_string(),
-                                    "replacement_failed",
-                                    "reconcile_sweep",
-                                )
-                                .await;
-                        }
-                    }
-                    continue;
-                }
-
-                // If all replicas are still marked Alive but one or more failed a
-                // recent RPC (`Suspect`), proactively replace onto a distinct
-                // non-suspect replica set when healthy alternatives exist; otherwise
-                // fall through and retry RegisterExtent without churning epochs.
-                let suspect_addrs: Vec<String> = replicas_with_liveness
+        if !epoch0_indices.is_empty()
+            && let Ok(mut snapshot) = self.store.get_allocation_snapshot().await
+        {
+            let stream_rows = future::join_all(
+                epoch0_indices
                     .iter()
-                    .filter(|r| self.is_node_suspect(&r.node_addr))
-                    .map(|r| r.node_addr.clone())
-                    .collect();
-                if !suspect_addrs.is_empty()
-                    && let Ok(Some(ext)) = self
-                        .store
-                        .get_latest_extent_at_epoch(fresh.stream_id, fresh.epoch)
-                        .await
-                {
-                    match self
-                        .try_replace_unready_epoch_excluding_locked(
-                            &permit,
-                            fresh.stream_id,
-                            fresh.epoch,
-                            ext.extent_id,
-                            ext.start_offset,
-                            &suspect_addrs,
-                            true,
-                        )
-                        .await
-                    {
-                        Ok(Some(_)) => {
-                            repaired += 1;
-                            continue;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            warn!(
-                                "reconcile_sweep: suspect replacement unavailable for stream {} epoch {} (retrying current replicas): {e}",
-                                fresh.stream_id, fresh.epoch
-                            );
-                        }
-                    }
-                }
-            }
+                    .map(|&i| self.store.get_stream(dedup_rows[i].stream_id)),
+            )
+            .await;
 
-            match self
-                .drive_transition_locked(&permit, &fresh, None, "reconcile_sweep")
-                .await
-            {
-                Ok(DriveOutcome::Activated(activated)) => {
-                    if activated.is_ready() {
-                        repaired += 1;
-                    }
-                }
-                Ok(DriveOutcome::Superseded(_)) => {
-                    repaired += 1;
-                }
-                Ok(DriveOutcome::Failed { err: e, .. }) => {
-                    warn!(
-                        "reconcile_sweep: transition stream {} epoch {} kind {:?} still not ready: {e}",
-                        fresh.stream_id, fresh.epoch, fresh.kind
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        "reconcile_sweep: transition stream {} epoch {} kind {:?} drive error: {e}",
-                        fresh.stream_id, fresh.epoch, fresh.kind
-                    );
+            for (idx, stream_res) in epoch0_indices.into_iter().zip(stream_rows) {
+                let Ok(Some(stream_row)) = stream_res else {
+                    continue;
+                };
+                let rf = stream_row.replication_factor as usize;
+                if let Ok(nodes) = self
+                    .allocator
+                    .pick_from_snapshot(&mut snapshot, rf, rf, &[])
+                {
+                    let replicas = nodes
+                        .into_iter()
+                        .enumerate()
+                        .map(|(role, n)| (n.addr, role as u8))
+                        .collect();
+                    preplanned[idx] = Some(PreplannedInitialPlacement {
+                        stream_row,
+                        replicas,
+                    });
                 }
             }
         }
+
+        let results = future::join_all(
+            dedup_rows
+                .into_iter()
+                .zip(preplanned)
+                .map(|(row, plan)| self.reconcile_single_transition(row, plan)),
+        )
+        .await;
+        let repaired = results.into_iter().filter(|ok| *ok).count();
+
         // If the page was full and we made progress, re-wake the controller
         // immediately so burst stream creations (> `limit`) drain without waiting
         // for the next periodic tick (without busy-spinning when `repaired == 0`).
@@ -767,6 +709,166 @@ impl StreamManagerStore {
             self.transition_wake().notify_one();
         }
         Ok(repaired)
+    }
+
+    async fn reconcile_single_transition(
+        &self,
+        row: EpochTransitionRow,
+        preplanned: Option<PreplannedInitialPlacement>,
+    ) -> bool {
+        // Terminal-activation rows with pending Phase 2 (`SealOnly`, `Ready`,
+        // or `Superseded`): drive Phase 2 inline (one attempt) without needing
+        // `StreamGate`, since Phase 2 only touches an already-sealed `prev_epoch`.
+        if matches!(
+            row.activation,
+            ActivationState::NotApplicable | ActivationState::Ready | ActivationState::Superseded
+        ) && row.phase2 == Phase2State::Pending
+        {
+            if self.successor_visible(&row).await && self.drive_phase2_attempt(&row).await {
+                self.metrics
+                    .phase2_commits_repaired_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            return false;
+        }
+
+        // Skip streams currently executing an active mutating operation on
+        // this Leader SM — their caller is already driving activation.
+        let Some(permit) = self.stream_gate.try_acquire(row.stream_id) else {
+            return false;
+        };
+        // Re-read under `permit` so we never act on a stale snapshot taken
+        // before the prior mutator completed.
+        let Ok(Some(fresh)) = self
+            .store
+            .get_transition(row.stream_id, row.epoch, row.kind)
+            .await
+        else {
+            return false;
+        };
+        if fresh.activation != ActivationState::Pending {
+            return false;
+        }
+
+        // Never activate an unready epoch onto a Draining or Dead replica set —
+        // supersede it onto surviving Alive nodes instead, and never fall back
+        // to registering the unhealthy placement if replacement cannot proceed.
+        // Skip for Epoch(0) declarative specs (which have no replicas yet and
+        // are placed by `drive_transition_with_plan_locked`).
+        if fresh.kind == TransitionKind::Advance && fresh.epoch.0 >= 1 {
+            let has_draining = self
+                .store
+                .has_draining_replica(fresh.stream_id, fresh.epoch)
+                .await
+                .unwrap_or(false);
+            let replicas_with_liveness = self
+                .store
+                .get_replicas_with_liveness(fresh.stream_id, fresh.epoch)
+                .await
+                .unwrap_or_default();
+            let has_dead = replicas_with_liveness.iter().any(|r| !r.is_alive);
+            if has_draining || has_dead {
+                let replace_res = match self
+                    .store
+                    .get_latest_extent_at_epoch(fresh.stream_id, fresh.epoch)
+                    .await
+                {
+                    Ok(Some(ext)) => {
+                        self.try_replace_unready_epoch_locked(
+                            &permit,
+                            fresh.stream_id,
+                            fresh.epoch,
+                            ext.extent_id,
+                            ext.start_offset,
+                        )
+                        .await
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                };
+                return match replace_res {
+                    Ok(Some(_)) => true,
+                    Ok(None) => false,
+                    Err(e) => {
+                        warn!(
+                            "reconcile_sweep: cannot replace unready stream {} epoch {} on draining/dead replica(s): {e}",
+                            fresh.stream_id, fresh.epoch
+                        );
+                        let _ = self
+                            .store
+                            .record_activation_failure(
+                                &fresh,
+                                &e.to_string(),
+                                "replacement_failed",
+                                "reconcile_sweep",
+                            )
+                            .await;
+                        false
+                    }
+                };
+            }
+
+            // If all replicas are still marked Alive but one or more failed a
+            // recent RPC (`Suspect`), proactively replace onto a distinct
+            // non-suspect replica set when healthy alternatives exist; otherwise
+            // fall through and retry RegisterExtent without churning epochs.
+            let suspect_addrs: Vec<String> = replicas_with_liveness
+                .iter()
+                .filter(|r| self.is_node_suspect(&r.node_addr))
+                .map(|r| r.node_addr.clone())
+                .collect();
+            if !suspect_addrs.is_empty()
+                && let Ok(Some(ext)) = self
+                    .store
+                    .get_latest_extent_at_epoch(fresh.stream_id, fresh.epoch)
+                    .await
+            {
+                match self
+                    .try_replace_unready_epoch_excluding_locked(
+                        &permit,
+                        fresh.stream_id,
+                        fresh.epoch,
+                        ext.extent_id,
+                        ext.start_offset,
+                        &suspect_addrs,
+                        true,
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => return true,
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!(
+                            "reconcile_sweep: suspect replacement unavailable for stream {} epoch {} (retrying current replicas): {e}",
+                            fresh.stream_id, fresh.epoch
+                        );
+                    }
+                }
+            }
+        }
+
+        match self
+            .drive_transition_with_plan_locked(&permit, &fresh, None, preplanned, "reconcile_sweep")
+            .await
+        {
+            Ok(DriveOutcome::Activated(activated)) => activated.is_ready(),
+            Ok(DriveOutcome::Superseded(_)) => true,
+            Ok(DriveOutcome::Failed { err: e, .. }) => {
+                warn!(
+                    "reconcile_sweep: transition stream {} epoch {} kind {:?} still not ready: {e}",
+                    fresh.stream_id, fresh.epoch, fresh.kind
+                );
+                false
+            }
+            Err(e) => {
+                warn!(
+                    "reconcile_sweep: transition stream {} epoch {} kind {:?} drive error: {e}",
+                    fresh.stream_id, fresh.epoch, fresh.kind
+                );
+                false
+            }
+        }
     }
 
     fn primary_addr_for_transition(replicas: &[crate::metadata::StreamReplicaRow]) -> String {

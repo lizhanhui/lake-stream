@@ -31,6 +31,11 @@ use crate::store::StreamManagerStore;
 /// Cap degraded-RF re-expansions per pass to avoid cluster-wide failover bursts.
 const MAX_REEXPANSIONS_PER_TICK: usize = 4;
 
+/// Maximum non-terminal `epoch_transition` rows reconciled concurrently per
+/// sweep wave (matches default MySQL pool / bulk create concurrency and lets
+/// OpenRaft group-commit concurrent proposals into a single WAL sync).
+const TRANSITION_SWEEP_BATCH_SIZE: u32 = 32;
+
 /// Safety-net grace window (seconds) before `StreamController` proactively
 /// reopens an un-fenced (`epoch_sealed == false`) stream with healthy replicas
 /// whose latest extent has already transitioned to `Flushed` without an active
@@ -122,7 +127,7 @@ impl StreamController {
                 if !still_leader {
                     break;
                 }
-                match sm_store.reconcile_sweep(16).await {
+                match sm_store.reconcile_sweep(TRANSITION_SWEEP_BATCH_SIZE).await {
                     Ok(repaired) if repaired > 0 => {
                         sm_store
                             .metrics()
@@ -157,7 +162,10 @@ impl StreamController {
     pub(crate) async fn reconcile_failures_and_transitions(
         ctx: &ReconcileContext<'_>,
     ) -> Result<(usize, usize), StorageError> {
-        let repaired_count = ctx.sm_store.reconcile_sweep(16).await?;
+        let repaired_count = ctx
+            .sm_store
+            .reconcile_sweep(TRANSITION_SWEEP_BATCH_SIZE)
+            .await?;
         if repaired_count > 0 {
             ctx.sm_store
                 .metrics()

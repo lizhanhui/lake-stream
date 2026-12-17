@@ -750,4 +750,69 @@ mod stream_gate_regressions {
         en_task.abort();
         backend.shutdown().await;
     }
+
+    /// Concurrent `reconcile_sweep` wave places all 24 declared `Epoch(0)`
+    /// streams in a single pass and balances Primaries evenly (`8 / 8 / 8`)
+    /// across 3 `Alive` ExtentNodes using a shared wave `AllocationSnapshot`.
+    #[tokio::test]
+    async fn reconcile_sweep_places_epoch0_batch_concurrently_with_balanced_primaries() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (addr1, hits1, task1) = spawn_mock_en(0).await;
+        let (addr2, hits2, task2) = spawn_mock_en(0).await;
+        let (addr3, hits3, task3) = spawn_mock_en(0).await;
+
+        meta.register_node("en-1", &addr1, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("en-2", &addr2, 5000, "az-2", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("en-3", &addr3, 5000, "az-3", "pg-1")
+            .await
+            .unwrap();
+
+        let mut sids = Vec::with_capacity(24);
+        for i in 0..24 {
+            let (sid, _tr) = meta
+                .create_stream(
+                    &format!("bulk-stream-{i}"),
+                    3,
+                    StorageClass::S3,
+                    TimestampType::LogAppendTime,
+                    ExtentPolicy::default(),
+                )
+                .await
+                .unwrap();
+            sids.push(sid);
+        }
+
+        let store = StreamManagerStore::new(meta.clone());
+        let repaired = store.reconcile_sweep(32).await.unwrap();
+        assert_eq!(
+            repaired, 24,
+            "all 24 Epoch(0) streams must activate in one wave"
+        );
+
+        let mut primary_dist: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for sid in &sids {
+            assert!(meta.is_epoch_ready(*sid, Epoch(1)).await.unwrap());
+            let reps = meta.get_replicas(*sid, Epoch(1)).await.unwrap();
+            assert_eq!(reps.len(), 3);
+            let pri = reps.iter().find(|r| r.role == 0).expect("primary replica");
+            *primary_dist.entry(pri.node_addr.clone()).or_insert(0) += 1;
+        }
+
+        assert_eq!(primary_dist.get(&addr1), Some(&8));
+        assert_eq!(primary_dist.get(&addr2), Some(&8));
+        assert_eq!(primary_dist.get(&addr3), Some(&8));
+        assert_eq!(hits1.load(Ordering::SeqCst), 24);
+        assert_eq!(hits2.load(Ordering::SeqCst), 24);
+        assert_eq!(hits3.load(Ordering::SeqCst), 24);
+
+        task1.abort();
+        task2.abort();
+        task3.abort();
+        backend.shutdown().await;
+    }
 }
