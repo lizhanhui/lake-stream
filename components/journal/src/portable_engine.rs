@@ -1,6 +1,7 @@
-//! Portable non-Linux `pwrite` + `fdatasync` fallback reactor for `components/journal`.
-
-#![cfg(not(target_os = "linux"))]
+//! Portable `pwrite` + `fdatasync` fallback reactor for `components/journal`.
+//!
+//! Used on non-Linux hosts and automatically on Linux hosts when `io_uring` is
+//! blocked by container seccomp (`EPERM`/`ENOSYS`) or lacks required kernel opcodes.
 
 use std::collections::VecDeque;
 use std::fs::File;
@@ -62,7 +63,7 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
     let PortableInitParams {
         file,
         mut superblock,
-        next_write_lsn: mut next_write_lsn,
+        mut next_write_lsn,
         max_batch_bytes,
         reclaim_high_watermark_ratio,
         mut tracker,
@@ -234,10 +235,10 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             let mut popped_reserved = 0u64;
             while let Some((front, _)) = pending.front() {
                 if off + front.encoded_len() > batch_cap {
-                    if rec_count == 0 {
-                        if let Some((_, rb)) = pending.pop_front() {
-                            queued_bytes_atomic.fetch_sub(rb, Ordering::AcqRel);
-                        }
+                    if rec_count == 0
+                        && let Some((_, rb)) = pending.pop_front()
+                    {
+                        queued_bytes_atomic.fetch_sub(rb, Ordering::AcqRel);
                     }
                     break;
                 }
