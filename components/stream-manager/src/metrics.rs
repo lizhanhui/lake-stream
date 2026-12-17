@@ -53,6 +53,8 @@ pub struct StreamManagerMetrics {
     pub replica_heals_err_total: AtomicU64,
     pub client_seals_ok_total: AtomicU64,
     pub client_seals_err_total: AtomicU64,
+    pub data_loss_seals_auto_total: AtomicU64,
+    pub data_loss_seals_manual_total: AtomicU64,
 
     pub seal_phase1_duration_us_sum: AtomicU64,
     pub seal_phase1_duration_us_count: AtomicU64,
@@ -105,6 +107,8 @@ impl Default for StreamManagerMetrics {
             replica_heals_err_total: AtomicU64::new(0),
             client_seals_ok_total: AtomicU64::new(0),
             client_seals_err_total: AtomicU64::new(0),
+            data_loss_seals_auto_total: AtomicU64::new(0),
+            data_loss_seals_manual_total: AtomicU64::new(0),
             seal_phase1_duration_us_sum: AtomicU64::new(0),
             seal_phase1_duration_us_count: AtomicU64::new(0),
             seal_total_duration_us_sum: AtomicU64::new(0),
@@ -243,6 +247,16 @@ impl StreamManagerMetrics {
             self.proactive_failovers_err_total.load(Ordering::Relaxed),
             self.client_seals_ok_total.load(Ordering::Relaxed),
             self.client_seals_err_total.load(Ordering::Relaxed),
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP sm_data_loss_seals_total Total epoch seals that accepted potential data loss (auto all-UnknownStream vs manual repair).\n\
+             # TYPE sm_data_loss_seals_total counter\n\
+             sm_data_loss_seals_total{{{base},trigger=\"auto\"}} {}\n\
+             sm_data_loss_seals_total{{{base},trigger=\"manual\"}} {}",
+            self.data_loss_seals_auto_total.load(Ordering::Relaxed),
+            self.data_loss_seals_manual_total.load(Ordering::Relaxed),
         );
 
         let _ = writeln!(
@@ -675,6 +689,16 @@ pub fn init_otlp_metrics(
     obs_counter!("sm.failovers.client.error", "Failed client seals", |m| {
         m.client_seals_err_total.load(Ordering::Relaxed)
     });
+    obs_counter!(
+        "sm.data_loss_seals.auto",
+        "Automatic all-UnknownStream data-loss recovery seals (Memory/S3)",
+        |m| m.data_loss_seals_auto_total.load(Ordering::Relaxed)
+    );
+    obs_counter!(
+        "sm.data_loss_seals.manual",
+        "Manual operator RepairStream force-seals accepting potential data loss",
+        |m| m.data_loss_seals_manual_total.load(Ordering::Relaxed)
+    );
     obs_counter!(
         "sm.replica_heals.ok",
         "Successful proactive minority replica heals",

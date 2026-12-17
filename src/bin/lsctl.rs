@@ -6,7 +6,7 @@ use client::StreamClient;
 use common::errors::StorageError;
 use common::types::{
     EpochTransitionInfo, ExtentId, ExtentInfo, ExtentState, IsolateMode, NodeDetail, NodeState,
-    StreamId,
+    RepairOutcome, RepairStreamItem, StreamId,
 };
 use protocol_kafka::admin_client::KafkaAdminClient;
 use serde::Serialize;
@@ -52,6 +52,11 @@ EXAMPLES:
 
   # Return a Draining ExtentNode back to Alive without restarting
   lsctl unisolate en-1
+
+  # Inspect or force-seal streams that lost Primary + Secondary quorum
+  lsctl repair stream my-stream --dry-run
+  lsctl repair stream my-stream --accept-data-loss
+  lsctl repair stream --all --dry-run
 
   # Use LS_SM_ADDR (comma-separated for HA failover) with JSON output
   LS_SM_ADDR=10.0.0.1:9800,10.0.0.2:9800 lsctl -o json describe node"
@@ -132,6 +137,20 @@ EXAMPLES:
   lsctl unisolate en-1
   lsctl unisolate extent-node 10.0.0.11:9801")]
     Unisolate(UnisolateArgs),
+    /// Inspect or force-seal stream(s) stuck without Primary or Secondary seal quorum.
+    #[command(after_help = "\
+EXAMPLES:
+  # Side-effect-free inspection of one stream or all stuck streams
+  lsctl repair stream my-stream --dry-run
+  lsctl repair stream --all --dry-run
+
+  # Force-seal a stuck stream onto surviving nodes (accepting potential data loss)
+  lsctl repair stream my-stream --accept-data-loss
+  lsctl repair stream --all --accept-data-loss")]
+    Repair {
+        #[command(subcommand)]
+        resource: RepairResource,
+    },
     /// Manage MQTT-to-Kafka exchange bindings on a Kafka topic.
     #[command(
         visible_alias = "bind",
@@ -280,6 +299,31 @@ struct UnisolateArgs {
     /// Target ExtentNode (`<node_id_or_addr>` or `extent-node <node_id_or_addr>`).
     #[arg(required = true, num_args = 1..=2, value_name = "NODE_ID_OR_ADDR")]
     target: Vec<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum RepairResource {
+    /// Inspect or force-seal one stream (by ID or name) or all stuck streams (`--all`).
+    #[command(visible_alias = "s")]
+    Stream(RepairStreamArgs),
+}
+
+#[derive(Debug, Args)]
+struct RepairStreamArgs {
+    /// Stream ID (integer) or stream name (omit when using `--all`).
+    stream: Option<String>,
+
+    /// Target all stuck streams lacking both an alive Primary and Secondary seal quorum.
+    #[arg(long = "all", default_value_t = false)]
+    all: bool,
+
+    /// Inspect stuck status and durable floor without fencing or mutating metadata.
+    #[arg(long = "dry-run", default_value_t = false)]
+    dry_run: bool,
+
+    /// Acknowledge potential loss of un-flushed records if seal quorum is unavailable.
+    #[arg(long = "accept-data-loss", default_value_t = false)]
+    accept_data_loss: bool,
 }
 
 fn parse_node_target(tokens: &[String]) -> Result<String, String> {
@@ -677,6 +721,55 @@ fn print_transitions_table(stream_id: StreamId, transitions: &[EpochTransitionIn
     }
 }
 
+fn print_repair_results_table(results: &[RepairStreamItem], dry_run: bool) {
+    if results.is_empty() {
+        if dry_run {
+            println!("No stuck streams found.");
+        } else {
+            println!("No stuck streams repaired.");
+        }
+        return;
+    }
+    let headers = [
+        "STREAM_ID",
+        "NAME",
+        "CLASS",
+        "EPOCH",
+        "END_OFFSET",
+        "NEW_PRIMARY",
+        "OUTCOME",
+        "DATA_LOSS",
+        "DETAIL",
+    ];
+    let rows: Vec<Vec<String>> = results
+        .iter()
+        .map(|r| {
+            let epoch_col = if r.new_epoch != r.old_epoch {
+                format!("{}->{}", r.old_epoch, r.new_epoch)
+            } else {
+                r.old_epoch.to_string()
+            };
+            let primary_col = if r.new_primary_addr.is_empty() {
+                "-".to_string()
+            } else {
+                r.new_primary_addr.clone()
+            };
+            vec![
+                r.stream_id.to_string(),
+                r.stream_name.clone(),
+                r.storage_class.as_str().to_string(),
+                epoch_col,
+                r.sealed_end_offset.to_string(),
+                primary_col,
+                r.outcome.as_str().to_string(),
+                if r.data_loss { "yes" } else { "no" }.to_string(),
+                r.detail.clone(),
+            ]
+        })
+        .collect();
+    print_table(&headers, &rows);
+}
+
 fn print_extent_detail(stream_id: StreamId, ext: &ExtentInfo) {
     println!("Stream ID:         {}", stream_id.0);
     println!("Extent ID:         {}", ext.extent_id);
@@ -1052,6 +1145,58 @@ async fn run(cli: Cli) -> Result<(), String> {
                 OutputFormat::Table => print_node_detail(&node),
             }
         }
+        Commands::Repair { resource } => match resource {
+            RepairResource::Stream(args) => {
+                if args.all && args.stream.is_some() {
+                    return Err("cannot specify both `<stream>` and `--all`".to_string());
+                }
+                if !args.all && args.stream.is_none() {
+                    return Err("must specify `<stream>` or `--all`".to_string());
+                }
+                if !args.dry_run && !args.accept_data_loss {
+                    return Err(
+                        "refusing destructive stream repair without `--accept-data-loss`; \
+                         run with `--dry-run` first to inspect impact"
+                            .to_string(),
+                    );
+                }
+                let (stream_id, stream_name) = match args.stream.as_deref() {
+                    Some(raw) => match raw.parse::<u32>() {
+                        Ok(id) if id > 0 => (StreamId(id), None),
+                        _ => (StreamId(0), Some(raw)),
+                    },
+                    None => (StreamId(0), None),
+                };
+                let results = client
+                    .repair_stream(
+                        stream_id,
+                        stream_name,
+                        args.all,
+                        args.dry_run,
+                        args.accept_data_loss,
+                    )
+                    .await
+                    .map_err(|e| format!("repair stream failed: {e}"))?;
+
+                match cli.output {
+                    OutputFormat::Json => {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&results).map_err(|e| e.to_string())?
+                        );
+                    }
+                    OutputFormat::Table => print_repair_results_table(&results, args.dry_run),
+                }
+
+                let failed_count = results
+                    .iter()
+                    .filter(|r| r.outcome == RepairOutcome::Failed)
+                    .count();
+                if failed_count > 0 {
+                    return Err(format!("{failed_count} stream(s) failed repair"));
+                }
+            }
+        },
         Commands::Binding { .. } => unreachable!("handled before connecting to StreamManager"),
     }
 

@@ -2,14 +2,14 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
-use common::types::{Epoch, ErrorCode, ExtentId, StreamId};
+use common::types::{Epoch, ErrorCode, ExtentId, StorageClass, StreamId};
 use futures_util::future;
 use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::{
-    PRIMARY_SEAL_PROBE_TIMEOUT, SealPrepareReply, SealResolution, StreamManagerStore,
-    resolve_secondary_seal_quorum, seal_extent_node_pooled,
+    PRIMARY_SEAL_PROBE_TIMEOUT, SealPrepareReply, SealResolution, SealResolutionSource,
+    StreamManagerStore, resolve_secondary_seal_quorum, seal_extent_node_pooled,
 };
 
 impl StreamManagerStore {
@@ -61,24 +61,34 @@ impl StreamManagerStore {
         start_offset: u64,
         epoch: Epoch,
     ) -> Result<SealResolution, StorageError> {
+        let storage_class = self
+            .store
+            .get_stream(stream_id)
+            .await?
+            .map_or(StorageClass::S3, |s| s.storage_class);
         let replicas = self.store.get_replicas(stream_id, epoch).await?;
         self.resolve_committed_offset_with_replicas(
             stream_id,
             extent_id,
             start_offset,
             epoch,
+            storage_class,
             &replicas,
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_committed_offset_with_replicas(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
         start_offset: u64,
         epoch: Epoch,
+        storage_class: StorageClass,
         replicas: &[crate::metadata::StreamReplicaRow],
+        allow_data_loss: bool,
     ) -> Result<SealResolution, StorageError> {
         if replicas.is_empty() {
             return Err(InternalSnafu {
@@ -113,6 +123,7 @@ impl StreamManagerStore {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum PrimaryProbeFailure {
             Missing,
+            UnknownStream,
             ConnectOrRpcError,
             TimedOut,
             RecoveredFromJournal,
@@ -187,12 +198,16 @@ impl StreamManagerStore {
                     reconciled_extents,
                     failed_addrs: Vec::new(),
                     producer_state,
+                    data_loss: false,
+                    resolution_source: SealResolutionSource::NormalQuorum,
+                    lost_unflushed_extents: 0,
                 })
             };
 
-        let mut failed_addrs: Vec<String> = Vec::new();
+        let mut unreachable_addrs: Vec<String> = Vec::new();
+        let mut unknown_stream_addrs: Vec<String> = Vec::new();
         let mut journal_primary_fallback: Option<SealPrepareReply> = None;
-        let probe_failure = if let Some(ref addr) = primary_addr {
+        let mut probe_failure = if let Some(ref addr) = primary_addr {
             match tokio::time::timeout(
                 primary_probe_timeout,
                 seal_extent_node_pooled(
@@ -230,15 +245,20 @@ impl StreamManagerStore {
                         "Primary {addr} seal failed for stream {}, falling back to secondary quorum: {e}",
                         stream_id
                     );
-                    failed_addrs.push(addr.clone());
-                    PrimaryProbeFailure::ConnectOrRpcError
+                    if matches!(e, StorageError::UnknownStream { .. }) {
+                        unknown_stream_addrs.push(addr.clone());
+                        PrimaryProbeFailure::UnknownStream
+                    } else {
+                        unreachable_addrs.push(addr.clone());
+                        PrimaryProbeFailure::ConnectOrRpcError
+                    }
                 }
                 Err(_) => {
                     warn!(
                         "Primary {addr} seal timed out ({primary_probe_timeout:?}) for stream {}, falling back to secondary quorum",
                         stream_id
                     );
-                    failed_addrs.push(addr.clone());
+                    unreachable_addrs.push(addr.clone());
                     PrimaryProbeFailure::TimedOut
                 }
             }
@@ -278,8 +298,9 @@ impl StreamManagerStore {
             std::collections::BTreeMap::new();
         // Track whether every Secondary affirmatively reported `UnknownStream`
         // (proving volatile RAM was lost across all Secondaries, i.e. full-cluster
-        // power loss — not a transient RPC timeout or live partition).
-        let mut all_secondaries_unknown_stream = !secondary_replicas.is_empty();
+        // power loss — not a transient RPC timeout or live partition). Vacuously
+        // true for RF=1 (no secondaries).
+        let mut all_secondaries_unknown_stream = true;
 
         for (addr, role, result) in &seal_results {
             match result {
@@ -322,83 +343,193 @@ impl StreamManagerStore {
                     }
                 }
                 Err(e) => {
-                    if !matches!(e, StorageError::UnknownStream { .. }) {
+                    if matches!(e, StorageError::UnknownStream { .. }) {
+                        unknown_stream_addrs.push(addr.clone());
+                    } else {
                         all_secondaries_unknown_stream = false;
+                        unreachable_addrs.push(addr.clone());
                     }
                     warn!("Failed to seal Secondary ExtentNode {addr} (role={role}): {e}");
-                    failed_addrs.push(addr.clone());
                 }
             }
         }
 
-        let (sealed_eid, sealed_start, committed, sealed_min_ts, sealed_max_ts) =
-            match resolve_secondary_seal_quorum(rf, &secondary_resps) {
-                Ok(res) => res,
-                Err(quorum_err) => {
-                    if all_secondaries_unknown_stream
-                        && let Some(reply) = journal_primary_fallback.take()
+        let (
+            sealed_eid,
+            sealed_start,
+            committed,
+            sealed_min_ts,
+            sealed_max_ts,
+            resolution_source,
+            data_loss,
+        ) = match resolve_secondary_seal_quorum(rf, &secondary_resps) {
+            Ok((eid, so, eo, min_ts, max_ts)) => (
+                eid,
+                so,
+                eo,
+                min_ts,
+                max_ts,
+                SealResolutionSource::NormalQuorum,
+                false,
+            ),
+            Err(quorum_err) => {
+                if all_secondaries_unknown_stream
+                    && let Some(reply) = journal_primary_fallback.take()
+                {
+                    info!(
+                        "All Secondaries reported UnknownStream for RF={} stream {} epoch {} (full-cluster reboot); \
+                         recovering authoritatively from Primary journal (extent={}, offset={})",
+                        rf, stream_id, epoch, reply.extent_id, reply.end_offset
+                    );
+                    return build_primary_resolution(reply);
+                }
+                // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
+                // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
+                // the Primary once with the full RPC timeout.
+                if probe_failure == PrimaryProbeFailure::TimedOut
+                    && let Some(ref addr) = primary_addr
+                {
+                    warn!(
+                        "Secondary quorum unavailable for stream {} epoch {} after 100ms Primary probe timeout; \
+                         retrying Primary {addr} with full RPC timeout",
+                        stream_id, epoch
+                    );
+                    match seal_extent_node_pooled(
+                        &self.en_pool,
+                        addr,
+                        stream_id,
+                        epoch,
+                        extent_id,
+                        start_offset,
+                    )
+                    .await
                     {
-                        info!(
-                            "All Secondaries reported UnknownStream for RF={} stream {} epoch {} (full-cluster reboot); \
-                             recovering authoritatively from Primary journal (extent={}, offset={})",
-                            rf, stream_id, epoch, reply.extent_id, reply.end_offset
-                        );
-                        return build_primary_resolution(reply);
+                        Ok(reply) => {
+                            if reply.recovered_from_journal
+                                && rf >= 2
+                                && !all_secondaries_unknown_stream
+                            {
+                                warn!(
+                                    "Full-timeout Primary retry for RF={rf} stream {stream_id} epoch {epoch} \
+                                     returned recovered_from_journal=true while Secondaries did not all confirm \
+                                     UnknownStream; refusing un-replicated journal tail"
+                                );
+                            } else {
+                                info!(
+                                    "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={} (recovered_from_journal={})",
+                                    stream_id,
+                                    epoch,
+                                    reply.extent_id,
+                                    reply.end_offset,
+                                    reply.recovered_from_journal
+                                );
+                                return build_primary_resolution(reply);
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Full-timeout Primary retry to {addr} failed for stream {} epoch {}: {e}",
+                                stream_id, epoch
+                            );
+                            if matches!(e, StorageError::UnknownStream { .. }) {
+                                unreachable_addrs.retain(|a| a != addr);
+                                unknown_stream_addrs.push(addr.clone());
+                                probe_failure = PrimaryProbeFailure::UnknownStream;
+                            }
+                        }
                     }
-                    // ISSUE4-002: When Secondary quorum is unavailable (e.g. RF=2 with
-                    // Secondary dead) and Phase 1 only hit the 100ms probe timeout, retry
-                    // the Primary once with the full RPC timeout.
-                    if probe_failure == PrimaryProbeFailure::TimedOut
-                        && let Some(ref addr) = primary_addr
-                    {
-                        warn!(
-                            "Secondary quorum unavailable for stream {} epoch {} after 100ms Primary probe timeout; \
-                             retrying Primary {addr} with full RPC timeout",
-                            stream_id, epoch
-                        );
-                        match seal_extent_node_pooled(
-                            &self.en_pool,
-                            addr,
+                }
+
+                let all_replicas_unknown_stream = probe_failure
+                    == PrimaryProbeFailure::UnknownStream
+                    && all_secondaries_unknown_stream;
+
+                // Automatic recovery for Memory/S3 when every replica affirmatively
+                // returned UnknownStream (confirmed full volatile RAM wipe; never
+                // triggered by network partitions or unreachable nodes).
+                if !allow_data_loss && !storage_class.uses_journal() && all_replicas_unknown_stream
+                {
+                    let res = self
+                        .resolve_durable_metadata_floor(
                             stream_id,
                             epoch,
                             extent_id,
                             start_offset,
+                            SealResolutionSource::AutoAllUnknownStream,
+                            Vec::new(),
                         )
-                        .await
-                        {
-                            Ok(reply) => {
-                                if reply.recovered_from_journal
-                                    && rf >= 2
-                                    && !all_secondaries_unknown_stream
-                                {
-                                    warn!(
-                                        "Full-timeout Primary retry for RF={rf} stream {stream_id} epoch {epoch} \
-                                         returned recovered_from_journal=true while Secondaries did not all confirm \
-                                         UnknownStream; refusing un-replicated journal tail"
-                                    );
-                                } else {
-                                    info!(
-                                        "Full-timeout Primary retry succeeded for stream {} epoch {}: extent={} offset={} (recovered_from_journal={})",
-                                        stream_id,
-                                        epoch,
-                                        reply.extent_id,
-                                        reply.end_offset,
-                                        reply.recovered_from_journal
-                                    );
-                                    return build_primary_resolution(reply);
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "Full-timeout Primary retry to {addr} failed for stream {} epoch {}: {e}",
-                                    stream_id, epoch
-                                );
-                            }
-                        }
+                        .await?;
+                    warn!(
+                        "Auto-recovering {} stream {} epoch {} after all {} replica(s) reported UnknownStream: \
+                         truncating to durable floor extent={} end_offset={} (lost_unflushed_extents={})",
+                        storage_class.as_str(),
+                        stream_id,
+                        epoch,
+                        rf,
+                        res.sealed_extent_id,
+                        res.end_offset,
+                        res.lost_unflushed_extents,
+                    );
+                    return Ok(res);
+                }
+
+                // Operator-authorized force-repair (`RepairStream` with `accept_data_loss`):
+                // prefer best-effort max surviving Secondary if any replied Ok, otherwise
+                // truncate cleanly to the durable metadata floor.
+                if allow_data_loss {
+                    if let Some(&(eid, so, eo, min_ts, max_ts)) = secondary_resps
+                        .iter()
+                        .max_by_key(|&&(eid, _, end_offset, _, _)| (eid.0, end_offset))
+                    {
+                        warn!(
+                            "Force-repairing {} stream {} epoch {} (RF={}) from {} surviving Secondary replica(s) below quorum: \
+                             sealing at extent={} end_offset={} (potential data loss)",
+                            storage_class.as_str(),
+                            stream_id,
+                            epoch,
+                            rf,
+                            secondary_resps.len(),
+                            eid,
+                            eo,
+                        );
+                        (
+                            eid,
+                            so,
+                            eo,
+                            min_ts,
+                            max_ts,
+                            SealResolutionSource::ManualSurvivor,
+                            true,
+                        )
+                    } else {
+                        let res = self
+                            .resolve_durable_metadata_floor(
+                                stream_id,
+                                epoch,
+                                extent_id,
+                                start_offset,
+                                SealResolutionSource::ManualMetadataFloor,
+                                unreachable_addrs,
+                            )
+                            .await?;
+                        warn!(
+                            "Force-repairing {} stream {} epoch {} (RF={}) with 0 surviving replicas: \
+                             truncating to durable metadata floor extent={} end_offset={} (lost_unflushed_extents={})",
+                            storage_class.as_str(),
+                            stream_id,
+                            epoch,
+                            rf,
+                            res.sealed_extent_id,
+                            res.end_offset,
+                            res.lost_unflushed_extents,
+                        );
+                        return Ok(res);
                     }
+                } else {
                     return Err(quorum_err);
                 }
-            };
+            }
+        };
 
         // Keep only predecessor extents at or before the quorum-resolved tail extent,
         // and include the tail extent itself with the exact quorum-resolved offsets.
@@ -427,6 +558,7 @@ impl StreamManagerStore {
         // the same process incarnation) from a Primary that died or restarted in-place.
         let primary_lost_state = match probe_failure {
             PrimaryProbeFailure::ConnectOrRpcError
+            | PrimaryProbeFailure::UnknownStream
             | PrimaryProbeFailure::Missing
             | PrimaryProbeFailure::RecoveredFromJournal => true,
             PrimaryProbeFailure::TimedOut => {
@@ -468,10 +600,15 @@ impl StreamManagerStore {
             _ => common::producer_state::ProducerStateUpdate::Replace(None),
         };
 
+        let mut failed_addrs = unreachable_addrs;
+        if resolution_source == SealResolutionSource::NormalQuorum {
+            failed_addrs.extend(unknown_stream_addrs);
+        }
+
         info!(
-            "seal_extent: resolved committed offset via secondary quorum for extent {} stream {}: \
-             committed={committed} (primary_lost_state={primary_lost_state})",
-            sealed_eid, stream_id
+            "seal_extent: resolved committed offset via {:?} for extent {} stream {}: \
+             committed={committed} (primary_lost_state={primary_lost_state}, data_loss={data_loss})",
+            resolution_source, sealed_eid, stream_id
         );
         Ok(SealResolution {
             sealed_extent_id: sealed_eid,
@@ -483,6 +620,81 @@ impl StreamManagerStore {
             reconciled_extents,
             failed_addrs,
             producer_state,
+            data_loss,
+            resolution_source,
+            lost_unflushed_extents: 0,
+        })
+    }
+
+    async fn resolve_durable_metadata_floor(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        fallback_extent_id: ExtentId,
+        fallback_start_offset: u64,
+        source: SealResolutionSource,
+        failed_addrs: Vec<String>,
+    ) -> Result<SealResolution, StorageError> {
+        let floor = self.store.get_epoch_durable_floor(stream_id, epoch).await?;
+        let (
+            sealed_extent_id,
+            sealed_start_offset,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            lost_unflushed_extents,
+            producer_state_blob,
+        ) = match floor {
+            Some(f) => (
+                f.sealed_extent_id,
+                f.sealed_start_offset,
+                f.end_offset,
+                f.first_timestamp_ms,
+                f.max_timestamp_ms,
+                f.lost_unflushed_extents,
+                f.producer_state,
+            ),
+            None => (
+                fallback_extent_id,
+                fallback_start_offset,
+                fallback_start_offset,
+                0,
+                0,
+                0,
+                None,
+            ),
+        };
+
+        let producer_state = match producer_state_blob.as_deref() {
+            Some(blob) if !blob.is_empty() => {
+                match common::producer_state::truncate_producer_state_blob(blob, end_offset) {
+                    Ok(truncated) => {
+                        common::producer_state::ProducerStateUpdate::Replace(truncated)
+                    }
+                    Err(e) => {
+                        warn!(
+                            "resolve_durable_metadata_floor: dropping corrupt producer_state for stream {stream_id} epoch {epoch}: {e}"
+                        );
+                        common::producer_state::ProducerStateUpdate::Replace(None)
+                    }
+                }
+            }
+            _ => common::producer_state::ProducerStateUpdate::Preserve,
+        };
+
+        Ok(SealResolution {
+            sealed_extent_id,
+            sealed_start_offset,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            primary_lost_state: false,
+            reconciled_extents: Vec::new(),
+            failed_addrs,
+            producer_state,
+            data_loss: true,
+            resolution_source: source,
+            lost_unflushed_extents,
         })
     }
 }

@@ -728,6 +728,7 @@ mod stream_gate_regressions {
                 new_primary,
                 degraded,
                 already_advanced,
+                ..
             } => {
                 assert_eq!(new_epoch, Epoch(1));
                 assert_eq!(end_offset, common::types::Offset(0));

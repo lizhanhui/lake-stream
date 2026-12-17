@@ -9,7 +9,9 @@ use rpc::frame::{Frame, VariableHeader};
 
 use super::epoch_reconciler::{DriveOutcome, RegInputs};
 use super::stream_gate::StreamPermit;
-use super::{PlannedSealOutcome, SealMode, SealResolution, StreamManagerStore};
+use super::{
+    PlannedSealOutcome, SealMode, SealResolution, SealResolutionSource, StreamManagerStore,
+};
 use crate::metadata::{EpochSealResult, InitialActivation};
 
 impl StreamManagerStore {
@@ -123,6 +125,9 @@ impl StreamManagerStore {
             new_primary: primary_addr,
             degraded,
             already_advanced: true,
+            data_loss: false,
+            resolution_source: SealResolutionSource::NormalQuorum,
+            lost_unflushed_extents: 0,
         })
     }
 
@@ -193,6 +198,9 @@ impl StreamManagerStore {
                 new_primary: primary_addr,
                 degraded,
                 already_advanced: false,
+                data_loss: false,
+                resolution_source: SealResolutionSource::NormalQuorum,
+                lost_unflushed_extents: 0,
             });
         }
         if expected_epoch.0 < current_epoch.0 {
@@ -257,6 +265,9 @@ impl StreamManagerStore {
                     new_primary,
                     degraded: false,
                     already_advanced: false,
+                    data_loss: false,
+                    resolution_source: SealResolutionSource::NormalQuorum,
+                    lost_unflushed_extents: 0,
                 });
             }
         }
@@ -369,6 +380,9 @@ impl StreamManagerStore {
             reconciled_extents,
             failed_addrs,
             producer_state,
+            data_loss,
+            resolution_source,
+            lost_unflushed_extents,
         } = if can_reopen_from_metadata {
             info!(
                 "Epoch seal: stream {} epoch {} has no active or unflushed Sealed extents (tail extent {} state={:?}, end_offset={}, first_ts={}, max_ts={}); reopening directly from durable metadata",
@@ -395,6 +409,9 @@ impl StreamManagerStore {
                 reconciled_extents: Vec::new(),
                 failed_addrs: Vec::new(),
                 producer_state: common::producer_state::ProducerStateUpdate::Preserve,
+                data_loss: false,
+                resolution_source: SealResolutionSource::NormalQuorum,
+                lost_unflushed_extents: 0,
             }
         } else {
             self.resolve_committed_offset_with_replicas(
@@ -402,7 +419,9 @@ impl StreamManagerStore {
                 active.extent_id,
                 active.start_offset,
                 expected_epoch,
+                storage_class,
                 &old_replicas,
+                mode == SealMode::ForceRepair,
             )
             .await?
         };
@@ -597,13 +616,31 @@ impl StreamManagerStore {
                         .build())?;
                     (transition, None)
                 };
+                let actor = match resolution_source {
+                    SealResolutionSource::AutoAllUnknownStream => "auto_seal_all_unknown_stream",
+                    SealResolutionSource::ManualSurvivor
+                    | SealResolutionSource::ManualMetadataFloor => "repair_stream_force_seal",
+                    SealResolutionSource::NormalQuorum if mode == SealMode::ForceRepair => {
+                        "repair_stream_zero_loss"
+                    }
+                    SealResolutionSource::NormalQuorum => "seal_and_advance_epoch",
+                };
+                match resolution_source {
+                    SealResolutionSource::AutoAllUnknownStream => {
+                        self.metrics
+                            .data_loss_seals_auto_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    SealResolutionSource::ManualSurvivor
+                    | SealResolutionSource::ManualMetadataFloor => {
+                        self.metrics
+                            .data_loss_seals_manual_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    SealResolutionSource::NormalQuorum => {}
+                }
                 match self
-                    .drive_transition_locked(
-                        permit,
-                        &transition,
-                        reg_inputs,
-                        "seal_and_advance_epoch",
-                    )
+                    .drive_transition_locked(permit, &transition, reg_inputs, actor)
                     .await?
                 {
                     DriveOutcome::Activated(_) => {}
@@ -617,6 +654,9 @@ impl StreamManagerStore {
                             new_primary: primary_addr,
                             degraded: false,
                             already_advanced: false,
+                            data_loss,
+                            resolution_source,
+                            lost_unflushed_extents,
                         });
                     }
                     DriveOutcome::Failed { err: e, .. } => return Err(e),
@@ -629,6 +669,9 @@ impl StreamManagerStore {
                     new_primary: new_primary_addr,
                     degraded,
                     already_advanced: false,
+                    data_loss,
+                    resolution_source,
+                    lost_unflushed_extents,
                 })
             }
         }

@@ -782,6 +782,101 @@ impl MySqlMetadataBackend {
         }))
     }
 
+    /// Compute the durable metadata floor for `(stream_id, expected_epoch)` when
+    /// zero replicas can supply in-memory extent state.
+    pub async fn get_epoch_durable_floor(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<crate::metadata::EpochDurableFloor>, StorageError> {
+        let stream_row =
+            sqlx::query("SELECT trim_offset, producer_state FROM stream WHERE stream_id = ?")
+                .bind(stream_id.0)
+                .fetch_optional(&self.pool)
+                .await
+                .context(DatabaseSnafu {
+                    message: "get_epoch_durable_floor (stream)",
+                })?;
+        let Some(stream_row) = stream_row else {
+            return Ok(None);
+        };
+        let trim_offset = stream_row.get::<u64, _>("trim_offset");
+        let producer_state = stream_row
+            .get::<Option<Vec<u8>>, _>("producer_state")
+            .filter(|v| !v.is_empty())
+            .map(bytes::Bytes::from);
+
+        let prior_epoch_floor: u64 = sqlx::query(
+            "SELECT MAX(end_offset) AS max_end FROM extent WHERE stream_id = ? AND epoch < ?",
+        )
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .fetch_one(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_epoch_durable_floor (prior_epoch_floor)",
+        })?
+        .try_get::<Option<i64>, _>("max_end")
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+        .max(0) as u64;
+
+        let rows = sqlx::query(
+            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
+             FROM extent \
+             WHERE stream_id = ? AND epoch = ? \
+             ORDER BY extent_id ASC",
+        )
+        .bind(stream_id.0)
+        .bind(expected_epoch.0 as i32)
+        .fetch_all(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "get_epoch_durable_floor (epoch extents)",
+        })?;
+
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let extents: Vec<super::ExtentRow> = rows.into_iter().map(Self::map_extent_row).collect();
+        let lost_unflushed_extents = extents
+            .iter()
+            .filter(|e| e.state != ExtentState::Flushed)
+            .count() as u32;
+
+        let best_flushed = extents
+            .iter()
+            .filter(|e| e.state == ExtentState::Flushed && e.end_offset > e.start_offset)
+            .max_by_key(|e| (e.end_offset, e.extent_id.0));
+
+        if let Some(flushed) = best_flushed {
+            let floor_end = flushed.end_offset.max(prior_epoch_floor).max(trim_offset);
+            Ok(Some(crate::metadata::EpochDurableFloor {
+                sealed_extent_id: flushed.extent_id,
+                sealed_start_offset: flushed.start_offset,
+                end_offset: floor_end,
+                first_timestamp_ms: flushed.first_timestamp_ms,
+                max_timestamp_ms: flushed.max_timestamp_ms,
+                lost_unflushed_extents,
+                producer_state,
+            }))
+        } else {
+            let first = &extents[0];
+            let floor_end = first.start_offset.max(prior_epoch_floor).max(trim_offset);
+            Ok(Some(crate::metadata::EpochDurableFloor {
+                sealed_extent_id: first.extent_id,
+                sealed_start_offset: first.start_offset,
+                end_offset: floor_end,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                lost_unflushed_extents,
+                producer_state,
+            }))
+        }
+    }
+
     /// Bundled allocator state: runs alive-node, metrics, and primary-count
     /// queries concurrently on the MySQL pool.
     pub async fn get_allocation_snapshot(&self) -> Result<super::AllocationSnapshot, StorageError> {

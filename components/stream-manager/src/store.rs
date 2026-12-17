@@ -2,6 +2,7 @@ mod epoch_reconciler;
 mod extent_updates_and_flush;
 mod heal_replica;
 mod node_and_stream_handlers;
+mod repair_stream;
 mod seal_advance;
 mod seal_phase2;
 mod seal_resolution;
@@ -47,6 +48,27 @@ pub enum SealMode {
     /// so a concurrent `IsolateNode`/`Disconnect` can never turn a re-expansion
     /// into a pointless same-width epoch bump.
     PlannedReexpand,
+    /// Operator-initiated force-seal (`RepairStream` with `accept_data_loss = true`):
+    /// attempts normal Phase 1 + Secondary quorum first (zero data loss if possible),
+    /// then falls back to best-effort surviving Secondary or durable metadata floor.
+    ForceRepair,
+}
+
+/// How Phase 1 resolved the authoritative seal offset for an epoch bump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealResolutionSource {
+    /// Normal zero-loss resolution via Primary, intersecting Secondary quorum,
+    /// `JournalS3` full-cluster journal recovery, or durable `SealedOnly` metadata.
+    NormalQuorum,
+    /// Automatic data-loss recovery for `Memory`/`S3` when every replica of the
+    /// epoch affirmatively returned `UnknownStream` (confirmed full RAM wipe).
+    AutoAllUnknownStream,
+    /// Manual `RepairStream` force-seal resolved from `>= 1` surviving Secondary
+    /// below `fallback_seal_quorum(rf)` (best-effort; triggers DR S3 flush).
+    ManualSurvivor,
+    /// Manual `RepairStream` force-seal resolved from durable metadata floor
+    /// when zero replicas responded with extent state.
+    ManualMetadataFloor,
 }
 
 /// Outcome of a planned epoch seal / migration (`SealMode::PlannedEvacuation`).
@@ -63,6 +85,13 @@ pub enum PlannedSealOutcome {
         /// past `expected_epoch`, so this call only confirmed readiness of the
         /// already-advanced epoch without performing a new seal (I2).
         already_advanced: bool,
+        /// `true` when this seal accepted potential data loss.
+        data_loss: bool,
+        /// Provenance of the committed offset resolution.
+        resolution_source: SealResolutionSource,
+        /// Count of non-`Flushed` extents in the old epoch pruned/collapsed
+        /// when resolved from the durable metadata floor.
+        lost_unflushed_extents: u32,
     },
     /// Skipped before Phase 1 because fewer than `configured_rf / 2 + 1` Alive
     /// nodes were available to form a replacement write quorum.
@@ -104,6 +133,13 @@ pub struct SealResolution {
     pub failed_addrs: Vec<String>,
     /// Truncated `ProducerStateTable` update directive at `end_offset` for `Epoch + 1` handoff (`IDP-002`).
     pub producer_state: common::producer_state::ProducerStateUpdate,
+    /// `true` when resolution fell back below quorum (potential data loss).
+    pub data_loss: bool,
+    /// Provenance of the resolved seal point.
+    pub resolution_source: SealResolutionSource,
+    /// Number of non-`Flushed` extents in `expected_epoch` lost when resolved from
+    /// durable metadata floor.
+    pub lost_unflushed_extents: u32,
 }
 
 /// Persistent per-ExtentNode TCP connection pool for StreamManager control RPCs.
@@ -528,6 +564,7 @@ impl RequestHandler for StreamManagerStore {
             Opcode::SeekTimestamp => self.handle_seek_timestamp(frame).await,
             Opcode::DescribeNode => self.handle_describe_node(frame).await,
             Opcode::DescribeTransitions => self.handle_describe_transitions(frame).await,
+            Opcode::RepairStream => self.handle_repair_stream(frame).await,
             Opcode::IsolateNode => self.handle_isolate_node(frame).await,
             Opcode::UnisolateNode => self.handle_unisolate_node(frame).await,
             Opcode::HealReplica => self.handle_heal_replica(frame).await,

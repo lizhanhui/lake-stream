@@ -529,6 +529,53 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
                 error_code: from_fb_error_code(m.error_code())?,
             }
         }
+        fb::Message::RepairStream => {
+            let m = meta.message_as_repair_stream().ok_or_else(missing)?;
+            VariableHeader::RepairStream {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
+                stream_name: m.stream_name().filter(|s| !s.is_empty()).map(str::to_owned),
+                all_stuck: m.all_stuck(),
+                dry_run: m.dry_run(),
+                accept_data_loss: m.accept_data_loss(),
+            }
+        }
+        fb::Message::RepairStreamResp => {
+            let m = meta.message_as_repair_stream_resp().ok_or_else(missing)?;
+            let mut results = Vec::new();
+            if let Some(vec) = m.results() {
+                results.reserve(vec.len());
+                for item in vec {
+                    let outcome = common::types::RepairOutcome::from_u8(item.outcome().0)
+                        .unwrap_or(common::types::RepairOutcome::Failed);
+                    results.push(common::types::RepairStreamItem {
+                        stream_id: item.stream_id(),
+                        stream_name: item.stream_name().unwrap_or_default().to_string(),
+                        storage_class: from_fb_storage_class(item.storage_class())?,
+                        old_epoch: item.old_epoch(),
+                        new_epoch: item.new_epoch(),
+                        sealed_end_offset: item.sealed_end_offset(),
+                        new_primary_addr: item.new_primary_addr().unwrap_or_default().to_string(),
+                        outcome,
+                        data_loss: item.data_loss(),
+                        detail: item.detail().unwrap_or_default().to_string(),
+                    });
+                }
+            }
+            VariableHeader::RepairStreamResp {
+                request_id: m.request_id(),
+                results,
+            }
+        }
+        fb::Message::RepairStreamRespError => {
+            let m = meta
+                .message_as_repair_stream_resp_error()
+                .ok_or_else(missing)?;
+            VariableHeader::RepairStreamRespError {
+                request_id: m.request_id(),
+                error_code: from_fb_error_code(m.error_code())?,
+            }
+        }
         fb::Message::IsolateNode => {
             let m = meta.message_as_isolate_node().ok_or_else(missing)?;
             VariableHeader::IsolateNode {

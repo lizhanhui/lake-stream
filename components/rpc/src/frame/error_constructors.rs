@@ -302,6 +302,20 @@ impl Frame {
         )
     }
 
+    pub fn repair_stream_resp_error(
+        request_id: u32,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::RepairStreamRespError {
+                request_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn isolate_node_resp_error(request_id: u32, error_code: ErrorCode, message: &str) -> Frame {
         Frame::with_error_message(
             VariableHeader::IsolateNodeRespError {
@@ -545,6 +559,9 @@ impl Frame {
                 ..
             } => {
                 Self::describe_transitions_resp_error(*request_id, *stream_id, error_code, message)
+            }
+            VariableHeader::RepairStream { request_id, .. } => {
+                Self::repair_stream_resp_error(*request_id, error_code, message)
             }
             VariableHeader::IsolateNode { request_id, .. } => {
                 Self::isolate_node_resp_error(*request_id, error_code, message)

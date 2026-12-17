@@ -1725,6 +1725,75 @@ impl<'a> SnapReader<'a> {
         }))
     }
 
+    /// Compute the durable metadata floor for `(stream_id, expected_epoch)` when
+    /// zero replicas can supply in-memory extent state.
+    pub fn get_epoch_durable_floor(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<super::super::EpochDurableFloor>, StorageError> {
+        let Some(stream_rec) = self.get_stream_rec(stream_id)? else {
+            return Ok(None);
+        };
+        let trim_offset = stream_rec.trim_offset;
+        let producer_state = stream_rec
+            .producer_state
+            .filter(|v| !v.is_empty())
+            .map(Bytes::from);
+
+        let all_extents = self.list_stream_extents(stream_id)?;
+        let prior_epoch_floor: u64 = all_extents
+            .iter()
+            .filter(|e| e.epoch.0 < expected_epoch.0)
+            .map(|e| e.end_offset)
+            .max()
+            .unwrap_or(0);
+
+        let mut epoch_extents: Vec<_> = all_extents
+            .into_iter()
+            .filter(|e| e.epoch == expected_epoch)
+            .collect();
+        if epoch_extents.is_empty() {
+            return Ok(None);
+        }
+        epoch_extents.sort_by_key(|e| e.extent_id.0);
+
+        let lost_unflushed_extents = epoch_extents
+            .iter()
+            .filter(|e| e.state != ExtentState::Flushed)
+            .count() as u32;
+
+        let best_flushed = epoch_extents
+            .iter()
+            .filter(|e| e.state == ExtentState::Flushed && e.end_offset > e.start_offset)
+            .max_by_key(|e| (e.end_offset, e.extent_id.0));
+
+        if let Some(flushed) = best_flushed {
+            let floor_end = flushed.end_offset.max(prior_epoch_floor).max(trim_offset);
+            Ok(Some(super::super::EpochDurableFloor {
+                sealed_extent_id: flushed.extent_id,
+                sealed_start_offset: flushed.start_offset,
+                end_offset: floor_end,
+                first_timestamp_ms: flushed.first_timestamp_ms,
+                max_timestamp_ms: flushed.max_timestamp_ms,
+                lost_unflushed_extents,
+                producer_state,
+            }))
+        } else {
+            let first = &epoch_extents[0];
+            let floor_end = first.start_offset.max(prior_epoch_floor).max(trim_offset);
+            Ok(Some(super::super::EpochDurableFloor {
+                sealed_extent_id: first.extent_id,
+                sealed_start_offset: first.start_offset,
+                end_offset: floor_end,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                lost_unflushed_extents,
+                producer_state,
+            }))
+        }
+    }
+
     /// Bundled allocator state: fetches alive nodes, node metrics, and active
     /// primary counts in a single RocksDB point-in-time snapshot.
     pub fn get_allocation_snapshot(&self) -> Result<AllocationSnapshot, StorageError> {

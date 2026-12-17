@@ -1217,6 +1217,15 @@ impl RaftMetadataBackend {
             .await
     }
 
+    pub async fn get_epoch_durable_floor(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<super::EpochDurableFloor>, StorageError> {
+        self.read_linearizable(move |r| r.get_epoch_durable_floor(stream_id, expected_epoch))
+            .await
+    }
+
     pub async fn is_node_alive_by_addr(&self, addr: &str) -> Result<bool, StorageError> {
         let a = addr.to_string();
         self.read_linearizable(move |r| r.is_node_alive_by_addr(&a))

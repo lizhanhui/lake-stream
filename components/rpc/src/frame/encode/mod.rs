@@ -196,9 +196,10 @@ impl Frame {
             | VariableHeader::DeleteStreamRespError { .. }
             | VariableHeader::DescribeTransitions { .. }
             | VariableHeader::DescribeTransitionsResp { .. }
-            | VariableHeader::DescribeTransitionsRespError { .. }) => {
-                discovery_and_admin::encode(vh, fbb)
-            }
+            | VariableHeader::DescribeTransitionsRespError { .. }
+            | VariableHeader::RepairStream { .. }
+            | VariableHeader::RepairStreamResp { .. }
+            | VariableHeader::RepairStreamRespError { .. }) => discovery_and_admin::encode(vh, fbb),
         }
     }
 }

@@ -202,6 +202,10 @@ pub enum Opcode {
     /// (diagnosis: activation/Phase 2 states + event timeline).
     /// Flags: 0x00=request, 0x01=response, 0x80=error.
     DescribeTransitions = 0x40,
+    /// Operator force-seal / repair for stream(s) that lost Primary and Secondary
+    /// seal quorum (single stream or `--all`, optional `--dry-run`, `--accept-data-loss`).
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    RepairStream = 0x42,
 }
 
 impl Opcode {
@@ -236,13 +240,14 @@ impl Opcode {
             0x3C => Some(Opcode::UnisolateNode),
             0x3E => Some(Opcode::DeleteStream),
             0x40 => Some(Opcode::DescribeTransitions),
+            0x42 => Some(Opcode::RepairStream),
             _ => None,
         }
     }
 }
 
 /// Storage class for a stream's sealed extents (ordered by durability tier).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[repr(u8)]
 pub enum StorageClass {
     /// Sealed extents stay in memory only. Evicted when cache_extents limit is hit.
@@ -532,6 +537,72 @@ pub struct EpochTransitionInfo {
     pub version: u32,
     pub updated_age_secs: i64,
     pub events: Vec<EpochTransitionEventInfo>,
+}
+
+/// Outcome of a `RepairStream` (`0x42`) inspection or force-seal operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[repr(u8)]
+pub enum RepairOutcome {
+    /// Sealed cleanly via Primary or intersecting Secondary quorum (zero data loss).
+    RepairedZeroLoss = 0,
+    /// Force-sealed from >= 1 surviving Secondary below quorum (potential data loss; DR S3 flush triggered).
+    RepairedFromSurvivor = 1,
+    /// Force-sealed to durable metadata floor with 0 surviving replicas (potential data loss).
+    RepairedFromMetadataFloor = 2,
+    /// Dry-run: stream appears recoverable without data loss.
+    WouldRepairZeroLoss = 3,
+    /// Dry-run: stream lacks Primary and Secondary seal quorum; force-repair would accept data loss.
+    WouldRepairDataLoss = 4,
+    /// Stream already has a live Primary and quorum; skipped without mutation.
+    HealthySkipped = 5,
+    /// Repair failed (see `detail`).
+    Failed = 6,
+}
+
+impl RepairOutcome {
+    pub fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::RepairedZeroLoss),
+            1 => Some(Self::RepairedFromSurvivor),
+            2 => Some(Self::RepairedFromMetadataFloor),
+            3 => Some(Self::WouldRepairZeroLoss),
+            4 => Some(Self::WouldRepairDataLoss),
+            5 => Some(Self::HealthySkipped),
+            6 => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RepairedZeroLoss => "RepairedZeroLoss",
+            Self::RepairedFromSurvivor => "RepairedFromSurvivor",
+            Self::RepairedFromMetadataFloor => "RepairedFromMetadataFloor",
+            Self::WouldRepairZeroLoss => "WouldRepairZeroLoss",
+            Self::WouldRepairDataLoss => "WouldRepairDataLoss",
+            Self::HealthySkipped => "HealthySkipped",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Per-stream result item returned by `RepairStream` (`0x42`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RepairStreamItem {
+    pub stream_id: u32,
+    pub stream_name: String,
+    pub storage_class: StorageClass,
+    pub old_epoch: u32,
+    pub new_epoch: u32,
+    pub sealed_end_offset: u64,
+    pub new_primary_addr: String,
+    pub outcome: RepairOutcome,
+    pub data_loss: bool,
+    pub detail: String,
 }
 
 /// Isolation policy for `IsolateNode` RPC (`0x3A`).

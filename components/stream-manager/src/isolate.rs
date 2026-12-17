@@ -263,6 +263,7 @@ impl StreamManagerStore {
             reconciled_extents,
             failed_addrs,
             producer_state,
+            ..
         } = self
             .resolve_committed_offset(
                 stream_id,

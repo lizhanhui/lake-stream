@@ -367,6 +367,29 @@ pub struct SealContext {
     pub has_unflushed_immutable_at_epoch: bool,
 }
 
+/// Durable metadata floor for an epoch whose in-memory replicas were all lost.
+///
+/// Used both by automatic all-`UnknownStream` recovery (`Memory` / `S3`) and
+/// manual `RepairStream` force-seals when zero replicas respond with state.
+#[derive(Debug, Clone)]
+pub struct EpochDurableFloor {
+    /// Target extent to pass to `bump_epoch_and_seal_allocate`:
+    /// - Highest non-empty `Flushed` extent in `expected_epoch`, if any;
+    /// - Otherwise the lowest-ID extent in `expected_epoch` (collapsed to empty
+    ///   `Flushed` while higher-ID lost extents are pruned).
+    pub sealed_extent_id: ExtentId,
+    pub sealed_start_offset: u64,
+    pub end_offset: u64,
+    pub first_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
+    /// Number of non-`Flushed` extents in `expected_epoch` whose RAM state will
+    /// be pruned or collapsed to empty.
+    pub lost_unflushed_extents: u32,
+    /// Current `stream.producer_state` blob (if any) so the caller can truncate
+    /// entries above `end_offset` before sealing.
+    pub producer_state: Option<bytes::Bytes>,
+}
+
 /// Bundled allocator state loaded in a single backend read
 /// (one RocksDB snapshot on Raft; concurrent pool queries on MySQL).
 #[derive(Debug, Clone)]
