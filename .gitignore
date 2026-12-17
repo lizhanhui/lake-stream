@@ -8,3 +8,6 @@ __pycache__/
 
 docs/cloud.md
 artifacts
+
+scripts/test_harness/clusters/.env
+scripts/test_harness/clusters/tx-3node.toml
