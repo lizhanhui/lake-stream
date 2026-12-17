@@ -79,6 +79,24 @@ impl StreamManagerStore {
         .await
     }
 
+    /// Planned degraded-RF re-expansion: pre-checks that at least `configured_rf`
+    /// non-suspect strictly-`Alive` peers exist **before** Phase 1 so a concurrent
+    /// node drain/disconnect never causes a spurious same-width epoch bump.
+    pub async fn seal_and_advance_epoch_for_reexpand(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<PlannedSealOutcome, StorageError> {
+        self.seal_and_advance_epoch_with_mode(
+            stream_id,
+            expected_epoch,
+            SealMode::PlannedReexpand,
+            &[],
+            None,
+        )
+        .await
+    }
+
     /// Confirm primary readiness for an already-advanced epoch and compute
     /// whether the winning epoch is running degraded (`replicas.len() < configured_rf`).
     async fn confirm_already_advanced_epoch_locked(
@@ -267,13 +285,29 @@ impl StreamManagerStore {
         // expensive load-scoring `allocator.pick_nodes()` DB queries on the common
         // path). Only lazily score `planned_alive_nodes` if concurrent isolation
         // drops fresh `Alive` nodes below quorum mid-Phase-1 (R2-5).
-        let planned_alive_nodes = if mode == SealMode::PlannedEvacuation {
+        let planned_alive_nodes = if matches!(
+            mode,
+            SealMode::PlannedEvacuation | SealMode::PlannedReexpand
+        ) {
             let alive_nodes = self.store.get_alive_nodes().await?;
-            if alive_nodes.len() < quorum {
+            let min_required = if mode == SealMode::PlannedReexpand {
+                replication_factor
+            } else {
+                quorum
+            };
+            let available = if mode == SealMode::PlannedReexpand {
+                alive_nodes
+                    .iter()
+                    .filter(|n| !self.is_node_suspect(&n.addr))
+                    .count()
+            } else {
+                alive_nodes.len()
+            };
+            if available < min_required {
                 return Ok(PlannedSealOutcome::SkippedInsufficientPeers {
                     configured_rf: replication_factor,
-                    required_quorum: quorum,
-                    available_alive: alive_nodes.len(),
+                    required_quorum: min_required,
+                    available_alive: available,
                 });
             }
             Some(alive_nodes)

@@ -416,10 +416,17 @@ impl StreamController {
                          (alive={}, target_rf={}, quorum={})",
                         item.stream_id, item.epoch, item.alive_count, item.target_rf, item.quorum,
                     );
-                    match sm
-                        .seal_and_advance_epoch_planned(item.stream_id, item.epoch)
-                        .await
-                    {
+                    let seal_res = match item.reason {
+                        CapacityReason::ReexpandDegraded => {
+                            sm.seal_and_advance_epoch_for_reexpand(item.stream_id, item.epoch)
+                                .await
+                        }
+                        CapacityReason::ReopenSealedOnly => {
+                            sm.seal_and_advance_epoch_planned(item.stream_id, item.epoch)
+                                .await
+                        }
+                    };
+                    match seal_res {
                         Ok(crate::store::PlannedSealOutcome::Sealed {
                             new_epoch,
                             end_offset,

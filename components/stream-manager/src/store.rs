@@ -37,11 +37,16 @@ const PRIMARY_SEAL_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 pub enum SealMode {
     /// Failure recovery / client-driven seal: always runs Phase 1.
     FailureRecovery,
-    /// Planned evacuation or re-expansion: pre-checks `Alive` peer capacity
+    /// Planned evacuation or SealedOnly reopening: pre-checks `Alive` peer capacity
     /// against the stream's configured `RF/2 + 1` quorum **before** Phase 1
     /// `SealExtentNodePrepare` so a healthy Primary is never fenced when no
     /// viable replacement replica set can be allocated.
     PlannedEvacuation,
+    /// Planned degraded-RF re-expansion (`ReexpandDegraded`): pre-checks that at
+    /// least `configured_rf` non-suspect `Alive` nodes exist **before** Phase 1
+    /// so a concurrent `IsolateNode`/`Disconnect` can never turn a re-expansion
+    /// into a pointless same-width epoch bump.
+    PlannedReexpand,
 }
 
 /// Outcome of a planned epoch seal / migration (`SealMode::PlannedEvacuation`).
