@@ -31,6 +31,7 @@ use broker_core::security::{
     NoopAuditSink, Principal, SecurityServices,
 };
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use extent_node::ExtentNode;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
@@ -159,7 +160,7 @@ impl InteropCluster {
                 heartbeat_interval_ms: 1_000,
                 broker_ttl_ms: 10_000,
                 default_replication_factor: 2,
-                default_storage_class: 1, // Memory for fast hermetic tests
+                default_storage_class: StorageClass::Memory.as_u8(), // Memory for fast hermetic tests
                 atg_generalize_thresholds: vec![100, 10],
                 ..Default::default()
             };

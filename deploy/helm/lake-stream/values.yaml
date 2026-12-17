@@ -208,7 +208,7 @@ broker:
   autoCreateTopicsEnable: true
   defaultNumPartitions: 1
   defaultReplicationFactor: 2
-  defaultStorageClass: 0
+  defaultStorageClass: 1
   defaultTimestampType: 1
   defaultRetentionMs: 604800000
   maxMessageBytes: 1048588

@@ -30,7 +30,7 @@ table StoredStream {
     extent_growth_factor: ubyte;
     cache_extents: uint16;
     enable_extent_pool: bool;
-    storage_class: ubyte;
+    storage_class: ubyte = 1;
     timestamp_type: ubyte;
     epoch: uint32;
     trim_offset: uint64;
@@ -64,7 +64,7 @@ table HotExtentSummary {
     start_offset: uint64;
     end_offset: uint64;
     state: ubyte;
-    storage_class: ubyte;
+    storage_class: ubyte = 1;
     has_immutable_at: bool;
     immutable_at_ms: uint64;
 }
@@ -169,7 +169,7 @@ table ProgressEntryInput {
 table CmdCreateStream {
     name: string;
     replication_factor: ubyte;
-    storage_class: ubyte;
+    storage_class: ubyte = 1;
     timestamp_type: ubyte;
     min_capacity: uint32;
     max_capacity: uint32;
@@ -185,7 +185,7 @@ table CmdCreateStream {
 table CmdDeclareStream {
     name: string;
     replication_factor: ubyte;
-    storage_class: ubyte;
+    storage_class: ubyte = 1;
     timestamp_type: ubyte;
     min_capacity: uint32;
     max_capacity: uint32;

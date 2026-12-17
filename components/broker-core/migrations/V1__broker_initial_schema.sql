@@ -16,7 +16,7 @@ CREATE TABLE broker_topic (
     topic_name              VARCHAR(249) NOT NULL UNIQUE,
     num_partitions          INT NOT NULL,
     replication_factor      SMALLINT NOT NULL DEFAULT 2,
-    storage_class           TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    storage_class           TINYINT UNSIGNED NOT NULL DEFAULT 1,
     timestamp_type          TINYINT UNSIGNED NOT NULL DEFAULT 1,
     retention_ms            BIGINT NOT NULL DEFAULT 604800000,
     max_message_bytes       INT NOT NULL DEFAULT 1048588,

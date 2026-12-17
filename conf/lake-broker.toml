@@ -54,8 +54,8 @@ broker_ttl_ms = 10000
 auto_create_topics_enable = true
 default_num_partitions = 1
 default_replication_factor = 2
-# 0 = S3 (durable), 1 = Memory (ephemeral)
-default_storage_class = 0
+# 0 = Memory (ephemeral), 1 = S3 (durable), 2 = JournalS3 (local disk WAL + S3)
+default_storage_class = 1
 # 0 = LogAppendTime, 1 = CreateTime (Kafka default)
 default_timestamp_type = 1
 default_retention_ms = 604800000

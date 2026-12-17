@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use broker_core::config::BrokerConfig;
 use bytes::{Bytes, BytesMut};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use confluent_kafka::common::serialization::StringSerializer;
 use confluent_kafka::producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord};
 use extent_node::ExtentNode;
@@ -312,7 +313,7 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 default_replication_factor: 1,
-                default_storage_class: 1,
+                default_storage_class: StorageClass::Memory.as_u8(),
                 group_initial_rebalance_delay_ms: 30,
                 ..Default::default()
             })

@@ -8,6 +8,7 @@ use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader};
@@ -127,7 +128,7 @@ impl UnifiedTestCluster {
                 heartbeat_interval_ms: 400,
                 broker_ttl_ms: 2_500,
                 default_replication_factor: 2,
-                default_storage_class: 1, // Memory for fast hermetic tests
+                default_storage_class: StorageClass::Memory.as_u8(), // Memory for fast hermetic tests
                 atg_generalize_thresholds: atg_thresholds.clone(),
                 ..Default::default()
             };

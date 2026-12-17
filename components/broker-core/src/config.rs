@@ -86,7 +86,7 @@ pub struct BrokerConfig {
     pub default_num_partitions: i32,
     /// Default LakeStream replication factor for new topics (`replication_factor == -1`).
     pub default_replication_factor: u8,
-    /// Default LakeStream storage class (`0 = S3`, `1 = Memory`).
+    /// Default LakeStream storage class (`0 = Memory`, `1 = S3`, `2 = JournalS3`).
     pub default_storage_class: u8,
     /// Default Kafka timestamp policy (`0 = LogAppendTime`, `1 = CreateTime`).
     pub default_timestamp_type: u8,

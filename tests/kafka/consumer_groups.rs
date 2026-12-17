@@ -4,6 +4,7 @@ use std::time::Duration;
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
@@ -515,7 +516,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
             health_port: 0,
             stream_manager_addrs: vec![sm_addr.clone()],
             default_replication_factor: 1,
-            default_storage_class: 1,
+            default_storage_class: StorageClass::Memory.as_u8(),
             group_initial_rebalance_delay_ms: 40,
             ..Default::default()
         })

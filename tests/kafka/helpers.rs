@@ -5,6 +5,7 @@ use std::time::Duration;
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::messages::{ApiKey, RequestHeader, ResponseHeader};
@@ -76,7 +77,7 @@ impl TestCluster {
                 heartbeat_interval_ms: 500,
                 broker_ttl_ms: 3_000,
                 default_replication_factor: 2,
-                default_storage_class: 1, // StorageClass::Memory for fast hermetic tests
+                default_storage_class: StorageClass::Memory.as_u8(), // StorageClass::Memory for fast hermetic tests
                 group_initial_rebalance_delay_ms: 30,
                 ..Default::default()
             };
