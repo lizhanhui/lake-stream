@@ -258,6 +258,7 @@ impl SmRequestRouter {
     ) -> Result<Frame, String> {
         let raw_req = Self::encode_frame(frame)?;
         let min_timeout = match frame.opcode() {
+            common::types::Opcode::RepairStream => Duration::from_secs(30),
             common::types::Opcode::DeleteStream => Duration::from_secs(12),
             common::types::Opcode::Connect => Duration::from_secs(5),
             _ => Duration::from_secs(2),

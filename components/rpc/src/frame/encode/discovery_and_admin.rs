@@ -1,10 +1,11 @@
 use common::errors::StorageError;
+use common::types::RepairOutcome;
 use flatbuffers::FlatBufferBuilder;
 
 use super::helpers::{
     EncodedMessage, build_fb_epoch_transitions, build_fb_extent_infos, build_fb_node_detail,
     build_fb_node_details, checked_str, to_fb_error_code, to_fb_heal_replica_action,
-    to_fb_isolate_mode,
+    to_fb_isolate_mode, to_fb_storage_class,
 };
 use crate::fb::lake_stream::rpc as fb;
 use crate::frame::VariableHeader;
@@ -337,6 +338,94 @@ pub(super) fn encode<'a>(
                 &fb::DescribeTransitionsRespErrorArgs {
                     request_id: *request_id,
                     stream_id: stream_id.0,
+                    error_code: to_fb_error_code(*error_code),
+                },
+            )
+            .as_union_value(),
+        ),
+        VariableHeader::RepairStream {
+            request_id,
+            stream_id,
+            stream_name,
+            all_stuck,
+            dry_run,
+            accept_data_loss,
+        } => {
+            let name_off = stream_name.as_deref().map(|s| fbb.create_string(s));
+            (
+                fb::Message::RepairStream,
+                fb::RepairStream::create(
+                    fbb,
+                    &fb::RepairStreamArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        stream_name: name_off,
+                        all_stuck: *all_stuck,
+                        dry_run: *dry_run,
+                        accept_data_loss: *accept_data_loss,
+                    },
+                )
+                .as_union_value(),
+            )
+        }
+        VariableHeader::RepairStreamResp {
+            request_id,
+            results,
+        } => {
+            let mut item_offs = Vec::with_capacity(results.len());
+            for item in results {
+                let name_off = fbb.create_string(&item.stream_name);
+                let addr_off = fbb.create_string(&item.new_primary_addr);
+                let detail_off = fbb.create_string(&item.detail);
+                let outcome = match item.outcome {
+                    RepairOutcome::RepairedZeroLoss => fb::RepairOutcome::RepairedZeroLoss,
+                    RepairOutcome::RepairedFromSurvivor => fb::RepairOutcome::RepairedFromSurvivor,
+                    RepairOutcome::RepairedFromMetadataFloor => {
+                        fb::RepairOutcome::RepairedFromMetadataFloor
+                    }
+                    RepairOutcome::WouldRepairZeroLoss => fb::RepairOutcome::WouldRepairZeroLoss,
+                    RepairOutcome::WouldRepairDataLoss => fb::RepairOutcome::WouldRepairDataLoss,
+                    RepairOutcome::HealthySkipped => fb::RepairOutcome::HealthySkipped,
+                    RepairOutcome::Failed => fb::RepairOutcome::Failed,
+                };
+                item_offs.push(fb::RepairStreamItem::create(
+                    fbb,
+                    &fb::RepairStreamItemArgs {
+                        stream_id: item.stream_id,
+                        stream_name: Some(name_off),
+                        storage_class: to_fb_storage_class(item.storage_class),
+                        old_epoch: item.old_epoch,
+                        new_epoch: item.new_epoch,
+                        sealed_end_offset: item.sealed_end_offset,
+                        new_primary_addr: Some(addr_off),
+                        outcome,
+                        data_loss: item.data_loss,
+                        detail: Some(detail_off),
+                    },
+                ));
+            }
+            let results_off = fbb.create_vector(&item_offs);
+            (
+                fb::Message::RepairStreamResp,
+                fb::RepairStreamResp::create(
+                    fbb,
+                    &fb::RepairStreamRespArgs {
+                        request_id: *request_id,
+                        results: Some(results_off),
+                    },
+                )
+                .as_union_value(),
+            )
+        }
+        VariableHeader::RepairStreamRespError {
+            request_id,
+            error_code,
+        } => (
+            fb::Message::RepairStreamRespError,
+            fb::RepairStreamRespError::create(
+                fbb,
+                &fb::RepairStreamRespErrorArgs {
+                    request_id: *request_id,
                     error_code: to_fb_error_code(*error_code),
                 },
             )

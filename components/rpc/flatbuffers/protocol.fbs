@@ -815,6 +815,48 @@ table DescribeTransitionsRespError {
     error_code: ErrorCode = InternalError;
 }
 
+enum RepairOutcome : ubyte {
+    RepairedZeroLoss = 0,
+    RepairedFromSurvivor = 1,
+    RepairedFromMetadataFloor = 2,
+    WouldRepairZeroLoss = 3,
+    WouldRepairDataLoss = 4,
+    HealthySkipped = 5,
+    Failed = 6,
+}
+
+table RepairStreamItem {
+    stream_id: uint32;
+    stream_name: string;
+    storage_class: StorageClass = S3;
+    old_epoch: uint32;
+    new_epoch: uint32;
+    sealed_end_offset: uint64;
+    new_primary_addr: string;
+    outcome: RepairOutcome = Failed;
+    data_loss: bool = false;
+    detail: string;
+}
+
+table RepairStream {
+    request_id: uint32;
+    stream_id: uint32;
+    stream_name: string;
+    all_stuck: bool = false;
+    dry_run: bool = false;
+    accept_data_loss: bool = false;
+}
+
+table RepairStreamResp {
+    request_id: uint32;
+    results: [RepairStreamItem];
+}
+
+table RepairStreamRespError {
+    request_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -904,6 +946,9 @@ union Message {
     DescribeTransitions,
     DescribeTransitionsResp,
     DescribeTransitionsRespError,
+    RepairStream,
+    RepairStreamResp,
+    RepairStreamRespError,
 }
 
 table FrameMetadata {

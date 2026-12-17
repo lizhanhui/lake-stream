@@ -2,7 +2,7 @@ use bytes::Bytes;
 use common::types::{
     EntrySequence, Epoch, EpochTransitionInfo, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy,
     ExtentProgressEntry, ExtentSummary, HealReplicaAction, IsolateMode, NodeDetail, NodeMetrics,
-    Offset, Opcode, StorageClass, StreamConfig, StreamId, TimestampType,
+    Offset, Opcode, RepairStreamItem, StorageClass, StreamConfig, StreamId, TimestampType,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -593,6 +593,22 @@ pub enum VariableHeader {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
+    RepairStream {
+        request_id: u32,
+        stream_id: StreamId,
+        stream_name: Option<String>,
+        all_stuck: bool,
+        dry_run: bool,
+        accept_data_loss: bool,
+    },
+    RepairStreamResp {
+        request_id: u32,
+        results: Vec<RepairStreamItem>,
+    },
+    RepairStreamRespError {
+        request_id: u32,
+        error_code: ErrorCode,
+    },
     IsolateNode {
         request_id: u32,
         target: String,
@@ -752,6 +768,9 @@ impl VariableHeader {
             VariableHeader::DescribeTransitions { .. }
             | VariableHeader::DescribeTransitionsResp { .. }
             | VariableHeader::DescribeTransitionsRespError { .. } => Opcode::DescribeTransitions,
+            VariableHeader::RepairStream { .. }
+            | VariableHeader::RepairStreamResp { .. }
+            | VariableHeader::RepairStreamRespError { .. } => Opcode::RepairStream,
         }
     }
 }

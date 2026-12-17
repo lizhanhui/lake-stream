@@ -15,7 +15,7 @@ pub use mysql::MySqlMetadataBackend;
 pub use raft::RaftMetadataBackend;
 pub use types::{
     ActivationState, AllocatedTransition, AllocationSnapshot, ClusterInventorySnapshot,
-    DrainSafetyStatus, EpochBootstrap, EpochSealResult, EpochTransitionEventRow,
+    DrainSafetyStatus, EpochBootstrap, EpochDurableFloor, EpochSealResult, EpochTransitionEventRow,
     EpochTransitionRow, ExtentRow, InitialActivation, InitialExtentAllocation, LeaderEndpoint,
     MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealContext,
     SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamCleanupTargets,
@@ -733,6 +733,17 @@ impl MetadataStore {
         match &self.backend {
             MetadataBackend::MySql(m) => m.get_seal_context(stream_id, expected_epoch).await,
             MetadataBackend::Raft(r) => r.get_seal_context(stream_id, expected_epoch).await,
+        }
+    }
+
+    pub async fn get_epoch_durable_floor(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+    ) -> Result<Option<EpochDurableFloor>, StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.get_epoch_durable_floor(stream_id, expected_epoch).await,
+            MetadataBackend::Raft(r) => r.get_epoch_durable_floor(stream_id, expected_epoch).await,
         }
     }
 

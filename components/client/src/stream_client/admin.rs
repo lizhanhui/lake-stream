@@ -2,7 +2,7 @@ use bytes::Bytes;
 use common::errors::{InternalSnafu, InvalidFrameSnafu, StorageError};
 use common::types::{
     Epoch, EpochTransitionInfo, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, IsolateMode,
-    NodeDetail, NodeMetrics, NodeState, Offset, Opcode, StorageClass, StreamId,
+    NodeDetail, NodeMetrics, NodeState, Offset, Opcode, RepairStreamItem, StorageClass, StreamId,
 };
 use rpc::frame::{Frame, VariableHeader};
 
@@ -356,6 +356,39 @@ impl StreamClient {
             VariableHeader::DescribeTransitionsResp { transitions, .. } => Ok(transitions),
             other => Err(InvalidFrameSnafu {
                 message: format!("expected DescribeTransitionsResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
+    /// Inspect (`dry_run = true`) or force-seal (`accept_data_loss = true`) one
+    /// stream or all stuck streams (`all_stuck = true`) that lost both Primary
+    /// and intersecting Secondary seal quorum.
+    pub async fn repair_stream(
+        &self,
+        stream_id: StreamId,
+        stream_name: Option<&str>,
+        all_stuck: bool,
+        dry_run: bool,
+        accept_data_loss: bool,
+    ) -> Result<Vec<RepairStreamItem>, StorageError> {
+        let req = Frame::new(
+            VariableHeader::RepairStream {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                stream_name: stream_name.map(str::to_owned),
+                all_stuck,
+                dry_run,
+                accept_data_loss,
+            },
+            None,
+        );
+        let resp = self.send_request(req).await?;
+        Self::check_error(&resp)?;
+        match resp.variable_header {
+            VariableHeader::RepairStreamResp { results, .. } => Ok(results),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected RepairStreamResp, got {:?}", other.opcode()),
             }
             .build()),
         }

@@ -1,7 +1,9 @@
 use bytes::{Bytes, BytesMut};
 use common::types::{
     Epoch, EpochTransitionEventInfo, EpochTransitionInfo, ErrorCode, ExtentId,
-    FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_PROGRESS, FLAG_RESPONSE, Offset, Opcode, StreamId,
+    FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_PROGRESS, FLAG_RESPONSE, HealReplicaAction,
+    IsolateMode, NodeDetail, NodeMetrics, NodeState, Offset, Opcode, RepairOutcome,
+    RepairStreamItem, StorageClass, StreamId,
 };
 
 use super::super::{Frame, VariableHeader};
@@ -301,8 +303,6 @@ fn lookup_timestamp_and_seek_timestamp_round_trip() {
 
 #[test]
 fn roundtrip_node_management_frames() {
-    use common::types::{IsolateMode, NodeDetail, NodeMetrics, NodeState};
-
     let mut buf = BytesMut::new();
     let sample_node = NodeDetail {
         node_id: "en-1".to_string(),
@@ -422,10 +422,60 @@ fn roundtrip_node_management_frames() {
     assert!(dec.is_error_response());
     assert_eq!(dec.variable_header, tr_err.variable_header);
 
-    for mode in [
-        common::types::IsolateMode::Planned,
-        common::types::IsolateMode::Panic,
-    ] {
+    // RepairStream round-trip (single/all request, response with items, error constructor).
+    let rep_req = Frame::new(
+        VariableHeader::RepairStream {
+            request_id: 704,
+            stream_id: StreamId(0),
+            stream_name: Some("orders".to_string()),
+            all_stuck: false,
+            dry_run: true,
+            accept_data_loss: false,
+        },
+        None,
+    );
+    rep_req.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::RepairStream);
+    assert_eq!(dec.flags(), 0);
+    assert_eq!(dec.variable_header, rep_req.variable_header);
+
+    let rep_resp = Frame::new(
+        VariableHeader::RepairStreamResp {
+            request_id: 704,
+            results: vec![RepairStreamItem {
+                stream_id: 42,
+                stream_name: "orders".to_string(),
+                storage_class: StorageClass::S3,
+                old_epoch: 2,
+                new_epoch: 3,
+                sealed_end_offset: 100,
+                new_primary_addr: "127.0.0.1:9801".to_string(),
+                outcome: RepairOutcome::RepairedFromMetadataFloor,
+                data_loss: true,
+                detail: "force-sealed to durable floor".to_string(),
+            }],
+        },
+        None,
+    );
+    rep_resp.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::RepairStream);
+    assert_eq!(dec.flags(), FLAG_RESPONSE);
+    assert_eq!(dec.variable_header, rep_resp.variable_header);
+
+    let rep_err = Frame::repair_stream_resp_error(
+        704,
+        ErrorCode::InvalidRequest,
+        "accept_data_loss required",
+    );
+    rep_err.encode(&mut buf);
+    let dec = Frame::decode(&mut buf).unwrap().unwrap();
+    assert_eq!(dec.opcode(), Opcode::RepairStream);
+    assert!(dec.is_error_response());
+    assert_eq!(dec.variable_header, rep_err.variable_header);
+
+    for mode in [IsolateMode::Planned, IsolateMode::Panic] {
         let iso_req = Frame::new(
             VariableHeader::IsolateNode {
                 request_id: 702,
@@ -526,9 +576,9 @@ fn roundtrip_heal_replica_frames() {
     assert_eq!(dec.variable_header, req.variable_header);
 
     for action in [
-        common::types::HealReplicaAction::Healed,
-        common::types::HealReplicaAction::SkippedNoSpare,
-        common::types::HealReplicaAction::SkippedStaleEpoch,
+        HealReplicaAction::Healed,
+        HealReplicaAction::SkippedNoSpare,
+        HealReplicaAction::SkippedStaleEpoch,
     ] {
         let resp = Frame::new(
             VariableHeader::HealReplicaResp {
