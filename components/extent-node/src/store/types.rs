@@ -100,8 +100,12 @@ impl ReplicaInfo {
     }
 
     /// True if RF=1 (no secondaries needed). Immediate ACK.
+    ///
+    /// Checks `replication_factor <= 1` strictly (not `replica_addrs.is_empty()`)
+    /// so journal-replayed `RF >= 2` extents with empty peer addresses are never
+    /// misclassified as standalone during seal or shutdown recovery.
     pub fn is_standalone(&self) -> bool {
-        self.replication_factor <= 1 || self.replica_addrs.is_empty()
+        self.replication_factor <= 1
     }
 
     /// Number of secondary ACKs required for quorum.

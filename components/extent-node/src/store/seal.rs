@@ -820,6 +820,26 @@ impl ExtentNodeStore {
         );
 
         let mut flush_enqueue_failed = false;
+        if !was_primary_for_epoch && is_s3 {
+            // If `RegisterExtent(epoch + 1)` already advanced `view.epoch` AND the
+            // committed tail `extent_id` was an empty lazy `JournalS3` successor not
+            // present in local RAM after replay, check predecessor extents at `epoch`
+            // for pending Phase 1 / journal-recovery flushes so they still upload.
+            let has_pending_pred =
+                stream
+                    .sm_reconciled_unflushed_extents(epoch)
+                    .iter()
+                    .any(|&(pred_eid, _, _)| {
+                        stream
+                            .with_extent(pred_eid, |ext| {
+                                ext.take_seal_flush_pending() || ext.is_flush_authorized()
+                            })
+                            .unwrap_or(false)
+                    });
+            if has_pending_pred || stream.is_recovered_from_journal() {
+                was_primary_for_epoch = true;
+            }
+        }
         if let Some(ref tx) = self.flush_tx {
             if is_s3 && was_primary_for_epoch {
                 for (pred_eid, pred_start, pred_end) in

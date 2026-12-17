@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use common::types::{Epoch, ExtentId, ExtentState, Offset, ROLE_PRIMARY, StorageClass, StreamId};
 use journal::{JournalRecord, ReplayedBatch};
-use log::{info, warn};
+use log::{error, info, warn};
 use smallvec::SmallVec;
 
 use super::{ExtentNodeStore, ReplicaInfo};
@@ -21,6 +21,9 @@ pub(crate) struct RecoveredJournalStream {
     pub(crate) stream_id: StreamId,
     pub(crate) epoch: Epoch,
     pub(crate) extent_ids: Vec<ExtentId>,
+    /// Extents from older epochs (`< epoch`) that also appeared in the replayed
+    /// journal tail and therefore remain pinned in `ExtentPinTracker` until reconciled.
+    pub(crate) older_epoch_extent_ids: Vec<ExtentId>,
 }
 
 impl ExtentNodeStore {
@@ -41,6 +44,7 @@ impl ExtentNodeStore {
 
         let mut recovered_extents: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
         let mut latest_epoch_by_stream: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut corrupt_streams: BTreeSet<u32> = BTreeSet::new();
 
         for batch in batches {
             for record in &batch.records {
@@ -120,10 +124,11 @@ impl ExtentNodeStore {
                                     *offset_span,
                                     raw_entries,
                                 ) {
-                                    warn!(
-                                        "journal replay: replicate_raw_batch stream={} extent={} start_offset={} failed: {e}",
+                                    error!(
+                                        "journal replay: replicate_raw_batch stream={} extent={} start_offset={} failed (failing closed): {e}",
                                         stream_id, extent_id, start_offset
                                     );
+                                    corrupt_streams.insert(stream_id.0);
                                 } else if !sequences.is_empty()
                                     && sequences.iter().any(|s| s.is_enabled())
                                 {
@@ -188,14 +193,39 @@ impl ExtentNodeStore {
 
         // Fence every recovered stream/epoch and seal all recovered extents as Immutable
         // so live appends are rejected until SM seals & allocates Epoch(E + 1).
+        // Streams that suffered a replay reconstruction error fail closed (removed from
+        // `self.streams` and NOT marked `recovered_from_journal`).
         let mut summary = Vec::new();
         for (sid_u32, latest_ep) in latest_epoch_by_stream {
             let sid = StreamId(sid_u32);
             let epoch = Epoch(latest_ep);
-            let eids: Vec<ExtentId> = recovered_extents
+            let latest_set: BTreeSet<u32> = recovered_extents
                 .get(&(sid_u32, latest_ep))
-                .map(|set| set.iter().copied().map(ExtentId).collect())
+                .cloned()
                 .unwrap_or_default();
+            let eids: Vec<ExtentId> = latest_set.iter().copied().map(ExtentId).collect();
+            let mut older_set: BTreeSet<u32> = BTreeSet::new();
+            for ((s, ep), set) in &recovered_extents {
+                if *s == sid_u32 && *ep < latest_ep {
+                    for &eid in set {
+                        if !latest_set.contains(&eid) {
+                            older_set.insert(eid);
+                        }
+                    }
+                }
+            }
+            let older_epoch_extent_ids: Vec<ExtentId> =
+                older_set.into_iter().map(ExtentId).collect();
+
+            if corrupt_streams.contains(&sid_u32) {
+                error!(
+                    "journal replay: stream {} failed reconstruction at epoch {} — dropping partial state to fail closed",
+                    sid, epoch
+                );
+                let _ = self.streams.pin().remove(&sid);
+                self.mark_epoch_sealed(sid, epoch);
+                continue;
+            }
 
             if let Some(stream) = self.streams.pin().get(&sid).cloned() {
                 stream.set_recovered_from_journal(true);
@@ -219,15 +249,17 @@ impl ExtentNodeStore {
             }
 
             info!(
-                "journal replay restored stream {} at fenced epoch {} ({} extent(s))",
+                "journal replay restored stream {} at fenced epoch {} ({} latest extent(s), {} older-epoch extent(s))",
                 sid,
                 epoch,
-                eids.len()
+                eids.len(),
+                older_epoch_extent_ids.len(),
             );
             summary.push(RecoveredJournalStream {
                 stream_id: sid,
                 epoch,
                 extent_ids: eids,
+                older_epoch_extent_ids,
             });
         }
 
@@ -301,13 +333,68 @@ impl ExtentNodeStore {
                 }
                 Ok(sm_extents) => {
                     let max_sm_epoch = sm_extents.iter().map(|e| e.epoch.0).max().unwrap_or(0);
-                    if max_sm_epoch <= item.epoch.0 {
-                        // SM has not yet advanced past our recovered epoch: keep recovered
-                        // state intact so SM's Phase 1 SealExtentNodePrepare recovers it.
-                        continue;
-                    }
                     let sm_by_eid: BTreeMap<u32, &common::types::ExtentInfo> =
                         sm_extents.iter().map(|e| (e.extent_id, e)).collect();
+
+                    // Always unpin older-epoch extents that are already Flushed, empty,
+                    // or superseded in SM so pins from behind a lagging superblock tail
+                    // can never leak permanently.
+                    for eid in item.older_epoch_extent_ids {
+                        match sm_by_eid.get(&eid.0) {
+                            Some(sm_ext)
+                                if sm_ext.state == ExtentState::Immutable
+                                    && sm_ext.start_offset < sm_ext.end_offset =>
+                            {
+                                // Still Immutable in SM: only keep pinned if we have it
+                                // in RAM to upload, otherwise unpin immediately.
+                                let has_local =
+                                    store.streams.pin().get(&item.stream_id).is_some_and(|s| {
+                                        s.with_extent(eid, |_| true).unwrap_or(false)
+                                    });
+                                if !has_local {
+                                    store.unpin_journal_extent(item.stream_id, eid);
+                                }
+                            }
+                            _ => {
+                                store.unpin_journal_extent(item.stream_id, eid);
+                            }
+                        }
+                    }
+
+                    if max_sm_epoch <= item.epoch.0 {
+                        // SM has not yet advanced past our recovered epoch: unpin any
+                        // earlier extents that SM ALREADY marked Flushed before the crash,
+                        // while keeping unflushed extents intact for Phase 1 SealPrepare.
+                        for eid in item.extent_ids {
+                            if let Some(sm_ext) = sm_by_eid.get(&eid.0)
+                                && sm_ext.state == ExtentState::Flushed
+                            {
+                                let stream_opt =
+                                    { store.streams.pin().get(&item.stream_id).cloned() };
+                                if let Some(stream) = stream_opt {
+                                    let _ = store
+                                        .submit_stream_op_inline(
+                                            &stream,
+                                            |state| {
+                                                stream.mark_extent_flushed_with_state(
+                                                    state,
+                                                    eid,
+                                                    Some(item.epoch),
+                                                )
+                                            },
+                                            |reply| super::StreamOps::MarkExtentFlushed {
+                                                extent_id: eid,
+                                                expected_epoch: Some(item.epoch),
+                                                reply,
+                                            },
+                                        )
+                                        .await;
+                                }
+                                store.unpin_journal_extent(item.stream_id, eid);
+                            }
+                        }
+                        continue;
+                    }
 
                     for eid in item.extent_ids {
                         match sm_by_eid.get(&eid.0) {

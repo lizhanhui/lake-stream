@@ -159,9 +159,10 @@ impl ExtentNodeStore {
                     self.metrics.record_idempotent_duplicate();
                     let dup_extent_id = view.extents.last().map(|e| e.id).unwrap_or(ExtentId(0));
                     let replica = view.primary_replica_at(epoch);
+                    let uses_journal = view.storage_class.uses_journal();
                     let standalone = replica.is_none_or(|r| r.is_standalone());
-                    let already_quorum =
-                        standalone || stream.quorum_committed_offset(epoch, false).0 > last_offset;
+                    let already_quorum = (!uses_journal && standalone)
+                        || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                     if already_quorum || response_tx.is_none() {
                         let ack = Frame::new(
                             VariableHeader::AppendBatchAck {
@@ -269,7 +270,7 @@ impl ExtentNodeStore {
         for (rec, req_ts, span, seq) in entries.into_iter().skip(skip_count) {
             let mut retried_after_seal = false;
             loop {
-                let cur_view = stream.view();
+                let cur_view = stream.view_full();
                 let Some(replica) = cur_view.primary_replica_at(epoch).cloned() else {
                     let err = Frame::append_ack_error(
                         request_id,
@@ -285,7 +286,34 @@ impl ExtentNodeStore {
                     }
                     return Some(err);
                 };
-                drop(cur_view);
+
+                let entry_journal_res = if cur_view.storage_class.uses_journal() {
+                    let raw_len = crate::extent::ENTRY_HEADER_SIZE + rec.len();
+                    let seq_cnt = usize::from(seq.is_enabled());
+                    let single_enc =
+                        journal::JournalRecord::append_entries_encoded_len(raw_len, seq_cnt);
+                    let total_enc = single_enc + journal::JournalRecord::INIT_EXTENT_ENCODED_LEN;
+                    match self.reserve_journal_bytes(total_enc, single_enc) {
+                        Ok(r) => Some(r),
+                        Err((code, msg)) => {
+                            let err = Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                code,
+                                &msg,
+                            );
+                            if let Some(tx) = response_tx {
+                                let _ = tx.try_send(err);
+                                return None;
+                            }
+                            return Some(err);
+                        }
+                    }
+                } else {
+                    None
+                };
 
                 let effective_ts = match ts_type {
                     TimestampType::LogAppendTime => log_append_ts,
@@ -293,6 +321,61 @@ impl ExtentNodeStore {
                 };
                 match stream.try_append_active_with_state(state, rec.as_ref(), span, effective_ts) {
                     Ok((res, eid)) => {
+                        if let Some(journal_res) = entry_journal_res {
+                            let _ = stream.init_ack_queue(
+                                epoch,
+                                replica.required_secondary_acks(),
+                                self.replication_timeout,
+                            );
+                            let mut j_recs = Vec::with_capacity(2);
+                            if let Some(init_rec) = self.build_journal_init_record(
+                                stream,
+                                &cur_view,
+                                eid,
+                                epoch,
+                                replica.replication_factor,
+                            ) {
+                                j_recs.push(init_rec);
+                            }
+                            let raw_entries = state
+                                .active_writer_mut()
+                                .map(|w| {
+                                    let end_bp = res.byte_pos
+                                        + crate::extent::ENTRY_HEADER_SIZE as u64
+                                        + rec.len() as u64;
+                                    w.committed_slice(res.byte_pos, end_bp)
+                                })
+                                .unwrap_or_default();
+                            let entry_last_offset = res.offset.0 + (res.offset_span - 1) as u64;
+                            j_recs.push(journal::JournalRecord::AppendEntries {
+                                stream_id,
+                                epoch,
+                                extent_id: eid,
+                                start_offset: res.offset.0,
+                                max_offset: entry_last_offset,
+                                start_byte_pos: res.byte_pos,
+                                entry_count: 1,
+                                offset_span: res.offset_span,
+                                sequences: if seq.is_enabled() {
+                                    vec![seq]
+                                } else {
+                                    Vec::new()
+                                },
+                                raw_entries,
+                            });
+                            if let Err((code, msg)) =
+                                self.submit_journal_reserved(journal_res, j_recs)
+                            {
+                                let err = Frame::append_ack_error(
+                                    request_id, stream_id, epoch, eid, code, &msg,
+                                );
+                                if let Some(tx) = response_tx {
+                                    let _ = tx.try_send(err);
+                                    return None;
+                                }
+                                return Some(err);
+                            }
+                        }
                         if ts_type == TimestampType::CreateTime {
                             stream.raise_timestamp_floor(res.timestamp_ms);
                         }
@@ -309,7 +392,7 @@ impl ExtentNodeStore {
                         }
                         max_ts = max_ts.max(res.timestamp_ms);
                         self.metrics.record_primary_append(1, rec.len() as u64);
-                        if !replica.is_standalone() {
+                        if cur_view.has_secondaries() {
                             let fwd = Frame::new(
                                 VariableHeader::Forward {
                                     stream_id,
@@ -420,7 +503,9 @@ impl ExtentNodeStore {
             }
             return Some(err);
         };
-        if replica.is_standalone() {
+        let uses_journal = cur_view.storage_class.uses_journal();
+        let needs_ack_queue = !replica.is_standalone() || uses_journal;
+        if !needs_ack_queue {
             let ack = Frame::new(
                 VariableHeader::AppendBatchAck {
                     request_id,

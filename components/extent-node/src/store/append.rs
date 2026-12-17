@@ -705,18 +705,32 @@ impl ExtentNodeStore {
         let payload_slice: &[u8] = payload.map_or(&[], Bytes::as_ref);
         let payload_len = payload_slice.len();
         let uses_journal = view.storage_class.uses_journal();
-        if uses_journal
-            && let Err((code, msg)) =
-                self.check_journal_writable(crate::extent::ENTRY_HEADER_SIZE + payload_len)
-        {
-            let err =
-                Frame::append_ack_error(request_id, stream_id, epoch, ExtentId(0), code, &msg);
-            if let Some(tx) = response_tx {
-                let _ = tx.try_send(err);
-                return (None, false);
+        let journal_reservation = if uses_journal {
+            let raw_len = crate::extent::ENTRY_HEADER_SIZE + payload_len;
+            let seq_cnt = usize::from(sequence.is_enabled());
+            let single_enc = journal::JournalRecord::append_entries_encoded_len(raw_len, seq_cnt);
+            let total_enc = single_enc + journal::JournalRecord::INIT_EXTENT_ENCODED_LEN;
+            match self.reserve_journal_bytes(total_enc, single_enc) {
+                Ok(r) => Some(r),
+                Err((code, msg)) => {
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        code,
+                        &msg,
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, false);
+                    }
+                    return (Some(err), false);
+                }
             }
-            return (Some(err), false);
-        }
+        } else {
+            None
+        };
         let max_cap = view.max_extent_capacity;
         if max_cap > 0
             && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
@@ -811,6 +825,67 @@ impl ExtentNodeStore {
         let offset = append_result.offset;
         let last_offset = offset.0 + (append_result.offset_span - 1) as u64;
 
+        // Initialize AckQueue BEFORE submitting to the local journal so an
+        // ultra-fast `on_journal_durable` completion can never observe `ack_queue == None`.
+        let needs_ack_queue = !replica.is_standalone() || uses_journal;
+        if needs_ack_queue {
+            let _ = stream.init_ack_queue(
+                epoch,
+                replica.required_secondary_acks(),
+                self.replication_timeout,
+            );
+        }
+
+        // Submit to the local journal BEFORE committing producer sequence or
+        // enqueueing a PendingAck so a reactor failure fails the request explicitly
+        // rather than parking an ack or committing an un-journaled sequence.
+        if let Some(journal_res) = journal_reservation {
+            let mut j_recs = Vec::with_capacity(2);
+            if let Some(init_rec) = self.build_journal_init_record(
+                stream,
+                &view,
+                extent_id,
+                epoch,
+                replica.replication_factor,
+            ) {
+                j_recs.push(init_rec);
+            }
+            let raw_entries = state
+                .active_writer_mut()
+                .map(|w| {
+                    let end_bp = append_result.byte_pos
+                        + crate::extent::ENTRY_HEADER_SIZE as u64
+                        + payload_len as u64;
+                    w.committed_slice(append_result.byte_pos, end_bp)
+                })
+                .unwrap_or_default();
+            j_recs.push(journal::JournalRecord::AppendEntries {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset: offset.0,
+                max_offset: last_offset,
+                start_byte_pos: append_result.byte_pos,
+                entry_count: 1,
+                offset_span: append_result.offset_span,
+                sequences: if sequence.is_enabled() {
+                    vec![sequence]
+                } else {
+                    Vec::new()
+                },
+                raw_entries,
+            });
+            if let Err((code, msg)) = self.submit_journal_reserved(journal_res, j_recs) {
+                let err =
+                    Frame::append_ack_error(request_id, stream_id, epoch, extent_id, code, &msg);
+                if let Some(tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return (None, false);
+                }
+                return (Some(err), false);
+            }
+        }
+
         if sequence.is_enabled() {
             stream.record_producer_committed_with_state(
                 state,
@@ -825,7 +900,6 @@ impl ExtentNodeStore {
 
         self.metrics.record_primary_append(1, payload_len as u64);
 
-        let needs_ack_queue = !replica.is_standalone() || uses_journal;
         if !needs_ack_queue {
             let ack = Frame::new(
                 VariableHeader::AppendAck {
@@ -883,41 +957,9 @@ impl ExtentNodeStore {
                     created_at: now,
                     received_at,
                 });
-            }
-
-            if uses_journal {
-                self.maybe_submit_journal_init_extent(
-                    stream,
-                    &view,
-                    extent_id,
-                    epoch,
-                    replica.replication_factor,
-                );
-                let raw_entries = state
-                    .active_writer_mut()
-                    .map(|w| {
-                        let end_bp = append_result.byte_pos
-                            + crate::extent::ENTRY_HEADER_SIZE as u64
-                            + payload_len as u64;
-                        w.committed_slice(append_result.byte_pos, end_bp)
-                    })
-                    .unwrap_or_default();
-                self.submit_journal_record(journal::JournalRecord::AppendEntries {
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    start_offset: offset.0,
-                    max_offset: last_offset,
-                    start_byte_pos: append_result.byte_pos,
-                    entry_count: 1,
-                    offset_span: append_result.offset_span,
-                    sequences: if sequence.is_enabled() {
-                        vec![sequence]
-                    } else {
-                        Vec::new()
-                    },
-                    raw_entries,
-                });
+                if uses_journal {
+                    aq.try_drain_quorum();
+                }
             }
 
             if view.has_secondaries() {

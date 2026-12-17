@@ -233,40 +233,38 @@ impl ExtentNodeStore {
         let _ = self.reclaim_tx.set(tx);
     }
 
-    /// Lazily emit `JournalRecord::InitExtent` on the first append to a Primary
-    /// `JournalS3` extent so empty/idle extents never pin the journal ring tail.
-    pub(crate) fn maybe_submit_journal_init_extent(
+    /// Build a lazy `JournalRecord::InitExtent` if this extent has not yet emitted one,
+    /// so empty/idle `JournalS3` extents never pin the journal ring tail.
+    pub(crate) fn build_journal_init_record(
         &self,
         stream: &Stream,
         view: &crate::stream::StreamView,
         extent_id: ExtentId,
         epoch: Epoch,
         replication_factor: u8,
-    ) {
-        let init_params = stream
+    ) -> Option<journal::JournalRecord> {
+        let (start_offset, extent_capacity) = stream
             .with_extent(extent_id, |ext| {
                 ext.take_needs_journal_init()
                     .then_some((ext.start_offset.0, ext.capacity()))
             })
-            .flatten();
-        if let Some((start_offset, extent_capacity)) = init_params {
-            self.submit_journal_record(journal::JournalRecord::InitExtent {
-                stream_id: stream.id,
-                epoch,
-                extent_id,
-                start_offset,
-                extent_capacity,
-                replication_factor,
-                timestamp_type: view.timestamp_type,
-                policy: common::types::ExtentPolicy {
-                    cache: view.max_extents as u16,
-                    min_capacity: view.min_extent_capacity,
-                    max_capacity: view.max_extent_capacity,
-                    scale_factor: view.growth_factor,
-                    enable_extent_pool: view.enable_extent_pool,
-                },
-            });
-        }
+            .flatten()?;
+        Some(journal::JournalRecord::InitExtent {
+            stream_id: stream.id,
+            epoch,
+            extent_id,
+            start_offset,
+            extent_capacity,
+            replication_factor,
+            timestamp_type: view.timestamp_type,
+            policy: common::types::ExtentPolicy {
+                cache: view.max_extents as u16,
+                min_capacity: view.min_extent_capacity,
+                max_capacity: view.max_extent_capacity,
+                scale_factor: view.growth_factor,
+                enable_extent_pool: view.enable_extent_pool,
+            },
+        })
     }
 
     /// Non-blocking handoff called by `en-journal-uring` when ring usage crosses the
@@ -381,12 +379,39 @@ impl ExtentNodeStore {
         }
     }
 
-    /// Validate that the local journal is configured, healthy, and has ring capacity
-    /// for `approx_payload_bytes` before mutating a `JournalS3` Primary's RAM arena.
+    /// Atomically reserve journal ring capacity in `queued_bytes` BEFORE mutating
+    /// a `JournalS3` Primary's RAM arena.
     #[inline]
-    pub(crate) fn check_journal_writable(
+    pub(crate) fn reserve_journal_bytes(
         &self,
-        approx_payload_bytes: usize,
+        total_encoded_bytes: usize,
+        max_single_record_bytes: usize,
+    ) -> Result<journal::JournalReservation<'_>, (ErrorCode, String)> {
+        let Some(j) = self.journal.get() else {
+            return Err((
+                ErrorCode::ResourceExhausted,
+                "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
+            ));
+        };
+        j.reserve(total_encoded_bytes, max_single_record_bytes)
+            .map_err(|e| match e {
+                journal::JournalError::RecordTooLarge { .. } => {
+                    (ErrorCode::PayloadTooLarge, e.to_string())
+                }
+                journal::JournalError::RingFull { .. } => {
+                    (ErrorCode::ResourceExhausted, e.to_string())
+                }
+                other => (ErrorCode::InternalError, other.to_string()),
+            })
+    }
+
+    /// Submit pre-reserved Primary journal records, propagating any error explicitly
+    /// so callers never park a `PendingAck` for un-journaled data.
+    #[inline]
+    pub(crate) fn submit_journal_reserved(
+        &self,
+        reservation: journal::JournalReservation<'_>,
+        records: Vec<journal::JournalRecord>,
     ) -> Result<(), (ErrorCode, String)> {
         let Some(j) = self.journal.get() else {
             return Err((
@@ -394,22 +419,190 @@ impl ExtentNodeStore {
                 "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
             ));
         };
-        j.check_writable(approx_payload_bytes).map_err(|e| match e {
-            journal::JournalError::RecordTooLarge { .. } => {
-                (ErrorCode::PayloadTooLarge, e.to_string())
-            }
-            journal::JournalError::RingFull { .. } => (ErrorCode::ResourceExhausted, e.to_string()),
-            other => (ErrorCode::InternalError, other.to_string()),
-        })
+        j.submit_reserved_batch(reservation, records)
+            .map_err(|e| match e {
+                journal::JournalError::RecordTooLarge { .. } => {
+                    (ErrorCode::PayloadTooLarge, e.to_string())
+                }
+                journal::JournalError::RingFull { .. } => {
+                    (ErrorCode::ResourceExhausted, e.to_string())
+                }
+                other => (ErrorCode::InternalError, other.to_string()),
+            })
     }
 
-    /// Submit a Primary-only journal record non-blockingly to the local `io_uring` reactor.
+    /// Maximum serialized byte size of a single `JournalRecord` that fits in one
+    /// journal DMA batch buffer.
+    #[inline]
+    pub(crate) fn journal_max_record_bytes(&self) -> usize {
+        self.journal
+            .get()
+            .map_or(0, |j| j.max_record_encoded_bytes())
+    }
+
+    /// Compute the conservative total encoded size and max single-record encoded
+    /// size for a contiguous 16-byte-framed batch that may be split across multiple
+    /// `JournalRecord::AppendEntries` records.
+    pub(crate) fn estimate_chunked_journal_batch(
+        &self,
+        raw_payload: &[u8],
+        entry_count: u32,
+        has_seqs: bool,
+    ) -> Result<(usize, usize), (ErrorCode, String)> {
+        let max_rec = self.journal_max_record_bytes();
+        if max_rec == 0 {
+            return Err((
+                ErrorCode::ResourceExhausted,
+                "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
+            ));
+        }
+        let mut max_single = 0usize;
+        let mut pos = 0usize;
+        for _ in 0..entry_count {
+            let (len, _, _) = crate::extent::decode_entry_header(&raw_payload[pos..]);
+            let entry_bytes = crate::extent::ENTRY_HEADER_SIZE + len;
+            let single_enc = journal::JournalRecord::append_entries_encoded_len(
+                entry_bytes,
+                usize::from(has_seqs),
+            );
+            if single_enc > max_single {
+                max_single = single_enc;
+            }
+            pos += entry_bytes;
+        }
+        let seq_cnt = if has_seqs { entry_count as usize } else { 0 };
+        let chunks = (raw_payload.len() / max_rec.saturating_sub(128).max(1)) + 1;
+        let total_enc = journal::JournalRecord::INIT_EXTENT_ENCODED_LEN
+            + chunks * 53
+            + seq_cnt * 14
+            + raw_payload.len();
+        Ok((total_enc, max_single))
+    }
+
+    /// Split a contiguous slice of already-framed 16-byte arena entries into one or
+    /// more `JournalRecord::AppendEntries` records, each guaranteed to fit within
+    /// `journal.max_record_encoded_bytes()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_chunked_journal_append_records(
+        &self,
+        out: &mut Vec<journal::JournalRecord>,
+        stream_id: StreamId,
+        epoch: Epoch,
+        extent_id: ExtentId,
+        base_offset: u64,
+        base_byte_pos: u64,
+        raw_arena_slice: &bytes::Bytes,
+        entry_count: u32,
+        sequences: &[common::types::EntrySequence],
+    ) -> Result<(), (ErrorCode, String)> {
+        let max_rec = self.journal_max_record_bytes();
+        if max_rec == 0 {
+            return Err((
+                ErrorCode::ResourceExhausted,
+                "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
+            ));
+        }
+        let has_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
+        let full_seq_cnt = if has_seqs { sequences.len() } else { 0 };
+        if journal::JournalRecord::append_entries_encoded_len(raw_arena_slice.len(), full_seq_cnt)
+            <= max_rec
+        {
+            let mut total_span = 0u32;
+            let mut pos = 0usize;
+            for _ in 0..entry_count {
+                let (len, _, span) = crate::extent::decode_entry_header(&raw_arena_slice[pos..]);
+                total_span = total_span.saturating_add(span);
+                pos += crate::extent::ENTRY_HEADER_SIZE + len;
+            }
+            out.push(journal::JournalRecord::AppendEntries {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset: base_offset,
+                max_offset: base_offset + total_span.saturating_sub(1) as u64,
+                start_byte_pos: base_byte_pos,
+                entry_count,
+                offset_span: total_span,
+                sequences: if has_seqs {
+                    sequences.to_vec()
+                } else {
+                    Vec::new()
+                },
+                raw_entries: raw_arena_slice.clone(),
+            });
+            return Ok(());
+        }
+
+        let mut idx = 0usize;
+        let mut pos = 0usize;
+        let mut cur_offset = base_offset;
+        while idx < entry_count as usize {
+            let chunk_start_pos = pos;
+            let chunk_start_offset = cur_offset;
+            let chunk_start_byte_pos = base_byte_pos + pos as u64;
+            let chunk_start_idx = idx;
+            let mut chunk_span = 0u32;
+            let mut chunk_count = 0u32;
+
+            while idx < entry_count as usize {
+                let (len, _, span) = crate::extent::decode_entry_header(&raw_arena_slice[pos..]);
+                let entry_bytes = crate::extent::ENTRY_HEADER_SIZE + len;
+                let next_raw_len = (pos - chunk_start_pos) + entry_bytes;
+                let next_seq_cnt = if has_seqs {
+                    (idx - chunk_start_idx) + 1
+                } else {
+                    0
+                };
+                let next_enc =
+                    journal::JournalRecord::append_entries_encoded_len(next_raw_len, next_seq_cnt);
+                if next_enc > max_rec {
+                    if chunk_count == 0 {
+                        return Err((
+                            ErrorCode::PayloadTooLarge,
+                            format!(
+                                "single journal record ({next_enc} bytes) exceeds max batch payload ({max_rec} bytes)"
+                            ),
+                        ));
+                    }
+                    break;
+                }
+                pos += entry_bytes;
+                cur_offset += span as u64;
+                chunk_span = chunk_span.saturating_add(span);
+                chunk_count += 1;
+                idx += 1;
+            }
+
+            let chunk_seqs = if has_seqs {
+                sequences[chunk_start_idx..idx].to_vec()
+            } else {
+                Vec::new()
+            };
+            out.push(journal::JournalRecord::AppendEntries {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset: chunk_start_offset,
+                max_offset: chunk_start_offset + chunk_span.saturating_sub(1) as u64,
+                start_byte_pos: chunk_start_byte_pos,
+                entry_count: chunk_count,
+                offset_span: chunk_span,
+                sequences: chunk_seqs,
+                raw_entries: raw_arena_slice.slice(chunk_start_pos..pos),
+            });
+        }
+        Ok(())
+    }
+
+    /// Submit a best-effort non-blocking metadata record (e.g. `SealExtent`) to the
+    /// local `io_uring` reactor. Data records must use [`Self::reserve_journal_bytes`]
+    /// + [`Self::submit_journal_reserved`].
     #[inline]
     pub(crate) fn submit_journal_record(&self, record: journal::JournalRecord) {
         if let Some(j) = self.journal.get()
             && let Err(e) = j.submit(record)
         {
-            warn!("journal submit failed: {e}");
+            warn!("journal metadata submit failed: {e}");
         }
     }
 

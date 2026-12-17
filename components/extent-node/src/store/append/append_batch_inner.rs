@@ -192,6 +192,8 @@ impl ExtentNodeStore {
                 });
                 let now_ms = if any_seq_enabled { unix_now_ms() } else { 0 };
                 let is_standalone = replica.is_standalone();
+                let uses_journal = view.storage_class.uses_journal();
+                let needs_ack_queue = !is_standalone || uses_journal;
 
                 enum DeferredNonSuccess {
                     Error(Box<Frame>),
@@ -207,6 +209,8 @@ impl ExtentNodeStore {
                 let mut deferred_non_success: SmallVec<[DeferredNonSuccess; 4]> = SmallVec::new();
                 let mut batch_arena_slice: Option<Bytes> = None;
                 let mut batch_total_span = 0u32;
+                let mut batch_journal_res: Option<journal::JournalReservation<'_>> = None;
+                let mut journal_submit_failed = false;
 
                 let active_res: Result<(), StorageError> = leader.with_state_mut(|state| {
                     let Some(eid) = state.active_writer_mut().map(|w| w.id) else {
@@ -314,6 +318,37 @@ impl ExtentNodeStore {
                             continue;
                         }
 
+                        let frame_journal_res = if uses_journal {
+                            let raw_len = crate::extent::ENTRY_HEADER_SIZE + payload_len;
+                            let seq_cnt = usize::from(sequence.is_enabled());
+                            let single_enc = journal::JournalRecord::append_entries_encoded_len(
+                                raw_len, seq_cnt,
+                            );
+                            let total_enc = if batch_journal_res.is_none() {
+                                single_enc + journal::JournalRecord::INIT_EXTENT_ENCODED_LEN
+                            } else {
+                                single_enc
+                            };
+                            match self.reserve_journal_bytes(total_enc, single_enc) {
+                                Ok(r) => Some(r),
+                                Err((code, msg)) => {
+                                    deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
+                                        Frame::append_ack_error(
+                                            request_id,
+                                            stream_id,
+                                            epoch,
+                                            ExtentId(0),
+                                            code,
+                                            &msg,
+                                        ),
+                                    )));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
                         let effective_ts = match ts_type {
                             TimestampType::LogAppendTime => log_append_ts,
                             TimestampType::CreateTime => req_ts,
@@ -327,19 +362,14 @@ impl ExtentNodeStore {
                         );
                         match append_res {
                             Ok(result) => {
+                                if let Some(jr) = frame_journal_res {
+                                    match &mut batch_journal_res {
+                                        Some(existing) => existing.merge(jr),
+                                        None => batch_journal_res = Some(jr),
+                                    }
+                                }
                                 if ts_type == TimestampType::CreateTime {
                                     stream.raise_timestamp_floor(result.timestamp_ms);
-                                }
-                                if sequence.is_enabled() {
-                                    stream.record_producer_committed_with_state(
-                                        state,
-                                        sequence,
-                                        result.offset.0,
-                                        result.offset_span,
-                                        result.timestamp_ms,
-                                        now_ms,
-                                        self.producer_id_expiration_ms,
-                                    );
                                 }
                                 batch_total_span =
                                     batch_total_span.saturating_add(result.offset_span);
@@ -393,7 +423,7 @@ impl ExtentNodeStore {
 
                     let writer = state.active_writer_mut().unwrap();
                     writer.publish_deferred(deferred);
-                    if !is_standalone && !entries.is_empty() {
+                    if needs_ack_queue && !entries.is_empty() {
                         let first_byte_pos = entries[0].byte_pos;
                         let last = entries.last().unwrap();
                         let end_byte_pos = last.byte_pos
@@ -401,6 +431,89 @@ impl ExtentNodeStore {
                             + last.payload_len as u64;
                         batch_arena_slice =
                             Some(writer.committed_slice(first_byte_pos, end_byte_pos));
+                    }
+
+                    // Initialize AckQueue BEFORE submitting to the local journal so fast
+                    // `on_journal_durable` callbacks never observe `ack_queue == None`.
+                    if needs_ack_queue && !entries.is_empty() {
+                        let _ = stream.init_ack_queue(
+                            epoch,
+                            replica.required_secondary_acks(),
+                            self.replication_timeout,
+                        );
+                    }
+
+                    // Submit pre-reserved journal records BEFORE committing producer
+                    // sequences or enqueueing PendingAcks so failures fail closed cleanly.
+                    if uses_journal && !entries.is_empty() {
+                        let batch_extent_id = entries[0].extent_id;
+                        let submit_res = if let Some(journal_res) = batch_journal_res.take() {
+                            let mut j_recs = Vec::with_capacity(4);
+                            if let Some(init_rec) = self.build_journal_init_record(
+                                stream,
+                                &view,
+                                batch_extent_id,
+                                epoch,
+                                replica.replication_factor,
+                            ) {
+                                j_recs.push(init_rec);
+                            }
+                            let j_seqs: Vec<EntrySequence> =
+                                if entries.iter().any(|e| e.sequence.is_enabled()) {
+                                    entries.iter().map(|e| e.sequence).collect()
+                                } else {
+                                    Vec::new()
+                                };
+                            let raw_slice = batch_arena_slice.clone().unwrap_or_default();
+                            self.push_chunked_journal_append_records(
+                                &mut j_recs,
+                                stream_id,
+                                epoch,
+                                batch_extent_id,
+                                entries[0].offset.0,
+                                entries[0].byte_pos,
+                                &raw_slice,
+                                entries.len() as u32,
+                                &j_seqs,
+                            )
+                            .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
+                        } else {
+                            Err((
+                                ErrorCode::InternalError,
+                                "missing journal reservation for JournalS3 batch".to_string(),
+                            ))
+                        };
+                        if let Err((code, msg)) = submit_res {
+                            journal_submit_failed = true;
+                            for entry in &entries {
+                                deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
+                                    Frame::append_ack_error(
+                                        entry.request_id,
+                                        stream_id,
+                                        epoch,
+                                        entry.extent_id,
+                                        code,
+                                        &msg,
+                                    ),
+                                )));
+                            }
+                        }
+                    }
+
+                    if !journal_submit_failed {
+                        for entry in &entries {
+                            if entry.sequence.is_enabled() {
+                                stream.record_producer_committed_with_state(
+                                    state,
+                                    entry.sequence,
+                                    entry.offset.0,
+                                    entry.offset_span,
+                                    entry.timestamp_ms,
+                                    now_ms,
+                                    self.producer_id_expiration_ms,
+                                );
+                            }
+                        }
                     }
                     Ok(())
                 });
@@ -422,7 +535,7 @@ impl ExtentNodeStore {
                             offset_span,
                             timestamp_ms,
                         } => {
-                            let already_quorum = is_standalone
+                            let already_quorum = (!uses_journal && is_standalone)
                                 || stream.quorum_committed_offset(epoch, false).0 > last_offset;
                             if already_quorum || response_tx.is_none() {
                                 let ack = Frame::new(
@@ -504,12 +617,12 @@ impl ExtentNodeStore {
                     }
                 }
 
-                if !entries.is_empty() {
+                if !entries.is_empty() && !journal_submit_failed {
                     let total_bytes: u64 = entries.iter().map(|e| e.payload_len as u64).sum();
                     self.metrics
                         .record_primary_append(entries.len() as u64, total_bytes);
 
-                    if is_standalone {
+                    if !needs_ack_queue {
                         for entry in &entries {
                             let ack = Frame::new(
                                 VariableHeader::AppendAck {
@@ -573,6 +686,9 @@ impl ExtentNodeStore {
                                     created_at: now,
                                     received_at,
                                 });
+                            }
+                            if uses_journal {
+                                aq.try_drain_quorum();
                             }
                         }
                         if view.has_secondaries() {

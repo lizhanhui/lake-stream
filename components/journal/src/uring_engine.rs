@@ -32,12 +32,16 @@ use crate::tracker::ExtentPinTracker;
 use crate::{CompletionSink, EngineCmd, JournalStats};
 
 const EVENTFD_USER_DATA: u64 = u64::MAX;
-const SUPERBLOCK_USER_DATA: u64 = u64::MAX - 1;
+const SUPERBLOCK_WRITE_UD: u64 = u64::MAX - 1;
+const SUPERBLOCK_FSYNC_UD: u64 = u64::MAX - 2;
 const PAD_WRAP_FLAG: u64 = 1u64 << 62;
+const FSYNC_FLAG: u64 = 1u64 << 61;
+const PAD_LSN_MASK: u64 = (1u64 << 61) - 1;
 const SUPERBLOCK_CHECKPOINT_DELTA_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
 const RECLAIM_NORMAL_COOLDOWN: Duration = Duration::from_secs(2);
 const RECLAIM_URGENT_COOLDOWN: Duration = Duration::from_millis(200);
 const RECLAIM_MAX_PER_WAVE: usize = 32;
+const RING_FULL_WARN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Durable notification emitted to `CompletionSink` once a batch joins the
 /// contiguous `durable_lsn` prefix.
@@ -57,6 +61,9 @@ struct InFlightBatch {
     notifications: SmallVec<[DurableNotification; 8]>,
     sync_waiters: SmallVec<[crossbeam_channel::Sender<Result<(), String>>; 2]>,
     is_pad_wrap: bool,
+    /// Set once the `WriteFixed` CQE succeeds (`!rwf_dsync_supported` waits for
+    /// the linked `Fsync(DATASYNC)` CQE before advancing `durable_lsn`).
+    write_ok: bool,
 }
 
 struct CompletedBatch {
@@ -138,6 +145,7 @@ pub(crate) struct UringInitParams<C: CompletionSink> {
     pub(crate) io_depth: usize,
     pub(crate) max_batch_bytes: usize,
     pub(crate) reclaim_high_watermark_ratio: f64,
+    pub(crate) force_disable_rwf_dsync: bool,
     pub(crate) tracker: ExtentPinTracker,
     pub(crate) rx: Receiver<EngineCmd>,
     pub(crate) wakeup: Arc<ReactorWakeup>,
@@ -173,10 +181,11 @@ fn probe_rwf_dsync(file: &File, sb: &Superblock) -> bool {
 pub(crate) fn spawn_uring_reactor<C: CompletionSink>(
     params: UringInitParams<C>,
 ) -> Result<JoinHandle<()>, JournalError> {
-    let rwf_dsync_supported = probe_rwf_dsync(&params.file, &params.superblock);
+    let rwf_dsync_supported =
+        !params.force_disable_rwf_dsync && probe_rwf_dsync(&params.file, &params.superblock);
     if !rwf_dsync_supported {
         warn!(
-            "RWF_DSYNC unsupported on journal backing filesystem; using io_uring WriteFixed + linked Fsync(DATASYNC)"
+            "RWF_DSYNC disabled or unsupported on journal backing filesystem; using io_uring WriteFixed + linked Fsync(DATASYNC)"
         );
     }
 
@@ -211,6 +220,7 @@ fn run_reactor<C: CompletionSink>(
         io_depth,
         max_batch_bytes,
         reclaim_high_watermark_ratio,
+        force_disable_rwf_dsync: _,
         mut tracker,
         rx,
         wakeup,
@@ -269,8 +279,13 @@ fn run_reactor<C: CompletionSink>(
     let mut pending_sync_waiters: SmallVec<[crossbeam_channel::Sender<Result<(), String>>; 2]> =
         SmallVec::new();
     let mut sb_in_flight = false;
+    let mut sb_write_ok = false;
+    let mut sb_inflight_tail = persisted_tail_lsn;
     let mut sb_pending_tail: Option<u64> = None;
+    let mut last_ring_full_warn: Option<Instant> = None;
     let mut eventfd_armed = false;
+    let sb_checkpoint_delta =
+        SUPERBLOCK_CHECKPOINT_DELTA_BYTES.min((ring_bytes / 4).max(BLOCK_SIZE as u64));
     let mut shutting_down = false;
     let mut shutdown_ack: Option<crossbeam_channel::Sender<()>> = None;
 
@@ -304,9 +319,11 @@ fn run_reactor<C: CompletionSink>(
                     let new_tail = tracker.unpin_extent(stream_id, extent_id, durable_lsn);
                     if new_tail > tail_lsn {
                         tail_lsn = new_tail;
-                        tail_lsn_atomic.store(tail_lsn, Ordering::Release);
-                        if tail_lsn.saturating_sub(persisted_tail_lsn)
-                            >= SUPERBLOCK_CHECKPOINT_DELTA_BYTES
+                        // Never expose unpersisted `tail_lsn` to admission; `tail_lsn_atomic`
+                        // tracks `persisted_tail_lsn` once the superblock write+sync completes.
+                        if tail_lsn.saturating_sub(persisted_tail_lsn) >= sb_checkpoint_delta
+                            || next_write_lsn.saturating_sub(persisted_tail_lsn)
+                                >= high_watermark_bytes
                         {
                             sb_pending_tail = Some(tail_lsn);
                         }
@@ -316,15 +333,18 @@ fn run_reactor<C: CompletionSink>(
                     let new_tail = tracker.unpin_stream(stream_id, durable_lsn);
                     if new_tail > tail_lsn {
                         tail_lsn = new_tail;
-                        tail_lsn_atomic.store(tail_lsn, Ordering::Release);
-                        if tail_lsn.saturating_sub(persisted_tail_lsn)
-                            >= SUPERBLOCK_CHECKPOINT_DELTA_BYTES
+                        if tail_lsn.saturating_sub(persisted_tail_lsn) >= sb_checkpoint_delta
+                            || next_write_lsn.saturating_sub(persisted_tail_lsn)
+                                >= high_watermark_bytes
                         {
                             sb_pending_tail = Some(tail_lsn);
                         }
                     }
                 }
                 EngineCmd::TriggerReclaim => {
+                    if tail_lsn > persisted_tail_lsn && !sb_in_flight {
+                        sb_pending_tail = Some(tail_lsn);
+                    }
                     let targets = tracker.collect_reclaim_candidates(
                         next_write_lsn,
                         Instant::now(),
@@ -355,15 +375,34 @@ fn run_reactor<C: CompletionSink>(
             }
         }
 
+        // If impaired by an earlier fatal I/O error, discard queued records and
+        // fail sync waiters promptly so `shutdown()` never hangs.
+        if impaired.load(Ordering::Acquire) {
+            if !pending_records.is_empty() {
+                let mut dropped = 0u64;
+                while let Some((_, rb)) = pending_records.pop_front() {
+                    dropped = dropped.saturating_add(rb);
+                }
+                if dropped > 0 {
+                    queued_bytes_atomic.fetch_sub(dropped, Ordering::AcqRel);
+                }
+            }
+            for w in pending_sync_waiters.drain(..) {
+                let _ = w.send(Err("journal engine impaired by fatal I/O error".to_string()));
+            }
+        }
+
         // 2. Pack pending records into free DMA slots (pipelined group-commit).
         let mut submitted_any = false;
+        let mut blocked_on_capacity_or_pad = false;
         while !pending_records.is_empty()
             && !free_slots.is_empty()
             && !impaired.load(Ordering::Acquire)
         {
             let slot_idx = free_slots.pop_front().unwrap();
-            // Check ring headroom BEFORE popping records from `pending_records` so
-            // we never lose queued records while awaiting an `UnpinExtent` command.
+            // Check ring headroom against `persisted_tail_lsn` (never unpersisted
+            // `tail_lsn`) BEFORE popping records so we never overwrite a physical
+            // slot referenced by the last durable superblock.
             let ring_off = next_write_lsn % ring_bytes;
             let first_rec_aligned =
                 align_up_4k(BATCH_HEADER_SIZE + pending_records.front().unwrap().0.encoded_len());
@@ -371,18 +410,26 @@ fn run_reactor<C: CompletionSink>(
             if ring_off + (first_rec_aligned as u64) > ring_bytes {
                 pad_bytes_est = ring_bytes - ring_off;
             }
-            let used_now = next_write_lsn.saturating_sub(tail_lsn);
+            let used_now = next_write_lsn.saturating_sub(persisted_tail_lsn);
             if pad_bytes_est > 0 && !pad_in_flight.is_empty() {
                 // Wait for the previous PadWrap SQE to finish before reusing `pad_buf`.
                 free_slots.push_front(slot_idx);
+                blocked_on_capacity_or_pad = true;
                 break;
             }
             if used_now + pad_bytes_est + (first_rec_aligned as u64) > ring_bytes {
                 free_slots.push_front(slot_idx);
+                blocked_on_capacity_or_pad = true;
+                // If unpinned tail is waiting to be persisted, flush superblock now
+                // so `persisted_tail_lsn` advances and unblocks admission safely.
+                if tail_lsn > persisted_tail_lsn && !sb_in_flight {
+                    sb_pending_tail = Some(tail_lsn);
+                }
                 // Urgently notify oldest pinned extents so they seal & flush to S3.
+                let now = Instant::now();
                 let targets = tracker.collect_reclaim_candidates(
                     next_write_lsn,
-                    Instant::now(),
+                    now,
                     RECLAIM_URGENT_COOLDOWN,
                     RECLAIM_MAX_PER_WAVE,
                 );
@@ -392,9 +439,14 @@ fn run_reactor<C: CompletionSink>(
                         .fetch_add(targets.len() as u64, Ordering::Relaxed);
                     sink.on_reclaim_needed(&targets);
                 }
-                warn!(
-                    "journal ring buffer full inside reactor (used={used_now}, cap={ring_bytes}); awaiting unpin"
-                );
+                if last_ring_full_warn
+                    .is_none_or(|t| now.saturating_duration_since(t) >= RING_FULL_WARN_INTERVAL)
+                {
+                    warn!(
+                        "journal ring buffer full inside reactor (used={used_now}, cap={ring_bytes}, logical_tail={tail_lsn}, persisted_tail={persisted_tail_lsn}); awaiting superblock/unpin"
+                    );
+                    last_ring_full_warn = Some(now);
+                }
                 break;
             }
 
@@ -485,16 +537,23 @@ fn run_reactor<C: CompletionSink>(
                 pad_buf.fill(0);
                 pad_hdr.encode_into(pad_buf);
                 let pad_phys = RING_DATA_OFFSET + (pad_lsn % ring_bytes);
-                let pad_ud = PAD_WRAP_FLAG | (pad_lsn & !PAD_WRAP_FLAG);
-                push_write_sqe(
+                let pad_ud = PAD_WRAP_FLAG | (pad_lsn & PAD_LSN_MASK);
+                if let Err(e) = push_write_sqe(
                     &mut ring,
                     pad_buf.as_ptr(),
                     BLOCK_SIZE as u32,
                     pad_buf_idx,
                     pad_phys,
                     pad_ud,
+                    pad_ud | FSYNC_FLAG,
                     rwf_dsync_supported,
-                );
+                ) {
+                    error!("journal PadWrap SQ submission failed: {e}");
+                    impaired.store(true, Ordering::Release);
+                    sink.on_fatal_io_error(&format!("journal PadWrap SQ submission failed: {e}"));
+                    free_slots.push_front(slot_idx);
+                    break;
+                }
                 pad_in_flight.insert(
                     pad_ud,
                     InFlightBatch {
@@ -505,6 +564,7 @@ fn run_reactor<C: CompletionSink>(
                         notifications: SmallVec::new(),
                         sync_waiters: SmallVec::new(),
                         is_pad_wrap: true,
+                        write_ok: false,
                     },
                 );
                 next_write_lsn += pad_bytes;
@@ -528,15 +588,22 @@ fn run_reactor<C: CompletionSink>(
             }
 
             let phys_off = RING_DATA_OFFSET + (batch_lsn % ring_bytes);
-            push_write_sqe(
+            if let Err(e) = push_write_sqe(
                 &mut ring,
                 buf.as_ptr(),
                 aligned_bytes as u32,
                 slot_idx as u16,
                 phys_off,
                 slot_idx as u64,
+                (slot_idx as u64) | FSYNC_FLAG,
                 rwf_dsync_supported,
-            );
+            ) {
+                error!("journal WriteFixed SQ submission failed: {e}");
+                impaired.store(true, Ordering::Release);
+                sink.on_fatal_io_error(&format!("journal WriteFixed SQ submission failed: {e}"));
+                free_slots.push_front(slot_idx);
+                break;
+            }
 
             let waiters = if pending_records.is_empty() {
                 std::mem::take(&mut pending_sync_waiters)
@@ -553,6 +620,7 @@ fn run_reactor<C: CompletionSink>(
                     notifications,
                     sync_waiters: waiters,
                     is_pad_wrap: false,
+                    write_ok: false,
                 },
             );
             next_write_lsn = end_lsn;
@@ -560,7 +628,7 @@ fn run_reactor<C: CompletionSink>(
             if popped_reserved > 0 {
                 queued_bytes_atomic.fetch_sub(popped_reserved, Ordering::AcqRel);
             }
-            let used_after = next_write_lsn.saturating_sub(tail_lsn);
+            let used_after = next_write_lsn.saturating_sub(persisted_tail_lsn);
             stats.used_bytes.store(used_after, Ordering::Relaxed);
             stats.batches_total.fetch_add(1, Ordering::Relaxed);
             stats
@@ -574,8 +642,12 @@ fn run_reactor<C: CompletionSink>(
                 Ordering::Relaxed,
             );
             // Proactive tail reclamation: once ring usage crosses the high watermark,
-            // ask ExtentNode to seal & flush the oldest pinned extents ahead of wrap.
+            // checkpoint any unpersisted tail immediately and ask ExtentNode to seal
+            // & flush the oldest pinned extents ahead of wrap.
             if used_after >= high_watermark_bytes {
+                if tail_lsn > persisted_tail_lsn && !sb_in_flight {
+                    sb_pending_tail = Some(tail_lsn);
+                }
                 let reclaim_horizon = next_write_lsn
                     .saturating_sub(usable_ring_bytes.saturating_sub(reclaim_free_target_bytes));
                 let targets = tracker.collect_reclaim_candidates(
@@ -596,24 +668,33 @@ fn run_reactor<C: CompletionSink>(
 
         // 3. Submit ping-pong superblock update if tail advanced cleanly.
         if !sb_in_flight
+            && !impaired.load(Ordering::Acquire)
             && let Some(new_tail) = sb_pending_tail.take()
             && new_tail > persisted_tail_lsn
         {
             superblock.superblock_seq = superblock.superblock_seq.saturating_add(1);
             superblock.tail_lsn = new_tail;
+            sb_inflight_tail = new_tail;
+            sb_write_ok = false;
             let sb_buf = &mut buffers[sb_buf_idx as usize];
             superblock.encode_into(sb_buf);
-            push_write_sqe(
+            if let Err(e) = push_write_sqe(
                 &mut ring,
                 sb_buf.as_ptr(),
                 BLOCK_SIZE as u32,
                 sb_buf_idx,
                 superblock.physical_offset(),
-                SUPERBLOCK_USER_DATA,
+                SUPERBLOCK_WRITE_UD,
+                SUPERBLOCK_FSYNC_UD,
                 rwf_dsync_supported,
-            );
-            sb_in_flight = true;
-            submitted_any = true;
+            ) {
+                error!("journal superblock SQ submission failed: {e}");
+                impaired.store(true, Ordering::Release);
+                sink.on_fatal_io_error(&format!("journal superblock SQ submission failed: {e}"));
+            } else {
+                sb_in_flight = true;
+                submitted_any = true;
+            }
         }
 
         // 4. Clean shutdown check once all pending + in-flight writes and final superblock finish.
@@ -623,24 +704,33 @@ fn run_reactor<C: CompletionSink>(
             && pad_in_flight.is_empty()
             && !sb_in_flight
         {
-            if tail_lsn > persisted_tail_lsn {
+            if !impaired.load(Ordering::Acquire) && tail_lsn > persisted_tail_lsn {
                 sb_pending_tail = Some(tail_lsn);
                 continue;
             }
             for w in pending_sync_waiters.drain(..) {
-                let _ = w.send(Ok(()));
+                let res = if impaired.load(Ordering::Acquire) {
+                    Err("journal engine impaired by fatal I/O error".to_string())
+                } else {
+                    Ok(())
+                };
+                let _ = w.send(res);
             }
             if let Some(ack) = shutdown_ack.take() {
                 let _ = ack.send(());
             }
             info!(
-                "en-journal-uring reactor exited cleanly (durable_lsn={durable_lsn}, tail_lsn={tail_lsn})"
+                "en-journal-uring reactor exited cleanly (durable_lsn={durable_lsn}, persisted_tail_lsn={persisted_tail_lsn})"
             );
             return;
         }
 
         // 5. Submit SQEs and wait for at least 1 CQE (or eventfd wakeup) when no more work is ready.
-        let need_wait = (!submitted_any && pending_records.is_empty()) || free_slots.is_empty();
+        let need_wait = (!submitted_any
+            && (pending_records.is_empty()
+                || blocked_on_capacity_or_pad
+                || impaired.load(Ordering::Acquire)))
+            || free_slots.is_empty();
         if need_wait {
             arm_eventfd(&mut ring, &mut eventfd_armed);
             // Full SeqCst fence paired with `ReactorWakeup::wake()` prevents store-load
@@ -685,33 +775,96 @@ fn run_reactor<C: CompletionSink>(
                 wakeup.drain_eventfd();
                 continue;
             }
-            if ud == SUPERBLOCK_USER_DATA {
-                sb_in_flight = false;
-                if res == BLOCK_SIZE as i32 || (!rwf_dsync_supported && res == 0) {
-                    persisted_tail_lsn = superblock.tail_lsn;
-                } else if res < 0 {
-                    let err = std::io::Error::from_raw_os_error(-res);
-                    error!("journal superblock write failed: {err}");
+            if ud == SUPERBLOCK_WRITE_UD {
+                if res == BLOCK_SIZE as i32 {
+                    if rwf_dsync_supported {
+                        sb_in_flight = false;
+                        persisted_tail_lsn = sb_inflight_tail;
+                        tail_lsn_atomic.store(persisted_tail_lsn, Ordering::Release);
+                    } else {
+                        // Wait for linked SUPERBLOCK_FSYNC_UD before advancing persisted_tail_lsn.
+                        sb_write_ok = true;
+                    }
+                } else {
+                    if rwf_dsync_supported {
+                        sb_in_flight = false;
+                    }
+                    let msg = if res < 0 {
+                        format!(
+                            "journal superblock write failed: {}",
+                            std::io::Error::from_raw_os_error(-res)
+                        )
+                    } else {
+                        format!("journal superblock short write: {res}/{BLOCK_SIZE} bytes")
+                    };
+                    error!("{msg}");
                     impaired.store(true, Ordering::Release);
-                    sink.on_fatal_io_error(&format!("journal superblock write failed: {err}"));
+                    sink.on_fatal_io_error(&msg);
                 }
                 continue;
             }
-            if ud == u64::MAX - 2 {
-                // Linked Fsync CQE on fallback kernels without RWF_DSYNC.
-                if res < 0 {
-                    let err = std::io::Error::from_raw_os_error(-res);
-                    error!("journal linked fdatasync failed: {err}");
+            if ud == SUPERBLOCK_FSYNC_UD {
+                sb_in_flight = false;
+                if sb_write_ok && res >= 0 {
+                    persisted_tail_lsn = sb_inflight_tail;
+                    tail_lsn_atomic.store(persisted_tail_lsn, Ordering::Release);
+                } else if sb_write_ok && res < 0 {
+                    let msg = format!(
+                        "journal superblock linked fdatasync failed: {}",
+                        std::io::Error::from_raw_os_error(-res)
+                    );
+                    error!("{msg}");
                     impaired.store(true, Ordering::Release);
-                    sink.on_fatal_io_error(&format!("journal linked fdatasync failed: {err}"));
+                    sink.on_fatal_io_error(&msg);
+                }
+                sb_write_ok = false;
+                continue;
+            }
+
+            let is_fsync_cqe = (ud & FSYNC_FLAG) != 0;
+            let base_ud = ud & !FSYNC_FLAG;
+            let is_pad = (base_ud & PAD_WRAP_FLAG) != 0;
+
+            if !rwf_dsync_supported && !is_fsync_cqe {
+                // Linked fallback mode: WriteFixed completed into page cache. Keep
+                // the batch in-flight until the linked Fsync(DATASYNC) CQE returns.
+                let batch_opt = if is_pad {
+                    pad_in_flight.get_mut(&base_ud)
+                } else {
+                    in_flight.get_mut(&(base_ud as usize))
+                };
+                if let Some(batch) = batch_opt {
+                    if res >= 0 && (res as usize) == batch.expected_len {
+                        batch.write_ok = true;
+                    } else {
+                        let msg = if res < 0 {
+                            format!(
+                                "journal WriteFixed failed: {}",
+                                std::io::Error::from_raw_os_error(-res)
+                            )
+                        } else {
+                            format!(
+                                "journal short write: wrote {res} of {} bytes",
+                                batch.expected_len
+                            )
+                        };
+                        error!("{msg}");
+                        impaired.store(true, Ordering::Release);
+                        for w in batch.sync_waiters.drain(..) {
+                            let _ = w.send(Err(msg.clone()));
+                        }
+                        sink.on_fatal_io_error(&msg);
+                    }
                 }
                 continue;
             }
 
-            let finished = if (ud & PAD_WRAP_FLAG) != 0 {
-                pad_in_flight.remove(&ud)
+            // Terminal CQE for this batch: either single WriteFixed(RWF_DSYNC) or
+            // the linked Fsync(DATASYNC) CQE when `!rwf_dsync_supported`.
+            let finished = if is_pad {
+                pad_in_flight.remove(&base_ud)
             } else {
-                let slot_idx = ud as usize;
+                let slot_idx = base_ud as usize;
                 let item = in_flight.remove(&slot_idx);
                 if item.is_some() {
                     free_slots.push_back(slot_idx);
@@ -723,24 +876,38 @@ fn run_reactor<C: CompletionSink>(
                 continue;
             };
 
-            if res < 0 || (res as usize) != batch.expected_len {
-                let msg = if res < 0 {
-                    format!(
-                        "journal WriteFixed failed: {}",
-                        std::io::Error::from_raw_os_error(-res)
-                    )
-                } else {
-                    format!(
-                        "journal short write: wrote {res} of {} bytes",
-                        batch.expected_len
-                    )
-                };
-                error!("{msg}");
-                impaired.store(true, Ordering::Release);
-                for w in batch.sync_waiters {
-                    let _ = w.send(Err(msg.clone()));
+            let ok = if is_fsync_cqe {
+                batch.write_ok && res >= 0
+            } else {
+                res >= 0 && (res as usize) == batch.expected_len
+            };
+            if !ok {
+                // If `!batch.write_ok` on an fsync CQE, the WriteFixed failure was
+                // already reported and waiters failed; only report fresh fsync/write errors.
+                if !is_fsync_cqe || batch.write_ok {
+                    let msg = if is_fsync_cqe {
+                        format!(
+                            "journal linked fdatasync failed: {}",
+                            std::io::Error::from_raw_os_error(-res)
+                        )
+                    } else if res < 0 {
+                        format!(
+                            "journal WriteFixed failed: {}",
+                            std::io::Error::from_raw_os_error(-res)
+                        )
+                    } else {
+                        format!(
+                            "journal short write: wrote {res} of {} bytes",
+                            batch.expected_len
+                        )
+                    };
+                    error!("{msg}");
+                    impaired.store(true, Ordering::Release);
+                    for w in batch.sync_waiters {
+                        let _ = w.send(Err(msg.clone()));
+                    }
+                    sink.on_fatal_io_error(&msg);
                 }
-                sink.on_fatal_io_error(&msg);
                 continue;
             }
 
@@ -785,9 +952,10 @@ fn run_reactor<C: CompletionSink>(
             (in_flight.len() + pad_in_flight.len()) as u64,
             Ordering::Relaxed,
         );
-        stats
-            .used_bytes
-            .store(next_write_lsn.saturating_sub(tail_lsn), Ordering::Relaxed);
+        stats.used_bytes.store(
+            next_write_lsn.saturating_sub(persisted_tail_lsn),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -798,36 +966,52 @@ fn push_write_sqe(
     len: u32,
     buf_index: u16,
     phys_offset: u64,
-    user_data: u64,
+    write_user_data: u64,
+    fsync_user_data: u64,
     rwf_dsync_supported: bool,
-) {
-    let mut sqe = opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
-        .offset(phys_offset)
-        .build()
-        .user_data(user_data);
+) -> Result<(), String> {
+    let required_sqes = if rwf_dsync_supported { 1 } else { 2 };
+    let sq_free = {
+        let sq = ring.submission();
+        sq.capacity() - sq.len()
+    };
+    if sq_free < required_sqes {
+        ring.submit()
+            .map_err(|e| format!("io_uring submit to free SQ slots failed: {e}"))?;
+    }
 
     if rwf_dsync_supported {
-        sqe = opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
+        let sqe = opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
             .offset(phys_offset)
             .rw_flags(libc::RWF_DSYNC)
             .build()
-            .user_data(user_data);
+            .user_data(write_user_data);
         // SAFETY: `ptr` belongs to fixed registered buffer `buf_index` which remains
         // exclusively owned by this in-flight slot until its CQE is reaped.
         unsafe {
-            let _ = ring.submission().push(&sqe);
+            ring.submission()
+                .push(&sqe)
+                .map_err(|_| "io_uring SQ full pushing WriteFixed(RWF_DSYNC)".to_string())?;
         }
     } else {
-        sqe = sqe.flags(squeue::Flags::IO_LINK);
+        let sqe = opcode::WriteFixed::new(types::Fixed(0), ptr, len, buf_index)
+            .offset(phys_offset)
+            .build()
+            .flags(squeue::Flags::IO_LINK)
+            .user_data(write_user_data);
         let fsync_sqe = opcode::Fsync::new(types::Fixed(0))
             .flags(types::FsyncFlags::DATASYNC)
             .build()
-            .user_data(u64::MAX - 2);
-        // SAFETY: `ptr` belongs to fixed registered buffer `buf_index` owned until CQE.
+            .user_data(fsync_user_data);
+        // SAFETY: `ptr` belongs to fixed registered buffer `buf_index` owned until
+        // both the WriteFixed and linked Fsync CQEs are reaped.
         unsafe {
             let mut sq = ring.submission();
-            let _ = sq.push(&sqe);
-            let _ = sq.push(&fsync_sqe);
+            sq.push(&sqe)
+                .map_err(|_| "io_uring SQ full pushing linked WriteFixed".to_string())?;
+            sq.push(&fsync_sqe)
+                .map_err(|_| "io_uring SQ full pushing linked Fsync".to_string())?;
         }
     }
+    Ok(())
 }

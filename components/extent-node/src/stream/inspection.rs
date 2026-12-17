@@ -148,7 +148,7 @@ impl Stream {
         let cur_epoch = view.epoch;
         let need_cur_epoch_start = view
             .primary_replica_at(cur_epoch)
-            .is_some_and(|ri| !ri.is_standalone());
+            .is_some_and(|ri| !ri.is_standalone() || view.storage_class.uses_journal());
         let local_max = view.max_end_offset().0;
         let extent = view.find_extent(extent_id).cloned();
         let ext_quorum_sealed = extent.as_ref().is_none_or(|e| e.is_quorum_sealed());
