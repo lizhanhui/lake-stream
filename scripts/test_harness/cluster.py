@@ -13,7 +13,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable
+from typing import Callable, Iterable, Mapping
 
 from .inventory import ClusterInventory, HostSpec, ResolvedCredentials
 from .ssh import SshError, SshExecutor
@@ -35,6 +35,11 @@ class ClusterProfile:
     max_memory_bytes: int | None = None
     flush_interval_secs: int = 60
     flushed_cache_ttl_secs: int = 60
+    enable_journal: bool = False
+    journal_size_bytes: int = 64 * 1024 * 1024
+    journal_io_depth: int = 64
+    journal_max_batch_bytes: int = 512 * 1024
+    journal_direct_io: bool = True
     s3_compression: str | None = None
     s3_flush_concurrency: int | None = None
     downstream_conns_per_peer: int = 4
@@ -78,6 +83,45 @@ def _toml_str_list(items: Iterable[str]) -> str:
 
 def _toml_int_list(items: Iterable[int]) -> str:
     return "[" + ", ".join(str(x) for x in items) + "]"
+
+
+def journal_ring_path(host: HostSpec) -> str:
+    """Per-node journal ring. Wiped on cluster start; kept across ExtentNode restart."""
+    return f"{host.work_dir}/journal/{host.effective_node_id}.ring"
+
+
+def nodes_meet_liveness(
+    nodes: list[dict[str, object]],
+    expected_count: int,
+    *,
+    previous_incarnations: Mapping[str, int] | None = None,
+    require_journal_enabled: bool = False,
+) -> bool:
+    """Check whether ``lsctl describe extent-node`` satisfies liveness/rejoin criteria.
+
+    When ``previous_incarnations`` is provided (mapping ``node_id -> old_incarnation_id``),
+    every tracked node must be ``Alive`` with a non-zero ``incarnation_id`` different from
+    its pre-kill value so a stale pre-kill ``Alive`` row cannot satisfy post-restart readiness.
+    """
+    alive = [
+        n
+        for n in nodes
+        if str(n.get("state", "")).lower() == "alive"
+        and (not require_journal_enabled or bool(n.get("journal_enabled", False)))
+    ]
+    if len(alive) < expected_count:
+        return False
+    if previous_incarnations:
+        by_id = {str(n.get("node_id", "")): n for n in alive}
+        for node_id, old_inc in previous_incarnations.items():
+            node = by_id.get(node_id)
+            if node is None:
+                return False
+            raw_inc = node.get("incarnation_id", 0)
+            new_inc = int(raw_inc) if isinstance(raw_inc, (int, float, str)) else 0
+            if new_inc == 0 or new_inc == old_inc:
+                return False
+    return True
 
 
 def sanitize_identifier(raw: str) -> str:
@@ -217,6 +261,14 @@ def render_extent_node_toml(
         ])
         if endpoint:
             lines.append(f"s3_endpoint = {_toml_str(endpoint)}")
+    if profile.enable_journal:
+        lines.extend([
+            f"journal_path = {_toml_str(journal_ring_path(host))}",
+            f"journal_size_bytes = {profile.journal_size_bytes}",
+            f"journal_io_depth = {profile.journal_io_depth}",
+            f"journal_max_batch_bytes = {profile.journal_max_batch_bytes}",
+            f"journal_direct_io = {_toml_bool(profile.journal_direct_io)}",
+        ])
 
     return "\n".join(lines) + "\n"
 
@@ -542,6 +594,21 @@ class ClusterManager:
         for sm in self.inv.stream_managers():
             self.ssh.run(sm, f"rm -rf {shlex.quote(self.raft_dir(sm))}", check=True)
 
+    def reset_journal_files(self) -> None:
+        """Remove per-node journal rings so a case starts from an empty buffer.
+
+        Restarted ExtentNodes reuse the same path and replay whatever was
+        durably written before SIGKILL.
+        """
+        for en in self.inv.extent_nodes():
+            path = journal_ring_path(en)
+            parent = str(Path(path).parent)
+            self.ssh.run(
+                en,
+                f"mkdir -p {shlex.quote(parent)} && rm -f {shlex.quote(path)}",
+                check=True,
+            )
+
     def _cleanup_case_logs_and_pids(self) -> None:
         for host in self.inv.hosts:
             self.ssh.run(
@@ -688,6 +755,8 @@ class ClusterManager:
         *,
         expected_count: int | None = None,
         timeout_secs: float = 30.0,
+        previous_incarnations: Mapping[str, int] | None = None,
+        require_journal_enabled: bool = False,
     ) -> list[dict[str, object]]:
         """Poll ``lsctl -o json describe extent-node`` until all expected ENs are Alive."""
         expected = expected_count if expected_count is not None else len(self.inv.extent_nodes())
@@ -706,12 +775,13 @@ class ClusterManager:
             if res.returncode == 0 and res.stdout.strip():
                 try:
                     nodes = json.loads(res.stdout)
-                    if isinstance(nodes, list):
-                        alive = [
-                            n for n in nodes if str(n.get("state", "")).lower() == "alive"
-                        ]
-                        if len(alive) >= expected:
-                            return nodes
+                    if isinstance(nodes, list) and nodes_meet_liveness(
+                        nodes,
+                        expected,
+                        previous_incarnations=previous_incarnations,
+                        require_journal_enabled=require_journal_enabled,
+                    ):
+                        return nodes
                 except json.JSONDecodeError as exc:
                     last_err = str(exc)
             else:
@@ -765,6 +835,8 @@ class ClusterManager:
             self.reset_mysql_database(db_name)
         if backend == "raft":
             self.reset_raft_dirs()
+        if profile.enable_journal:
+            self.reset_journal_files()
 
         sms = self.inv.stream_managers()
         active_sms = sms[:1] if backend == "mysql" else sms

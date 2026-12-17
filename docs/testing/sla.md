@@ -6,6 +6,8 @@ Section 3.4 is the current re-run: the same 12-case matrix on **`v0.24.0` (`deve
 
 For earlier baselines (`v0.17.0` / `9a01e1b`, `b4480d8`, `b2da499`, `v0.14.0` / `830a524`) and the `StreamClient` stale-socket fix progression, see [docs/testing/sla-history.md](sla-history.md). The `v0.23.0` tables in section 3 stay in place as the previous single-backend baseline.
 
+Section 6 defines the `JournalS3` RPO suite `J1`–`J3`. It checks `RPO = 0` at `RF = 1`, `RF = 2`, and `RF = 3` after every ExtentNode is `SIGKILL`ed before S3 flush. That section is the suite contract; pass counts come from a later harness run ([docs/plan/journal-s3-rpo.md](../plan/journal-s3-rpo.md)).
+
 ---
 
 ## 1. RTO & RPO Goals
@@ -19,8 +21,11 @@ For earlier baselines (`v0.17.0` / `9a01e1b`, `b4480d8`, `b2da499`, `v0.14.0` / 
 | **Single StreamManager crash** | Multi-SM (`>= 2` instances) + HA MySQL | **0 records** | StreamManager is stateless (all metadata in MySQL); data plane writes continue autonomously during SM failover. |
 | **Simultaneous majority / full-cluster RAM loss** (`>= RF/2 + 1` nodes lost concurrently) | `RF >= 2`, `StorageClass::S3` | **`<= flush_interval_secs`** (default **60 s**; tunable to **10–30 s**) | Active extents reside in replicated RAM without local WAL; time-based sealing (`flush_interval_secs`) and size-based rollovers (`min_extent_capacity`–`max_extent_capacity`) bound the unflushed S3 window. |
 | **Single ExtentNode crash** | `RF = 1`, `StorageClass::S3` | **`<= flush_interval_secs`** (default **60 s**) | No secondary replica; unflushed active extent is lost on abrupt crash (graceful `SIGTERM` seals and drains to S3 within `shutdown_flush_timeout_secs`). Not recommended for zero-RPO workloads. |
+| **Single ExtentNode crash / power loss** (`SIGKILL`) | `RF = 1`, `StorageClass::JournalS3` | **0 records** | Client ACK waits for Primary `RWF_DSYNC`. Restart replays the local ring. StreamManager accepts the recovered end offset on the `RF = 1` fast path, then flushes that extent to S3. **Suite `J1`.** |
+| **Simultaneous data-plane power loss** (every ExtentNode `SIGKILL` before S3 flush; StreamManager metadata stays up) | `RF = 2`, `StorageClass::JournalS3` | **0 records** | Secondaries answer `UnknownStream`. StreamManager seals at the Primary `recovered_from_journal` end offset and flushes to S3. **Suite `J2`.** |
+| **Simultaneous data-plane power loss** (every ExtentNode `SIGKILL` before S3 flush; StreamManager metadata stays up) | `RF = 3`, `StorageClass::JournalS3` | **0 records** | Same Primary-journal fallback as `RF = 2` once every Secondary reports `UnknownStream`. **Suite `J3`.** |
 
-> **Fail-closed safety guarantee:** If fewer than `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` surviving secondaries respond during a Primary outage (e.g., 2 of 3 nodes down under `RF = 3`), StreamManager refuses to seal and advance the epoch rather than risking silent data loss.
+> **Fail-closed safety guarantee:** If fewer than `fallback_seal_quorum(rf) = rf - (rf / 2 + 1) + 1` surviving secondaries respond during a Primary outage (e.g., 2 of 3 nodes down under `RF = 3`), StreamManager refuses to seal and advance the epoch rather than risking silent data loss. `StorageClass::JournalS3` full data-plane reboot is the path where every Secondary answers `UnknownStream` and the restarted Primary answers `recovered_from_journal`: StreamManager then seals at the journal end offset (`J2`, `J3`). `RF = 1` accepts that Primary response directly (`J1`).
 
 ### 1.2 Recovery Time Objective (RTO) — Single ExtentNode Outage & Restart
 
@@ -286,3 +291,49 @@ Three voters, `raft_heartbeat_interval_ms = 150`, election timeout `450–900 ms
    - Balanced (`<= 10.5 s` idle Primary RTO, Helm default): `heartbeat_interval_ms = 5000`, `heartbeat_check_interval_ms = 3000`.
 5. **Prefer graceful `SIGTERM` / `lsctl isolate` for planned maintenance / rolling upgrades:** Triggers synchronous `IsolateNode` evacuation and S3 drain (`shutdown_flush_timeout_secs`), achieving **`18–39 ms`** failover with **`0` write errors**; gate rolling restarts on `/readyz` (`/cluster/drain-safe`) (`CARBON-009`).
 6. **Size `flush_interval_secs` and `metadata_retention_secs` together:** Default `flush_interval_secs = 60 s` bounds catastrophic RAM RPO; set `metadata_retention_secs` (Helm default `259200 s` / 3 days) slightly shorter than your S3 bucket lifecycle TTL so StreamManager stops routing to expired objects before S3 deletes them (`CARBON-015`).
+7. **Use `storage-class=JournalS3` for zero RPO, including `RF = 1`:** Place those streams on `journal_enabled` ExtentNodes whose `journal_path` is durable local storage. Suites `J1`–`J3` `SIGKILL` every ExtentNode before S3 flush and require every acknowledged record back after journal replay.
+
+---
+
+## 6. JournalS3 RPO = 0 Suite (`J1`–`J3`)
+
+`StorageClass::JournalS3` gates each client ACK on Primary local journal durability (`WriteFixed` + `O_DIRECT` + `RWF_DSYNC`) and, when `RF >= 2`, on write quorum. `J1`–`J3` prove those acknowledged records survive loss of every ExtentNode's RAM before any extent reaches S3.
+
+| ID | RF | Storage class | Fault | Pass |
+|---|---:|---|---|---|
+| **J1** | 1 | `JournalS3` | `SIGKILL` every ExtentNode, then restart each process on the same journal file | `missing_acked = 0`, `corrupted = 0`, `offset_gaps = 0`, `pre_kill_acked > 0`, and each stream's pre-kill extent is `Flushed` |
+| **J2** | 2 | `JournalS3` | Same power loss | Same invariants |
+| **J3** | 3 | `JournalS3` | Same power loss | Same invariants |
+
+Both metadata backends (`mysql` and `raft`) run the three cases. A case skips when the inventory has fewer ExtentNodes than its RF. StreamManager stays up for the whole case; only ExtentNode processes are killed.
+
+### 6.1 Why this fault isolates the journal
+
+- `flush_interval_secs = 0` disables time-based seal.
+- The bench writes 3 streams × 128 records × 1 KiB, under the 4 MiB `min_capacity`, so size-based rollover does not seal.
+- Before `OUTAGE_START`, `failover_bench` fails if any extent is already `Immutable` or `Flushed`.
+- Heartbeat and controller intervals are 30 s, and `secondary_heal_grace_secs = 0` disables Primary-driven `HealReplica` (`0x1D`). SSH kills hosts back-to-back; without both settings, SM or a still-alive `RF = 2` Primary could seal a half-stopped replica set from live RAM and hide the journal path.
+- After restarting every ExtentNode, the harness waits until `lsctl describe extent-node` reports each node `Alive` with `journal_enabled = true` and a **new `incarnation_id`** (not the stale pre-kill `Alive` row) before writing `RESTART_START`. Replay finishes before `Connect`, so `StreamClient::seal` observes `recovered_from_journal`.
+- `RF = 1` takes the Primary fast path. `RF = 2` and `RF = 3` fall back to that Primary journal when every Secondary returns `UnknownStream`.
+
+The journal file is `{work_dir}/journal/{node_id}.ring` (64 MiB). The harness deletes it when the case starts and leaves it in place across the kill and restart. On the `tx-3node` inventory, `work_dir` is `/data/lake-stream-harness`.
+
+### 6.2 Procedure
+
+1. Start StreamManager and every ExtentNode with `journal_path` set, `flush_interval_secs = 0`, and `secondary_heal_grace_secs = 0`.
+2. `failover_bench` (`FAILOVER_MODE=power_loss`, `FAILOVER_STORAGE_CLASS=journal_s3`) creates the streams, appends until each record is ACKed, and checks that every extent is still `Mutable`.
+3. The harness snapshots each ExtentNode's pre-kill `incarnation_id`, writes `OUTAGE_START`, sends `SIGKILL` to every ExtentNode back-to-back, and waits until each process is gone.
+4. The harness restarts every ExtentNode on the same ring file and waits until `lsctl describe extent-node` shows every node `Alive` with `journal_enabled = true` and a fresh `incarnation_id`.
+5. The harness writes `RESTART_START`. The bench seals each stream at its initial epoch, waits until the pre-kill extent is `Flushed` with an `s3_key` and `end_offset >= 128`, appends 5 post-recovery records per stream, and reads `0..=max_acked`.
+
+`FAILOVER_BENCH_RESULT: PASS` plus `JOURNAL_RPO` / `VERIFY_SUMMARY` must show `missing_acked = 0`, `corrupted = 0`, `gaps = 0`, `pre_kill_acked > 0`, and `flushed` extents covering every stream. There is no active writer during the outage, so the `active`-mode `outage_write_errs == 0` gate does not apply.
+
+### 6.3 Reproduce
+
+```bash
+python3 scripts/run_cluster_tests.py run \
+  --cluster scripts/test_harness/clusters/tx-3node.toml \
+  --env-file scripts/test_harness/clusters/.env \
+  --suite sla --backend both --cases J1,J2,J3 \
+  --out artifacts/journal-rpo
+```

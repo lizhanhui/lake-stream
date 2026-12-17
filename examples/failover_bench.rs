@@ -15,6 +15,12 @@
 //!   writing so StreamManager's proactive `StreamController` drives failover.
 //!   Polls `DescribeStream` at 20 ms intervals after `OUTAGE_START` until every
 //!   affected stream advances epoch and accepts a post-failover verification append.
+//! - `power_loss`: appends a bounded `JournalS3` (or other `FAILOVER_STORAGE_CLASS`)
+//!   batch, asserts every extent is still `Mutable`, then waits for the orchestrator
+//!   to `SIGKILL` every ExtentNode (`OUTAGE_START`) and restart them on the same
+//!   journal files (`RESTART_START`). Seals the initial epoch, waits for the
+//!   recovered extent to flush to S3, appends a few post-recovery records, and
+//!   verifies `0..=max_acked` (`RPO = 0`).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -49,6 +55,25 @@ fn env_u64(key: &str, default: u64) -> u64 {
 
 fn env_str(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn parse_storage_class(raw: &str) -> StorageClass {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "memory" | "0" => StorageClass::Memory,
+        "s3" | "1" => StorageClass::S3,
+        "journal_s3" | "journals3" | "journal-s3" | "2" => StorageClass::JournalS3,
+        other => {
+            panic!("unknown FAILOVER_STORAGE_CLASS '{other}' (expected s3, memory, or journal_s3)")
+        }
+    }
+}
+
+fn storage_class_name(storage_class: StorageClass) -> &'static str {
+    match storage_class {
+        StorageClass::Memory => "memory",
+        StorageClass::S3 => "s3",
+        StorageClass::JournalS3 => "journal_s3",
+    }
 }
 
 fn build_payload(stream_id: u32, seq: u64, total_len: usize) -> Bytes {
@@ -213,7 +238,13 @@ impl StreamRuntime {
     }
 }
 
-async fn setup_streams(sm_addr: &str, prefix: &str, num_streams: usize, rf: u8) -> Vec<StreamMeta> {
+async fn setup_streams(
+    sm_addr: &str,
+    prefix: &str,
+    num_streams: usize,
+    rf: u8,
+    storage_class: StorageClass,
+) -> Vec<StreamMeta> {
     let sm = StreamClient::connect(sm_addr)
         .await
         .expect("connect to StreamManager");
@@ -232,7 +263,7 @@ async fn setup_streams(sm_addr: &str, prefix: &str, num_streams: usize, rf: u8) 
             .create_stream(
                 &name,
                 rf,
-                StorageClass::S3,
+                storage_class,
                 common::types::TimestampType::LogAppendTime,
                 policy,
             )
@@ -455,9 +486,14 @@ async fn verify_all_streams(
 struct BenchConfig {
     sm_addr: String,
     rf: u8,
+    storage_class: StorageClass,
     payload_bytes: usize,
     pace_ms: u64,
     read_pace_ms: u64,
+    record_count: u64,
+    post_records: u64,
+    seal_deadline_secs: u64,
+    flush_deadline_secs: u64,
     topo_file: String,
     ready_file: String,
     phase_file: String,
@@ -927,6 +963,295 @@ async fn run_idle_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
     }
 }
 
+async fn wait_phase_marker(phase_file: &str, kind: &str, timeout_secs: u64) {
+    let deadline = now_unix_ms().saturating_add(timeout_secs.saturating_mul(1000));
+    loop {
+        let markers = read_phase_markers(phase_file);
+        let ready = match kind {
+            "OUTAGE_START" => markers.outage_start_ms.is_some(),
+            "RESTART_START" => markers.restart_start_ms.is_some(),
+            _ => false,
+        };
+        if ready {
+            return;
+        }
+        if now_unix_ms() >= deadline {
+            eprintln!("FAIL: timed out waiting for {kind} marker");
+            std::process::exit(1);
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Every extent must still be `Mutable` so recovery cannot be explained by an
+/// earlier size- or time-based S3 flush.
+async fn assert_extents_still_mutable(sm: &StreamClient, metas: &[StreamMeta]) -> bool {
+    let mut ok = true;
+    for meta in metas {
+        let extents = sm
+            .describe_stream(meta.stream_id, 10_000)
+            .await
+            .unwrap_or_else(|e| {
+                panic!("describe_stream({}) before power loss: {e}", meta.stream_id)
+            });
+        for ext in &extents {
+            if ext.state != ExtentState::Mutable {
+                eprintln!(
+                    "FAIL stream={} extent={} state={:?} before power loss (expected Mutable)",
+                    meta.stream_id, ext.extent_id, ext.state
+                );
+                ok = false;
+            }
+        }
+    }
+    ok
+}
+
+async fn seal_initial_epoch(sm: &StreamClient, meta: &StreamMeta, deadline_secs: u64) -> bool {
+    let deadline = now_unix_ms().saturating_add(deadline_secs.saturating_mul(1000));
+    loop {
+        match sm.seal(meta.stream_id, meta.initial_epoch).await {
+            Ok((new_epoch, primary)) if new_epoch.0 > meta.initial_epoch.0 => {
+                println!(
+                    "JOURNAL_SEAL sid={} name={} epoch={}->{} primary={}",
+                    meta.stream_id.0, meta.name, meta.initial_epoch.0, new_epoch.0, primary
+                );
+                return true;
+            }
+            Ok((new_epoch, _)) => {
+                warn!(
+                    "seal stream {} returned epoch {} (initial {}); retrying",
+                    meta.stream_id, new_epoch.0, meta.initial_epoch.0
+                );
+            }
+            Err(err) => {
+                warn!("seal stream {} retry: {err}", meta.stream_id);
+            }
+        }
+        if now_unix_ms() >= deadline {
+            eprintln!(
+                "FAIL: seal stream {} epoch {} did not advance",
+                meta.stream_id, meta.initial_epoch.0
+            );
+            return false;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn wait_prekill_extent_flushed(
+    sm: &StreamClient,
+    stream_id: StreamId,
+    min_end_offset: u64,
+    deadline_secs: u64,
+) -> bool {
+    let deadline = now_unix_ms().saturating_add(deadline_secs.saturating_mul(1000));
+    loop {
+        match sm.describe_stream(stream_id, 10_000).await {
+            Ok(extents) => {
+                let flushed = extents.iter().any(|ext| {
+                    ext.state == ExtentState::Flushed
+                        && ext.s3_key.is_some()
+                        && ext.start_offset == 0
+                        && ext.end_offset >= min_end_offset
+                });
+                if flushed {
+                    return true;
+                }
+            }
+            Err(err) => warn!("describe_stream({stream_id}) during flush wait: {err}"),
+        }
+        if now_unix_ms() >= deadline {
+            eprintln!(
+                "FAIL stream={stream_id} recovered extent did not flush with end_offset>={min_end_offset}"
+            );
+            return false;
+        }
+        sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Record a post-recovery append without replacing a pre-kill expectation.
+///
+/// A reused offset leaves the pre-kill sequence in place and returns false so
+/// `verify_all_streams` still checks the original payload.
+fn accept_post_recovery_offset(
+    acked: &mut HashMap<u64, u64>,
+    offset: u64,
+    seq: u64,
+    record_count: u64,
+) -> bool {
+    if offset < record_count || acked.contains_key(&offset) {
+        return false;
+    }
+    acked.insert(offset, seq);
+    true
+}
+
+async fn run_power_loss_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
+    let BenchConfig {
+        sm_addr,
+        rf,
+        storage_class,
+        payload_bytes,
+        record_count,
+        post_records,
+        seal_deadline_secs,
+        flush_deadline_secs,
+        topo_file,
+        ready_file,
+        phase_file,
+        fallback_duration_secs,
+        post_settle_secs,
+        ..
+    } = cfg;
+
+    if record_count == 0 {
+        eprintln!("FAIL: FAILOVER_RECORDS must be > 0");
+        std::process::exit(1);
+    }
+
+    let runtimes: Vec<Arc<StreamRuntime>> = metas
+        .into_iter()
+        .map(|meta| Arc::new(StreamRuntime::new(meta)))
+        .collect();
+
+    let cluster = ClusterClient::connect(&sm_addr)
+        .await
+        .expect("power-loss ClusterClient");
+    for rt in &runtimes {
+        for seq in 0..record_count {
+            let payload = build_payload(rt.meta.stream_id.0, seq, payload_bytes);
+            let res = cluster
+                .append(rt.meta.stream_id, payload)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "pre-kill append stream {} seq {seq} failed: {e}",
+                        rt.meta.stream_id
+                    )
+                });
+            if res.offset.0 != seq {
+                panic!(
+                    "pre-kill append stream {} seq {seq} offset {} (expected {seq})",
+                    rt.meta.stream_id, res.offset.0
+                );
+            }
+            rt.acked.lock().unwrap().insert(res.offset.0, seq);
+            rt.max_acked.fetch_max(res.offset.0, Ordering::Relaxed);
+        }
+    }
+
+    let sm = StreamClient::connect(&sm_addr)
+        .await
+        .expect("power-loss StreamClient");
+    let metas_snapshot: Vec<StreamMeta> = runtimes.iter().map(|rt| rt.meta.clone()).collect();
+    if !assert_extents_still_mutable(&sm, &metas_snapshot).await {
+        eprintln!("FAILOVER_BENCH_RESULT: FAIL");
+        std::process::exit(1);
+    }
+    write_topology_and_ready(&metas_snapshot, &topo_file, &ready_file);
+
+    wait_phase_marker(&phase_file, "OUTAGE_START", fallback_duration_secs).await;
+    wait_phase_marker(&phase_file, "RESTART_START", fallback_duration_secs).await;
+
+    let sm = StreamClient::connect(&sm_addr)
+        .await
+        .expect("reconnect StreamClient after restart");
+    let mut seal_ok = true;
+    for rt in &runtimes {
+        if !seal_initial_epoch(&sm, &rt.meta, seal_deadline_secs).await {
+            seal_ok = false;
+        }
+    }
+
+    let mut flush_ok = seal_ok;
+    if seal_ok {
+        for rt in &runtimes {
+            if !wait_prekill_extent_flushed(
+                &sm,
+                rt.meta.stream_id,
+                record_count,
+                flush_deadline_secs,
+            )
+            .await
+            {
+                flush_ok = false;
+            }
+        }
+    }
+
+    let pre_kill_acked: u64 = runtimes
+        .iter()
+        .map(|rt| rt.acked.lock().unwrap().len() as u64)
+        .sum();
+
+    let mut append_ok = seal_ok && flush_ok;
+    let mut post_recovery_appends = 0u64;
+    if append_ok {
+        let cluster = ClusterClient::connect(&sm_addr)
+            .await
+            .expect("post-recovery ClusterClient");
+        for rt in &runtimes {
+            for seq in record_count..record_count.saturating_add(post_records) {
+                let payload = build_payload(rt.meta.stream_id.0, seq, payload_bytes);
+                let mut appended = None;
+                for attempt in 0..8u32 {
+                    match cluster.append(rt.meta.stream_id, payload.clone()).await {
+                        Ok(res) => {
+                            appended = Some(res);
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(
+                                "post-recovery append stream {} seq {seq} attempt {attempt}: {err}",
+                                rt.meta.stream_id
+                            );
+                            sleep(Duration::from_millis(200)).await;
+                        }
+                    }
+                }
+                let Some(res) = appended else {
+                    eprintln!(
+                        "FAIL post-recovery append stream {} seq {seq}",
+                        rt.meta.stream_id
+                    );
+                    append_ok = false;
+                    break;
+                };
+                let accepted = {
+                    let mut acked = rt.acked.lock().unwrap();
+                    accept_post_recovery_offset(&mut acked, res.offset.0, seq, record_count)
+                };
+                if !accepted {
+                    eprintln!(
+                        "FAIL stream={} post-recovery offset {} seq {seq} reuses a pre-kill offset",
+                        rt.meta.stream_id, res.offset.0
+                    );
+                    append_ok = false;
+                    break;
+                }
+                post_recovery_appends += 1;
+                rt.max_acked.fetch_max(res.offset.0, Ordering::Relaxed);
+            }
+        }
+    }
+
+    println!(
+        "JOURNAL_RPO storage_class={} rf={rf} streams={} pre_kill_acked={pre_kill_acked} post_recovery_appends={post_recovery_appends}",
+        storage_class_name(storage_class),
+        runtimes.len()
+    );
+
+    let verified = verify_all_streams(&sm_addr, &runtimes, post_settle_secs).await;
+    if seal_ok && flush_ok && append_ok && verified {
+        println!("FAILOVER_BENCH_RESULT: PASS");
+    } else {
+        eprintln!("FAILOVER_BENCH_RESULT: FAIL");
+        std::process::exit(1);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     lake_stream::telemetry::init_logging("warn");
@@ -944,14 +1269,24 @@ async fn main() {
     let phase_file = env_str("FAILOVER_PHASE_FILE", "");
     let fallback_duration_secs = env_u64("FAILOVER_DURATION_SECS", 30);
     let post_settle_secs = env_u64("FAILOVER_POST_SETTLE_SECS", 3);
+    let storage_class = parse_storage_class(&env_str("FAILOVER_STORAGE_CLASS", "s3"));
+    let record_count = env_u64("FAILOVER_RECORDS", 128);
+    let post_records = env_u64("FAILOVER_POST_RECORDS", 5);
+    let seal_deadline_secs = env_u64("FAILOVER_SEAL_DEADLINE_SECS", 45);
+    let flush_deadline_secs = env_u64("FAILOVER_FLUSH_DEADLINE_SECS", 60);
 
-    let metas = setup_streams(&sm_addr, &prefix, num_streams, rf).await;
+    let metas = setup_streams(&sm_addr, &prefix, num_streams, rf, storage_class).await;
     let cfg = BenchConfig {
         sm_addr,
         rf,
+        storage_class,
         payload_bytes,
         pace_ms,
         read_pace_ms,
+        record_count,
+        post_records,
+        seal_deadline_secs,
+        flush_deadline_secs,
         topo_file,
         ready_file,
         phase_file,
@@ -961,6 +1296,23 @@ async fn main() {
 
     match mode.as_str() {
         "idle" => run_idle_mode(cfg, metas).await,
+        "power_loss" => run_power_loss_mode(cfg, metas).await,
         _ => run_active_mode(cfg, metas).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::accept_post_recovery_offset;
+    use std::collections::HashMap;
+
+    #[test]
+    fn post_recovery_offset_reuse_keeps_pre_kill_sequence() {
+        let mut acked: HashMap<u64, u64> = HashMap::from([(0, 0), (1, 1), (2, 2)]);
+        assert!(!accept_post_recovery_offset(&mut acked, 1, 3, 3));
+        assert_eq!(acked.get(&1), Some(&1));
+        assert!(accept_post_recovery_offset(&mut acked, 3, 3, 3));
+        assert_eq!(acked.get(&3), Some(&3));
+        assert_eq!(acked.len(), 4);
     }
 }
