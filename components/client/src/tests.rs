@@ -387,3 +387,79 @@ async fn cancelled_requests_clean_up_pending_waiters_on_live_socket() {
         "cancelled requests must not leak pending waiters on live socket"
     );
 }
+
+/// Regression (#1): `StreamClient::repair_stream` must apply at least the 30s
+/// timeout floor (matching SM's router forwarding budget) rather than failing
+/// prematurely at a short default `request_timeout` (e.g. 10s in `lsctl`).
+#[tokio::test]
+async fn repair_stream_applies_minimum_30s_timeout_floor() {
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::codec::FrameCodec;
+    use rpc::frame::VariableHeader;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::Framed;
+
+    assert!(
+        StreamClient::MIN_REPAIR_STREAM_TIMEOUT >= Duration::from_secs(30),
+        "MIN_REPAIR_STREAM_TIMEOUT must match SM router's 30s budget"
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    let server = tokio::spawn(async move {
+        while let Ok((sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut framed = Framed::new(sock, FrameCodec);
+                while let Some(Ok(frame)) = framed.next().await {
+                    if let VariableHeader::RepairStream { request_id, .. } = frame.variable_header {
+                        // Delay longer than the client's 60ms default request_timeout.
+                        tokio::time::sleep(Duration::from_millis(160)).await;
+                        let resp = Frame::new(
+                            VariableHeader::RepairStreamResp {
+                                request_id,
+                                results: Vec::new(),
+                            },
+                            None,
+                        );
+                        let _ = framed.send(resp).await;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = StreamClient::connect_with_timeouts(
+        &addr,
+        Duration::from_secs(2),
+        Duration::from_millis(60),
+    )
+    .await
+    .expect("connect");
+
+    // Default `repair_stream` uses `request_timeout.max(30s)`, so a 160ms server
+    // response succeeds despite the client's 60ms default timeout.
+    let res = client
+        .repair_stream(StreamId(1), None, false, true, false)
+        .await
+        .expect("repair_stream should honor 30s minimum timeout floor");
+    assert!(res.is_empty());
+
+    // Explicit short override still times out as requested.
+    let short_err = client
+        .repair_stream_with_timeout(
+            StreamId(1),
+            None,
+            false,
+            true,
+            false,
+            Duration::from_millis(50),
+        )
+        .await;
+    assert!(
+        short_err.is_err(),
+        "explicit 50ms timeout should expire before 160ms server reply"
+    );
+
+    server.abort();
+}

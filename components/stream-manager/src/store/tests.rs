@@ -1155,4 +1155,228 @@ mod stream_gate_regressions {
         ram2_task.abort();
         backend.shutdown().await;
     }
+
+    /// Regression (#2): When `SealMode::ForceRepair` resolves via a single
+    /// surviving Secondary (`ManualSurvivor`) while a frozen/blackholed Primary
+    /// timed out yet is still marked `Alive` in metadata, `primary_lost_state`
+    /// MUST be `true` so `S3`/`JournalS3` immediately triggers DR S3 flush.
+    #[tokio::test]
+    async fn manual_survivor_repair_forces_primary_lost_state_even_when_timed_out_primary_is_alive()
+    {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+
+        // Blackhole Primary: accepts TCP connection and never replies (triggers TimedOut).
+        let pri_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pri_addr = pri_listener.local_addr().unwrap().to_string();
+        let pri_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = pri_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        // Dead Secondary 1: bind-and-drop so connection is immediately refused.
+        let dead_sec_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+
+        // Surviving Secondary 2: replies Ok to SealExtentNodePrepare with end_offset = 42.
+        let surv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let surv_addr = surv_listener.local_addr().unwrap().to_string();
+        let surv_task = tokio::spawn(async move {
+            while let Ok((sock, _)) = surv_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut framed = Framed::new(sock, FrameCodec);
+                    while let Some(Ok(frame)) = framed.next().await {
+                        if let VariableHeader::SealExtentNodePrepare {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            extent_id_from,
+                            start_offset,
+                        } = frame.variable_header
+                        {
+                            let resp = Frame::new(
+                                VariableHeader::SealExtentNodeResp {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    extent_id: extent_id_from,
+                                    start_offset,
+                                    end_offset: 42,
+                                    predecessors: Vec::new(),
+                                    first_timestamp_ms: 1000,
+                                    max_timestamp_ms: 2000,
+                                    producer_state: None,
+                                    recovered_from_journal: false,
+                                },
+                                None,
+                            );
+                            let _ = framed.send(resp).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        // Keep Primary strictly `Alive` in metadata (heartbeat not yet expired).
+        meta.register_node("pri", &pri_addr, 30_000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("sec1", &dead_sec_addr, 30_000, "az-2", "pg-1")
+            .await
+            .unwrap();
+        meta.register_node("sec2", &surv_addr, 30_000, "az-3", "pg-1")
+            .await
+            .unwrap();
+
+        let (sid, eid1, _) = meta
+            .create_stream_with_initial_extent(
+                "rf3-blackhole-primary",
+                3,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[
+                    (pri_addr.clone(), 0),
+                    (dead_sec_addr.clone(), 1),
+                    (surv_addr.clone(), 2),
+                ],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+
+        let replicas = meta.get_replicas(sid, Epoch(1)).await.unwrap();
+        let store = StreamManagerStore::with_timeouts(
+            meta.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(250),
+        );
+
+        let res = store
+            .resolve_committed_offset_with_replicas(
+                sid,
+                eid1,
+                0,
+                Epoch(1),
+                StorageClass::S3,
+                &replicas,
+                true,
+            )
+            .await
+            .expect("ForceRepair must recover from the single surviving Secondary");
+
+        assert_eq!(
+            res.resolution_source,
+            crate::store::SealResolutionSource::ManualSurvivor
+        );
+        assert_eq!(res.end_offset, 42);
+        assert!(res.data_loss);
+        assert!(
+            res.primary_lost_state,
+            "ManualSurvivor must force primary_lost_state=true even when blackholed Primary is still Alive in metadata"
+        );
+
+        pri_task.abort();
+        surv_task.abort();
+        backend.shutdown().await;
+    }
+
+    /// Regression (#4): `resolve_durable_metadata_floor` reports `data_loss = true`
+    /// when any unflushed (`Mutable`/`Immutable`) extent existed in the epoch, and
+    /// `data_loss = false` when `lost_unflushed_extents == 0` (all extents already Flushed).
+    #[tokio::test]
+    async fn metadata_floor_data_loss_flag_tracks_lost_unflushed_extents() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+
+        let dead_addr = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        meta.register_node("en-dead", &dead_addr, 30_000, "az-1", "pg-1")
+            .await
+            .unwrap();
+
+        let (sid, eid1, _) = meta
+            .create_stream_with_initial_extent(
+                "floor-flag-check",
+                1,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(dead_addr.clone(), 0)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+
+        let replicas = meta.get_replicas(sid, Epoch(1)).await.unwrap();
+        let store = StreamManagerStore::with_timeouts(
+            meta.clone(),
+            Duration::from_millis(200),
+            Duration::from_millis(250),
+        );
+
+        // 1) Extent 1 is Mutable -> 1 unflushed extent -> data_loss = true.
+        let res_mutable = store
+            .resolve_committed_offset_with_replicas(
+                sid,
+                eid1,
+                0,
+                Epoch(1),
+                StorageClass::S3,
+                &replicas,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_mutable.lost_unflushed_extents, 1);
+        assert!(res_mutable.data_loss);
+
+        // 2) Mark Extent 1 Sealed + Flushed (0 unflushed extents remain in Epoch 1).
+        meta.record_extent_sealed(sid, Epoch(1), eid1, 0, 25, 1000, 2000, ExtentId(0), None)
+            .await
+            .unwrap();
+        let flushed = meta
+            .record_extent_flushed(
+                sid,
+                Epoch(1),
+                eid1,
+                0,
+                25,
+                Some("s3://bucket/k1"),
+                1000,
+                2000,
+            )
+            .await
+            .unwrap();
+        assert!(flushed);
+
+        let res_flushed = store
+            .resolve_committed_offset_with_replicas(
+                sid,
+                eid1,
+                0,
+                Epoch(1),
+                StorageClass::S3,
+                &replicas,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_flushed.end_offset, 25);
+        assert_eq!(res_flushed.lost_unflushed_extents, 0);
+        assert!(
+            !res_flushed.data_loss,
+            "metadata floor with 0 lost unflushed extents must report data_loss = false"
+        );
+
+        backend.shutdown().await;
+    }
 }
