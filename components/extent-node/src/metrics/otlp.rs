@@ -479,6 +479,12 @@ pub fn init_otlp_metrics(
         "us",
         |s| s.journal_sync_duration_us_max
     );
+    obs_u64_counter!(
+        "en_journal_reclaim_triggers_total",
+        "Proactive JournalS3 tail-reclamation seal/flush triggers before ring wrap",
+        "1",
+        |s| s.journal_reclaim_triggers_total
+    );
 
     // CPU & TCP connections
     obs_u64_gauge!("en_cpu_cores", "Host logical CPU cores", "1", |s| s

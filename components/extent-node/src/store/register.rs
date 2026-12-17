@@ -395,22 +395,6 @@ impl ExtentNodeStore {
             );
         }
 
-        if ri.is_primary() && storage_class.uses_journal() {
-            let effective_cap = state
-                .active_writer_mut()
-                .map_or(policy.min_capacity, |w| w.capacity());
-            self.submit_journal_record(journal::JournalRecord::InitExtent {
-                stream_id,
-                epoch,
-                extent_id,
-                start_offset: start_offset.0,
-                extent_capacity: effective_cap,
-                replication_factor,
-                timestamp_type,
-                policy: *policy,
-            });
-        }
-
         info!(
             "RegisterExtent: stream={}, extent={}, role={role_name}, rf={}, secondaries=[{addrs_info}]",
             stream_id, extent_id, replication_factor,

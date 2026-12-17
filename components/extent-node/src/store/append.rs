@@ -886,6 +886,13 @@ impl ExtentNodeStore {
             }
 
             if uses_journal {
+                self.maybe_submit_journal_init_extent(
+                    stream,
+                    &view,
+                    extent_id,
+                    epoch,
+                    replica.replication_factor,
+                );
                 let raw_entries = state
                     .active_writer_mut()
                     .map(|w| {

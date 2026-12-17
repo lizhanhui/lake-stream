@@ -40,7 +40,7 @@ impl ExtentNodeStore {
                     return SealOutcome::Skipped;
                 }
             }
-            SealReason::ExtentFull => {}
+            SealReason::ExtentFull | SealReason::JournalReclaim => {}
         }
 
         let t0 = std::time::Instant::now();
@@ -53,7 +53,7 @@ impl ExtentNodeStore {
         let view = stream.view();
         match &outcome {
             SealOutcome::RolledOver(n) => {
-                if view.storage_class.uses_journal() {
+                if view.storage_class.uses_journal() && n.end_offset > n.start_offset {
                     let ps = stream
                         .cached_sealed_producer_state(n.sealed_extent_id, n.end_offset)
                         .flatten();
@@ -66,23 +66,6 @@ impl ExtentNodeStore {
                         first_timestamp_ms: n.first_timestamp_ms,
                         max_timestamp_ms: n.max_timestamp_ms,
                         producer_state: ps,
-                    });
-                    let rf = view.replica.as_ref().map_or(1, |r| r.replication_factor);
-                    self.submit_journal_record(journal::JournalRecord::InitExtent {
-                        stream_id,
-                        epoch: n.epoch,
-                        extent_id: n.new_extent_id,
-                        start_offset: n.end_offset,
-                        extent_capacity: n.new_extent_capacity,
-                        replication_factor: rf,
-                        timestamp_type: view.timestamp_type,
-                        policy: common::types::ExtentPolicy {
-                            cache: view.max_extents as u16,
-                            min_capacity: view.min_extent_capacity,
-                            max_capacity: view.max_extent_capacity,
-                            scale_factor: view.growth_factor,
-                            enable_extent_pool: view.enable_extent_pool,
-                        },
                     });
                 }
                 drop(view);
@@ -105,7 +88,7 @@ impl ExtentNodeStore {
                 max_timestamp_ms,
                 epoch,
             } => {
-                if view.storage_class.uses_journal() {
+                if view.storage_class.uses_journal() && *end_offset > *start_offset {
                     let ps = stream
                         .cached_sealed_producer_state(*sealed_extent_id, *end_offset)
                         .flatten();
@@ -630,6 +613,10 @@ impl ExtentNodeStore {
             } => {
                 let res = self.execute_shutdown_seal_replicated(stream, state, epoch, target_end);
                 let _ = reply.send(res);
+            }
+            StreamOps::JournalReclaim { extent_id, reply } => {
+                let outcome = self.execute_journal_reclaim_seal(stream, state, extent_id);
+                let _ = reply.send(outcome);
             }
         }
     }

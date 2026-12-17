@@ -13,6 +13,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use common::types::{Epoch, ExtentId, StreamId};
 use crossbeam_channel::Receiver;
@@ -34,6 +35,9 @@ const EVENTFD_USER_DATA: u64 = u64::MAX;
 const SUPERBLOCK_USER_DATA: u64 = u64::MAX - 1;
 const PAD_WRAP_FLAG: u64 = 1u64 << 62;
 const SUPERBLOCK_CHECKPOINT_DELTA_BYTES: u64 = 4 * 1024 * 1024; // 4 MiB
+const RECLAIM_NORMAL_COOLDOWN: Duration = Duration::from_secs(2);
+const RECLAIM_URGENT_COOLDOWN: Duration = Duration::from_millis(200);
+const RECLAIM_MAX_PER_WAVE: usize = 32;
 
 /// Durable notification emitted to `CompletionSink` once a batch joins the
 /// contiguous `durable_lsn` prefix.
@@ -133,6 +137,7 @@ pub(crate) struct UringInitParams<C: CompletionSink> {
     pub(crate) next_write_lsn: u64,
     pub(crate) io_depth: usize,
     pub(crate) max_batch_bytes: usize,
+    pub(crate) reclaim_high_watermark_ratio: f64,
     pub(crate) tracker: ExtentPinTracker,
     pub(crate) rx: Receiver<EngineCmd>,
     pub(crate) wakeup: Arc<ReactorWakeup>,
@@ -141,6 +146,7 @@ pub(crate) struct UringInitParams<C: CompletionSink> {
     pub(crate) impaired: Arc<AtomicBool>,
     pub(crate) tail_lsn_atomic: Arc<AtomicU64>,
     pub(crate) head_lsn_atomic: Arc<AtomicU64>,
+    pub(crate) queued_bytes_atomic: Arc<AtomicU64>,
 }
 
 /// Probe whether `pwritev2(..., RWF_DSYNC)` is supported on this fd/filesystem.
@@ -204,6 +210,7 @@ fn run_reactor<C: CompletionSink>(
         mut next_write_lsn,
         io_depth,
         max_batch_bytes,
+        reclaim_high_watermark_ratio,
         mut tracker,
         rx,
         wakeup,
@@ -212,9 +219,17 @@ fn run_reactor<C: CompletionSink>(
         impaired,
         tail_lsn_atomic,
         head_lsn_atomic,
+        queued_bytes_atomic,
     } = params;
 
     let ring_bytes = superblock.ring_data_bytes;
+    let usable_ring_bytes = ring_bytes
+        .saturating_sub(max_batch_bytes as u64)
+        .max(ring_bytes / 2);
+    let high_watermark_bytes = (usable_ring_bytes as f64 * reclaim_high_watermark_ratio) as u64;
+    let reclaim_free_target_bytes = (usable_ring_bytes as f64
+        * (1.0 - reclaim_high_watermark_ratio + 0.15).clamp(0.15, 0.50))
+        as u64;
     let mut durable_lsn = next_write_lsn;
     let mut persisted_tail_lsn = superblock.tail_lsn;
     let mut tail_lsn = superblock.tail_lsn;
@@ -250,7 +265,7 @@ fn run_reactor<C: CompletionSink>(
     let mut in_flight: BTreeMap<usize, InFlightBatch> = BTreeMap::new();
     let mut pad_in_flight: BTreeMap<u64, InFlightBatch> = BTreeMap::new();
     let mut completed_ooo: BTreeMap<u64, CompletedBatch> = BTreeMap::new();
-    let mut pending_records: VecDeque<JournalRecord> = VecDeque::new();
+    let mut pending_records: VecDeque<(JournalRecord, u64)> = VecDeque::new();
     let mut pending_sync_waiters: SmallVec<[crossbeam_channel::Sender<Result<(), String>>; 2]> =
         SmallVec::new();
     let mut sb_in_flight = false;
@@ -278,7 +293,10 @@ fn run_reactor<C: CompletionSink>(
         // 1. Drain all available commands from the lock-free MPSC channel.
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                EngineCmd::Submit(rec) => pending_records.push_back(rec),
+                EngineCmd::Submit {
+                    record,
+                    reserved_bytes,
+                } => pending_records.push_back((record, reserved_bytes)),
                 EngineCmd::UnpinExtent {
                     stream_id,
                     extent_id,
@@ -304,6 +322,20 @@ fn run_reactor<C: CompletionSink>(
                         {
                             sb_pending_tail = Some(tail_lsn);
                         }
+                    }
+                }
+                EngineCmd::TriggerReclaim => {
+                    let targets = tracker.collect_reclaim_candidates(
+                        next_write_lsn,
+                        Instant::now(),
+                        RECLAIM_URGENT_COOLDOWN,
+                        RECLAIM_MAX_PER_WAVE,
+                    );
+                    if !targets.is_empty() {
+                        stats
+                            .reclaim_triggers_total
+                            .fetch_add(targets.len() as u64, Ordering::Relaxed);
+                        sink.on_reclaim_needed(&targets);
                     }
                 }
                 EngineCmd::FlushSync(reply) => {
@@ -334,7 +366,7 @@ fn run_reactor<C: CompletionSink>(
             // we never lose queued records while awaiting an `UnpinExtent` command.
             let ring_off = next_write_lsn % ring_bytes;
             let first_rec_aligned =
-                align_up_4k(BATCH_HEADER_SIZE + pending_records.front().unwrap().encoded_len());
+                align_up_4k(BATCH_HEADER_SIZE + pending_records.front().unwrap().0.encoded_len());
             let mut pad_bytes_est = 0u64;
             if ring_off + (first_rec_aligned as u64) > ring_bytes {
                 pad_bytes_est = ring_bytes - ring_off;
@@ -347,6 +379,19 @@ fn run_reactor<C: CompletionSink>(
             }
             if used_now + pad_bytes_est + (first_rec_aligned as u64) > ring_bytes {
                 free_slots.push_front(slot_idx);
+                // Urgently notify oldest pinned extents so they seal & flush to S3.
+                let targets = tracker.collect_reclaim_candidates(
+                    next_write_lsn,
+                    Instant::now(),
+                    RECLAIM_URGENT_COOLDOWN,
+                    RECLAIM_MAX_PER_WAVE,
+                );
+                if !targets.is_empty() {
+                    stats
+                        .reclaim_triggers_total
+                        .fetch_add(targets.len() as u64, Ordering::Relaxed);
+                    sink.on_reclaim_needed(&targets);
+                }
                 warn!(
                     "journal ring buffer full inside reactor (used={used_now}, cap={ring_bytes}); awaiting unpin"
                 );
@@ -372,19 +417,23 @@ fn run_reactor<C: CompletionSink>(
             let mut notifications: SmallVec<[DurableNotification; 8]> = SmallVec::new();
             let mut batch_pins: SmallVec<[(StreamId, ExtentId); 8]> = SmallVec::new();
 
-            while let Some(front) = pending_records.front() {
+            let mut popped_reserved = 0u64;
+            while let Some((front, _)) = pending_records.front() {
                 let rec_len = front.encoded_len();
                 if align_up_4k(payload_off + rec_len) > batch_cap_effective {
                     if rec_count == 0 {
                         // Single record larger than max_batch_bytes — drop & report error.
-                        let _ = pending_records.pop_front();
+                        if let Some((_, res_b)) = pending_records.pop_front() {
+                            queued_bytes_atomic.fetch_sub(res_b, Ordering::AcqRel);
+                        }
                         error!(
                             "journal record ({rec_len}B) exceeds max_batch_bytes ({max_batch_bytes}B)"
                         );
                     }
                     break;
                 }
-                let rec = pending_records.pop_front().unwrap();
+                let (rec, res_b) = pending_records.pop_front().unwrap();
+                popped_reserved = popped_reserved.saturating_add(res_b);
                 let (sid, eid) = rec.stream_extent();
                 batch_pins.push((sid, eid));
                 if let JournalRecord::AppendEntries {
@@ -508,9 +557,11 @@ fn run_reactor<C: CompletionSink>(
             );
             next_write_lsn = end_lsn;
             head_lsn_atomic.store(next_write_lsn, Ordering::Release);
-            stats
-                .used_bytes
-                .store(next_write_lsn.saturating_sub(tail_lsn), Ordering::Relaxed);
+            if popped_reserved > 0 {
+                queued_bytes_atomic.fetch_sub(popped_reserved, Ordering::AcqRel);
+            }
+            let used_after = next_write_lsn.saturating_sub(tail_lsn);
+            stats.used_bytes.store(used_after, Ordering::Relaxed);
             stats.batches_total.fetch_add(1, Ordering::Relaxed);
             stats
                 .writes_total
@@ -522,6 +573,24 @@ fn run_reactor<C: CompletionSink>(
                 (in_flight.len() + pad_in_flight.len()) as u64,
                 Ordering::Relaxed,
             );
+            // Proactive tail reclamation: once ring usage crosses the high watermark,
+            // ask ExtentNode to seal & flush the oldest pinned extents ahead of wrap.
+            if used_after >= high_watermark_bytes {
+                let reclaim_horizon = next_write_lsn
+                    .saturating_sub(usable_ring_bytes.saturating_sub(reclaim_free_target_bytes));
+                let targets = tracker.collect_reclaim_candidates(
+                    reclaim_horizon,
+                    Instant::now(),
+                    RECLAIM_NORMAL_COOLDOWN,
+                    RECLAIM_MAX_PER_WAVE,
+                );
+                if !targets.is_empty() {
+                    stats
+                        .reclaim_triggers_total
+                        .fetch_add(targets.len() as u64, Ordering::Relaxed);
+                    sink.on_reclaim_needed(&targets);
+                }
+            }
             submitted_any = true;
         }
 
