@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 use broker_core::config::BrokerConfig;
 use bytes::Bytes;
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use confluent_kafka::common::TopicPartition;
 use confluent_kafka::common::serialization::{StringDeserializer, StringSerializer};
 use confluent_kafka::consumer::{Consumer, ConsumerConfig, KafkaConsumer};
@@ -78,7 +79,7 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 default_replication_factor: 2,
-                default_storage_class: 1,
+                default_storage_class: StorageClass::Memory.as_u8(),
                 ..Default::default()
             })
             .await
@@ -571,7 +572,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 default_replication_factor: 1,
-                default_storage_class: 1,
+                default_storage_class: StorageClass::Memory.as_u8(),
                 ..Default::default()
             })
             .await

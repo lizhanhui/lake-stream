@@ -17,6 +17,7 @@ use broker_core::security::{
     SecurityServices,
 };
 use bytes::{BufMut, Bytes, BytesMut};
+use common::types::StorageClass;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
     AckPacket, AuthPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet,
@@ -761,7 +762,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
         heartbeat_interval_ms: 400,
         broker_ttl_ms: 2_500,
         default_replication_factor: 2,
-        default_storage_class: 1,
+        default_storage_class: StorageClass::Memory.as_u8(),
         mqtt_default_receive_maximum: 1,
         mqtt_server_keep_alive_secs: Some(45),
         mqtt_max_session_expiry_secs: Some(120),

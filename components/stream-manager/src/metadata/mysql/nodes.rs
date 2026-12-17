@@ -618,7 +618,7 @@ impl MySqlMetadataBackend {
              INNER JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
              INNER JOIN node n ON r.node_addr = n.addr AND n.state IN (?, ?) \
              WHERE r.node_addr = ? \
-               AND s.storage_class IN (0, 2) \
+               AND s.storage_class IN (1, 2) \
                AND e.state = ? \
                AND e.start_offset < e.end_offset \
                AND (r.node_incarnation = 0 OR r.node_incarnation = n.incarnation_id) \

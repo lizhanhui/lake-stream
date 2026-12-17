@@ -7,7 +7,7 @@ CREATE TABLE stream (
     extent_growth_factor TINYINT UNSIGNED NOT NULL DEFAULT 2,
     cache_extents        SMALLINT UNSIGNED NOT NULL DEFAULT 4,
     enable_extent_pool   TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    storage_class        TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    storage_class        TINYINT UNSIGNED NOT NULL DEFAULT 1,
     timestamp_type       TINYINT UNSIGNED NOT NULL DEFAULT 0,
     epoch                INT NOT NULL DEFAULT 0,
     trim_offset          BIGINT UNSIGNED NOT NULL DEFAULT 0,

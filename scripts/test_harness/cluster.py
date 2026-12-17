@@ -43,7 +43,7 @@ class ClusterProfile:
     override_s3_bucket: str = ""
     start_brokers: bool = False
     broker_default_rf: int = 2
-    broker_storage_class: int = 0  # 0 = S3, 1 = Memory
+    broker_storage_class: int = 1  # 0 = Memory, 1 = S3, 2 = JournalS3
     broker_num_partitions: int = 1
     broker_cache_extents: int = 4
     broker_max_extent_capacity: int = 67_108_864

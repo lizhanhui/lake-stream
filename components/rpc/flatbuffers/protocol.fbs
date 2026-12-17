@@ -11,8 +11,8 @@ namespace lake_stream.rpc;
 file_identifier "LSTR";
 
 enum StorageClass : ubyte {
-    S3 = 0,
-    Memory = 1,
+    Memory = 0,
+    S3 = 1,
     JournalS3 = 2,
 }
 

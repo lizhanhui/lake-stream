@@ -534,7 +534,7 @@ class ProfilingSuite(SuiteRunner):
                     use_local_s3=True,
                     start_brokers=scenario.requires_brokers,
                     broker_default_rf=scenario.rf,
-                    broker_storage_class=0,
+                    broker_storage_class=1,
                 )
                 self.cluster.start_cluster(backend, profile)
                 started_cluster = True

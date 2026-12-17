@@ -68,7 +68,7 @@ Variable Header:
   [max_extent_capacity   : u32]    -- maximum arena size in bytes (0 = default 256 MiB)
   [cache_extents         : u16]    -- max extents to retain in memory (0 = default 4)
   [extent_growth_factor  : u8]    -- adaptive growth multiplier (0 = default 2)
-  [storage_class       : u8]    -- 0 = S3 (default), 1 = Memory
+  [storage_class       : u8]    -- 0 = Memory, 1 = S3 (default), 2 = JournalS3
 No Payload.
 ```
 
@@ -226,7 +226,7 @@ Variable Header (36B):
   [min_extent_capacity  : u32]    -- floor for adaptive shrink (0 = default 8 MiB)
   [max_extent_capacity  : u32]    -- ceiling for adaptive growth (0 = default 256 MiB)
   [extent_growth_factor : u8]     -- adaptive growth multiplier (0 = default 2)
-  [storage_class        : u8]     -- 0 = S3, 1 = Memory
+  [storage_class        : u8]     -- 0 = Memory, 1 = S3, 2 = JournalS3
 No Payload.
 ```
 
@@ -619,7 +619,7 @@ Variable Header:
   [min_extent_capacity     : u32]    -- floor for adaptive shrink (0 = default 8 MiB)
   [max_extent_capacity     : u32]    -- ceiling for adaptive growth (0 = default 256 MiB)
   [extent_growth_factor    : u8]     -- adaptive growth multiplier (0 = default 2)
-  [storage_class           : u8]     -- 0 = S3, 1 = Memory
+  [storage_class           : u8]     -- 0 = Memory, 1 = S3, 2 = JournalS3
   replica_addrs            : [string] -- secondary addresses in FlatBuffers metadata (empty for RF=1)
 No Bulk Payload.
 ```

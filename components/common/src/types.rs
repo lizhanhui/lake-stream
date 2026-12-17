@@ -241,15 +241,15 @@ impl Opcode {
     }
 }
 
-/// Storage class for a stream's sealed extents.
+/// Storage class for a stream's sealed extents (ordered by durability tier).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StorageClass {
-    /// Sealed extents are uploaded to S3 for durability. Eviction only after flush.
-    S3 = 0,
     /// Sealed extents stay in memory only. Evicted when cache_extents limit is hit.
     /// Data is lost after eviction (acceptable for ephemeral workloads).
-    Memory = 1,
+    Memory = 0,
+    /// Sealed extents are uploaded to S3 for durability. Eviction only after flush.
+    S3 = 1,
     /// Primary ExtentNode persists every append to a local NVMe/EBS ring-buffer
     /// journal (`io_uring` `O_DIRECT` + `RWF_DSYNC`) before acknowledging clients,
     /// in addition to Secondary RAM replication and S3 flush durability.
@@ -259,8 +259,8 @@ pub enum StorageClass {
 impl StorageClass {
     pub fn from_u8(value: u8) -> Option<StorageClass> {
         match value {
-            0 => Some(StorageClass::S3),
-            1 => Some(StorageClass::Memory),
+            0 => Some(StorageClass::Memory),
+            1 => Some(StorageClass::S3),
             2 => Some(StorageClass::JournalS3),
             _ => None,
         }
@@ -285,16 +285,16 @@ impl StorageClass {
 
     pub const fn as_str(self) -> &'static str {
         match self {
-            StorageClass::S3 => "s3",
             StorageClass::Memory => "memory",
+            StorageClass::S3 => "s3",
             StorageClass::JournalS3 => "journal_s3",
         }
     }
 
     pub fn from_config_str(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "s3" | "0" => Some(StorageClass::S3),
-            "memory" | "mem" | "1" => Some(StorageClass::Memory),
+            "memory" | "mem" | "0" => Some(StorageClass::Memory),
+            "s3" | "1" => Some(StorageClass::S3),
             "journal_s3" | "journals3" | "journal-s3" | "2" => Some(StorageClass::JournalS3),
             _ => None,
         }

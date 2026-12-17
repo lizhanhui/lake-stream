@@ -181,7 +181,7 @@ impl MySqlMetadataBackend {
                INNER JOIN stream s ON e.stream_id = s.stream_id \
                LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-               WHERE s.storage_class IN (0, 2) \
+               WHERE s.storage_class IN (1, 2) \
                  AND e.state = ? \
                  AND e.start_offset < e.end_offset \
                GROUP BY e.stream_id, e.extent_id, e.epoch \
@@ -232,7 +232,7 @@ impl MySqlMetadataBackend {
                  INNER JOIN stream s ON e.stream_id = s.stream_id \
                  LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
                  LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-                 WHERE s.storage_class IN (0, 2) \
+                 WHERE s.storage_class IN (1, 2) \
                    AND e.state = ? \
                    AND e.start_offset < e.end_offset \
                  GROUP BY e.stream_id, e.extent_id \
@@ -277,7 +277,7 @@ impl MySqlMetadataBackend {
                INNER JOIN stream s ON e.stream_id = s.stream_id \
                LEFT JOIN stream_replica r ON e.stream_id = r.stream_id AND e.epoch = r.epoch \
                LEFT JOIN node n ON r.node_addr = n.addr AND n.state = ? \
-               WHERE s.storage_class IN (0, 2) \
+               WHERE s.storage_class IN (1, 2) \
                  AND e.state = ? \
                GROUP BY e.stream_id, e.extent_id, e.epoch, s.replication_factor \
                HAVING NOT EXISTS ( \
@@ -488,7 +488,7 @@ impl MySqlMetadataBackend {
                AND e.start_offset < e.end_offset \
                AND e.immutable_at IS NOT NULL \
                AND e.immutable_at < NOW(3) - INTERVAL ? SECOND \
-               AND s.storage_class IN (0, 2) \
+               AND s.storage_class IN (1, 2) \
                AND s.replication_factor >= 1 \
              ORDER BY e.immutable_at ASC",
         )

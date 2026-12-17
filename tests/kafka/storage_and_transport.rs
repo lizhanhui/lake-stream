@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
@@ -100,7 +101,7 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         health_port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         default_replication_factor: 1,
-        default_storage_class: 0, // StorageClass::S3
+        default_storage_class: StorageClass::S3.as_u8(),
         ..Default::default()
     })
     .await
@@ -446,7 +447,7 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
         health_port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         default_replication_factor: 1,
-        default_storage_class: 1,
+        default_storage_class: StorageClass::Memory.as_u8(),
         frame_read_timeout_ms: 350,
         // Tight 8 KiB in-flight request budget (`< 16 * 3.1 KiB = ~50 KiB`) exercises
         // `in_flight_byte_sem` exhaustion on a single pipelined socket to verify that
@@ -754,7 +755,7 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 default_replication_factor: 2,
-                default_storage_class: 1,
+                default_storage_class: StorageClass::Memory.as_u8(),
                 ..Default::default()
             })
             .await
