@@ -48,6 +48,11 @@ pub struct JournalConfig {
     pub max_batch_bytes: usize,
     /// Prefer `O_DIRECT` (falls back automatically on filesystems like `tmpfs`).
     pub direct_io: bool,
+    /// Ring utilization fraction (`0.0..=0.95`) at which the reactor proactively
+    /// triggers [`CompletionSink::on_reclaim_needed`] for the oldest pinned extents
+    /// so they seal and flush to S3 before `write_index` wraps onto `tail_lsn`.
+    /// Default: `0.80` (80%).
+    pub reclaim_high_watermark_ratio: f64,
 }
 
 impl Default for JournalConfig {
@@ -58,6 +63,7 @@ impl Default for JournalConfig {
             io_depth: 64,
             max_batch_bytes: 512 * 1024, // 512 KiB
             direct_io: true,
+            reclaim_high_watermark_ratio: 0.80,
         }
     }
 }
@@ -77,6 +83,12 @@ pub trait CompletionSink: Send + Sync + 'static {
 
     /// Called if the backing disk reports a fatal I/O error.
     fn on_fatal_io_error(&self, message: &str);
+
+    /// Called non-blockingly by the reactor when ring utilization reaches the
+    /// high watermark (`reclaim_high_watermark_ratio`), listing the oldest pinned
+    /// `(StreamId, ExtentId)` extents that should be sealed and flushed to S3 so
+    /// `tail_lsn` can advance before the ring wraps.
+    fn on_reclaim_needed(&self, _extents: &[(StreamId, ExtentId)]) {}
 }
 
 /// Lock-free journal statistics scraped by `ExtentNode` Prometheus/OTLP metrics.
@@ -90,6 +102,7 @@ pub struct JournalStats {
     pub capacity_bytes: AtomicU64,
     pub sync_duration_us_sum: AtomicU64,
     pub sync_duration_us_max: AtomicU64,
+    pub reclaim_triggers_total: AtomicU64,
 }
 
 impl JournalStats {
@@ -101,7 +114,10 @@ impl JournalStats {
 }
 
 pub(crate) enum EngineCmd {
-    Submit(JournalRecord),
+    Submit {
+        record: JournalRecord,
+        reserved_bytes: u64,
+    },
     UnpinExtent {
         stream_id: StreamId,
         extent_id: ExtentId,
@@ -109,6 +125,7 @@ pub(crate) enum EngineCmd {
     UnpinStream {
         stream_id: StreamId,
     },
+    TriggerReclaim,
     FlushSync(Sender<Result<(), String>>),
     Shutdown(Sender<()>),
 }
@@ -124,6 +141,7 @@ pub struct JournalEngine {
     max_batch_bytes: usize,
     tail_lsn: Arc<AtomicU64>,
     head_lsn: Arc<AtomicU64>,
+    queued_bytes: Arc<AtomicU64>,
     direct_io: bool,
     reactor_handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -161,6 +179,8 @@ impl JournalEngine {
         let ring_data_bytes = outcome.superblock.ring_data_bytes;
         let tail_lsn = Arc::new(AtomicU64::new(outcome.superblock.tail_lsn));
         let head_lsn = Arc::new(AtomicU64::new(outcome.next_write_lsn));
+        let queued_bytes = Arc::new(AtomicU64::new(0));
+        let reclaim_high_watermark_ratio = config.reclaim_high_watermark_ratio.clamp(0.10, 0.95);
         let impaired = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(JournalStats::default());
         stats
@@ -184,6 +204,7 @@ impl JournalEngine {
                 next_write_lsn: outcome.next_write_lsn,
                 io_depth,
                 max_batch_bytes,
+                reclaim_high_watermark_ratio,
                 tracker,
                 rx,
                 wakeup: Arc::clone(&wakeup),
@@ -192,6 +213,7 @@ impl JournalEngine {
                 impaired: Arc::clone(&impaired),
                 tail_lsn_atomic: Arc::clone(&tail_lsn),
                 head_lsn_atomic: Arc::clone(&head_lsn),
+                queued_bytes_atomic: Arc::clone(&queued_bytes),
             })?;
             (wakeup, handle)
         };
@@ -204,6 +226,7 @@ impl JournalEngine {
                 superblock: outcome.superblock,
                 next_write_lsn: outcome.next_write_lsn,
                 max_batch_bytes,
+                reclaim_high_watermark_ratio,
                 tracker,
                 rx,
                 sink,
@@ -211,6 +234,7 @@ impl JournalEngine {
                 impaired: Arc::clone(&impaired),
                 tail_lsn_atomic: Arc::clone(&tail_lsn),
                 head_lsn_atomic: Arc::clone(&head_lsn),
+                queued_bytes_atomic: Arc::clone(&queued_bytes),
             })?
         };
 
@@ -224,6 +248,7 @@ impl JournalEngine {
             max_batch_bytes,
             tail_lsn,
             head_lsn,
+            queued_bytes,
             direct_io: dev.direct_io,
             reactor_handle: Mutex::new(Some(handle)),
         };
@@ -289,9 +314,12 @@ impl JournalEngine {
         let needed = format::align_up_4k(BATCH_HEADER_SIZE + est_len) as u64;
         let head = self.head_lsn.load(Ordering::Acquire);
         let tail = self.tail_lsn.load(Ordering::Acquire);
-        let used = head.saturating_sub(tail);
+        let queued = self.queued_bytes.load(Ordering::Acquire);
+        let used = head.saturating_sub(tail).saturating_add(queued);
         let safety_needed = needed.saturating_add(self.max_batch_bytes as u64);
         if used.saturating_add(safety_needed) > self.ring_data_bytes {
+            let _ = self.tx.try_send(EngineCmd::TriggerReclaim);
+            self.wake_reactor();
             return Err(JournalError::RingFull {
                 used_bytes: used,
                 capacity_bytes: self.ring_data_bytes,
@@ -323,21 +351,37 @@ impl JournalEngine {
         let needed = format::align_up_4k(BATCH_HEADER_SIZE + rec_len) as u64;
         let head = self.head_lsn.load(Ordering::Acquire);
         let tail = self.tail_lsn.load(Ordering::Acquire);
-        let used = head.saturating_sub(tail);
+        let queued = self.queued_bytes.load(Ordering::Acquire);
+        let used = head.saturating_sub(tail).saturating_add(queued);
         // Reserve one extra max_batch_bytes of wrap headroom for fast-path safety.
         let safety_needed = needed.saturating_add(self.max_batch_bytes as u64);
         if used.saturating_add(safety_needed) > self.ring_data_bytes {
+            let _ = self.tx.try_send(EngineCmd::TriggerReclaim);
+            self.wake_reactor();
             return Err(JournalError::RingFull {
                 used_bytes: used,
                 capacity_bytes: self.ring_data_bytes,
                 needed_bytes: needed,
             });
         }
-        self.tx
-            .send(EngineCmd::Submit(record))
-            .map_err(|_| JournalError::ReactorClosed {
+        // Account for exact encoded payload bytes waiting in the MPSC channel.
+        let reserved_bytes = rec_len as u64;
+        self.queued_bytes
+            .fetch_add(reserved_bytes, Ordering::AcqRel);
+        if self
+            .tx
+            .send(EngineCmd::Submit {
+                record,
+                reserved_bytes,
+            })
+            .is_err()
+        {
+            self.queued_bytes
+                .fetch_sub(reserved_bytes, Ordering::AcqRel);
+            return Err(JournalError::ReactorClosed {
                 message: "journal reactor channel closed".to_string(),
-            })?;
+            });
+        }
         self.wake_reactor();
         Ok(())
     }

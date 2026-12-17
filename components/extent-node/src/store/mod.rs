@@ -75,6 +75,9 @@ pub struct ExtentNodeStore {
     pub(crate) s3_client: OnceLock<Arc<S3Client>>,
     /// Optional local `io_uring` ring-buffer journal engine for `StorageClass::JournalS3` Primaries.
     pub(crate) journal: OnceLock<Arc<journal::JournalEngine>>,
+    /// Non-blocking channel carrying proactive journal tail-reclamation `(StreamId, ExtentId)`
+    /// requests from `en-journal-uring` to the ExtentNode reclaim task.
+    pub(crate) reclaim_tx: OnceLock<Sender<(StreamId, ExtentId)>>,
     /// Channel to send ExtentUpdate notifications to SM (Primary only).
     /// The SM connection task receives these and sends UPDATE_EXTENT frames.
     pub(crate) update_tx: Option<Sender<ExtentUpdate>>,
@@ -157,6 +160,12 @@ impl journal::CompletionSink for ExtentNodeJournalSink {
             store.on_journal_fatal_error(message);
         }
     }
+
+    fn on_reclaim_needed(&self, extents: &[(StreamId, ExtentId)]) {
+        if let Some(store) = self.store.upgrade() {
+            store.on_journal_reclaim_needed(extents);
+        }
+    }
 }
 
 impl ExtentNodeStore {
@@ -171,6 +180,7 @@ impl ExtentNodeStore {
             urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
             journal: OnceLock::new(),
+            reclaim_tx: OnceLock::new(),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             last_snapshot_appends: AtomicU64::new(0),
@@ -216,6 +226,128 @@ impl ExtentNodeStore {
     /// Attach the local ring-buffer [`journal::JournalEngine`] for `StorageClass::JournalS3`.
     pub fn set_journal(&self, engine: Arc<journal::JournalEngine>) {
         let _ = self.journal.set(engine);
+    }
+
+    /// Attach the non-blocking reclaim worker channel for proactive journal tail reclamation.
+    pub(crate) fn set_reclaim_tx(&self, tx: Sender<(StreamId, ExtentId)>) {
+        let _ = self.reclaim_tx.set(tx);
+    }
+
+    /// Lazily emit `JournalRecord::InitExtent` on the first append to a Primary
+    /// `JournalS3` extent so empty/idle extents never pin the journal ring tail.
+    pub(crate) fn maybe_submit_journal_init_extent(
+        &self,
+        stream: &Stream,
+        view: &crate::stream::StreamView,
+        extent_id: ExtentId,
+        epoch: Epoch,
+        replication_factor: u8,
+    ) {
+        let init_params = stream
+            .with_extent(extent_id, |ext| {
+                ext.take_needs_journal_init()
+                    .then_some((ext.start_offset.0, ext.capacity()))
+            })
+            .flatten();
+        if let Some((start_offset, extent_capacity)) = init_params {
+            self.submit_journal_record(journal::JournalRecord::InitExtent {
+                stream_id: stream.id,
+                epoch,
+                extent_id,
+                start_offset,
+                extent_capacity,
+                replication_factor,
+                timestamp_type: view.timestamp_type,
+                policy: common::types::ExtentPolicy {
+                    cache: view.max_extents as u16,
+                    min_capacity: view.min_extent_capacity,
+                    max_capacity: view.max_extent_capacity,
+                    scale_factor: view.growth_factor,
+                    enable_extent_pool: view.enable_extent_pool,
+                },
+            });
+        }
+    }
+
+    /// Non-blocking handoff called by `en-journal-uring` when ring usage crosses the
+    /// high watermark, enqueuing oldest pinned `(StreamId, ExtentId)` entries for
+    /// proactive seal and S3 flush.
+    pub(crate) fn on_journal_reclaim_needed(&self, extents: &[(StreamId, ExtentId)]) {
+        if let Some(tx) = self.reclaim_tx.get() {
+            for &item in extents {
+                let _ = tx.try_send(item);
+            }
+        }
+    }
+
+    /// Execute one proactive journal tail-reclamation seal under exclusive
+    /// single-writer ownership of `stream`.
+    pub(crate) fn execute_journal_reclaim_seal(
+        &self,
+        stream: &Stream,
+        state: &mut crate::stream::StreamWriterState,
+        target_extent_id: ExtentId,
+    ) -> crate::stream::SealOutcome {
+        let is_target_mutable_non_empty = stream
+            .with_extent(target_extent_id, |ext| {
+                ext.state() == common::types::ExtentState::Mutable && ext.bytes_written() > 0
+            })
+            .unwrap_or(false);
+        if !is_target_mutable_non_empty {
+            return crate::stream::SealOutcome::Skipped;
+        }
+        self.seal_and_create_on_stream(stream, state, crate::stream::SealReason::JournalReclaim)
+    }
+
+    /// Process a single proactive journal tail-reclamation target off the reactor thread.
+    pub(crate) async fn handle_journal_reclaim(&self, stream_id: StreamId, extent_id: ExtentId) {
+        let (stream_opt, ext_state) = {
+            let guard = self.streams.pin();
+            match guard.get(&stream_id) {
+                Some(s) => {
+                    let st = s.with_extent(extent_id, |ext| {
+                        (ext.state(), ext.is_flushed(), ext.bytes_written())
+                    });
+                    (Some(Arc::clone(s)), st)
+                }
+                None => (None, None),
+            }
+        };
+
+        let Some(stream) = stream_opt else {
+            self.unpin_journal_extent(stream_id, extent_id);
+            return;
+        };
+
+        match ext_state {
+            None | Some((_, true, _)) => {
+                // Already evicted/absent or already flushed to S3 — unpin immediately.
+                self.unpin_journal_extent(stream_id, extent_id);
+            }
+            Some((common::types::ExtentState::Mutable, false, 0)) => {
+                // Empty active extent has no user data to lose — unpin immediately.
+                self.unpin_journal_extent(stream_id, extent_id);
+            }
+            Some((common::types::ExtentState::Mutable, false, _)) => {
+                let outcome = self
+                    .submit_stream_op_inline(
+                        &stream,
+                        |state| self.execute_journal_reclaim_seal(&stream, state, extent_id),
+                        |reply| StreamOps::JournalReclaim { extent_id, reply },
+                    )
+                    .await;
+                if let Some(outcome) = outcome
+                    && !matches!(outcome, crate::stream::SealOutcome::Skipped)
+                {
+                    self.dispatch_seal_outcome(stream_id, &outcome);
+                }
+            }
+            Some((common::types::ExtentState::Immutable, false, _)) => {
+                // Already sealed; ensure S3 flush is enqueued if a prior try_send was dropped.
+                self.reconcile_unflushed_extents();
+            }
+            Some(_) => {}
+        }
     }
 
     #[inline]
@@ -888,6 +1020,7 @@ impl ExtentNodeStore {
             snap.journal_used_bytes = js.used_bytes.load(Ordering::Relaxed);
             snap.journal_capacity_bytes = js.capacity_bytes.load(Ordering::Relaxed);
             snap.journal_sync_duration_us_max = js.sync_duration_us_max.load(Ordering::Relaxed);
+            snap.journal_reclaim_triggers_total = js.reclaim_triggers_total.load(Ordering::Relaxed);
         }
 
         snap

@@ -171,6 +171,7 @@ pub struct ResourceMetricsSnapshot {
     pub journal_used_bytes: u64,
     pub journal_capacity_bytes: u64,
     pub journal_sync_duration_us_max: u64,
+    pub journal_reclaim_triggers_total: u64,
 
     // ── CPU & Connections ──
     pub cpu_cores: u64,

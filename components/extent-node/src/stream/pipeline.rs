@@ -546,7 +546,8 @@ fn fail_abandoned_admin_op(stream_id: common::types::StreamId, op: StreamOps) {
         | StreamOps::EvictExpiredFlushed { .. }
         | StreamOps::CaptureProducerSnapshot { .. }
         | StreamOps::ShutdownSealStandalone { .. }
-        | StreamOps::ShutdownSealReplicated { .. } => {}
+        | StreamOps::ShutdownSealReplicated { .. }
+        | StreamOps::JournalReclaim { .. } => {}
     }
 }
 

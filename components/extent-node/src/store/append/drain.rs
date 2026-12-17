@@ -860,6 +860,13 @@ impl ExtentNodeStore {
                 }
                 if uses_journal {
                     let batch_extent_id = committed[0].extent_id;
+                    self.maybe_submit_journal_init_extent(
+                        stream,
+                        &view,
+                        batch_extent_id,
+                        epoch,
+                        replica.replication_factor,
+                    );
                     let last_c = committed.last().unwrap();
                     let max_offset = last_c.offset.0 + (last_c.offset_span - 1) as u64;
                     let j_seqs = if committed.iter().any(|e| e.sequence.is_enabled()) {

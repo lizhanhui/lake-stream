@@ -532,6 +532,13 @@ impl ExtentNodeStore {
             }
 
             if uses_journal {
+                self.maybe_submit_journal_init_extent(
+                    stream,
+                    &view,
+                    extent_id,
+                    epoch,
+                    replica.replication_factor,
+                );
                 self.submit_journal_record(journal::JournalRecord::AppendEntries {
                     stream_id,
                     epoch,

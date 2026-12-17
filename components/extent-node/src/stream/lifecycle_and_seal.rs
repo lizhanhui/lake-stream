@@ -689,7 +689,10 @@ impl Stream {
         let mut to_drop: Vec<ExtentWriter> = Vec::new();
         let mut pre_reservation: Option<ArenaReservation> = None;
 
-        if matches!(reason, SealReason::IdleShrink | SealReason::TimeBasedFlush) {
+        if matches!(
+            reason,
+            SealReason::IdleShrink | SealReason::TimeBasedFlush | SealReason::JournalReclaim
+        ) {
             if state.is_s3_backpressured()
                 || state
                     .extents
@@ -706,7 +709,9 @@ impl Stream {
                         (state.next_extent_capacity / 2).max(state.min_extent_capacity)
                     }
                 }
-                SealReason::TimeBasedFlush => state.next_extent_capacity,
+                SealReason::TimeBasedFlush | SealReason::JournalReclaim => {
+                    state.next_extent_capacity
+                }
                 SealReason::ExtentFull => unreachable!(),
             };
             let mut pre_evicted = state.pre_evict_before_push(self);
@@ -777,7 +782,7 @@ impl Stream {
                     }
                 }
             }
-            SealReason::TimeBasedFlush => {}
+            SealReason::TimeBasedFlush | SealReason::JournalReclaim => {}
         }
 
         let epoch = state.epoch;
@@ -809,7 +814,9 @@ impl Stream {
         let new_capacity = state.extents.last().map(|e| e.capacity()).unwrap_or(0);
         let predicted_cap = match reason {
             SealReason::ExtentFull => state.predicted_growth_capacity(),
-            SealReason::IdleShrink | SealReason::TimeBasedFlush => state.next_extent_capacity,
+            SealReason::IdleShrink | SealReason::TimeBasedFlush | SealReason::JournalReclaim => {
+                state.next_extent_capacity
+            }
         };
         self.publish_view(state);
         let prealloc = state

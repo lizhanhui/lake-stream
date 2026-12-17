@@ -301,6 +301,11 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         "Maximum observed io_uring RWF_DSYNC batch completion duration in microseconds.",
         s.journal_sync_duration_us_max
     );
+    counter_u64!(
+        "en_journal_reclaim_triggers_total",
+        "Proactive JournalS3 tail-reclamation seal/flush triggers emitted before ring wrap.",
+        s.journal_reclaim_triggers_total
+    );
 
     // S3 flusher
     gauge_u64!(

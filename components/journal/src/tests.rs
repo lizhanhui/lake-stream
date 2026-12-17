@@ -18,6 +18,7 @@ use crate::{CompletionSink, JournalConfig, JournalEngine};
 struct RecordingSink {
     durable: Mutex<HashMap<(u32, u32), u64>>,
     fatal_errors: Mutex<Vec<String>>,
+    reclaim_requests: Mutex<Vec<(StreamId, ExtentId)>>,
     callbacks: AtomicU64,
 }
 
@@ -39,6 +40,13 @@ impl CompletionSink for RecordingSink {
 
     fn on_fatal_io_error(&self, message: &str) {
         self.fatal_errors.lock().unwrap().push(message.to_string());
+    }
+
+    fn on_reclaim_needed(&self, extents: &[(StreamId, ExtentId)]) {
+        self.reclaim_requests
+            .lock()
+            .unwrap()
+            .extend_from_slice(extents);
     }
 }
 
@@ -100,6 +108,7 @@ fn high_qd_concurrent_group_commit_and_full_replay() {
         io_depth: 64,
         max_batch_bytes: 256 * 1024,
         direct_io: true,
+        ..JournalConfig::default()
     };
 
     let sink = Arc::new(RecordingSink::default());
@@ -183,6 +192,7 @@ fn ring_wrap_around_tail_reclamation_and_ring_full_backpressure() {
         io_depth: 16,
         max_batch_bytes: 64 * 1024,
         direct_io: true,
+        ..JournalConfig::default()
     };
 
     let sink = Arc::new(RecordingSink::default());
@@ -249,6 +259,7 @@ fn torn_write_crc_corruption_truncates_replay_cleanly_at_crash_boundary() {
         io_depth: 16,
         max_batch_bytes: 64 * 1024,
         direct_io: true,
+        ..JournalConfig::default()
     };
 
     let sink = Arc::new(RecordingSink::default());
@@ -287,4 +298,117 @@ fn torn_write_crc_corruption_truncates_replay_cleanly_at_crash_boundary() {
         .collect();
     assert_eq!(offsets, vec![0, 1, 2]);
     engine2.shutdown();
+}
+
+#[test]
+fn tracker_collect_reclaim_candidates_orders_by_first_lsn_and_respects_cooldown() {
+    use std::time::Duration;
+
+    use crate::tracker::ExtentPinTracker;
+
+    let mut tracker = ExtentPinTracker::new();
+    // Pin out-of-order by StreamId so ordering must come strictly from `first_lsn`.
+    tracker.pin(StreamId(30), ExtentId(1), 8192, 12288);
+    tracker.pin(StreamId(10), ExtentId(1), 0, 4096);
+    tracker.pin(StreamId(20), ExtentId(1), 4096, 8192);
+
+    let t0 = quanta::Instant::now();
+    let cooldown = Duration::from_secs(2);
+
+    // Horizon 6000 covers (10,1) at 0 and (20,1) at 4096, but not (30,1) at 8192.
+    let wave1 = tracker.collect_reclaim_candidates(6000, t0, cooldown, 32);
+    assert_eq!(
+        wave1,
+        vec![(StreamId(10), ExtentId(1)), (StreamId(20), ExtentId(1))]
+    );
+
+    // Within cooldown: already-notified extents are skipped.
+    let wave2 =
+        tracker.collect_reclaim_candidates(6000, t0 + Duration::from_millis(500), cooldown, 32);
+    assert!(wave2.is_empty());
+
+    // After cooldown expires, max_items caps the returned wave and still orders oldest first.
+    let wave3 =
+        tracker.collect_reclaim_candidates(16384, t0 + Duration::from_millis(2100), cooldown, 1);
+    assert_eq!(wave3, vec![(StreamId(10), ExtentId(1))]);
+
+    // The remaining two entries are still eligible immediately because wave3 only marked (10,1).
+    let wave4 =
+        tracker.collect_reclaim_candidates(16384, t0 + Duration::from_millis(2100), cooldown, 8);
+    assert_eq!(
+        wave4,
+        vec![(StreamId(20), ExtentId(1)), (StreamId(30), ExtentId(1))]
+    );
+}
+
+#[test]
+fn high_watermark_triggers_reclaim_callback_and_queued_bytes_caps_overqueueing() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reclaim-hwm.ring");
+    let cfg = JournalConfig {
+        path,
+        size_bytes: 2 * 1024 * 1024 + RING_DATA_OFFSET,
+        io_depth: 16,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        reclaim_high_watermark_ratio: 0.80,
+    };
+
+    let sink = Arc::new(RecordingSink::default());
+    let (engine, _) = JournalEngine::open_and_replay(cfg, Arc::clone(&sink)).unwrap();
+
+    // Quiet Stream 1 pins LSN 0 at the very tail of the ring.
+    engine.submit(make_append(1, 1, 1, 0, 1024)).unwrap();
+    engine.flush_sync().unwrap();
+    assert!(sink.reclaim_requests.lock().unwrap().is_empty());
+
+    // Hot Stream 2 fills > 80% of the 2 MiB ring without unpinning (~1.75 MiB in 32 KiB chunks).
+    for i in 0..56u64 {
+        engine
+            .submit(make_append(2, 1, (i + 1) as u32, i, 30 * 1024))
+            .unwrap();
+        engine.flush_sync().unwrap();
+    }
+
+    let reclaimed = sink.reclaim_requests.lock().unwrap().clone();
+    assert!(
+        !reclaimed.is_empty(),
+        "crossing 80% high watermark must invoke CompletionSink::on_reclaim_needed"
+    );
+    assert_eq!(
+        reclaimed[0],
+        (StreamId(1), ExtentId(1)),
+        "oldest tail-pinning stream must be signaled first"
+    );
+    assert!(
+        engine
+            .stats()
+            .reclaim_triggers_total
+            .load(Ordering::Relaxed)
+            >= 1,
+        "reclaim_triggers_total counter must increment"
+    );
+
+    // Rapidly submit without flush_sync to verify queued_bytes enforces RingFull before over-queueing.
+    let mut hit_ring_full = false;
+    for i in 100..250u64 {
+        if engine.check_writable(30 * 1024).is_err() {
+            hit_ring_full = true;
+            break;
+        }
+        match engine.submit(make_append(2, 1, i as u32, i, 30 * 1024)) {
+            Ok(()) => {}
+            Err(JournalError::RingFull { .. }) => {
+                hit_ring_full = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert!(
+        hit_ring_full,
+        "queued_bytes accounting in check_writable/submit must cap over-queueing with RingFull"
+    );
+
+    engine.shutdown();
 }

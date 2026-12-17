@@ -8,6 +8,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use common::types::{Epoch, ExtentId, StreamId};
 use crossbeam_channel::Receiver;
@@ -25,12 +26,15 @@ use crate::tracker::ExtentPinTracker;
 use crate::{CompletionSink, EngineCmd, JournalStats};
 
 const SUPERBLOCK_CHECKPOINT_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+const RECLAIM_NORMAL_COOLDOWN: Duration = Duration::from_secs(2);
+const RECLAIM_MAX_PER_WAVE: usize = 32;
 
 pub(crate) struct PortableInitParams<C: CompletionSink> {
     pub(crate) file: File,
     pub(crate) superblock: Superblock,
     pub(crate) next_write_lsn: u64,
     pub(crate) max_batch_bytes: usize,
+    pub(crate) reclaim_high_watermark_ratio: f64,
     pub(crate) tracker: ExtentPinTracker,
     pub(crate) rx: Receiver<EngineCmd>,
     pub(crate) sink: Arc<C>,
@@ -38,6 +42,7 @@ pub(crate) struct PortableInitParams<C: CompletionSink> {
     pub(crate) impaired: Arc<AtomicBool>,
     pub(crate) tail_lsn_atomic: Arc<AtomicU64>,
     pub(crate) head_lsn_atomic: Arc<AtomicU64>,
+    pub(crate) queued_bytes_atomic: Arc<AtomicU64>,
 }
 
 pub(crate) fn spawn_portable_reactor<C: CompletionSink>(
@@ -56,8 +61,9 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
     let PortableInitParams {
         file,
         mut superblock,
-        mut next_write_lsn,
+        next_write_lsn: mut next_write_lsn,
         max_batch_bytes,
+        reclaim_high_watermark_ratio,
         mut tracker,
         rx,
         sink,
@@ -65,15 +71,23 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
         impaired,
         tail_lsn_atomic,
         head_lsn_atomic,
+        queued_bytes_atomic,
     } = params;
 
     let ring_bytes = superblock.ring_data_bytes;
+    let usable_ring_bytes = ring_bytes
+        .saturating_sub(max_batch_bytes as u64)
+        .max(ring_bytes / 2);
+    let high_watermark_bytes = (usable_ring_bytes as f64 * reclaim_high_watermark_ratio) as u64;
+    let reclaim_free_target_bytes = (usable_ring_bytes as f64
+        * (1.0 - reclaim_high_watermark_ratio + 0.15).clamp(0.15, 0.50))
+        as u64;
     let mut persisted_tail_lsn = superblock.tail_lsn;
     let mut tail_lsn = superblock.tail_lsn;
     let mut buf = AlignedBuf::new_zeroed(max_batch_bytes);
     let mut sb_buf = AlignedBuf::new_zeroed(BLOCK_SIZE);
     let mut pad_buf = AlignedBuf::new_zeroed(BLOCK_SIZE);
-    let mut pending: VecDeque<JournalRecord> = VecDeque::new();
+    let mut pending: VecDeque<(JournalRecord, u64)> = VecDeque::new();
 
     loop {
         let first = match rx.recv() {
@@ -90,7 +104,10 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
         let mut shutdown_ack = None;
         for cmd in cmds {
             match cmd {
-                EngineCmd::Submit(r) => pending.push_back(r),
+                EngineCmd::Submit {
+                    record,
+                    reserved_bytes,
+                } => pending.push_back((record, reserved_bytes)),
                 EngineCmd::UnpinExtent {
                     stream_id,
                     extent_id,
@@ -102,6 +119,20 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
                 EngineCmd::UnpinStream { stream_id } => {
                     tail_lsn = tail_lsn.max(tracker.unpin_stream(stream_id, next_write_lsn));
                     tail_lsn_atomic.store(tail_lsn, Ordering::Release);
+                }
+                EngineCmd::TriggerReclaim => {
+                    let targets = tracker.collect_reclaim_candidates(
+                        next_write_lsn,
+                        Instant::now(),
+                        RECLAIM_URGENT_COOLDOWN,
+                        RECLAIM_MAX_PER_WAVE,
+                    );
+                    if !targets.is_empty() {
+                        stats
+                            .reclaim_triggers_total
+                            .fetch_add(targets.len() as u64, Ordering::Relaxed);
+                        sink.on_reclaim_needed(&targets);
+                    }
                 }
                 EngineCmd::FlushSync(reply) => waiters.push(reply),
                 EngineCmd::Shutdown(reply) => shutdown_ack = Some(reply),
@@ -115,14 +146,18 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             let mut notifs: SmallVec<[(StreamId, Epoch, ExtentId, u64); 8]> = SmallVec::new();
             let mut pins: SmallVec<[(StreamId, ExtentId); 8]> = SmallVec::new();
 
-            while let Some(front) = pending.front() {
+            let mut popped_reserved = 0u64;
+            while let Some((front, _)) = pending.front() {
                 if off + front.encoded_len() > max_batch_bytes {
                     if rec_count == 0 {
-                        let _ = pending.pop_front();
+                        if let Some((_, rb)) = pending.pop_front() {
+                            queued_bytes_atomic.fetch_sub(rb, Ordering::AcqRel);
+                        }
                     }
                     break;
                 }
-                let rec = pending.pop_front().unwrap();
+                let (rec, rb) = pending.pop_front().unwrap();
+                popped_reserved = popped_reserved.saturating_add(rb);
                 pins.push(rec.stream_extent());
                 if let JournalRecord::AppendEntries {
                     stream_id,
@@ -189,6 +224,9 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             }
             next_write_lsn = end_lsn;
             head_lsn_atomic.store(next_write_lsn, Ordering::Release);
+            if popped_reserved > 0 {
+                queued_bytes_atomic.fetch_sub(popped_reserved, Ordering::AcqRel);
+            }
             stats.record_sync_us(started.elapsed().as_micros() as u64);
             stats.batches_total.fetch_add(1, Ordering::Relaxed);
             stats
@@ -197,9 +235,24 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             stats
                 .bytes_written_total
                 .fetch_add(aligned_bytes as u64, Ordering::Relaxed);
-            stats
-                .used_bytes
-                .store(next_write_lsn.saturating_sub(tail_lsn), Ordering::Relaxed);
+            let used_after = next_write_lsn.saturating_sub(tail_lsn);
+            stats.used_bytes.store(used_after, Ordering::Relaxed);
+            if used_after >= high_watermark_bytes {
+                let reclaim_horizon = next_write_lsn
+                    .saturating_sub(usable_ring_bytes.saturating_sub(reclaim_free_target_bytes));
+                let targets = tracker.collect_reclaim_candidates(
+                    reclaim_horizon,
+                    Instant::now(),
+                    RECLAIM_NORMAL_COOLDOWN,
+                    RECLAIM_MAX_PER_WAVE,
+                );
+                if !targets.is_empty() {
+                    stats
+                        .reclaim_triggers_total
+                        .fetch_add(targets.len() as u64, Ordering::Relaxed);
+                    sink.on_reclaim_needed(&targets);
+                }
+            }
             for (sid, ep, eid, max_off) in notifs {
                 sink.on_stream_durable(sid, ep, eid, max_off);
             }

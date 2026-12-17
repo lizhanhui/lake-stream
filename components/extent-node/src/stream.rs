@@ -278,6 +278,9 @@ pub enum SealReason {
     /// Time-based flush trigger for a non-empty S3 active extent (bounds RPO).
     /// Keeps capacity unchanged.
     TimeBasedFlush,
+    /// Proactive local journal ring-buffer tail reclamation (`StorageClass::JournalS3`).
+    /// Seals a quiet pinned extent ahead of ring wrap so it flushes to S3 and unpins `tail_lsn`.
+    JournalReclaim,
 }
 
 /// Deterministic per-stream jitter (0..25% of `base`) to prevent synchronized

@@ -502,3 +502,154 @@ async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles
         en.stop().await;
     }
 }
+
+#[tokio::test]
+async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_times() {
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+
+    let port = alloc_local_port();
+    let jpath = tmp.path().join("en-reclaim-4m.ring");
+    let mut cfg = make_en_config("en-1", port, "az-1", &sm_addr, &s3_dir, Some(&jpath));
+    // Small 4 MiB ring + time-based flush completely disabled (`0`): ONLY proactive
+    // journal tail reclamation can unpin the quiet stream before wrap-around.
+    cfg.journal_size_bytes = 4 * 1024 * 1024;
+    cfg.journal_max_batch_bytes = 128 * 1024;
+    cfg.flush_interval_secs = 0;
+
+    let en = ExtentNode::start(cfg.clone()).await;
+    wait_nodes_alive(&sm_addr, 1).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let hot_policy = ExtentPolicy {
+        min_capacity: 512 * 1024,
+        max_capacity: 512 * 1024,
+        ..ExtentPolicy::default()
+    };
+
+    // Stream A: quiet JournalS3 stream — writes 5 small records at LSN 0, then stays idle forever.
+    let quiet_sid = sm
+        .create_stream("quiet-tail-stream", 1, StorageClass::JournalS3, hot_policy)
+        .await
+        .unwrap();
+    sm.wait_stream_ready(quiet_sid).await.unwrap();
+
+    // Stream C: completely empty idle JournalS3 stream — verifies lazy InitExtent never pins tail.
+    let empty_sid = sm
+        .create_stream("empty-idle-stream", 1, StorageClass::JournalS3, hot_policy)
+        .await
+        .unwrap();
+    sm.wait_stream_ready(empty_sid).await.unwrap();
+
+    const QUIET_COUNT: u64 = 5;
+    for seq in 0..QUIET_COUNT {
+        cluster
+            .append(quiet_sid, Bytes::from(format!("quiet-{seq:02}")))
+            .await
+            .unwrap();
+    }
+
+    // Stream B: hot JournalS3 stream — writes > 10 MiB (> 2.5x the 4 MiB ring) with ZERO RingFull errors.
+    let hot_sid = sm
+        .create_stream("hot-wrap-stream", 1, StorageClass::JournalS3, hot_policy)
+        .await
+        .unwrap();
+    let (_, hot_ep1, _) = sm.wait_stream_ready(hot_sid).await.unwrap();
+
+    const HOT_COUNT: u64 = 350;
+    const HOT_PAYLOAD_LEN: usize = 32 * 1024; // 350 * 32 KiB = 11.2 MiB (> 2.8x 4 MiB ring)
+    for seq in 0..HOT_COUNT {
+        let mut payload = vec![(seq % 251) as u8; HOT_PAYLOAD_LEN];
+        payload[..8].copy_from_slice(&seq.to_le_bytes());
+        cluster
+            .append(hot_sid, Bytes::from(payload))
+            .await
+            .unwrap_or_else(|e| {
+                panic!("hot stream append {seq} failed (expected 0 ResourceExhausted errors): {e}")
+            });
+    }
+
+    // Verify proactive reclaim fired and quiet Stream A's extent 1 was sealed & flushed to S3.
+    let reclaim_triggers = en
+        .store()
+        .journal()
+        .unwrap()
+        .stats()
+        .reclaim_triggers_total
+        .load(Ordering::Relaxed);
+    assert!(
+        reclaim_triggers >= 1,
+        "proactive journal reclaim must have triggered at least once"
+    );
+
+    let mut quiet_flushed = false;
+    for _ in 0..60 {
+        let exts = sm.describe_stream(quiet_sid, 10).await.unwrap();
+        if exts.iter().any(|e| {
+            e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == QUIET_COUNT
+        }) {
+            quiet_flushed = true;
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        quiet_flushed,
+        "quiet Stream A extent 1 must be proactively sealed and flushed to S3 despite flush_interval_secs=0"
+    );
+
+    // Empty idle Stream C must NOT have been sealed (lazy InitExtent never pinned the ring).
+    let empty_exts = sm.describe_stream(empty_sid, 10).await.unwrap();
+    assert_eq!(empty_exts.len(), 1);
+    assert_eq!(empty_exts[0].state, ExtentState::Mutable);
+    assert_eq!(empty_exts[0].end_offset, 0);
+
+    // Abrupt crash + restart -> 100% of Stream A and Stream B records must survive (RPO = 0).
+    en.kill();
+    sleep(Duration::from_millis(150)).await;
+    let en2 = ExtentNode::start(cfg).await;
+    wait_nodes_alive(&sm_addr, 1).await;
+
+    // Trigger epoch recovery on hot Stream B so its final mutable extent replays from journal to S3.
+    let (hot_ep2, _) = sm.seal(hot_sid, hot_ep1).await.unwrap();
+    assert!(hot_ep2.0 > hot_ep1.0);
+
+    // Wait for journal recovery on Stream B's final mutable extent to finish flushing or serving.
+    let cluster2 = ClusterClient::connect(&sm_addr).await.unwrap();
+    for seq in 0..QUIET_COUNT {
+        let recs = cluster2.read(quiet_sid, Offset(seq), 1).await.unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].offset.0, seq);
+        assert_eq!(
+            recs[0].payload.as_ref(),
+            format!("quiet-{seq:02}").as_bytes()
+        );
+    }
+
+    let mut hot_cursor = 0u64;
+    let mut retries = 0usize;
+    while hot_cursor < HOT_COUNT {
+        match cluster2.read(hot_sid, Offset(hot_cursor), 16).await {
+            Ok(batch) if !batch.is_empty() => {
+                for r in batch {
+                    assert_eq!(r.offset.0, hot_cursor);
+                    assert_eq!(r.payload.len(), HOT_PAYLOAD_LEN);
+                    assert_eq!(&r.payload[..8], &hot_cursor.to_le_bytes());
+                    assert_eq!(r.payload[8], (hot_cursor % 251) as u8);
+                    hot_cursor += 1;
+                }
+            }
+            _ if retries < 60 => {
+                retries += 1;
+                sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => panic!("failed to read hot stream at offset {hot_cursor} after crash: {e}"),
+            Ok(_) => panic!("premature EOF on hot stream at offset {hot_cursor} after crash"),
+        }
+    }
+
+    en2.stop().await;
+}

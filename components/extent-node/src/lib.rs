@@ -158,12 +158,30 @@ impl ExtentNode {
         // traffic so recovered `JournalS3` epochs are immediately visible to Phase 1
         // `SealExtentNodePrepare` probes on restart.
         let recovered_journal_streams = if !config.journal_path.is_empty() {
+            let (reclaim_tx, mut reclaim_rx) =
+                mpsc::channel::<(StreamId, common::types::ExtentId)>(1024);
+            store.set_reclaim_tx(reclaim_tx);
+            let reclaim_store = Arc::clone(&store);
+            let mut reclaim_shutdown = shutdown_tx.subscribe();
+            task_handles.push(tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        Some((sid, eid)) = reclaim_rx.recv() => {
+                            reclaim_store.handle_journal_reclaim(sid, eid).await;
+                        }
+                        _ = reclaim_shutdown.recv() => break,
+                        else => break,
+                    }
+                }
+            }));
+
             let jcfg = journal::JournalConfig {
                 path: std::path::PathBuf::from(&config.journal_path),
                 size_bytes: config.journal_size_bytes,
                 io_depth: config.journal_io_depth,
                 max_batch_bytes: config.journal_max_batch_bytes,
                 direct_io: config.journal_direct_io,
+                ..journal::JournalConfig::default()
             };
             let sink = Arc::new(crate::store::ExtentNodeJournalSink::new(&store));
             let (engine, batches) = journal::JournalEngine::open_and_replay(jcfg, sink)

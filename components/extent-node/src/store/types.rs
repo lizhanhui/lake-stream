@@ -251,4 +251,10 @@ pub(crate) enum StreamOps {
         target_end: u64,
         reply: oneshot::Sender<(SealOutcome, bool, Option<Bytes>)>,
     },
+    /// Proactive local journal tail reclamation: seals `extent_id` if it is still
+    /// the stream's active non-empty `Mutable` extent so it flushes to S3 and unpins.
+    JournalReclaim {
+        extent_id: ExtentId,
+        reply: oneshot::Sender<SealOutcome>,
+    },
 }

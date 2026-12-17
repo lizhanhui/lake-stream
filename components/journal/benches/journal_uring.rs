@@ -103,6 +103,7 @@ fn main() {
         io_depth: 64,
         max_batch_bytes: 512 * 1024,
         direct_io: true,
+        ..JournalConfig::default()
     };
 
     let sink = Arc::new(BenchSink {
