@@ -126,7 +126,16 @@ async fn main() {
                     break;
                 }
                 let name = format!("{prefix}-{idx}");
-                match sm.create_stream(&name, rf, StorageClass::S3, policy).await {
+                match sm
+                    .create_stream(
+                        &name,
+                        rf,
+                        StorageClass::S3,
+                        common::types::TimestampType::LogAppendTime,
+                        policy,
+                    )
+                    .await
+                {
                     Ok(sid) => match sm.wait_stream_ready(sid).await {
                         Ok((_eid, epoch, primary)) => {
                             created_ok.fetch_add(1, Ordering::Relaxed);

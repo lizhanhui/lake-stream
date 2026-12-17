@@ -75,6 +75,7 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
             "heal-rf3-n3",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -245,6 +246,7 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
             "heal-rf3-zero-bump",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -328,6 +330,7 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
             "heal-rf3-n4",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

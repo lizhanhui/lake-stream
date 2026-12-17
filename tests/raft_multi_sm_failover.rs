@@ -227,6 +227,7 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
             "raft-forwarded-stream",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 min_capacity: 4096,
                 max_capacity: 65536,
@@ -412,6 +413,7 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
             "post-snapshot-stream",
             2,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

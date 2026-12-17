@@ -341,7 +341,13 @@ async fn create_stream_rejects_rf_zero() {
         .expect("connect to SM");
 
     let err = client
-        .create_stream("test-rf-zero", 0, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "test-rf-zero",
+            0,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .expect_err("CreateStream with replication_factor=0 must fail");
 
@@ -376,6 +382,7 @@ async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
             "carbon011-initial-epoch-fencing",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -473,6 +480,7 @@ async fn sm_query_offset_returns_unknown_stream_for_missing_stream() {
             "carbon014-empty-stream",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -515,6 +523,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
             "carbon015-s3-gc",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -649,6 +658,7 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
             "carbon015-mem-gc",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -732,6 +742,7 @@ async fn sm_metrics_and_health_http_scrape() {
             "carbon015-metrics",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

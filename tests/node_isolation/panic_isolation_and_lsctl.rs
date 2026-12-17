@@ -49,6 +49,7 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
             "lsctl-test-stream",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -261,7 +262,13 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = cluster
-        .create_stream("panic-n2-rf2", 2, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "panic-n2-rf2",
+            2,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
@@ -413,6 +420,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
             "panic-so-empty",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -423,6 +431,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
             "panic-so-data",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -432,6 +441,7 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
             "panic-so-mem",
             2,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -578,6 +588,7 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
             "iso5-rf3-stream",
             3,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

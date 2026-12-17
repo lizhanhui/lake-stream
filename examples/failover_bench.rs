@@ -229,7 +229,13 @@ async fn setup_streams(sm_addr: &str, prefix: &str, num_streams: usize, rf: u8) 
     for i in 0..num_streams {
         let name = format!("{prefix}-s{i}");
         let sid = sm
-            .create_stream(&name, rf, StorageClass::S3, policy)
+            .create_stream(
+                &name,
+                rf,
+                StorageClass::S3,
+                common::types::TimestampType::LogAppendTime,
+                policy,
+            )
             .await
             .unwrap_or_else(|e| panic!("create_stream({name}) failed: {e}"));
         let (_eid, epoch, primary) = sm

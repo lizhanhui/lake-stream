@@ -53,7 +53,13 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
 
     let cluster = Arc::new(ClusterClient::connect(&sm_addr).await.unwrap());
     let s_rf2 = cluster
-        .create_stream("sigterm-rf2", 2, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "sigterm-rf2",
+            2,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, _, primary_addr) = cluster.wait_stream_ready(s_rf2).await.unwrap();
@@ -64,6 +70,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
                 &format!("sigterm-rf1-{i}"),
                 1,
                 StorageClass::S3,
+                common::types::TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
             )
             .await
@@ -167,6 +174,7 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
                 &format!("sigterm-zero-{i}"),
                 1,
                 StorageClass::S3,
+                common::types::TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
             )
             .await
@@ -237,6 +245,7 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
                 &format!("c1-rf1-{i}"),
                 1,
                 StorageClass::S3,
+                common::types::TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
             )
             .await
@@ -330,6 +339,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
                 &format!("r2-2-rf1-{i}"),
                 1,
                 StorageClass::S3,
+                common::types::TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
             )
             .await
@@ -428,7 +438,13 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
 
     let sid5 = cluster
-        .create_stream("r2-5-rf5", 5, StorageClass::Memory, ExtentPolicy::default())
+        .create_stream(
+            "r2-5-rf5",
+            5,
+            StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     cluster.append(sid5, Bytes::from("rf5-0")).await.unwrap();
@@ -490,6 +506,7 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
             "n2-rf2-stream",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -616,12 +633,24 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid_rf1 = cluster
-        .create_stream("sm-down-rf1", 1, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "sm-down-rf1",
+            1,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, _, pri_rf1) = cluster.wait_stream_ready(sid_rf1).await.unwrap();
     let sid_rf2 = cluster
-        .create_stream("sm-down-rf2", 2, StorageClass::S3, ExtentPolicy::default())
+        .create_stream(
+            "sm-down-rf2",
+            2,
+            StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
         .await
         .unwrap();
     let (_, _, pri_rf2) = cluster.wait_stream_ready(sid_rf2).await.unwrap();

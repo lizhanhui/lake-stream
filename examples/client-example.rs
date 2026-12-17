@@ -108,6 +108,7 @@ async fn main() {
             "example-stream",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 min_capacity: 8 * 1024 * 1024,
                 max_capacity: 256 * 1024 * 1024,

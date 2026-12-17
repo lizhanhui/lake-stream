@@ -43,6 +43,7 @@ async fn primary_flushes_sealed_extent_to_s3() {
             "test-s3-flush",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -121,6 +122,7 @@ async fn dr_flush_after_primary_killed() {
             "test-dr-flush",
             3,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -206,6 +208,7 @@ async fn staleness_scan_triggers_dr_flush() {
             "test-staleness-flush",
             2,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy {
                 min_capacity: 1024,
                 max_capacity: 1024,
@@ -320,6 +323,7 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
             "carbon005-rf1-staleness-rescue",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -413,6 +417,7 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
             "carbon016-unrecoverable-partial",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

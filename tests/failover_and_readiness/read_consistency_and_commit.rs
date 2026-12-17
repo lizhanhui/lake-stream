@@ -65,6 +65,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
             "issue5-001-e2e",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

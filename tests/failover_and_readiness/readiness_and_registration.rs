@@ -60,6 +60,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             "issue003-unreachable",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -130,6 +131,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             "issue003-retry-repair",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -196,6 +198,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
             "issue003-restart-repair",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -380,6 +383,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             "race-stale-seal-already-ready",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -421,6 +425,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             "race-winning-seal-already-ready",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -478,6 +483,7 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
             "race-seal-unready-epoch",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -597,6 +603,7 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
             "transition-reconciler",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -858,6 +865,7 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
             "transition-superseded-phase2",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -1006,6 +1014,7 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
             "transition-axis-cas",
             1,
             StorageClass::S3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -1128,6 +1137,7 @@ async fn pending_transition_on_dead_replica_supersedes_with_short_heartbeat_inte
             "transition-short-tick-supersede",
             1,
             StorageClass::Memory,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await

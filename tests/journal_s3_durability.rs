@@ -151,7 +151,16 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
         ("mem-stream", StorageClass::Memory),
         ("s3-stream", StorageClass::S3),
     ] {
-        let sid = sm.create_stream(name, 3, sc, policy).await.unwrap();
+        let sid = sm
+            .create_stream(
+                name,
+                3,
+                sc,
+                common::types::TimestampType::LogAppendTime,
+                policy,
+            )
+            .await
+            .unwrap();
         sm.wait_stream_ready(sid).await.unwrap();
         for seq in 0..25u64 {
             cluster
@@ -171,7 +180,13 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
     // 2. JournalS3 RF=3 stream: ONLY the Primary writes to its local journal;
     //    both Secondaries write 0 records to their journals.
     let jsid = sm
-        .create_stream("journal-rf3", 3, StorageClass::JournalS3, policy)
+        .create_stream(
+            "journal-rf3",
+            3,
+            StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
+            policy,
+        )
         .await
         .unwrap();
     let (_, _, pri_addr) = sm.wait_stream_ready(jsid).await.unwrap();
@@ -233,6 +248,7 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
             "fin-rf1",
             1,
             StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -335,6 +351,7 @@ async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
             "fin-rf3",
             3,
             StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -441,6 +458,7 @@ async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles
             "fin-rf3-single",
             3,
             StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -542,14 +560,26 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
 
     // Stream A: quiet JournalS3 stream — writes 5 small records at LSN 0, then stays idle forever.
     let quiet_sid = sm
-        .create_stream("quiet-tail-stream", 1, StorageClass::JournalS3, hot_policy)
+        .create_stream(
+            "quiet-tail-stream",
+            1,
+            StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
+            hot_policy,
+        )
         .await
         .unwrap();
     sm.wait_stream_ready(quiet_sid).await.unwrap();
 
     // Stream C: completely empty idle JournalS3 stream — verifies lazy InitExtent never pins tail.
     let empty_sid = sm
-        .create_stream("empty-idle-stream", 1, StorageClass::JournalS3, hot_policy)
+        .create_stream(
+            "empty-idle-stream",
+            1,
+            StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
+            hot_policy,
+        )
         .await
         .unwrap();
     sm.wait_stream_ready(empty_sid).await.unwrap();
@@ -564,7 +594,13 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
 
     // Stream B: hot JournalS3 stream — writes > 10 MiB (> 2.5x the 4 MiB ring) with ZERO RingFull errors.
     let hot_sid = sm
-        .create_stream("hot-wrap-stream", 1, StorageClass::JournalS3, hot_policy)
+        .create_stream(
+            "hot-wrap-stream",
+            1,
+            StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
+            hot_policy,
+        )
         .await
         .unwrap();
     let (_, hot_ep1, _) = sm.wait_stream_ready(hot_sid).await.unwrap();

@@ -304,7 +304,7 @@ impl TopicCatalog {
             let stream_name = format!("t/{topic_id}/p/{p}");
             match self
                 .cluster_client
-                .create_stream_with_timestamp_type(
+                .create_stream(
                     &stream_name,
                     rf,
                     spec.storage_class,

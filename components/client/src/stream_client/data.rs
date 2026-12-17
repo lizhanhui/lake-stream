@@ -11,32 +11,14 @@ use super::StreamClient;
 use crate::{AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOutcome};
 
 impl StreamClient {
-    /// Create a new stream on the StreamManager (defaults to [`TimestampType::LogAppendTime`]).
+    /// Create a new stream on the StreamManager with an explicit [`TimestampType`]
+    /// (`LogAppendTime` or Kafka-style `CreateTime`).
     ///
     /// Stream creation is declarative: StreamManager persists the desired stream
     /// specification and returns `StreamId` immediately while reconciling replica
     /// placement and ExtentNode registration asynchronously. Use
     /// [`Self::wait_stream_ready`] when a caller needs an active `(ExtentId, Epoch, primary_addr)`.
     pub async fn create_stream(
-        &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        policy: ExtentPolicy,
-    ) -> Result<StreamId, StorageError> {
-        self.create_stream_with_timestamp_type(
-            name,
-            replication_factor,
-            storage_class,
-            TimestampType::LogAppendTime,
-            policy,
-        )
-        .await
-    }
-
-    /// Create a new stream on the StreamManager with an explicit [`TimestampType`]
-    /// (`LogAppendTime` or Kafka-style `CreateTime`).
-    pub async fn create_stream_with_timestamp_type(
         &self,
         name: &str,
         replication_factor: u8,
