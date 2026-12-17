@@ -478,7 +478,10 @@ async fn reconcile_once_fenced(
     }
 
     // 4. Stream capacity convergence: degraded-RF re-expansion and SealedOnly reopening.
-    let capacity_recovered = StreamController::reconcile_capacity(&ctx).await?;
+    // Reload Alive nodes after Steps 2–3 so nodes that transitioned to Draining/Dead
+    // during drain evacuation are never mistaken for Alive re-expansion candidates.
+    let cap_ctx = ReconcileContext::load(sm_store, lease_lost).await;
+    let capacity_recovered = StreamController::reconcile_capacity(&cap_ctx).await?;
 
     Ok((
         dead_count,
