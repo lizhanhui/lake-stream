@@ -72,6 +72,33 @@ impl Inner {
     }
 }
 
+/// Cancellation-safe RAII guard that removes a pending waiter from
+/// `Inner::pending` if a request future is timed out or dropped externally
+/// (e.g., outer timeout or losing branch of a hedged read), leaving the live
+/// socket untouched.
+struct PendingWaiterGuard<'a> {
+    inner: &'a Inner,
+    request_id: u32,
+    armed: bool,
+}
+
+impl Drop for PendingWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut state = self.inner.pending.lock();
+        if state.map.remove(&self.request_id).is_none() {
+            state.map.retain(|_, waiter| match waiter {
+                PendingWaiter::Single(tx) => !tx.is_closed(),
+                PendingWaiter::Coalesced(waiters) => {
+                    waiters.iter().any(|(_, _, _, tx)| !tx.is_closed())
+                }
+            });
+        }
+    }
+}
+
 /// A client for communicating with an Extent Node or Stream Manager.
 ///
 /// Supports pipelining: multiple requests can be in-flight simultaneously.
@@ -458,6 +485,17 @@ impl StreamClient {
         &self,
         frame: Frame,
     ) -> Result<(u32, oneshot::Receiver<Result<Frame, StorageError>>), StorageError> {
+        self.enqueue_request_with_timeout(frame, self.request_timeout)
+            .await
+    }
+
+    /// Enqueue a request frame onto `write_tx` bounded by `timeout`, cleaning up
+    /// the registered waiter if the enqueue times out or is cancelled externally.
+    pub(super) async fn enqueue_request_with_timeout(
+        &self,
+        frame: Frame,
+        timeout: Duration,
+    ) -> Result<(u32, oneshot::Receiver<Result<Frame, StorageError>>), StorageError> {
         let request_id = frame.request_id();
         let (tx, rx) = oneshot::channel();
 
@@ -474,17 +512,29 @@ impl StreamClient {
             state.map.insert(request_id, PendingWaiter::Single(tx));
         }
 
-        // Send the frame to the writer task.
-        if self.inner.write_tx.send(frame).await.is_err() {
-            // Writer task is gone — clean up and report.
-            self.inner.pending.lock().map.remove(&request_id);
-            return Err(NetworkSnafu {
+        // Guard removes the waiter if `write_tx.send(frame)` times out, fails, or
+        // the outer future is cancelled while waiting for writer-channel capacity.
+        let mut guard = PendingWaiterGuard {
+            inner: &self.inner,
+            request_id,
+            armed: true,
+        };
+        let rx = rx;
+
+        match tokio::time::timeout(timeout, self.inner.write_tx.send(frame)).await {
+            Ok(Ok(())) => {
+                guard.armed = false;
+                Ok((request_id, rx))
+            }
+            Ok(Err(_)) => Err(NetworkSnafu {
                 message: "connection closed",
             }
-            .build());
+            .build()),
+            Err(_) => Err(NetworkSnafu {
+                message: "RPC request timeout",
+            }
+            .build()),
         }
-
-        Ok((request_id, rx))
     }
 
     pub(super) async fn await_enqueued_response(
@@ -502,10 +552,23 @@ impl StreamClient {
         rx: oneshot::Receiver<Result<Frame, StorageError>>,
         timeout: Duration,
     ) -> Result<Frame, StorageError> {
-        // Wait for response with timeout.
+        // Declare `guard` BEFORE rebinding `rx` so on cancellation or timeout `rx`
+        // drops first (closing the oneshot so `tx.is_closed()` is true for both
+        // Single and Coalesced batches) and `guard`'s `Drop` cleans `pending.map`.
+        let mut guard = PendingWaiterGuard {
+            inner: &self.inner,
+            request_id,
+            armed: true,
+        };
+        let rx = rx;
+
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) => {
+                guard.armed = false;
+                result
+            }
             Ok(Err(_recv_err)) => {
+                guard.armed = false;
                 // Sender was dropped (reader/writer task died).
                 Err(NetworkSnafu {
                     message: "connection closed",
@@ -513,18 +576,7 @@ impl StreamClient {
                 .build())
             }
             Err(_timeout) => {
-                // Timed out — `timeout` already dropped `rx`, so `tx.is_closed()`
-                // reflects our departure. Clean up our single slot or any
-                // fully-timed-out `PendingWaiter::Coalesced` batch (`CARBON-014`).
-                let mut state = self.inner.pending.lock();
-                if state.map.remove(&request_id).is_none() {
-                    state.map.retain(|_, waiter| match waiter {
-                        PendingWaiter::Single(tx) => !tx.is_closed(),
-                        PendingWaiter::Coalesced(waiters) => {
-                            waiters.iter().any(|(_, _, _, tx)| !tx.is_closed())
-                        }
-                    });
-                }
+                // `guard` drops on return and cleans up the pending waiter.
                 Err(NetworkSnafu {
                     message: "RPC request timeout",
                 }
@@ -535,8 +587,22 @@ impl StreamClient {
 
     /// Supports pipelining: multiple send_request calls can be in flight concurrently.
     pub(super) async fn send_request(&self, frame: Frame) -> Result<Frame, StorageError> {
-        let (request_id, rx) = self.enqueue_request(frame).await?;
-        self.await_enqueued_response(request_id, rx).await
+        self.send_request_with_timeout(frame, self.request_timeout)
+            .await
+    }
+
+    /// Send a request frame and await its response under one shared `timeout`
+    /// deadline covering both writer-channel enqueue and network RTT.
+    pub(super) async fn send_request_with_timeout(
+        &self,
+        frame: Frame,
+        timeout: Duration,
+    ) -> Result<Frame, StorageError> {
+        let deadline = std::time::Instant::now() + timeout;
+        let (request_id, rx) = self.enqueue_request_with_timeout(frame, timeout).await?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        self.await_enqueued_response_with_timeout(request_id, rx, remaining)
+            .await
     }
 
     /// Send a raw frame and return the response. Used by StreamManager to communicate with ExtentNodes.
@@ -551,9 +617,7 @@ impl StreamClient {
         frame: Frame,
         timeout: Duration,
     ) -> Result<Frame, StorageError> {
-        let (request_id, rx) = self.enqueue_request(frame).await?;
-        self.await_enqueued_response_with_timeout(request_id, rx, timeout)
-            .await
+        self.send_request_with_timeout(frame, timeout).await
     }
 
     /// Send a raw frame without waiting for a response (fire-and-forget).

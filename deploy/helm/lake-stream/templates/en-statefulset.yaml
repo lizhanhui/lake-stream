@@ -1,3 +1,6 @@
+{{- if and .Values.extentNode.journal.path (not .Values.extentNode.journal.persistence.enabled) (not .Values.extentNode.journal.allowEphemeral) }}
+{{- fail "extentNode.journal.path is set without extentNode.journal.persistence.enabled=true; enable per-pod PVC persistence so JournalS3 survives pod replacement (or set extentNode.journal.allowEphemeral=true for non-production tests)" }}
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -132,6 +135,10 @@ spec:
             - name: entrypoint
               mountPath: /etc/lake-stream
               readOnly: true
+            {{- if .Values.extentNode.journal.persistence.enabled }}
+            - name: journal-data
+              mountPath: {{ .Values.extentNode.journal.persistence.mountPath }}
+            {{- end }}
           {{- if gt (int .Values.extentNode.metricsPort) 0 }}
           # Cluster drain-safety readiness gate (`CARBON-009`): holds rolling restarts
           # until zero single-copy unflushed S3 sealed extents or degraded active S3
@@ -171,6 +178,22 @@ spec:
           configMap:
             name: {{ .Release.Name }}-en-entrypoint
             defaultMode: 0755
+  {{- if .Values.extentNode.journal.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: journal-data
+      spec:
+        accessModes:
+          {{- range .Values.extentNode.journal.persistence.accessModes }}
+          - {{ . | quote }}
+          {{- end }}
+        {{- if .Values.extentNode.journal.persistence.storageClassName }}
+        storageClassName: {{ .Values.extentNode.journal.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.extentNode.journal.persistence.size | quote }}
+  {{- end }}
 ---
 apiVersion: v1
 kind: Service

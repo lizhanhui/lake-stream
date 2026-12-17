@@ -699,7 +699,11 @@ async fn flush<U: S3Uploader>(
             .unwrap_or(req.epoch);
 
         if let Some(ref tx) = store.update_tx {
-            let _ = tx
+            // Defer local `Flushed` marking, RAM eviction eligibility, and local
+            // journal unpinning until StreamManager acknowledges `UpdateExtentFlushed`
+            // (handled in `StreamManagerClient::update_loop`), so a crash or dropped
+            // channel between S3 PUT and SM metadata commit never releases the pin.
+            if tx
                 .send(ExtentUpdate::Flushed {
                     stream_id: req.stream_id,
                     extent_id: req.extent_id,
@@ -710,32 +714,20 @@ async fn flush<U: S3Uploader>(
                     first_timestamp_ms,
                     max_timestamp_ms,
                 })
+                .await
+                .is_err()
+            {
+                warn!(
+                    "flush: update_tx closed before UpdateExtentFlushed could be queued for stream {} extent {} — keeping extent Immutable and journal pin intact",
+                    req.stream_id, req.extent_id
+                );
+            }
+        } else {
+            // Standalone / hermetic unit tests with no StreamManager update channel.
+            store
+                .confirm_extent_flushed(req.stream_id, req.extent_id)
                 .await;
         }
-
-        let stream_for_mark = store.streams.pin().get(&req.stream_id).cloned();
-        if let Some(stream) = stream_for_mark {
-            stream.clear_partial_flushed(req.extent_id);
-            let eid = req.extent_id;
-            let _ = store
-                .submit_stream_op_inline(
-                    &stream,
-                    |state| stream.mark_extent_flushed_with_state(state, eid, None),
-                    |reply| crate::store::StreamOps::MarkExtentFlushed {
-                        extent_id: eid,
-                        expected_epoch: None,
-                        reply,
-                    },
-                )
-                .await;
-        }
-        // Release local ring-buffer pin once S3 durability + SM metadata update succeeded.
-        store.unpin_journal_extent(req.stream_id, req.extent_id);
-        // Evicting a flushed extent frees shared node-wide ArenaBudget; wake
-        // this stream and any peer streams waiting in `deferred_successor`.
-        store
-            .try_resume_deferred_successors_after_flush(req.stream_id)
-            .await;
     } else {
         if let Some(stream) = store.streams.pin().get(&req.stream_id) {
             stream.mark_partial_flushed(req.extent_id, actual_end_offset);

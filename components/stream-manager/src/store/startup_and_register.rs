@@ -392,7 +392,12 @@ impl StreamManagerStore {
         let quorum = rf / 2 + 1;
         let nodes = self
             .allocator
-            .pick_nodes_excluding(rf, quorum, exclude_addrs)
+            .pick_nodes_excluding_for_storage_class(
+                rf,
+                quorum,
+                exclude_addrs,
+                stream_row.storage_class,
+            )
             .await?;
         if require_non_excluded
             && nodes

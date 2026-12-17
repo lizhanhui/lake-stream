@@ -28,6 +28,14 @@ impl ClusterClient {
     /// routing to the cached Primary ExtentNode and refreshing/retrying on epoch or topology
     /// changes.
     ///
+    /// **Delivery semantics:** Plain appends (`append` / `append_entry`) use
+    /// `EntrySequence::NONE` and retry on network failures, providing **at-least-once**
+    /// delivery (a response lost after commit on the Primary can produce a duplicate
+    /// entry upon retry). Callers requiring **exactly-once** idempotent deduplication
+    /// across retries and failovers should supply monotonic per-producer
+    /// [`common::types::EntrySequence`] metadata via [`Self::append_batch_entries_ordered`]
+    /// or [`crate::StreamClient::append_with_sequence`].
+    ///
     /// Timestamp behavior is governed by the stream's [`common::types::TimestampType`]:
     /// - [`common::types::TimestampType::LogAppendTime`]: Primary stamps monotonic server time (ignoring `timestamp_ms`).
     /// - [`common::types::TimestampType::CreateTime`]: Primary stores `timestamp_ms` verbatim (including `0`).
@@ -99,14 +107,14 @@ impl ClusterClient {
                     // UnknownStream immediately. If SM still points at the same
                     // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
                     let mut seal_err = None;
-                    match self.refresh_route(stream_id).await {
-                        Ok(refreshed)
+                    match self.try_refresh_route(stream_id).await {
+                        Ok(Some(refreshed))
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr =>
                         {
                             skip_next_backoff = true;
                         }
-                        Ok(_) => {
+                        Ok(Some(_)) | Ok(None) => {
                             let (advanced, err) =
                                 self.seal_and_update_route(stream_id, &route).await?;
                             skip_next_backoff = advanced;
@@ -221,14 +229,14 @@ impl ClusterClient {
                     // UnknownStream immediately. If SM still points at the same
                     // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
                     let mut seal_err = None;
-                    match self.refresh_route(stream_id).await {
-                        Ok(refreshed)
+                    match self.try_refresh_route(stream_id).await {
+                        Ok(Some(refreshed))
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr =>
                         {
                             skip_next_backoff = true;
                         }
-                        Ok(_) => {
+                        Ok(Some(_)) | Ok(None) => {
                             let (advanced, err) =
                                 self.seal_and_update_route(stream_id, &route).await?;
                             skip_next_backoff = advanced;
@@ -347,14 +355,14 @@ impl ClusterClient {
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
                     let mut seal_err = None;
-                    match self.refresh_route(stream_id).await {
-                        Ok(refreshed)
+                    match self.try_refresh_route(stream_id).await {
+                        Ok(Some(refreshed))
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr =>
                         {
                             skip_next_backoff = true;
                         }
-                        Ok(_) => {
+                        Ok(Some(_)) | Ok(None) => {
                             let (advanced, err) =
                                 self.seal_and_update_route(stream_id, &route).await?;
                             skip_next_backoff = advanced;

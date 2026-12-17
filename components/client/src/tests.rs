@@ -171,3 +171,219 @@ async fn send_request_fails_fast_when_peer_drops_concurrently() {
     );
     assert_eq!(client.pending_len(), 0);
 }
+
+/// Issue 02 regression: when SM #1 accepts TCP and drops on the RPC while SM #2
+/// is healthy, `ClusterClient::describe_stream` must rotate to SM #2 instead of
+/// retrying SM #1 forever.
+#[tokio::test]
+async fn cluster_client_rotates_past_failed_sm_endpoint() {
+    use common::types::{ExtentInfo, ExtentState, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let bad_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bad_addr = bad_listener.local_addr().unwrap().to_string();
+    let bad_task = tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = bad_listener.accept().await else {
+                break;
+            };
+            // Read request frame, then immediately drop socket without replying.
+            let mut reader = FramedRead::new(sock, rpc::codec::FrameCodec);
+            let _ = reader.next().await;
+            drop(reader);
+        }
+    });
+
+    let good_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good_addr = good_listener.local_addr().unwrap().to_string();
+    let good_task = tokio::spawn(async move {
+        let (sock, _) = good_listener.accept().await.unwrap();
+        let (rh, wh) = sock.into_split();
+        let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+        let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+        while let Some(Ok(req)) = reader.next().await {
+            let resp = Frame::new(
+                rpc::frame::VariableHeader::DescribeStreamResp {
+                    request_id: req.request_id(),
+                    stream_id: StreamId(7),
+                    extents: vec![ExtentInfo {
+                        extent_id: 1,
+                        start_offset: 0,
+                        end_offset: 0,
+                        state: ExtentState::Mutable,
+                        epoch: Epoch(1),
+                        replicas: vec![ReplicaDetail {
+                            node_addr: "127.0.0.1:9999".to_string(),
+                            role: 0,
+                            is_alive: true,
+                        }],
+                        s3_key: None,
+                        first_timestamp_ms: 0,
+                        max_timestamp_ms: 0,
+                    }],
+                },
+                None,
+            );
+            let _ = writer.send(resp).await;
+        }
+    });
+
+    let client = crate::ClusterClient::new(vec![bad_addr, good_addr]);
+    let exts = client
+        .describe_stream(StreamId(7), 1)
+        .await
+        .expect("must rotate past failing SM #1 to healthy SM #2");
+    assert_eq!(exts.len(), 1);
+    assert_eq!(exts[0].extent_id, 1);
+
+    bad_task.abort();
+    good_task.abort();
+}
+
+/// Issue 03 regression: `wait_stream_ready_with_timeout` must NOT accept an
+/// `Immutable` predecessor while a successor epoch is still registering.
+#[tokio::test]
+async fn wait_stream_ready_rejects_immutable_predecessor_until_mutable_appears() {
+    use common::types::{ExtentInfo, ExtentState, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+
+    let srv = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let (rh, wh) = sock.into_split();
+        let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+        let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+        while let Some(Ok(req)) = reader.next().await {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+            let ext = if n == 0 {
+                // First response: only an Immutable predecessor at Epoch 1.
+                ExtentInfo {
+                    extent_id: 9,
+                    start_offset: 0,
+                    end_offset: 10,
+                    state: ExtentState::Immutable,
+                    epoch: Epoch(1),
+                    replicas: vec![ReplicaDetail {
+                        node_addr: "127.0.0.1:9001".to_string(),
+                        role: 0,
+                        is_alive: true,
+                    }],
+                    s3_key: None,
+                    first_timestamp_ms: 0,
+                    max_timestamp_ms: 0,
+                }
+            } else {
+                // Second response: successor Mutable extent 10 at Epoch 2 is Ready.
+                ExtentInfo {
+                    extent_id: 10,
+                    start_offset: 10,
+                    end_offset: 10,
+                    state: ExtentState::Mutable,
+                    epoch: Epoch(2),
+                    replicas: vec![ReplicaDetail {
+                        node_addr: "127.0.0.1:9002".to_string(),
+                        role: 0,
+                        is_alive: true,
+                    }],
+                    s3_key: None,
+                    first_timestamp_ms: 0,
+                    max_timestamp_ms: 0,
+                }
+            };
+            let resp = Frame::new(
+                rpc::frame::VariableHeader::DescribeStreamResp {
+                    request_id: req.request_id(),
+                    stream_id: StreamId(9),
+                    extents: vec![ext],
+                },
+                None,
+            );
+            let _ = writer.send(resp).await;
+        }
+    });
+
+    let client = crate::ClusterClient::new(vec![addr]);
+    let (eid, ep, pri) = client
+        .wait_stream_ready_with_timeout(StreamId(9), Duration::from_secs(2))
+        .await
+        .expect("must wait for Mutable successor");
+    assert_eq!(eid, ExtentId(10));
+    assert_eq!(ep, Epoch(2));
+    assert_eq!(pri, "127.0.0.1:9002");
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+
+    srv.abort();
+}
+
+/// Issue 04 regression: `wait_stream_ready_with_timeout` must bound the entire
+/// operation (connect + RPC + retry + backoff) to the requested timeout even
+/// against a completely silent manager.
+#[tokio::test]
+async fn wait_stream_ready_bounds_total_deadline_against_silent_sm() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let _silent = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let client = crate::ClusterClient::new(vec![addr]);
+    let t0 = std::time::Instant::now();
+    let res = client
+        .wait_stream_ready_with_timeout(StreamId(1), Duration::from_millis(40))
+        .await;
+    let elapsed = t0.elapsed();
+    assert!(res.is_err());
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "wait_stream_ready_with_timeout(40ms) must bound silent SM within <250ms (took {elapsed:?})"
+    );
+}
+
+/// Issue 05 regression: externally cancelled requests (e.g. outer timeout or
+/// losing hedged read) must remove their pending waiters without closing the
+/// live socket.
+#[tokio::test]
+async fn cancelled_requests_clean_up_pending_waiters_on_live_socket() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let _silent = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    let client =
+        StreamClient::connect_with_timeouts(&addr, Duration::from_secs(2), Duration::from_secs(5))
+            .await
+            .expect("connect");
+
+    for _ in 0..5 {
+        let res = tokio::time::timeout(
+            Duration::from_millis(12),
+            client.describe_stream(StreamId(1), 1),
+        )
+        .await;
+        assert!(res.is_err(), "outer timeout should cancel silent RPC");
+    }
+
+    assert!(!client.is_closed(), "live socket must remain open");
+    assert_eq!(
+        client.pending_len(),
+        0,
+        "cancelled requests must not leak pending waiters on live socket"
+    );
+}

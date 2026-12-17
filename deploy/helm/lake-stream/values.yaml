@@ -120,11 +120,23 @@ extentNode:
     existingSecret: ""
   journal:
     # Local block device or preallocated file path for StorageClass::JournalS3 ("" disables).
+    # When `persistence.enabled` is true, place `path` inside `persistence.mountPath`
+    # (e.g. `/var/lib/lake-stream/journal/ring.dat`) so the journal survives pod replacement.
     path: ""
     sizeBytes: 10737418240
     ioDepth: 64
     maxBatchBytes: 524288
     directIo: true
+    # Set true only for non-production tests that intentionally run JournalS3 on ephemeral storage.
+    allowEphemeral: false
+    persistence:
+      # Provision a per-pod PVC via StatefulSet `volumeClaimTemplates` for durable JournalS3 storage.
+      enabled: false
+      mountPath: /var/lib/lake-stream/journal
+      storageClassName: ""
+      size: 16Gi
+      accessModes:
+        - ReadWriteOnce
   observability:
     otlpEndpoint: ""
     otlpMetricsEndpoint: ""

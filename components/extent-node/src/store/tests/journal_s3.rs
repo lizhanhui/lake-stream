@@ -534,3 +534,189 @@ async fn journal_recovered_flag_is_scoped_to_recovered_epoch_only() {
     engine.shutdown();
     let _ = std::fs::remove_file(&jpath);
 }
+
+/// Issue 01 regression: when `store.update_tx` is attached, `s3_flusher` MUST
+/// NOT mark the local extent `Flushed` or release its journal pin until
+/// StreamManager confirms `UpdateExtentFlushed` via `confirm_extent_flushed`.
+#[tokio::test]
+async fn s3_flusher_defers_local_flushed_and_unpin_until_sm_ack() {
+    let unique = format!(
+        "en-store-flush-ack-{}-{}.ring",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let jpath = std::env::temp_dir().join(unique);
+    let (update_tx, mut update_rx) = mpsc::channel(16);
+    let (flush_tx, flush_rx) = mpsc::channel(16);
+    let mut store_raw = ExtentNodeStore::new();
+    store_raw.set_update_tx(update_tx);
+    store_raw.set_flush_tx(flush_tx.clone());
+    let store = Arc::new(store_raw);
+
+    let s3_client = Arc::new(crate::s3::S3Client::from_store(
+        Arc::new(object_store::memory::InMemory::new()),
+        "test-bucket",
+        &common::config::ExtentNodeConfig::default(),
+    ));
+    store.set_s3_client(Arc::clone(&s3_client));
+
+    let sink = Arc::new(ExtentNodeJournalSink::new(&store));
+    let jcfg = JournalConfig {
+        path: jpath.clone(),
+        size_bytes: 4 * 1024 * 1024,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let (engine, _) = JournalEngine::open_and_replay(jcfg, sink).unwrap();
+    let engine = Arc::new(engine);
+    store.set_journal(Arc::clone(&engine));
+
+    register_journals3_primary(&store, 88, 1, 1, 1, 64 * 1024).await;
+    let (resp_tx, mut resp_rx) = mpsc::channel(8);
+    let _ = store
+        .handle_append(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 1,
+                    stream_id: StreamId(88),
+                    epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"durable-payload")),
+            ),
+            Some(&resp_tx),
+        )
+        .await;
+    let ack = tokio::time::timeout(Duration::from_secs(3), resp_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!ack.is_error_response());
+
+    // Seal the extent locally and spawn the S3 flusher.
+    let stream = store.streams.pin().get(&StreamId(88)).cloned().unwrap();
+    stream.with_standalone_state(|state| {
+        let _ = stream.seal_with_state(state, ExtentId(1), None, 60_000);
+    });
+    let (flusher_stop_tx, flusher_stop_rx) = tokio::sync::oneshot::channel();
+    let flusher_store = Arc::clone(&store);
+    let flusher_handle = tokio::spawn(async move {
+        crate::s3_flusher::run(
+            s3_client,
+            flusher_store,
+            flush_rx,
+            flusher_stop_rx,
+            Duration::from_secs(2),
+            1,
+        )
+        .await;
+    });
+
+    assert!(stream.start_flush(ExtentId(1)));
+    flush_tx
+        .send(crate::s3_flusher::FlushRequest {
+            stream_id: StreamId(88),
+            extent_id: ExtentId(1),
+            start_offset: 0,
+            end_offset: 1,
+            epoch: Epoch(1),
+            check_exists_before_put: false,
+        })
+        .await
+        .unwrap();
+
+    // Wait until S3 PUT finishes and sends `ExtentUpdate::Flushed` to `update_rx`.
+    let upd = tokio::time::timeout(Duration::from_secs(3), update_rx.recv())
+        .await
+        .expect("expected ExtentUpdate::Flushed")
+        .expect("update channel closed");
+    assert!(matches!(
+        upd,
+        ExtentUpdate::Flushed {
+            stream_id: StreamId(88),
+            extent_id: ExtentId(1),
+            ..
+        }
+    ));
+
+    // Before StreamManager ACKs `UpdateExtentFlushed`, the extent MUST NOT be marked Flushed!
+    let flushed_before_ack = stream
+        .with_extent(ExtentId(1), |ext| ext.is_flushed())
+        .unwrap();
+    assert!(
+        !flushed_before_ack,
+        "extent must remain !is_flushed() until StreamManager acknowledges UpdateExtentFlushed"
+    );
+
+    // Once StreamManager ACKs (`confirm_extent_flushed`), local extent transitions to Flushed.
+    store
+        .confirm_extent_flushed(StreamId(88), ExtentId(1))
+        .await;
+    let flushed_after_ack = stream
+        .with_extent(ExtentId(1), |ext| ext.is_flushed())
+        .unwrap();
+    assert!(flushed_after_ack);
+
+    let _ = flusher_stop_tx.send(None);
+    let _ = flusher_handle.await;
+    engine.shutdown();
+    let _ = std::fs::remove_file(&jpath);
+}
+
+/// Issue 08 regression: fatal journal I/O error fences active local `JournalS3`
+/// Primaries and wakes `StreamManagerClient` to withdraw `journal_enabled`.
+#[tokio::test]
+async fn on_journal_fatal_error_fences_journals3_primary_and_wakes_resync() {
+    let unique = format!(
+        "en-store-impair-{}-{}.ring",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let jpath = std::env::temp_dir().join(unique);
+    let store = Arc::new(ExtentNodeStore::new());
+    let sink = Arc::new(ExtentNodeJournalSink::new(&store));
+    let jcfg = JournalConfig {
+        path: jpath.clone(),
+        size_bytes: 4 * 1024 * 1024,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let (engine, _) = JournalEngine::open_and_replay(jcfg, sink).unwrap();
+    let engine = Arc::new(engine);
+    store.set_journal(Arc::clone(&engine));
+
+    register_journals3_primary(&store, 91, 1, 1, 1, 64 * 1024).await;
+    let stream = store.streams.pin().get(&StreamId(91)).cloned().unwrap();
+    assert!(!stream.is_epoch_sealed(Epoch(1)));
+
+    let notify = store.journal_impaired_notify();
+    let waiter = tokio::spawn(async move {
+        notify.notified().await;
+    });
+    tokio::task::yield_now().await;
+
+    store.on_journal_fatal_error("simulated nvme eio");
+    assert!(
+        stream.is_epoch_sealed(Epoch(1)),
+        "fatal journal error must fence active JournalS3 Primary epoch for client failover"
+    );
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("journal_impaired_notify must wake StreamManagerClient immediately")
+        .unwrap();
+
+    engine.shutdown();
+    let _ = std::fs::remove_file(&jpath);
+}
