@@ -409,6 +409,10 @@ pub struct StreamManagerStore {
     /// `reconcile_on_startup` so overlapping sweeps never double-drive Phase 2
     /// rows, split `AllocationSnapshot` balancing, or exceed DB pool headroom.
     pub(crate) sweep_guard: Arc<tokio::sync::Mutex<()>>,
+    /// Set whenever a concurrent caller bounces off `sweep_guard.try_lock()` so
+    /// the active holder re-signals `transition_wake` upon release (preventing
+    /// lost `CreateStream` wakeups when `controller_interval_ms` is large).
+    pub(crate) sweep_rerun_requested: Arc<std::sync::atomic::AtomicBool>,
     /// Per-`StreamId` sequential serializer eliminating intra-Leader concurrency
     /// on mutating stream lifecycle operations.
     pub(crate) stream_gate: stream_gate::StreamGate,
@@ -442,6 +446,7 @@ impl StreamManagerStore {
             controller_wake: Arc::new(tokio::sync::Notify::new()),
             transition_wake: Arc::new(tokio::sync::Notify::new()),
             sweep_guard: Arc::new(tokio::sync::Mutex::new(())),
+            sweep_rerun_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_gate: stream_gate::StreamGate::new(),
             metrics: Arc::new(StreamManagerMetrics::default()),
         }
