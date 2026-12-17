@@ -556,21 +556,28 @@ impl StreamManagerStore {
 
         // Distinguish a slow live Primary (100ms probe timeout while still Alive at
         // the same process incarnation) from a Primary that died or restarted in-place.
-        let primary_lost_state = match probe_failure {
-            PrimaryProbeFailure::ConnectOrRpcError
-            | PrimaryProbeFailure::UnknownStream
-            | PrimaryProbeFailure::Missing
-            | PrimaryProbeFailure::RecoveredFromJournal => true,
-            PrimaryProbeFailure::TimedOut => {
-                match self
-                    .store
-                    .get_replicas_with_liveness(stream_id, epoch)
-                    .await
-                {
-                    Ok(latest_replicas) => {
-                        !latest_replicas.iter().any(|r| r.role == 0 && r.is_alive)
+        // For below-quorum `ManualSurvivor` force-repairs, always treat Primary state as
+        // lost so `S3`/`JournalS3` immediately triggers DR S3 flush on the surviving Secondary
+        // even if a frozen/blackholed Primary's heartbeat has not yet expired in metadata.
+        let primary_lost_state = if resolution_source == SealResolutionSource::ManualSurvivor {
+            true
+        } else {
+            match probe_failure {
+                PrimaryProbeFailure::ConnectOrRpcError
+                | PrimaryProbeFailure::UnknownStream
+                | PrimaryProbeFailure::Missing
+                | PrimaryProbeFailure::RecoveredFromJournal => true,
+                PrimaryProbeFailure::TimedOut => {
+                    match self
+                        .store
+                        .get_replicas_with_liveness(stream_id, epoch)
+                        .await
+                    {
+                        Ok(latest_replicas) => {
+                            !latest_replicas.iter().any(|r| r.role == 0 && r.is_alive)
+                        }
+                        Err(_) => true,
                     }
-                    Err(_) => true,
                 }
             }
         };
@@ -682,6 +689,12 @@ impl StreamManagerStore {
             _ => common::producer_state::ProducerStateUpdate::Preserve,
         };
 
+        // Report potential data loss iff at least one unflushed (Mutable or Immutable)
+        // extent existed in `expected_epoch`. For a Mutable extent, SM metadata cannot
+        // prove 0 acknowledged records existed in lost RAM, so `lost_unflushed_extents > 0`
+        // conservatively flags `data_loss = true`.
+        let data_loss = lost_unflushed_extents > 0;
+
         Ok(SealResolution {
             sealed_extent_id,
             sealed_start_offset,
@@ -692,7 +705,7 @@ impl StreamManagerStore {
             reconciled_extents: Vec::new(),
             failed_addrs,
             producer_state,
-            data_loss: true,
+            data_loss,
             resolution_source: source,
             lost_unflushed_extents,
         })

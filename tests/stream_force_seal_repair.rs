@@ -900,3 +900,137 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
         en.stop().await;
     }
 }
+
+/// Regression (#3): `execute_stream_repair` returns `HealthySkipped` without
+/// bumping epoch when a stream's Primary is live and serving the active epoch,
+/// yet STILL force-repairs immediately if the replicas just died *before*
+/// heartbeat expiry (when metadata still reports `is_alive = true`).
+#[tokio::test]
+async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pre_heartbeat_outage()
+{
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    // Long heartbeat and controller intervals so killed nodes stay `Alive` in metadata!
+    let (sm_inst, sm_addr) = start_raft_sm(tmp.path(), 30_000).await;
+
+    let mut nodes: Vec<(String, Option<ExtentNode>)> = Vec::new();
+    for i in 0..4usize {
+        let port = alloc_local_port();
+        let addr = format!("127.0.0.1:{port}");
+        let cfg = make_en_config(
+            &format!("en-{i}"),
+            port,
+            &format!("az-{i}"),
+            &sm_addr,
+            &s3_dir,
+            None,
+            30_000,
+        );
+        nodes.push((addr, Some(ExtentNode::start(cfg).await)));
+    }
+    wait_nodes_alive(&sm_addr, 4).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+
+    let sid = sm
+        .create_stream(
+            "healthy-then-pre-hb-crash",
+            2,
+            StorageClass::Memory,
+            TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+    for i in 0..4u64 {
+        cluster
+            .append(sid, Bytes::from(format!("live-{i}")))
+            .await
+            .unwrap();
+    }
+
+    // 1) Running non-dry-run repair on a genuinely healthy stream MUST return
+    //    HealthySkipped without bumping epoch or incrementing manual data-loss metrics!
+    let skipped = sm
+        .repair_stream(sid, None, false, false, true)
+        .await
+        .unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].outcome, RepairOutcome::HealthySkipped);
+    assert_eq!(skipped[0].old_epoch, ep1.0);
+    assert_eq!(skipped[0].new_epoch, ep1.0);
+    assert!(!skipped[0].data_loss);
+    assert_eq!(skipped[0].sealed_end_offset, 4);
+    assert_eq!(
+        sm_inst
+            .metrics()
+            .data_loss_seals_manual_total
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // 2) SIGKILL BOTH replicas WITHOUT waiting for heartbeat expiry (DB still
+    //    shows all 4 nodes `Alive`!). The non-fencing QueryOffset probe must
+    //    detect the dead Primary and proceed with ForceRepair onto the 2 live nodes.
+    let exts = sm.describe_stream(sid, 1).await.unwrap();
+    let dead_addrs: Vec<String> = exts[0]
+        .replicas
+        .iter()
+        .map(|r| r.node_addr.clone())
+        .collect();
+    for (addr, en_opt) in &mut nodes {
+        if dead_addrs.contains(addr)
+            && let Some(en) = en_opt.take()
+        {
+            en.kill();
+        }
+    }
+    sleep(Duration::from_millis(100)).await;
+
+    // Confirm metadata still thinks all 4 nodes are Alive (pre-heartbeat-expiry!).
+    let node_rows = sm.describe_node(None).await.unwrap();
+    assert_eq!(
+        node_rows
+            .iter()
+            .filter(|n| n.state == common::types::NodeState::Alive)
+            .count(),
+        4,
+        "expected all 4 nodes to still appear Alive before heartbeat expiry"
+    );
+
+    let repaired = sm
+        .repair_stream(sid, None, false, false, true)
+        .await
+        .unwrap();
+    assert_eq!(repaired.len(), 1);
+    assert_eq!(
+        repaired[0].outcome,
+        RepairOutcome::RepairedFromMetadataFloor
+    );
+    assert!(repaired[0].data_loss);
+    assert!(repaired[0].new_epoch > ep1.0);
+    assert!(!dead_addrs.contains(&repaired[0].new_primary_addr));
+    assert_eq!(
+        sm_inst
+            .metrics()
+            .data_loss_seals_manual_total
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    // New writes succeed on the surviving nodes!
+    let post = cluster
+        .append(sid, Bytes::from("after-pre-hb-repair"))
+        .await
+        .unwrap();
+    assert_eq!(post.offset.0, 0);
+
+    for (_, en_opt) in nodes {
+        if let Some(en) = en_opt {
+            en.stop().await;
+        }
+    }
+}

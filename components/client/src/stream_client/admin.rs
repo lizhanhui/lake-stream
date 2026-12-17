@@ -361,6 +361,10 @@ impl StreamClient {
         }
     }
 
+    /// Minimum RPC timeout budgeted for `RepairStream` (`0x42`), matching
+    /// StreamManager's 30s leader-forwarding floor in `router.rs`.
+    pub const MIN_REPAIR_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
     /// Inspect (`dry_run = true`) or force-seal (`accept_data_loss = true`) one
     /// stream or all stuck streams (`all_stuck = true`) that lost both Primary
     /// and intersecting Secondary seal quorum.
@@ -371,6 +375,28 @@ impl StreamClient {
         all_stuck: bool,
         dry_run: bool,
         accept_data_loss: bool,
+    ) -> Result<Vec<RepairStreamItem>, StorageError> {
+        let timeout = self.request_timeout.max(Self::MIN_REPAIR_STREAM_TIMEOUT);
+        self.repair_stream_with_timeout(
+            stream_id,
+            stream_name,
+            all_stuck,
+            dry_run,
+            accept_data_loss,
+            timeout,
+        )
+        .await
+    }
+
+    /// Like [`Self::repair_stream`], with an explicit per-RPC timeout override.
+    pub async fn repair_stream_with_timeout(
+        &self,
+        stream_id: StreamId,
+        stream_name: Option<&str>,
+        all_stuck: bool,
+        dry_run: bool,
+        accept_data_loss: bool,
+        timeout: std::time::Duration,
     ) -> Result<Vec<RepairStreamItem>, StorageError> {
         let req = Frame::new(
             VariableHeader::RepairStream {
@@ -383,7 +409,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_request_with_timeout(req, timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::RepairStreamResp { results, .. } => Ok(results),

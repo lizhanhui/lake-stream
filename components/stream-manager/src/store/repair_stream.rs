@@ -8,6 +8,7 @@
 //!   floor (pruning lost unflushed extents and truncating `producer_state`).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use common::types::{
     Epoch, ErrorCode, ExtentState, RepairOutcome, RepairStreamItem, StorageClass, StreamId,
@@ -445,6 +446,83 @@ impl StreamManagerStore {
         }
     }
 
+    /// Non-fencing Primary liveness check used before `ForceRepair`: if metadata
+    /// reports an active, ready epoch with live Primary and quorum, confirm with a
+    /// bounded `QueryOffset { require_active_primary: true }` probe so genuinely
+    /// healthy streams return `HealthySkipped` without bumping epoch, while
+    /// pre-heartbeat-expiry crashed/restarted Primaries still proceed to repair.
+    async fn probe_healthy_active_stream(
+        &self,
+        stream: &StreamRow,
+        epoch: Epoch,
+    ) -> Option<RepairStreamItem> {
+        if epoch == Epoch(0) {
+            return None;
+        }
+        let ctx = self
+            .store
+            .get_seal_context(stream.stream_id, epoch)
+            .await
+            .ok()??;
+        if ctx.current_epoch != epoch || !ctx.is_epoch_ready || !ctx.has_active_extent {
+            return None;
+        }
+        let replicas = self
+            .store
+            .get_replicas_with_liveness(stream.stream_id, epoch)
+            .await
+            .ok()?;
+        let rf = replicas.len();
+        if rf == 0 {
+            return None;
+        }
+        let primary_addr = replicas
+            .iter()
+            .find(|r| r.role == 0 && r.is_alive && !self.is_node_suspect(&r.node_addr))
+            .map(|r| r.node_addr.clone())?;
+        let total_alive = replicas
+            .iter()
+            .filter(|r| r.is_alive && !self.is_node_suspect(&r.node_addr))
+            .count();
+        if total_alive < (rf / 2 + 1) {
+            return None;
+        }
+
+        let probe_frame = Frame::new(
+            VariableHeader::QueryOffset {
+                request_id: self.en_pool.alloc_request_id(),
+                stream_id: stream.stream_id,
+                require_active_primary: true,
+            },
+            None,
+        );
+        let resp = tokio::time::timeout(
+            Duration::from_millis(250),
+            self.en_pool.send_request(&primary_addr, probe_frame),
+        )
+        .await
+        .ok()?
+        .ok()?;
+
+        if let VariableHeader::QueryOffsetResp { offset, .. } = resp.variable_header {
+            return Some(RepairStreamItem {
+                stream_id: stream.stream_id.0,
+                stream_name: stream.stream_name.clone(),
+                storage_class: stream.storage_class,
+                old_epoch: epoch.0,
+                new_epoch: epoch.0,
+                sealed_end_offset: offset.0,
+                new_primary_addr: primary_addr,
+                outcome: RepairOutcome::HealthySkipped,
+                data_loss: false,
+                detail: format!(
+                    "healthy: primary alive and serving active epoch ({total_alive}/{rf} replicas alive)"
+                ),
+            });
+        }
+        None
+    }
+
     async fn execute_stream_repair(&self, stream: &StreamRow) -> RepairStreamItem {
         let stream_id = stream.stream_id;
         let old_epoch = match self.store.get_stream_epoch(stream_id).await {
@@ -464,6 +542,14 @@ impl StreamManagerStore {
                 };
             }
         };
+
+        if let Some(skipped) = self.probe_healthy_active_stream(stream, old_epoch).await {
+            info!(
+                "RepairStream: skipping healthy stream {} ('{}', epoch={}, primary={})",
+                stream_id, stream.stream_name, old_epoch, skipped.new_primary_addr
+            );
+            return skipped;
+        }
 
         info!(
             "RepairStream: executing ForceRepair for stream {} ('{}', storage_class={}, epoch={})",

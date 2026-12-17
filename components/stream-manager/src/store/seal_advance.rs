@@ -625,19 +625,21 @@ impl StreamManagerStore {
                     }
                     SealResolutionSource::NormalQuorum => "seal_and_advance_epoch",
                 };
-                match resolution_source {
-                    SealResolutionSource::AutoAllUnknownStream => {
-                        self.metrics
-                            .data_loss_seals_auto_total
-                            .fetch_add(1, Ordering::Relaxed);
+                if data_loss {
+                    match resolution_source {
+                        SealResolutionSource::AutoAllUnknownStream => {
+                            self.metrics
+                                .data_loss_seals_auto_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        SealResolutionSource::ManualSurvivor
+                        | SealResolutionSource::ManualMetadataFloor => {
+                            self.metrics
+                                .data_loss_seals_manual_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        SealResolutionSource::NormalQuorum => {}
                     }
-                    SealResolutionSource::ManualSurvivor
-                    | SealResolutionSource::ManualMetadataFloor => {
-                        self.metrics
-                            .data_loss_seals_manual_total
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    SealResolutionSource::NormalQuorum => {}
                 }
                 match self
                     .drive_transition_locked(permit, &transition, reg_inputs, actor)
