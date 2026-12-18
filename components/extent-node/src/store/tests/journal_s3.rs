@@ -271,16 +271,130 @@ async fn rf1_journal_s3_read_and_query_offset_hide_unjournaled_ram_entries() {
     let _ = std::fs::remove_file(&jpath);
 }
 
+#[tokio::test]
+async fn journal_replay_retries_when_first_describe_precedes_epoch_seal() {
+    use common::types::{ExtentInfo, ExtentState};
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::Framed;
+
+    let (flush_tx, mut flush_rx) = mpsc::channel(1);
+    let mut store = ExtentNodeStore::new();
+    store.set_flush_tx(flush_tx);
+    let store = Arc::new(store);
+    let stream_id = StreamId(10);
+    let epoch = Epoch(1);
+    let extent_id = ExtentId(1);
+    let recovered = store.apply_replayed_journal_batches(&[ReplayedBatch {
+        batch_lsn: 0,
+        end_lsn: 4096,
+        records: vec![
+            JournalRecord::InitExtent {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset: 0,
+                extent_capacity: 64 * 1024,
+                replication_factor: 1,
+                timestamp_type: TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
+            JournalRecord::AppendEntries {
+                stream_id,
+                epoch,
+                extent_id,
+                start_offset: 0,
+                max_offset: 0,
+                start_byte_pos: 0,
+                entry_count: 1,
+                offset_span: 1,
+                sequences: Vec::new(),
+                raw_entries: Bytes::from(replay_test_entry()),
+            },
+        ],
+    }]);
+    assert_eq!(recovered.len(), 1);
+
+    // The restarted primary is not a phase-two target. Only a second DescribeStream
+    // can tell it that the seal committed and the recovered data may be uploaded.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel(1);
+    let reconcile = ExtentNodeStore::reconcile_recovered_journal_streams(
+        store,
+        vec![addr],
+        recovered,
+        shutdown_rx,
+    );
+    let manager = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut rpc = Framed::new(socket, rpc::codec::FrameCodec);
+        let mut tail = ExtentInfo {
+            extent_id: extent_id.0,
+            epoch,
+            start_offset: 0,
+            end_offset: 0,
+            state: ExtentState::Mutable,
+            replicas: vec![],
+            s3_key: None,
+            first_timestamp_ms: 0,
+            max_timestamp_ms: 0,
+        };
+        let before = vec![tail.clone()];
+        tail.state = ExtentState::Immutable;
+        tail.end_offset = 1;
+        let successor = ExtentInfo {
+            extent_id: 2,
+            epoch: Epoch(2),
+            start_offset: 1,
+            state: ExtentState::Mutable,
+            ..tail.clone()
+        };
+        for extents in [before, vec![successor, tail]] {
+            let req = rpc
+                .next()
+                .await
+                .expect("expected another DescribeStream")
+                .unwrap();
+            let VariableHeader::DescribeStream { request_id, .. } = req.variable_header else {
+                panic!("expected DescribeStream");
+            };
+            assert!(flush_rx.try_recv().is_err(), "flush before seal");
+            rpc.send(Frame::new(
+                VariableHeader::DescribeStreamResp {
+                    request_id,
+                    stream_id,
+                    extents,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(reconcile, manager)
+    })
+    .await
+    .unwrap();
+    let flush = flush_rx.try_recv().expect("missing recovered extent flush");
+    assert_eq!(flush.extent_id, extent_id);
+    assert_eq!(flush.epoch, epoch);
+    assert_eq!(flush.end_offset, 1);
+}
+
+fn replay_test_entry() -> Vec<u8> {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&4u32.to_be_bytes());
+    raw.extend_from_slice(&1000u64.to_be_bytes());
+    raw.extend_from_slice(&1u32.to_be_bytes());
+    raw.extend_from_slice(b"test");
+    raw
+}
+
 #[test]
 fn journal_replay_rf2_not_standalone_tracks_older_epochs_and_fails_closed_on_corrupt_batch() {
     let store = Arc::new(ExtentNodeStore::new());
-
-    // Build a valid framed 16-byte entry at offset 0.
-    let mut good_raw = Vec::new();
-    good_raw.extend_from_slice(&4u32.to_be_bytes());
-    good_raw.extend_from_slice(&1000u64.to_be_bytes());
-    good_raw.extend_from_slice(&1u32.to_be_bytes());
-    good_raw.extend_from_slice(b"test");
+    let good_raw = replay_test_entry();
 
     let batches = vec![
         // Stream 10: RF=2 with an older-epoch extent 1 (epoch 1) and latest extent 2 (epoch 2).

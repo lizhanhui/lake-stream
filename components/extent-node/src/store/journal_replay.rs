@@ -472,9 +472,8 @@ impl ExtentNodeStore {
 
     /// Background reconciliation spawned after `Connect`: persistently queries
     /// `StreamManager` across reconnects with bounded backoff until every
-    /// journal-recovered stream/extent is reconciled (clamped + uploaded to S3
-    /// if `Immutable`, unpinned if `Flushed`/deleted, or handed off to Phase 1
-    /// `SealExtentNodePrepare`), terminating cleanly on node shutdown.
+    /// recovered extent is queued for upload or unpinned, or the node shuts down.
+    /// Phase 1 alone does not guarantee delivery of a commit to a restarted node.
     pub(crate) async fn reconcile_recovered_journal_streams(
         store: Arc<Self>,
         sm_addrs: Vec<String>,
@@ -593,10 +592,10 @@ impl ExtentNodeStore {
                                             )
                                             .await;
                                     }
-                                    SmExtentResolution::TransientUnknown => {
-                                        remaining_latest.push(eid);
-                                    }
-                                    _ => {}
+                                    // DescribeStream can race the seal transaction. Phase 2
+                                    // skips restarted replicas, so keep polling until the
+                                    // successor epoch is visible or this extent is Flushed.
+                                    _ => remaining_latest.push(eid),
                                 }
                             }
                         } else {
