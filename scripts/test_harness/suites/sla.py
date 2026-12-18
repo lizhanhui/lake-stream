@@ -89,17 +89,29 @@ def journal_rpo_output_has_result(text: str) -> bool:
     return "FAILOVER_BENCH_RESULT:" in text or "VERIFY_SUMMARY " in text
 
 
-def journal_rpo_case_ok(parsed: dict[str, Any], *, streams: int = JOURNAL_RPO_STREAMS) -> bool:
-    """RPO pass gate: no lost or corrupt ACKed records, and the recovered extents flushed."""
+def journal_rpo_case_ok(
+    parsed: dict[str, Any], *, rf: int, streams: int = JOURNAL_RPO_STREAMS
+) -> bool:
+    """Require proof of the configured workload, not just a positive ACK count."""
     inv = parsed["invariants"]
+    journal = parsed["journal_rpo"]
+    pre = streams * JOURNAL_RPO_RECORDS
+    post = streams * JOURNAL_RPO_POST_RECORDS
     return bool(
         parsed["bench_pass"]
+        and inv.get("complete_rpo_summary", False)
+        and journal.get("storage_class") == "journal_s3"
+        and journal.get("rf") == rf
+        and journal.get("streams") == streams
+        and streams > 0
+        and inv["pre_kill_acked"] == pre
+        and journal.get("post_recovery_appends") == post
+        and inv["verified_acked"] == pre + post
         and inv["missing_acked"] == 0
         and inv["corrupted"] == 0
         and inv["offset_gaps"] == 0
         and inv["live_corrupt"] == 0
-        and inv["pre_kill_acked"] > 0
-        and inv["flushed"] >= streams
+        and inv["sealed"] >= inv["flushed"] >= streams
     )
 
 
@@ -254,7 +266,9 @@ def parse_failover_output(text: str) -> dict[str, Any]:
     idles: list[dict[str, Any]] = []
     verify: dict[str, int] = {}
     journal_rpo: dict[str, Any] = {}
-    bench_pass = False
+    verdicts = []
+    journal_count = verify_count = 0
+    complete_verify = False
 
     for raw in text.splitlines():
         line = raw.strip()
@@ -298,6 +312,7 @@ def parse_failover_output(text: str) -> dict[str, Any]:
             })
         elif line.startswith("JOURNAL_RPO "):
             kv = _parse_kv_line(line)
+            journal_count += 1
             journal_rpo = {
                 "storage_class": kv.get("storage_class", ""),
                 "rf": int(kv.get("rf", 0)),
@@ -307,6 +322,10 @@ def parse_failover_output(text: str) -> dict[str, Any]:
             }
         elif line.startswith("VERIFY_SUMMARY "):
             kv = _parse_kv_line(line)
+            verify_count += 1
+            complete_verify = {
+                "verified_acked", "missing_acked", "corrupted", "gaps", "sealed", "flushed"
+            } <= kv.keys()
             verify = {
                 "verified_acked": int(kv.get("verified_acked", 0)),
                 "verified_unacked": int(kv.get("verified_unacked", 0)),
@@ -316,8 +335,10 @@ def parse_failover_output(text: str) -> dict[str, Any]:
                 "sealed": int(kv.get("sealed", 0)),
                 "flushed": int(kv.get("flushed", 0)),
             }
-        elif "FAILOVER_BENCH_RESULT: PASS" in line:
-            bench_pass = True
+        elif line.startswith("FAILOVER_BENCH_RESULT:"):
+            verdicts.append(line)
+
+    bench_pass = verdicts == ["FAILOVER_BENCH_RESULT: PASS"]
 
     metrics: dict[str, float] = {}
     invariants: dict[str, Any] = {
@@ -333,6 +354,9 @@ def parse_failover_output(text: str) -> dict[str, Any]:
         "flushed": verify.get("flushed", 0),
         "pre_kill_acked": journal_rpo.get("pre_kill_acked", 0),
     }
+
+    if journal_rpo:
+        invariants["complete_rpo_summary"] = journal_count == verify_count == 1 and complete_verify
 
     if streams:
         metrics["base_p50_ms"] = max(s["base_p50_ms"] for s in streams)
@@ -728,7 +752,7 @@ class SlaSuite(SuiteRunner):
                 status = CaseStatus.PASS
             else:
                 status = (
-                    CaseStatus.PASS if journal_rpo_case_ok(parsed) else CaseStatus.FAIL
+                    CaseStatus.PASS if journal_rpo_case_ok(parsed, rf=scenario.rf) else CaseStatus.FAIL
                 )
 
             return CaseResult(

@@ -258,6 +258,25 @@ _SCENARIO_MAP = {s.case_id: s for s in CHAOS_SCENARIOS}
 _KV_RE = re.compile(r"([a-zA-Z0-9_]+)=([^\s]+)")
 
 
+def chaos_case_ok(parsed: dict[str, Any], *, live_reader: bool) -> bool:
+    """Every chaos scenario enables full read-back, including live-reader runs."""
+    inv = parsed["invariants"]
+    metrics = parsed["metrics"]
+    return bool(
+        parsed["bench_pass"]
+        and inv["complete_summary"]
+        and metrics.get("extents_total", 0) > 0
+        and metrics.get("acked_records", 0) >= inv["unique_acked"] > 0
+        and metrics.get("verified_acked") == inv["verify_target"] == inv["unique_acked"]
+        and inv["missing_acked"] == inv["corrupted"] == inv["offset_gaps"] == 0
+        and inv["dup_acked"] == inv["live_corrupt"] == 0
+        and (
+            not live_reader
+            or (metrics.get("live_ok_reads", 0) > 0 and metrics.get("live_ok_records", 0) > 0)
+        )
+    )
+
+
 def parse_chaos_output(text: str) -> dict[str, Any]:
     """Parse ``examples/chaos_verify.rs`` output into structured metrics and invariants."""
     metrics: dict[str, float] = {}
@@ -270,25 +289,43 @@ def parse_chaos_output(text: str) -> dict[str, Any]:
         "live_corrupt": 0,
     }
     details: dict[str, Any] = {}
+    verdicts = []
+    required = {
+        "WRITE_DONE": {"acked", "unique_acked", "dup_acked"},
+        "METADATA_CHECK": {"extents", "gaps"},
+        "READ_VERIFY": {"verified_acked", "missing_acked", "corrupted"},
+        "LIVE_READ_DONE": {"ok_reads", "ok_records", "corrupt_records"},
+    }
+    seen = set()
+    complete = True
 
     for raw in text.splitlines():
         line = raw.strip()
-        if line.startswith("CHAOS_START "):
-            kv = dict(_KV_RE.findall(line))
+        tag = line.partition(" ")[0]
+        if tag == "CHAOS_VERIFY_RESULT:":
+            verdicts.append(line)
+            continue
+        if tag not in required and tag != "CHAOS_START":
+            continue
+        kv = dict(_KV_RE.findall(line))
+        if tag in required:
+            if tag in seen or not required[tag] <= kv.keys():
+                complete = False
+            seen.add(tag)
+        if tag == "CHAOS_START":
             details["initial_primary"] = kv.get("primary", "")
             details["stream_id"] = kv.get("stream_id", "")
-        elif line.startswith("LIVE_READ_DONE "):
-            kv = dict(_KV_RE.findall(line))
+        elif tag == "LIVE_READ_DONE":
             metrics["live_ok_reads"] = float(int(kv.get("ok_reads", 0)))
             metrics["live_ok_records"] = float(int(kv.get("ok_records", 0)))
             metrics["live_err_reads"] = float(int(kv.get("err_reads", 0)))
             invariants["live_corrupt"] = int(kv.get("corrupt_records", 0))
-        elif line.startswith("WRITE_DONE "):
-            kv = dict(_KV_RE.findall(line))
+        elif tag == "WRITE_DONE":
             elapsed_s = float(kv.get("elapsed", "0s").rstrip("s") or 0.0)
             acked = int(kv.get("acked", 0))
             metrics["elapsed_s"] = elapsed_s
             metrics["acked_records"] = float(acked)
+            invariants["unique_acked"] = int(kv.get("unique_acked", 0))
             if elapsed_s > 0:
                 metrics["ops_s"] = round(acked / elapsed_s, 1)
             metrics["write_errors"] = float(int(kv.get("errors", 0)))
@@ -297,22 +334,25 @@ def parse_chaos_output(text: str) -> dict[str, Any]:
                 int(kv.get("max_zero_streak", "0s").rstrip("s") or 0)
             )
             invariants["dup_acked"] = int(kv.get("dup_acked", 0))
-        elif line.startswith("METADATA_CHECK "):
-            kv = dict(_KV_RE.findall(line))
+        elif tag == "METADATA_CHECK":
             metrics["extents_total"] = float(int(kv.get("extents", 0)))
             metrics["sealed_extents"] = float(int(kv.get("sealed_or_flushed", 0)))
             metrics["flushed_extents"] = float(int(kv.get("flushed_with_s3_key", 0)))
             invariants["offset_gaps"] = int(kv.get("gaps", 0))
-        elif line.startswith("READ_VERIFY "):
-            kv = dict(_KV_RE.findall(line))
+        elif tag == "READ_VERIFY":
             ver_raw = kv.get("verified_acked", "0/0")
-            verified = int(ver_raw.split("/", 1)[0])
+            numerator, _, denominator = ver_raw.partition("/")
+            verified = int(numerator or 0)
+            invariants["verify_target"] = int(denominator or 0)
             metrics["verified_acked"] = float(verified)
             metrics["verified_unacked"] = float(int(kv.get("verified_unacked", 0)))
             invariants["missing_acked"] = int(kv.get("missing_acked", 0))
             invariants["corrupted"] = int(kv.get("corrupted", 0))
-        elif "CHAOS_VERIFY_RESULT: PASS" in line:
-            invariants["bench_pass"] = True
+
+    invariants["bench_pass"] = verdicts == ["CHAOS_VERIFY_RESULT: PASS"]
+    invariants["complete_summary"] = complete and {
+        "WRITE_DONE", "METADATA_CHECK", "READ_VERIFY"
+    } <= seen
 
     return {
         "metrics": metrics,
@@ -827,14 +867,7 @@ class ChaosSuite(SuiteRunner):
             if self.cluster.ssh.dry_run:
                 status = CaseStatus.PASS
             else:
-                ok = (
-                    parsed["bench_pass"]
-                    and inv["missing_acked"] == 0
-                    and inv["corrupted"] == 0
-                    and inv["offset_gaps"] == 0
-                    and inv["dup_acked"] == 0
-                    and inv["live_corrupt"] == 0
-                )
+                ok = chaos_case_ok(parsed, live_reader=scenario.live_reader)
                 status = CaseStatus.PASS if ok else CaseStatus.FAIL
 
             return CaseResult(

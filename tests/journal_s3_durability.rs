@@ -388,8 +388,29 @@ async fn start_rf3_nodes(dir: &Path, sm_addr: &str) -> (Vec<ExtentNodeConfig>, V
     (cfgs, nodes)
 }
 
+#[derive(Clone, Copy)]
+enum RestartOrder {
+    Together,
+    PrimaryFirst,
+    PrimaryLast,
+}
+
 #[tokio::test]
 async fn rf3_journals3_power_loss_recovers_unreported_autonomous_extents() {
+    recover_unreported_extents(RestartOrder::Together).await;
+}
+
+#[tokio::test]
+async fn rf3_journals3_primary_first_waits_for_unreachable_secondary() {
+    recover_unreported_extents(RestartOrder::PrimaryFirst).await;
+}
+
+#[tokio::test]
+async fn rf3_journals3_empty_secondaries_wait_for_journal_primary() {
+    recover_unreported_extents(RestartOrder::PrimaryLast).await;
+}
+
+async fn recover_unreported_extents(order: RestartOrder) {
     use common::types::{ExtentId, NodeState};
     use tokio::time::timeout;
 
@@ -419,7 +440,11 @@ async fn rf3_journals3_power_loss_recovers_unreported_autonomous_extents() {
         )
         .await
         .unwrap();
-    let (_, epoch, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, epoch, primary) = sm.wait_stream_ready(sid).await.unwrap();
+    let primary_idx = nodes
+        .iter()
+        .position(|n| n.addr().to_string() == primary)
+        .unwrap();
 
     // Use the client's ACKs, not SM metadata, as the record of extent boundaries.
     const N: u64 = 37;
@@ -455,29 +480,62 @@ async fn rf3_journals3_power_loss_recovers_unreported_autonomous_extents() {
         "must not seal from stale metadata alone"
     );
 
-    let mut restarted = Vec::new();
-    for mut cfg in cfgs {
-        cfg.stream_manager_addrs = vec![sm_addr.clone()];
-        restarted.push(ExtentNode::start(cfg).await);
-    }
-    // Alive alone can still refer to a pre-crash incarnation.
-    timeout(Duration::from_secs(10), async {
-        loop {
-            let current = sm.describe_node(None).await.unwrap();
-            if originals.iter().all(|old| {
-                current.iter().any(|node| {
-                    node.addr == old.addr
-                        && node.incarnation_id != old.incarnation_id
-                        && node.state == NodeState::Alive
-                })
-            }) {
-                break;
-            }
-            sleep(Duration::from_millis(50)).await;
+    // A missing secondary is not an affirmative UnknownStream. Conversely,
+    // two empty secondaries cannot authorize truncation without the journal.
+    let mut cfgs = cfgs;
+    let last = match order {
+        RestartOrder::Together => None,
+        RestartOrder::PrimaryFirst => {
+            cfgs.swap(0, primary_idx);
+            cfgs.pop()
         }
-    })
-    .await
-    .expect("not all three replicas re-registered");
+        RestartOrder::PrimaryLast => Some(cfgs.remove(primary_idx)),
+    };
+    let mut restarted = Vec::new();
+    for group in [cfgs, last.into_iter().collect()] {
+        if group.is_empty() {
+            continue;
+        }
+        for mut cfg in group {
+            cfg.stream_manager_addrs = vec![sm_addr.clone()];
+            restarted.push(ExtentNode::start(cfg).await);
+        }
+        // Alive alone can still refer to a pre-crash incarnation.
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let current = sm.describe_node(None).await.unwrap();
+                if restarted.iter().all(|en| {
+                    let addr = en.addr().to_string();
+                    let old = originals.iter().find(|n| n.addr == addr).unwrap();
+                    current.iter().any(|node| {
+                        node.addr == addr
+                            && node.incarnation_id != old.incarnation_id
+                            && node.state == NodeState::Alive
+                            && node.journal_enabled
+                    })
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("restarted replicas did not re-register");
+        if restarted.len() < 3 {
+            assert!(
+                sm.seal(sid, epoch).await.is_err(),
+                "premature seal on partial restart"
+            );
+            let pending = sm.describe_stream(sid, 10).await.unwrap();
+            assert_eq!(pending.len(), 1, "premature allocation: {pending:?}");
+            let tail = &pending[0];
+            assert_eq!(
+                (tail.epoch, tail.extent_id, tail.state, tail.end_offset),
+                (epoch, 1, ExtentState::Mutable, before[0].end_offset)
+            );
+            assert!(std::fs::read_dir(&s3_dir).unwrap().next().is_none());
+        }
+    }
     let (new_epoch, _) = sm.seal(sid, epoch).await.unwrap();
     assert!(new_epoch.0 > epoch.0);
 

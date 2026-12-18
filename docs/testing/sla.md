@@ -301,7 +301,7 @@ Three voters, `raft_heartbeat_interval_ms = 150`, election timeout `450–900 ms
 
 | ID | RF | Storage class | Fault | Pass |
 |---|---:|---|---|---|
-| **J1** | 1 | `JournalS3` | `SIGKILL` every ExtentNode, then restart each process on the same journal file | `missing_acked = 0`, `corrupted = 0`, `offset_gaps = 0`, `pre_kill_acked > 0`, and each stream's pre-kill extent is `Flushed` |
+| **J1** | 1 | `JournalS3` | `SIGKILL` every ExtentNode, then restart each process on the same journal file | `missing_acked = 0`, `corrupted = 0`, `offset_gaps = 0`, 384 pre-kill ACKs + 15 post-recovery ACKs verified, and each stream's pre-kill extent is `Flushed` |
 | **J2** | 2 | `JournalS3` | Same power loss | Same invariants |
 | **J3** | 3 | `JournalS3` | Same power loss | Same invariants |
 
@@ -326,7 +326,17 @@ The journal file is `{work_dir}/journal/{node_id}.ring` (64 MiB). The harness de
 4. The harness restarts every ExtentNode on the same ring file and waits until `lsctl describe extent-node` shows every node `Alive` with `journal_enabled = true` and a fresh `incarnation_id`.
 5. The harness writes `RESTART_START`. The bench seals each stream at its initial epoch, waits until the pre-kill extent is `Flushed` with an `s3_key` and `end_offset >= 128`, appends 5 post-recovery records per stream, and reads `0..=max_acked`.
 
-`FAILOVER_BENCH_RESULT: PASS` plus `JOURNAL_RPO` / `VERIFY_SUMMARY` must show `missing_acked = 0`, `corrupted = 0`, `gaps = 0`, `pre_kill_acked > 0`, and `flushed` extents covering every stream. There is no active writer during the outage, so the `active`-mode `outage_write_errs == 0` gate does not apply.
+Require one `FAILOVER_BENCH_RESULT: PASS`, one `JOURNAL_RPO` and one `VERIFY_SUMMARY`. The workload must match `journal_s3`, the requested RF and 3 streams: 384 pre-kill ACKs, 15 post-recovery appends and 399 verified ACKs. Missing ACKs, corruption and gaps must be zero. The bench checks flushes per stream; the harness also requires `sealed >= flushed >= 3`. There is no writer during the outage, so the active-mode write-error gate does not apply.
+
+**Complementary local recovery tests** (`cargo test --locked --test journal_s3_durability` on Linux with `io_uring`): unlike J1–J3, these RF=3 cases withhold rollover updates. Only E1 is visible to the manager when the nodes crash, but 37 ACKs span E1–E3.
+
+| Nodes back before the seal attempt | Required outcome |
+|---|---|
+| Journal primary and one empty secondary | Refuse the seal. An unreachable secondary is not an `UnknownStream` response. |
+| Both empty secondaries, primary offline | Refuse the seal. Do not truncate to the stale E1 metadata. |
+| All three, together or after either refusal | Recover the exact ACK ranges, verify payloads by object key and resume on E4 at offset 37. |
+
+The partial-restart tests require fresh journal-enabled incarnations and check that refusal leaves the epoch, tail and empty object store unchanged. Embedded Raft and `file://` do not establish MySQL or remote object-store behavior. Repeat the staggered starts on an isolated release cluster before claiming equivalent distributed coverage.
 
 ### 6.3 Reproduce
 
