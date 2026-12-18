@@ -10,6 +10,7 @@ Features:
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import shlex
 import shutil
@@ -80,8 +81,9 @@ class SshExecutor:
         self.use_control_master = use_control_master and not dry_run
         self._has_rsync = shutil.which("rsync") is not None
         self._control_dir = Path(tempfile.mkdtemp(prefix="ls-ssh-cm-"))
-        # OpenSSH appends a temporary suffix when binding the Unix socket.
-        if len(bytes(self._control_dir / "cm-ffffffff")) + 17 >= 108:
+        # OpenSSH appends a 17-byte temporary suffix when binding the Unix socket.
+        # _control_socket always produces a fixed 20-byte filename (`cm-<12 hex>.sock`).
+        if len(bytes(self._control_dir / "cm-000000000000.sock")) + 17 >= 108:
             self.use_control_master = False
         self._control_sockets: dict[str, Path] = {}
         self.tracked_processes: list[TrackedProcess] = []
@@ -90,8 +92,8 @@ class SshExecutor:
     def _control_socket(self, host: HostSpec) -> Path:
         key = f"{host.ssh_user}@{host.ssh_host}:{host.ssh_port}"
         if key not in self._control_sockets:
-            safe = f"{host.name}-{host.ssh_port}".replace("/", "_")
-            self._control_sockets[key] = self._control_dir / f"cm-{safe}.sock"
+            digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+            self._control_sockets[key] = self._control_dir / f"cm-{digest}.sock"
         return self._control_sockets[key]
 
     def ssh_base_args(self, host: HostSpec) -> list[str]:

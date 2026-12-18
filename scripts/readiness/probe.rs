@@ -179,64 +179,104 @@ async fn traffic(req: &Value) -> Value {
         let addr = req["sm"].as_str().unwrap().to_owned();
         let retry = req["retry"].as_bool().unwrap_or(false);
         jobs.spawn(async move {
-            let client=ClusterClient::connect(&addr).await.unwrap();
-            let dir=Path::new(&path);
-            let mut n=0u64;
-            let mut reads=0;
-            let mut retries=0;
-            let mut errors=0;
-            let mut latencies=Vec::new();
-            let mut last=Instant::now();
-            let mut gap=Duration::ZERO;
-            let mut previous_epoch=0;
-            let mut handoffs=0;
-            let mut last_report=Instant::now();
-            let mut pending=None;
+            let client = ClusterClient::connect(&addr).await.unwrap();
+            let dir = Path::new(&path);
+            let mut n = 0u64;
+            let mut reads = 0;
+            let mut retries = 0;
+            let mut errors = 0;
+            let mut latencies = Vec::new();
+            let mut last = Instant::now();
+            let mut gap = Duration::ZERO;
+            let mut previous_epoch = 0;
+            let mut handoffs = 0;
+            let mut last_report = Instant::now();
+            let mut pending = None;
             loop {
-                if dir.join("stop").exists() && pending.is_none(){break;}
-                let began=*pending.get_or_insert_with(Instant::now);
-                let batch=[AppendEntryInput{payload:payload(sid,n,4096),offset_span:1,timestamp_ms:0,
-                    sequence:Some(EntrySequence{producer_id:700000+sid.0 as i64,producer_epoch:0,base_sequence:n as i32})}];
-                let Ok(ack)=client.append_entries(sid,&batch).await else {
-                    errors+=1;
+                if dir.join("stop").exists() && pending.is_none() {
+                    break;
+                }
+                let began = *pending.get_or_insert_with(Instant::now);
+                let batch = [AppendEntryInput {
+                    payload: payload(sid, n, 4096),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: Some(EntrySequence {
+                        producer_id: 700_000 + sid.0 as i64,
+                        producer_epoch: 0,
+                        base_sequence: n as i32,
+                    }),
+                }];
+                let Ok(ack) = client.append_entries(sid, &batch).await else {
+                    errors += 1;
                     sleep(Duration::from_millis(40)).await;
                     continue;
                 };
-                assert_eq!(ack.base_offset,Offset(n),"duplicate or missing sequence sid={sid}");
-                if previous_epoch!=0 && previous_epoch!=ack.epoch.0 {handoffs+=1;}
-                previous_epoch=ack.epoch.0;
-                if retry && (n%10==0 || dir.join("retry").exists()) {
+                assert_eq!(
+                    ack.base_offset,
+                    Offset(n),
+                    "duplicate or missing sequence sid={sid}"
+                );
+                if previous_epoch != 0 && previous_epoch != ack.epoch.0 {
+                    handoffs += 1;
+                }
+                previous_epoch = ack.epoch.0;
+                if retry && (n.is_multiple_of(10) || dir.join("retry").exists()) {
                     // Re-submit the same sequence while its first retry may still be in flight.
-                    let (a,b)=tokio::join!(client.append_entries(sid,&batch),client.append_entries(sid,&batch));
-                    for r in [a,b] {
-                        match r {Ok(dup)=>{assert_eq!(dup.base_offset,ack.base_offset);retries+=1;},Err(_)=>errors+=1}
+                    let (a, b) = tokio::join!(
+                        client.append_entries(sid, &batch),
+                        client.append_entries(sid, &batch),
+                    );
+                    for r in [a, b] {
+                        match r {
+                            Ok(dup) => {
+                                assert_eq!(dup.base_offset, ack.base_offset);
+                                retries += 1;
+                            }
+                            Err(_) => errors += 1,
+                        }
                     }
                 }
                 latencies.push(began.elapsed().as_micros() as u64);
-                pending=None;
-                gap=gap.max(last.elapsed());last=Instant::now();
-                if n%5==0 || retry {
-                    match client.read(sid,Offset(n),1).await {
-                        Ok(rows) if !rows.is_empty()=>{
-                            assert_eq!(rows[0].offset,Offset(n));
-                            assert!(rows[0].payload==batch[0].payload,"corrupt live read");
-                            reads+=1;
-                        },_=>errors+=1,
+                pending = None;
+                gap = gap.max(last.elapsed());
+                last = Instant::now();
+                if n.is_multiple_of(5) || retry {
+                    match client.read(sid, Offset(n), 1).await {
+                        Ok(rows) if !rows.is_empty() => {
+                            assert_eq!(rows[0].offset, Offset(n));
+                            assert!(rows[0].payload == batch[0].payload, "corrupt live read");
+                            reads += 1;
+                        }
+                        _ => errors += 1,
                     }
                 }
-                n+=1;
-                if n==1 || last_report.elapsed()>=Duration::from_millis(250){
-                    let tmp=dir.join(format!("progress-{sid}.tmp"));
-                    std::fs::write(&tmp,n.to_string()).unwrap();
-                    std::fs::rename(tmp,dir.join(format!("progress-{sid}"))).unwrap();
-                    last_report=Instant::now();
+                n += 1;
+                if n == 1 || last_report.elapsed() >= Duration::from_millis(250) {
+                    let tmp = dir.join(format!("progress-{sid}.tmp"));
+                    std::fs::write(&tmp, n.to_string()).unwrap();
+                    std::fs::rename(tmp, dir.join(format!("progress-{sid}"))).unwrap();
+                    last_report = Instant::now();
                 }
                 sleep(pace).await;
             }
-            gap=gap.max(last.elapsed());
+            gap = gap.max(last.elapsed());
             latencies.sort_unstable();
-            let p99=latencies[(latencies.len()-1)*99/100] as f64/1000.0;
-            json!({"sid":sid.0,"acked":n,"reads":reads,"retries":retries,"errors":errors,"handoffs":handoffs,"max_gap_ms":gap.as_millis(),"p99_ms":p99})
+            let p99 = if latencies.is_empty() {
+                0.0
+            } else {
+                latencies[(latencies.len() - 1) * 99 / 100] as f64 / 1000.0
+            };
+            json!({
+                "sid": sid.0,
+                "acked": n,
+                "reads": reads,
+                "retries": retries,
+                "errors": errors,
+                "handoffs": handoffs,
+                "max_gap_ms": gap.as_millis(),
+                "p99_ms": p99,
+            })
         });
     }
     let mut reports = Vec::new();

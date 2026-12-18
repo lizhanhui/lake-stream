@@ -57,7 +57,8 @@ class ReadinessTests(unittest.TestCase):
     def test_long_temp_path_disables_ssh_multiplexing(self):
         inv = load_inventory(INVENTORY)
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / ('x' * 100)
+            # Boundary check: directory + "/ls-ssh-cm-XXXXXXXX/cm-000000000000.sock" + 17 >= 108
+            root = Path(directory) / ('x' * 75)
             root.mkdir()
             with patch.object(tempfile, 'tempdir', str(root)):
                 ssh = cli.SshExecutor(inv.ssh)
@@ -66,6 +67,13 @@ class ReadinessTests(unittest.TestCase):
                     self.assertFalse(any('ControlPath=' in a for a in ssh.ssh_base_args(inv.driver())))
                 finally:
                     ssh.close()
+        ssh = cli.SshExecutor(inv.ssh)
+        try:
+            sock = ssh._control_socket(inv.driver())
+            self.assertEqual(len(sock.name), len('cm-000000000000.sock'))
+            self.assertLess(len(bytes(sock)) + 17, 108)
+        finally:
+            ssh.close()
 
     def test_failed_listener_check_is_not_free(self):
         inv = load_inventory(INVENTORY)

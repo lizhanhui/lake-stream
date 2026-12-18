@@ -5,6 +5,7 @@
 #[macro_export]
 macro_rules! fault_point {
     (observe $name:literal, $value:expr) => {};
+    (observe_some $name:literal, $value:expr) => {};
     (asynchronous $($tokens:tt)*) => {};
     ($name:literal, $normal:expr, $fault:expr $(,)?) => {
         $normal
@@ -16,6 +17,11 @@ macro_rules! fault_point {
 macro_rules! fault_point {
     (observe $name:literal, $value:expr) => {
         $crate::failpoints::observe($name, $value);
+    };
+    (observe_some $name:literal, $value:expr) => {
+        if let Some(value) = $value {
+            $crate::failpoints::observe($name, value);
+        }
     };
     (asynchronous $name:literal, $fault:expr $(, if $condition:expr)? $(,)?) => {{
         if true $(&& $condition)? {
@@ -73,6 +79,7 @@ mod tests {
     #[test]
     fn disabled_hooks_do_not_evaluate_test_arguments() {
         crate::fault_point!(observe "ignored", panic!("observation was evaluated"));
+        crate::fault_point!(observe_some "ignored", Some(panic!("observation was evaluated")));
         crate::fault_point!(asynchronous "ignored", panic!("action ran"), if panic!("condition ran"));
         let normal = crate::fault_point!("ignored", 42, panic!("fault ran"));
         assert_eq!(normal, 42);

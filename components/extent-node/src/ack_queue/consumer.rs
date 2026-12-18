@@ -59,6 +59,34 @@ impl AckQueueConsumer {
         }
     }
 
+    /// Compute the highest offset confirmed by at least `required_acks` secondaries
+    /// (`None` when `required_acks == 0` or fewer than `required_acks` secondaries
+    /// have reported a watermark).
+    #[inline]
+    pub(super) fn secondary_quorum_offset(&self) -> Option<u64> {
+        if self.required_acks == 0 {
+            return None;
+        }
+        let required = self.required_acks as usize;
+        let mut offsets = [0u64; MAX_SECONDARIES];
+        let mut count = 0;
+        for &value in self.acked.iter() {
+            if value != NONE_U64 {
+                offsets[count] = value;
+                count += 1;
+            }
+        }
+        if count < required {
+            None
+        } else if required == 1 {
+            Some(offsets[..count].iter().copied().max().unwrap_or(0))
+        } else {
+            let slice = &mut offsets[..count];
+            slice.sort_unstable_by(|a, b| b.cmp(a));
+            slice.get(required - 1).copied()
+        }
+    }
+
     /// Compute the effective committed offset:
     /// - `S3` / `Memory` (`!requires_journal`): highest offset confirmed by at least
     ///   `required_acks` secondaries (`None` when `required_acks == 0`).
@@ -68,28 +96,7 @@ impl AckQueueConsumer {
     ///     so clients are ACKed only once **both** Primary disk and Secondary RAM quorum commit.
     #[inline]
     pub(super) fn compute_quorum_offset(&self) -> Option<u64> {
-        let rep_offset = if self.required_acks == 0 {
-            None
-        } else {
-            let required = self.required_acks as usize;
-            let mut offsets = [0u64; MAX_SECONDARIES];
-            let mut count = 0;
-            for &value in self.acked.iter() {
-                if value != NONE_U64 {
-                    offsets[count] = value;
-                    count += 1;
-                }
-            }
-            if count < required {
-                None
-            } else if required == 1 {
-                Some(offsets[..count].iter().copied().max().unwrap_or(0))
-            } else {
-                let slice = &mut offsets[..count];
-                slice.sort_unstable_by(|a, b| b.cmp(a));
-                slice.get(required - 1).copied()
-            }
-        };
+        let rep_offset = self.secondary_quorum_offset();
 
         if !self.requires_journal {
             return rep_offset;
@@ -157,7 +164,7 @@ impl AckQueueConsumer {
         }
         self.extents[idx] = Some(extent_id);
         self.acked[idx] = offset;
-        common::fault_point!(observe "replica.watermark", offset);
+        common::fault_point!(observe_some "replica.watermark", self.secondary_quorum_offset());
         true
     }
 
