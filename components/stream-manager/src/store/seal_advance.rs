@@ -524,6 +524,10 @@ impl StreamManagerStore {
         // autonomous predecessor/sealed extents, seal target extent, allocate
         // successor extent, persist new stream_replica rows, and create the
         // `Pending` epoch_transition row + bootstrap atomically.
+        common::fault_point!(
+            asynchronous "seal.before-commit",
+            return Err(InternalSnafu { message: "injected seal failure" }.build())
+        );
         let (tx_result, allocated) = self
             .store
             .bump_epoch_and_seal_allocate(
@@ -540,6 +544,11 @@ impl StreamManagerStore {
             )
             .await?;
 
+        common::fault_point!(
+            asynchronous "seal.after-commit",
+            return Err(InternalSnafu { message: "injected seal failure" }.build()),
+            if matches!(&tx_result, EpochSealResult::Sealed { .. })
+        );
         match tx_result {
             EpochSealResult::EpochAlreadyAdvanced { current_epoch, .. } => {
                 info!(

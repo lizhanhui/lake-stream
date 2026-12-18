@@ -5,8 +5,10 @@ from .chaos import ChaosSuite
 from .density import DensitySuite
 from .profiling import ProfilingSuite
 from .sla import SlaSuite
+from .readiness import ReadinessSuite
 
 SUITE_CLASSES: dict[str, type[SuiteRunner]] = {
+    "readiness": ReadinessSuite,
     "sla": SlaSuite,
     "chaos": ChaosSuite,
     "density": DensitySuite,
@@ -22,6 +24,7 @@ __all__ = [
     "DensitySuite",
     "ProfilingSuite",
     "SlaSuite",
+    "ReadinessSuite",
     "SuiteResult",
     "SuiteRunner",
     "parse_duration_to_ms",

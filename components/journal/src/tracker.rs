@@ -71,6 +71,7 @@ impl ExtentPinTracker {
                     .entry(stream_id.0)
                     .or_default()
                     .push(extent_id);
+                common::fault_point!(observe "journal.pins", self.pins.len() as u64);
             }
         }
     }
@@ -93,6 +94,7 @@ impl ExtentPinTracker {
                 }
             }
         }
+        common::fault_point!(observe "journal.pins", self.pins.len() as u64);
         self.reclaimable_tail_lsn(durable_lsn)
     }
 
@@ -107,6 +109,7 @@ impl ExtentPinTracker {
                 }
             }
         }
+        common::fault_point!(observe "journal.pins", self.pins.len() as u64);
         self.reclaimable_tail_lsn(durable_lsn)
     }
 

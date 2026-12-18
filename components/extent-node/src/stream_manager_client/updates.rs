@@ -323,6 +323,11 @@ impl StreamManagerClient {
         rpc_request_timeout: Duration,
     ) -> Result<(), StorageError> {
         let req_id = session.alloc_request_id();
+        common::fault_point!(
+            asynchronous "rollover.notify",
+            return Err(common::errors::InternalSnafu { message: "injected notification failure" }.build()),
+            if matches!(update, ExtentUpdate::Sealed { .. })
+        );
         let (frame, desc) = match update {
             ExtentUpdate::Sealed {
                 stream_id,

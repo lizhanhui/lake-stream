@@ -82,6 +82,7 @@ impl S3Uploader for S3Client {
     }
 
     async fn upload(&self, key: &str, data: Bytes) -> Result<(), String> {
+        common::fault_point!(asynchronous "s3.upload", return Err("injected upload failure".into()));
         S3Client::upload(self, key, data)
             .await
             .map_err(|e| format!("{e:?}"))

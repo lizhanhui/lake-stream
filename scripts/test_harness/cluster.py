@@ -35,6 +35,9 @@ class ClusterProfile:
     max_memory_bytes: int | None = None
     flush_interval_secs: int = 60
     flushed_cache_ttl_secs: int = 60
+    readiness_run: str = ""
+    startup_faults: dict[str, dict] = field(default_factory=dict)
+    previous_nodes: set[str] = field(default_factory=set)
     enable_journal: bool = False
     journal_size_bytes: int = 64 * 1024 * 1024
     journal_io_depth: int = 64
@@ -333,7 +336,7 @@ class CargoBuilder:
         self.dry_run = dry_run
         self.recorded_commands: list[list[str]] = []
 
-    def _run_cargo(self, args: list[str]) -> None:
+    def _run_cargo(self, args: list[str], *, fault_injection: bool = False) -> None:
         cmd = ["cargo", *args]
         self.recorded_commands.append(cmd)
         LOG.info("Running: %s", " ".join(cmd))
@@ -341,6 +344,9 @@ class CargoBuilder:
             return
         env = dict(os.environ)
         env["CARGO_TARGET_DIR"] = str(self.target_dir)
+        env.pop("LAKE_BUILD_TEST_HOOKS", None)
+        if fault_injection:
+            env["LAKE_BUILD_TEST_HOOKS"] = "1"
         proc = subprocess.run(cmd, cwd=self.repo_root, env=env, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"cargo command failed (rc={proc.returncode}): {' '.join(cmd)}")
@@ -385,20 +391,31 @@ class CargoBuilder:
         examples: Iterable[str] = (),
         benches: Iterable[tuple[str | None, str]] = (),
         skip_build: bool = False,
+        readiness: bool = False,
     ) -> BuildArtifacts:
         """Build required workspace bins, examples, and bench executables."""
         bin_list = sorted(set(bins))
         example_list = sorted(set(examples))
         bench_list = sorted(set(benches), key=lambda x: (x[0] or "", x[1]))
 
+        # Only the dedicated dev targets link fail-rs and its local controller.
+        test_daemons = {
+            "extent-node": "fault_extent_node",
+            "stream-manager": "fault_stream_manager",
+        } if readiness else {}
         if not skip_build:
             if bin_list or example_list:
                 args = ["build", "--release"]
+                if readiness:
+                    args.extend(["--locked", "--features", "fault-injection"])
                 for b in bin_list:
-                    args.extend(["--bin", b])
+                    if b in test_daemons:
+                        args.extend(["--example", test_daemons[b]])
+                    else:
+                        args.extend(["--bin", b])
                 for e in example_list:
                     args.extend(["--example", e])
-                self._run_cargo(args)
+                self._run_cargo(args, fault_injection=readiness)
 
             # Group benches by optional package for clean cargo bench --no-run invocations.
             by_pkg: dict[str | None, list[str]] = {}
@@ -415,6 +432,8 @@ class CargoBuilder:
         resolved_bins: dict[str, Path] = {}
         for b in bin_list:
             p = self.target_dir / "release" / b
+            if b in test_daemons:
+                p = self.target_dir / "release" / "examples" / test_daemons[b]
             if not self.dry_run and not p.is_file():
                 raise FileNotFoundError(f"release binary not found: {p} (omit --skip-build)")
             resolved_bins[b] = p
@@ -625,6 +644,15 @@ class ClusterManager:
 
     # ── Daemon start / stop / readiness ─────────────────────────────────────
 
+    @staticmethod
+    def daemon_env(host: HostSpec, profile: ClusterProfile, log: str, role: str) -> dict[str, str]:
+        env = {"RUST_LOG": log}
+        if profile.readiness_run:
+            env["LAKE_FAULT_DIR"] = f"{host.work_dir}/runs/{profile.readiness_run}"
+            if role == "en" and profile.startup_faults:
+                env["LAKE_FAULT_STARTUP"] = json.dumps(profile.startup_faults)
+        return env
+
     def start_stream_manager(
         self,
         host: HostSpec,
@@ -643,7 +671,7 @@ class ClusterManager:
             f"{shlex.quote(self.bin_path(host, 'stream-manager'))} --config {shlex.quote(cfg)}",
             log_path=self.log_path(host, "stream-manager"),
             pid_path=self.pid_path(host, "stream-manager"),
-            env={"RUST_LOG": "info"},
+            env=self.daemon_env(host, profile, "info", "sm"),
             secret_env=self.creds.mysql_env() if backend == "mysql" else None,
         )
 
@@ -658,13 +686,14 @@ class ClusterManager:
         cfg = self.conf_path(host, "extent-node.toml")
         self.ssh.write_remote_file(host, cfg, toml_text, mode="0644")
         pin = host.cpu_pin if profile.apply_cpu_pin else ""
+        binary = "extent-node-previous" if host.name in profile.previous_nodes else "extent-node"
         self.ssh.start_background(
             host,
             f"extent-node-{host.name}",
-            f"{shlex.quote(self.bin_path(host, 'extent-node'))} --config {shlex.quote(cfg)}",
+            f"{shlex.quote(self.bin_path(host, binary))} --config {shlex.quote(cfg)}",
             log_path=self.log_path(host, "extent-node"),
             pid_path=self.pid_path(host, "extent-node"),
-            env={"RUST_LOG": "warn"},
+            env=self.daemon_env(host, profile, "warn", "en"),
             secret_env=self.creds.s3_env(),
             cpu_pin=pin,
         )
@@ -927,18 +956,21 @@ class ClusterManager:
                 ports.extend([host.kafka_port, host.broker_health_port])
             ports = [p for p in sorted(set(ports)) if p > 0]
             if ports:
-                port_expr = "|".join(f":{p}\\b" for p in ports)
+                port_expr = " or ".join(f"sport = :{p}" for p in ports)
                 p_res = self.ssh.run(
                     host,
-                    f"ss -ltn | grep -E {shlex.quote(port_expr)} || true",
+                    f"ss -Hltn {shlex.quote(port_expr)}",
                     check=False,
                     timeout=15.0,
                 )
                 busy = bool(p_res.stdout.strip())
+                detail = f"busy: {p_res.stdout.strip()}" if busy else f"free ({ports})"
+                if p_res.returncode != 0:
+                    detail = f"port check failed (exit {p_res.returncode})"
                 checks.append({
                     "check": f"ports:{host.name}",
-                    "ok": not busy,
-                    "detail": f"busy: {p_res.stdout.strip()}" if busy else f"free ({ports})",
+                    "ok": p_res.returncode == 0 and not busy,
+                    "detail": detail,
                 })
 
             if "chaos" in suite_set or "all" in suite_set:
