@@ -70,7 +70,9 @@ fn execute(name: &str) -> (Duration, bool) {
     if let Some(condition) = rule.after {
         let (updated, result) = CHANGED
             .wait_timeout_while(state, Duration::from_millis(condition.timeout_ms), |s| {
-                s.observed.get(&condition.observation) != Some(&condition.value)
+                s.observed
+                    .get(&condition.observation)
+                    .is_none_or(|&v| v < condition.value)
             })
             .unwrap();
         state = updated;
@@ -182,6 +184,10 @@ mod tests {
         assert!(!STATE.lock().unwrap().hits.contains_key(&name));
         configure(rule(101)).unwrap();
         observe("test.offset", 101);
+        assert!(action(&name).1);
+        assert_eq!(STATE.lock().unwrap().hits[&name], 1);
+        configure(rule(101)).unwrap();
+        observe("test.offset", 102);
         assert!(action(&name).1);
         assert_eq!(STATE.lock().unwrap().hits[&name], 1);
         configure(Command::Clear { name: name.clone() }).unwrap();

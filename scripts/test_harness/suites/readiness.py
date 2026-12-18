@@ -100,7 +100,11 @@ class Trial:
 
     def driver_signal(self, hosts, name, enabled=True):
         for host in hosts:
-            self.ssh.write_remote_file(host, f"{self.root(host)}/{name}", "1" if enabled else "0")
+            path = f"{self.root(host)}/{name}"
+            if enabled:
+                self.ssh.write_remote_file(host, path, "1")
+            else:
+                self.ssh.run(host, f"rm -f {shlex.quote(path)}")
         self.event(control=name, enabled=enabled, hosts=[h.name for h in hosts])
 
     def wait(self, predicate, reason, seconds=60):
@@ -132,11 +136,15 @@ class Trial:
         self.event(cleared=name, hosts=[h.name for h in hosts])
 
     def hit(self, host, name, role="en"):
+        self.hit_any([host], name, role=role)
+
+    def hit_any(self, hosts, name, role="en"):
         def observed():
-            status = self.control(host, role)
-            if status["hits"].get(name, 0) > 0:
-                self.event(observed=name, host=host.name, status=status)
-                return True
+            for host in hosts:
+                status = self.control(host, role)
+                if status["hits"].get(name, 0) > 0:
+                    self.event(observed=name, host=host.name, status=status)
+                    return True
             return False
         self.wait(observed, name, 35)
 
@@ -409,19 +417,19 @@ class Trial:
         log = self.background('traffic', streams=[dict(sid=k, pace=v) for k, v in active.items()],
                               dir=self.root(self.driver), retry=upgrade, timeout=900)
         self.advance_all(active, {})
-        baseline = self.progress(active)
         if self.case == 'P1-1':
             for action in [{'delay_ms': 750}, {'fail': True}]:
                 self.arm(self.nodes, 's3.upload', **action)
-                self.hit(primary, 's3.upload')
+                self.hit_any(self.nodes, 's3.upload')
                 self.observe()
                 self.clear(self.nodes, 's3.upload')
-                self.advance_all(active, baseline)
-                baseline = self.progress(active)
+                after_clear = self.progress(active)
+                self.advance_all(active, after_clear)
             self.observe()
         elif skew:
             self.down([primary])
-            self.advance_all(active, baseline)
+            after_down = self.progress(active)
+            self.advance_all(active, after_down)
             route = self.call('route', sid=first['sid'])
             require(route['primary'] != primary.en_addr and route['ep'] > first['ep'], 'no failover')
             self.up([primary])
@@ -429,12 +437,14 @@ class Trial:
         else:
             # Upgrade the owner first so the next primary is still on the old version.
             for node in [primary] + [n for n in self.nodes if n != primary]:
-                previous = self.progress(active)
                 self.driver_signal([self.driver], 'retry')
                 self.down([node], sig='TERM')
+                after_down = self.progress(active)
+                self.advance_all(active, after_down)
                 self.profile.previous_nodes.remove(node.name)
                 self.up([node])
-                self.advance_all(active, previous)
+                after_up = self.progress(active)
+                self.advance_all(active, after_up)
                 self.event(upgraded=node.name)
             self.observe()
         before_stop = self.progress(active)
@@ -549,7 +559,10 @@ class ReadinessSuite(SuiteRunner):
                 trial.run()
                 trial_results.append(variant)
                 for key, value in trial.metrics.items():
-                    metrics[key] = metrics.get(key, 0) + value
+                    if key.startswith('peak_'):
+                        metrics[key] = max(metrics.get(key, 0), value)
+                    else:
+                        metrics[key] = metrics.get(key, 0) + value
             except AssertionError as exc:
                 status = CaseStatus.FAIL
                 error += f'{variant}: {exc}; '
