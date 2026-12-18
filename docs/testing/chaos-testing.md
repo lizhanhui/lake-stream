@@ -38,8 +38,10 @@ Each scenario runs `chaos_verify` continuously before, during, and after fault i
 - **Optional concurrent live reader (`CHAOS_LIVE_READER=1`):** Runs `ClusterClient::read` concurrently *during* fault injection, alternating between hot tailing reads (exercising hedged multi-replica failover) and sweeping historical cold S3 reads, verifying magic + CRC32 on every record.
 - **Post-run verification assertions (non-zero exit on any failure):**
   1. **Metadata continuity:** Queries `DescribeStream` and asserts `prev.end_offset == next.start_offset` across all extents (`gaps == 0`).
-  2. **S3 flush durability:** Audits sealed extents in MySQL (`state = 3`, canonical `s3_key` matching `[start_offset, end_offset)`).
+  2. **Flush observation:** `METADATA_CHECK` counts sealed extents and `Flushed` entries with an `s3_key` via `DescribeStream`. This is not a direct object read or a guarantee that every sealed extent has flushed. For recovery-specific object checks, see [the JournalS3 cases](sla.md#62-procedure).
   3. **Full sequential read-back (`0 ..= max_acked`):** Reads every record via `ClusterClient::read` (spanning evicted cold S3 extents and hot in-memory extents) and asserts `missing_acked == 0`, `corrupted == 0`, and exact `(sender_id, seq)` match for 100% of ACKed offsets (plus valid magic + CRC32 on any un-ACKed in-flight records committed during failover).
+
+**Current harness acceptance:** a single `CHAOS_VERIFY_RESULT: PASS` is necessary but not sufficient. Require one each of `WRITE_DONE`, `METADATA_CHECK` and `READ_VERIFY`, nonempty metadata, and a positive unique ACK count matching both sides of `verified_acked`. Missing integrity counters, conflicting verdicts, differing-payload duplicates, gaps, corruption or missing ACKs fail the case. `K1` and `R1` must also report successful live reads with at least one record. A dry run checks orchestration only; the historical matrix below is not evidence for a new release.
 
 Build & run example:
 ```bash

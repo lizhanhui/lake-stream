@@ -11,7 +11,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from test_harness.suites.base import CaseStatus, parse_duration_to_ms
-from test_harness.suites.chaos import parse_chaos_output
+from test_harness.suites.chaos import chaos_case_ok, parse_chaos_output
 from test_harness.suites.density import parse_density_output
 from test_harness.suites.profiling import (
     parse_criterion_output,
@@ -83,6 +83,31 @@ FAILOVER_BENCH_RESULT: PASS
         self.assertEqual(parsed["invariants"]["missing_acked"], 0)
         self.assertEqual(parsed["invariants"]["flushed"], 3)
 
+        self.assertTrue(journal_rpo_case_ok(parsed, rf=2))
+        self.assertFalse(journal_rpo_case_ok(parsed, rf=3))
+
+    def test_journal_rpo_rejects_incomplete_or_mismatched_pass(self) -> None:
+        sample = (
+            "JOURNAL_RPO storage_class=journal_s3 rf=3 streams=3 pre_kill_acked=384 "
+            "post_recovery_appends=15\n"
+            "VERIFY_SUMMARY verified_acked=399 verified_unacked=0 missing_acked=0 "
+            "corrupted=0 gaps=0 sealed=3 flushed=3\nFAILOVER_BENCH_RESULT: PASS\n"
+        )
+        self.assertTrue(journal_rpo_case_ok(parse_failover_output(sample), rf=3))
+        for field, invalid in [
+            ("journal_s3", "s3"), ("streams=3", "streams=2"),
+            ("pre_kill_acked=384", "pre_kill_acked=1"),
+            ("post_recovery_appends=15", "post_recovery_appends=14"),
+            ("verified_acked=399", "verified_acked=398"),
+            ("missing_acked=0", ""), ("corrupted=0", "corrupted=1"),
+            ("gaps=0", ""), ("flushed=3", "flushed=2"), ("sealed=3", "sealed=2"),
+            ("VERIFY_SUMMARY", "VERIFY_SUMMARY gaps=1\nVERIFY_SUMMARY"),
+            ("PASS", "PASS\nFAILOVER_BENCH_RESULT: FAIL"),
+        ]:
+            with self.subTest(field=field):
+                parsed = parse_failover_output(sample.replace(field, invalid))
+                self.assertFalse(journal_rpo_case_ok(parsed, rf=3))
+
     def test_journal_rpo_wait_covers_seal_and_flush_deadlines(self) -> None:
         wait = journal_rpo_verify_timeout_secs()
         # 3 streams can each spend a full seal deadline and still succeed, then
@@ -101,8 +126,8 @@ FAILOVER_BENCH_RESULT: FAIL
         self.assertFalse(parsed["bench_pass"])
         self.assertEqual(parsed["metrics"]["post_recovery_appends"], 12.0)
         self.assertEqual(parsed["invariants"]["pre_kill_acked"], 384)
-        self.assertFalse(journal_rpo_case_ok(parsed))
-        status = CaseStatus.PASS if journal_rpo_case_ok(parsed) else CaseStatus.FAIL
+        self.assertFalse(journal_rpo_case_ok(parsed, rf=1))
+        status = CaseStatus.PASS if journal_rpo_case_ok(parsed, rf=1) else CaseStatus.FAIL
         self.assertEqual(status, CaseStatus.FAIL)
 
     def test_parse_chaos_output(self) -> None:
@@ -123,6 +148,37 @@ CHAOS_VERIFY_RESULT: PASS
         self.assertEqual(parsed["invariants"]["missing_acked"], 0)
         self.assertEqual(parsed["invariants"]["corrupted"], 0)
         self.assertEqual(parsed["invariants"]["offset_gaps"], 0)
+
+        self.assertTrue(chaos_case_ok(parsed, live_reader=True))
+
+    def test_chaos_rejects_false_pass_and_requires_live_progress_when_enabled(self) -> None:
+        sample = (
+            "WRITE_DONE acked=10 unique_acked=10 dup_acked=0\n"
+            "METADATA_CHECK extents=1 gaps=0\n"
+            "READ_VERIFY verified_acked=10/10 missing_acked=0 corrupted=0\n"
+            "CHAOS_VERIFY_RESULT: PASS\n"
+        )
+        self.assertTrue(chaos_case_ok(parse_chaos_output(sample), live_reader=False))
+        self.assertFalse(chaos_case_ok(parse_chaos_output(sample), live_reader=True))
+        for field, invalid in [
+            ("unique_acked=10", "unique_acked=0"), ("dup_acked=0", "dup_acked=1"),
+            ("10/10", "9/10"), ("10/10", "10/11"), ("10/10", "10"),
+            ("READ_VERIFY", ""), ("gaps=0", ""), ("extents=1", "extents=0"),
+            ("missing_acked=0", "missing_acked=1"), ("corrupted=0", ""),
+            ("WRITE_DONE", "WRITE_DONE dup_acked=1\nWRITE_DONE"),
+            ("PASS", "PASS\nCHAOS_VERIFY_RESULT: FAIL"),
+        ]:
+            with self.subTest(field=field, invalid=invalid):
+                parsed = parse_chaos_output(sample.replace(field, invalid))
+                self.assertFalse(chaos_case_ok(parsed, live_reader=False))
+        for live in [
+            "ok_reads=0 ok_records=1 corrupt_records=0",
+            "ok_reads=1 ok_records=0 corrupt_records=0",
+            "ok_reads=1 ok_records=1 corrupt_records=1",
+            "ok_reads=1 ok_records=1",
+        ]:
+            parsed = parse_chaos_output(f"LIVE_READ_DONE {live}\n{sample}")
+            self.assertFalse(chaos_case_ok(parsed, live_reader=True))
 
     def test_parse_density_output_uniform_and_skewed(self) -> None:
         skew_sample = """
