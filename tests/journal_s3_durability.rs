@@ -319,29 +319,238 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
     en_restarted.stop().await;
 }
 
-#[tokio::test]
-async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
-    let tmp = TempDir::new().unwrap();
-    let s3_dir = tmp.path().join("s3");
-    std::fs::create_dir_all(&s3_dir).unwrap();
-    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+/// Relay EN traffic except rollover notifications. Never ACK a dropped update:
+/// the primary must retain its journal pins until the simulated power loss.
+async fn block_rollover_updates(
+    sm_addr: &str,
+) -> (
+    String,
+    tokio::sync::mpsc::Receiver<u32>,
+    tokio::task::JoinHandle<()>,
+) {
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::codec::FrameCodec;
+    use rpc::frame::VariableHeader;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_util::codec::{FramedRead, FramedWrite};
 
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let upstream = sm_addr.to_owned();
+    let (blocked, rx) = tokio::sync::mpsc::channel(1);
+    let proxy = tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (node, _) = listener.accept().await.unwrap();
+            let manager = TcpStream::connect(&upstream).await.unwrap();
+            let blocked = blocked.clone();
+            connections.spawn(async move {
+                let (node_rx, mut node_tx) = node.into_split();
+                let (mut sm_rx, sm_tx) = manager.into_split();
+                let mut requests = FramedRead::new(node_rx, FrameCodec);
+                let mut upstream = FramedWrite::new(sm_tx, FrameCodec);
+                let forward = async {
+                    while let Some(Ok(frame)) = requests.next().await {
+                        if let VariableHeader::UpdateExtentImmutable { new_extent_id, .. } =
+                            &frame.variable_header
+                        {
+                            let _ = blocked.try_send(new_extent_id.0);
+                        } else if upstream.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = forward => {}
+                    _ = tokio::io::copy(&mut sm_rx, &mut node_tx) => {}
+                }
+            });
+        }
+    });
+    (addr, rx, proxy)
+}
+
+async fn start_rf3_nodes(dir: &Path, sm_addr: &str) -> (Vec<ExtentNodeConfig>, Vec<ExtentNode>) {
     let mut cfgs = Vec::new();
     let mut nodes = Vec::new();
     for i in 1..=3usize {
-        let port = alloc_local_port();
-        let jpath = tmp.path().join(format!("en{i}-cluster.ring"));
         let cfg = make_en_config(
             &format!("en-{i}"),
-            port,
+            alloc_local_port(),
             &format!("az-{i}"),
-            &sm_addr,
-            &s3_dir,
-            Some(&jpath),
+            sm_addr,
+            &dir.join("s3"),
+            Some(&dir.join(format!("en{i}-cluster.ring"))),
         );
         cfgs.push(cfg.clone());
         nodes.push(ExtentNode::start(cfg).await);
     }
+    (cfgs, nodes)
+}
+
+#[tokio::test]
+async fn rf3_journals3_power_loss_recovers_unreported_autonomous_extents() {
+    use common::types::{ExtentId, NodeState};
+    use tokio::time::timeout;
+
+    let tmp = TempDir::new().unwrap();
+    let s3_dir = tmp.path().join("s3");
+    std::fs::create_dir_all(&s3_dir).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+    let (proxy_addr, mut blocked, proxy) = block_rollover_updates(&sm_addr).await;
+    let (cfgs, nodes) = start_rf3_nodes(tmp.path(), &proxy_addr).await;
+    wait_nodes_alive(&sm_addr, 3).await;
+
+    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let originals = sm.describe_node(None).await.unwrap();
+    let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
+    let sid = sm
+        .create_stream(
+            "unreported-rollovers",
+            3,
+            StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy {
+                min_capacity: 64 * 1024,
+                max_capacity: 64 * 1024,
+                cache: 8,
+                ..ExtentPolicy::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (_, epoch, _) = sm.wait_stream_ready(sid).await.unwrap();
+
+    // Use the client's ACKs, not SM metadata, as the record of extent boundaries.
+    const N: u64 = 37;
+    let payload = |seq: u64| Bytes::from(vec![seq as u8; 4096]);
+    let mut ranges = std::collections::BTreeMap::new();
+    for seq in 0..N {
+        let ack = cluster.append(sid, payload(seq)).await.unwrap();
+        assert_eq!((ack.epoch, ack.offset), (epoch, Offset(seq)));
+        ranges.entry(ack.extent_id.0).or_insert(seq..seq).end = seq + 1;
+    }
+    assert_eq!(ranges.keys().copied().collect::<Vec<_>>(), [1, 2, 3]);
+    // Lifecycle RPCs are ordered: withholding E1 -> E2 also holds up E2 -> E3.
+    let first = timeout(Duration::from_secs(5), blocked.recv())
+        .await
+        .expect("no rollover update intercepted");
+    assert_eq!(first, Some(2));
+    let before = sm.describe_stream(sid, 10).await.unwrap();
+    assert_eq!(before.len(), 1, "unexpected metadata: {before:?}");
+    assert_eq!(
+        (before[0].extent_id, before[0].state),
+        (1, ExtentState::Mutable)
+    );
+    assert!(std::fs::read_dir(&s3_dir).unwrap().next().is_none());
+
+    drop(cluster);
+    for node in nodes {
+        node.kill();
+    }
+    proxy.abort();
+    let _ = proxy.await;
+    assert!(
+        sm.seal(sid, epoch).await.is_err(),
+        "must not seal from stale metadata alone"
+    );
+
+    let mut restarted = Vec::new();
+    for mut cfg in cfgs {
+        cfg.stream_manager_addrs = vec![sm_addr.clone()];
+        restarted.push(ExtentNode::start(cfg).await);
+    }
+    // Alive alone can still refer to a pre-crash incarnation.
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let current = sm.describe_node(None).await.unwrap();
+            if originals.iter().all(|old| {
+                current.iter().any(|node| {
+                    node.addr == old.addr
+                        && node.incarnation_id != old.incarnation_id
+                        && node.state == NodeState::Alive
+                })
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("not all three replicas re-registered");
+    let (new_epoch, _) = sm.seal(sid, epoch).await.unwrap();
+    assert!(new_epoch.0 > epoch.0);
+
+    let mut extents = sm.describe_stream(sid, 10).await.unwrap();
+    for _ in 0..120 {
+        if extents
+            .iter()
+            .filter(|e| e.state == ExtentState::Flushed)
+            .count()
+            == ranges.len()
+        {
+            break;
+        }
+        sleep(Duration::from_millis(100)).await;
+        extents = sm.describe_stream(sid, 10).await.unwrap();
+    }
+    extents.sort_by_key(|e| e.extent_id);
+    assert_eq!(extents.len(), ranges.len() + 1, "{extents:?}");
+    let successor = extents.pop().unwrap();
+    assert_eq!(
+        (
+            successor.epoch,
+            successor.extent_id,
+            successor.state,
+            successor.start_offset
+        ),
+        (new_epoch, 4, ExtentState::Mutable, N)
+    );
+
+    // Read the actual objects by SM key with a fresh cache, not the replayed RAM copies.
+    let reader = extent_node::s3_reader::S3ReadCache::default();
+    let s3 = restarted[0].store().s3_client().unwrap();
+    let mut cursor = 0;
+    for (extent, (id, range)) in extents.iter().zip(ranges) {
+        assert_eq!(
+            (extent.epoch, extent.extent_id, extent.state),
+            (epoch, id, ExtentState::Flushed)
+        );
+        assert_eq!(extent.start_offset..extent.end_offset, range);
+        let key = extent
+            .s3_key
+            .as_deref()
+            .expect("missing flushed object key");
+        let records = reader
+            .read_extent_by_key(s3.as_ref(), key, sid, ExtentId(id), range.start, N as u32)
+            .await
+            .unwrap();
+        assert_eq!(records.len() as u64, range.end - range.start);
+        for record in records {
+            assert_eq!(record.offset, Offset(cursor));
+            assert_eq!(record.payload, payload(cursor));
+            cursor += 1;
+        }
+    }
+    assert_eq!(cursor, N);
+    let fresh = ClusterClient::connect(&sm_addr).await.unwrap();
+    let next = fresh.append(sid, payload(N)).await.unwrap();
+    assert_eq!(
+        (next.epoch, next.extent_id, next.offset),
+        (new_epoch, ExtentId(4), Offset(N))
+    );
+
+    for en in restarted {
+        en.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("s3")).unwrap();
+    let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
+    let (cfgs, nodes) = start_rf3_nodes(tmp.path(), &sm_addr).await;
     wait_nodes_alive(&sm_addr, 3).await;
 
     let sm = StreamClient::connect(&sm_addr).await.unwrap();
