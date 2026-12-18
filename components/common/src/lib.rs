@@ -1,5 +1,6 @@
 pub mod config;
 pub mod errors;
+pub mod failpoints;
 pub mod hasher;
 pub mod producer_state;
 pub mod stats;

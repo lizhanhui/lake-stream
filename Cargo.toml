@@ -111,8 +111,23 @@ broker-core = { path = "components/broker-core" }
 protocol-kafka = { path = "components/protocol-kafka" }
 protocol-mqtt = { path = "components/protocol-mqtt" }
 
+[[example]]
+name = "readiness_probe"
+path = "scripts/readiness/probe.rs"
+
+[[example]]
+name = "fault_extent_node"
+path = "scripts/readiness/extent_node.rs"
+required-features = ["fault-injection"]
+
+[[example]]
+name = "fault_stream_manager"
+path = "scripts/readiness/stream_manager.rs"
+required-features = ["fault-injection"]
+
 [features]
 default = []
+fault-injection = ["common/fault-injection"]
 tracing = [
     "dep:fastrace",
     "fastrace/enable",
@@ -133,6 +148,7 @@ tracing = [
 tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
+fail = { version = "0.5.1", features = ["failpoints"] }
 futures-util = { workspace = true }
 tokio-util = { workspace = true }
 sqlx = { workspace = true }

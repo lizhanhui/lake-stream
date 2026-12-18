@@ -192,6 +192,13 @@ impl Stream {
         &self,
         epoch: Epoch,
     ) -> Vec<(ExtentId, Offset, u64, ExtentState, u64, u64)> {
+        // Replayed extents are locally fenced, not quorum sealed. Reporting
+        // them as mutable on SM leadership change would move the next seal's
+        // lower bound past unreported predecessors. Let Prepare return the
+        // entire chain for atomic reconciliation with the epoch transition.
+        if self.is_recovered_from_journal_at(epoch) {
+            return Vec::new();
+        }
         let view = self.view.load();
         view.extents
             .iter()

@@ -80,6 +80,9 @@ class SshExecutor:
         self.use_control_master = use_control_master and not dry_run
         self._has_rsync = shutil.which("rsync") is not None
         self._control_dir = Path(tempfile.mkdtemp(prefix="ls-ssh-cm-"))
+        # OpenSSH appends a temporary suffix when binding the Unix socket.
+        if len(bytes(self._control_dir / "cm-ffffffff")) + 17 >= 108:
+            self.use_control_master = False
         self._control_sockets: dict[str, Path] = {}
         self.tracked_processes: list[TrackedProcess] = []
         self.recorded_actions: list[RecordedAction] = []

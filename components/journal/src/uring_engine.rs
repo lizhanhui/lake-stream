@@ -689,6 +689,11 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             }
 
             let phys_off = RING_DATA_OFFSET + (batch_lsn % ring_bytes);
+            let (raw_fd, fixed_files_registered) = common::fault_point!(
+                "journal.write",
+                (raw_fd, fixed_files_registered),
+                (-1, false)
+            );
             let write_op_name = if fixed_buffers_registered {
                 "WriteFixed"
             } else {

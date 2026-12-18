@@ -12,6 +12,8 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
+import uuid
 import json
 import logging
 import os
@@ -94,7 +96,7 @@ def _thresholds_from_args(args: argparse.Namespace) -> RegressionThresholds:
 
 def _resolve_suites(suite_arg: str) -> list[str]:
     if suite_arg == "all":
-        return list(SUITE_CLASSES.keys())
+        return [name for name in SUITE_CLASSES if name != "readiness"]
     selected = [s.strip().lower() for s in suite_arg.split(",") if s.strip()]
     unknown = [s for s in selected if s not in SUITE_CLASSES]
     if unknown:
@@ -121,7 +123,7 @@ def _merged_env(env_file: str | None) -> dict[str, str]:
 
 
 def _cmd_list(args: argparse.Namespace) -> int:
-    suites = _resolve_suites(args.suite)
+    suites = list(SUITE_CLASSES) if args.suite == "all" else _resolve_suites(args.suite)
     payload: dict[str, list[dict[str, object]]] = {}
     for sname in suites:
         cls = SUITE_CLASSES[sname]
@@ -184,6 +186,29 @@ def _cmd_run(args: argparse.Namespace) -> int:
     cases_filter = (
         [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
     )
+    readiness = "readiness" in suites
+    if readiness:
+        if suites != ["readiness"]:
+            raise ValueError("run readiness separately; it uses instrumented binaries")
+        if not args.dry_run and not args.dedicated_farm:
+            raise ValueError("readiness resets the test cluster; explicitly supply --dedicated-farm")
+        SUITE_CLASSES["readiness"].validate_selection(cases_filter, args.previous_en, args.dry_run)
+        if not inv.s3.bucket or len(inv.extent_nodes()) < 3:
+            raise ValueError("readiness requires an object-store bucket and at least three ExtentNodes")
+        if "raft" in backends and len(inv.stream_managers()) < 3:
+            raise ValueError("readiness requires at least three Raft managers")
+        if not 1 <= args.readiness_fault_offset <= 60:
+            raise ValueError("--readiness-fault-offset must be between 1 and 60 (single extent)")
+        if args.readiness_streams < 10 or args.readiness_streams > 200:
+            raise ValueError("--readiness-streams must be between 10 and 200")
+        if min(args.readiness_rss_mib, args.readiness_pending, args.readiness_recovery_secs,
+               args.readiness_p99_ms) <= 0 or args.readiness_errors < 0:
+            raise ValueError("invalid readiness limits")
+        # Never reset the inventory's ordinary work directories or MySQL namespace.
+        suffix = uuid.uuid4().hex[:12]
+        inv = replace(inv, hosts=tuple(replace(h, work_dir=f"{h.work_dir}/readiness-{suffix}")
+                                       for h in inv.hosts),
+                      mysql=replace(inv.mysql, database_prefix=f"ready_{suffix}"))
     if cases_filter and len(suites) > 1:
         raise ValueError("--cases can only be used when running a single --suite")
 
@@ -212,11 +237,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
     target_dir = Path(inv.cargo_target_dir) if inv.cargo_target_dir else None
     builder = CargoBuilder(_REPO_ROOT, target_dir=target_dir, dry_run=args.dry_run)
+    if readiness:
+        builder.target_dir = builder.target_dir / "readiness"
     artifacts = builder.build(
         bins=req_bins,
         examples=req_examples,
         benches=req_benches,
         skip_build=args.skip_build,
+        readiness=readiness,
     )
 
     ssh = SshExecutor(inv.ssh, dry_run=args.dry_run)
@@ -231,6 +259,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             driver_examples=req_examples,
             driver_benches=[b for _pkg, b in req_benches],
         )
+        if readiness and args.previous_en:
+            for host in inv.extent_nodes():
+                ssh.sync_file(host, args.previous_en, mgr.bin_path(host, "extent-node-previous"), executable=True)
         for backend in backends:
             for sname in suites:
                 runner = SUITE_CLASSES[sname](
@@ -238,6 +269,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     out_dir,
                     duration_scale=args.duration_scale,
                 )
+                if readiness:
+                    runner.fault_offset = args.readiness_fault_offset
+                    runner.streams = args.readiness_streams
+                    runner.rss_limit = args.readiness_rss_mib * 1024**2
+                    runner.pending_limit = args.readiness_pending
+                    runner.recovery_secs = args.readiness_recovery_secs
+                    runner.p99_ms = args.readiness_p99_ms
+                    runner.error_limit = args.readiness_errors
                 suite_results.append(runner.run(backend, selected_cases=cases_filter))
     finally:
         mgr.emergency_cleanup()
@@ -289,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # list
     p_list = sub.add_parser("list", help="List available suites and test cases.")
-    p_list.add_argument("--suite", default="all", help="Suite name (sla, chaos, density, profiling, all).")
+    p_list.add_argument("--suite", default="all", help="Suite name (sla, chaos, density, profiling, readiness, all).")
     p_list.add_argument("--json", action="store_true", help="Output JSON.")
     p_list.set_defaults(func=_cmd_list)
 
@@ -311,6 +350,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cases", default="", help="Comma-separated case IDs (single suite only).")
     p_run.add_argument("--out", default="", help="Output directory for results.json, report.md, logs.")
     p_run.add_argument("--baseline", default="", help="Optional baseline results.json for regression gate.")
+    p_run.add_argument("--dedicated-farm", action="store_true", help="Allow readiness faults on a disposable test inventory.")
+    p_run.add_argument("--readiness-fault-offset", type=int, default=16, help="P0-4 ACK prefix length and failing offset (1-60).")
+    p_run.add_argument("--readiness-streams", type=int, default=10)
+    p_run.add_argument("--readiness-rss-mib", type=int, default=4096)
+    p_run.add_argument("--readiness-pending", type=int, default=128)
+    p_run.add_argument("--readiness-recovery-secs", type=int, default=60)
+    p_run.add_argument("--readiness-p99-ms", type=int, default=1000)
+    p_run.add_argument("--readiness-errors", type=int, default=10)
+    p_run.add_argument("--previous-en", type=Path, help="Previous Linux extent-node binary for P1-3.")
     p_run.add_argument("--skip-build", action="store_true", help="Reuse existing local release binaries.")
     p_run.add_argument("--dry-run", action="store_true", help="Simulate orchestration without SSH/cargo.")
     p_run.add_argument(

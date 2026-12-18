@@ -702,6 +702,7 @@ impl ExtentNodeStore {
     /// fail over cleanly to healthy peers, and wake `StreamManagerClient` to re-register
     /// with `journal_enabled = false`.
     pub(crate) fn on_journal_fatal_error(&self, message: &str) {
+        common::fault_point!(observe "journal.fatal", 1);
         let guard = self.streams.pin();
         for (&sid, stream) in guard.iter() {
             if stream.storage_class().uses_journal() {

@@ -594,6 +594,12 @@ async fn journal_recovered_flag_is_scoped_to_recovered_epoch_only() {
     let summary = store.apply_replayed_journal_batches(&batches);
     assert_eq!(summary.len(), 1);
 
+    // A new SM leader may reconcile between Prepare and Commit. Replayed
+    // extents have no quorum seal yet; reporting them as mutable would move
+    // the next Prepare past unreported predecessors.
+    let stream = store.streams.pin().get(&StreamId(55)).unwrap().clone();
+    assert!(stream.report_extents(Epoch(1)).is_empty());
+
     // Seal at recovered Epoch(1) reports recovered_from_journal = true.
     let seal_ep1 = store
         .handle_seal(Frame::new(
@@ -620,6 +626,9 @@ async fn journal_recovered_flag_is_scoped_to_recovered_epoch_only() {
 
     // Register a live successor Epoch(2) on the same stream & node.
     register_journals3_primary(&store, 55, 2, 2, 2, 64 * 1024).await;
+    let live_report = stream.report_extents(Epoch(2));
+    assert_eq!(live_report.len(), 1);
+    assert_eq!(live_report[0].0, ExtentId(2));
 
     // Sealing the live successor Epoch(2) must report recovered_from_journal = false!
     let seal_ep2 = store

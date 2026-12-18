@@ -296,6 +296,7 @@ fn run_portable<C: CompletionSink>(params: PortableInitParams<C>) {
             hdr.encode_into(&mut buf[..BATCH_HEADER_SIZE]);
 
             let phys = RING_DATA_OFFSET + (batch_lsn % ring_bytes);
+            let phys = common::fault_point!("journal.write", phys, u64::MAX);
             if let Err(e) = file
                 .write_all_at(&buf[..aligned_bytes], phys)
                 .and_then(|()| file.sync_data())

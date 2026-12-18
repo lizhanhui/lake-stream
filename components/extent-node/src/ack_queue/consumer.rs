@@ -157,6 +157,7 @@ impl AckQueueConsumer {
         }
         self.extents[idx] = Some(extent_id);
         self.acked[idx] = offset;
+        common::fault_point!(observe "replica.watermark", offset);
         true
     }
 

@@ -45,7 +45,7 @@ k2_loop_size_mb = 2048
 
 [[hosts]]
 name = "tx1"
-ssh_host = "tx.dev"
+ssh_host = "9.134.132.135"
 advertise_ip = "9.134.132.135"
 node_id = "en-tx1"
 raft_node_id = 1
@@ -60,7 +60,7 @@ local_s3_endpoint = "http://127.0.0.1:9000"
 
 [[hosts]]
 name = "tx2"
-ssh_host = "tx2.dev"
+ssh_host = "9.134.135.80"
 advertise_ip = "9.134.135.80"
 node_id = "en-tx2"
 raft_node_id = 2
@@ -75,7 +75,7 @@ local_s3_endpoint = "http://127.0.0.1:9100"
 
 [[hosts]]
 name = "tx3"
-ssh_host = "tx3.dev"
+ssh_host = "21.6.29.178"
 advertise_ip = "21.6.29.178"
 node_id = "en-tx3"
 raft_node_id = 3
