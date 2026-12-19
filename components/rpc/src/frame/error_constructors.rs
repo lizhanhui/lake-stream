@@ -82,6 +82,7 @@ impl Frame {
     ) -> Frame {
         Frame::with_error_message(
             VariableHeader::SealExtentNodeRespError {
+                previous_journal_owner: 0,
                 request_id,
                 stream_id,
                 error_code,

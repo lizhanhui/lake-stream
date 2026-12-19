@@ -55,6 +55,8 @@ pub struct Superblock {
     pub ring_data_bytes: u64,
     pub superblock_seq: u64,
     pub tail_lsn: u64,
+    /// Last process to open this ring. Zero for legacy or unverified checkpoints.
+    pub owner_incarnation: u64,
 }
 
 impl Superblock {
@@ -76,6 +78,20 @@ impl Superblock {
         dst[40..48].copy_from_slice(&self.tail_lsn.to_le_bytes());
         let crc = crc32c_checksum(&dst[0..SUPERBLOCK_USED_BYTES]);
         dst[48..52].copy_from_slice(&crc.to_le_bytes());
+        // Keep the v1 CRC and geometry intact. Bind the optional extension
+        // to this checkpoint, including its sequence and tail.
+        dst[52..60].copy_from_slice(&self.owner_incarnation.to_le_bytes());
+        let owner_crc = Self::owner_checksum(dst);
+        dst[60..64].copy_from_slice(&owner_crc.to_le_bytes());
+    }
+
+    fn owner_checksum(block: &[u8]) -> u32 {
+        // Exclude the base CRC: a valid message followed by its own CRC
+        // has a constant residue and would not bind the owner to the slot.
+        let mut data = [0u8; SUPERBLOCK_USED_BYTES + 8];
+        data[..SUPERBLOCK_USED_BYTES].copy_from_slice(&block[..SUPERBLOCK_USED_BYTES]);
+        data[SUPERBLOCK_USED_BYTES..].copy_from_slice(&block[52..60]);
+        crc32c_checksum(&data)
     }
 
     pub fn decode(src: &[u8]) -> Option<Self> {
@@ -111,6 +127,15 @@ impl Superblock {
             ring_data_bytes,
             superblock_seq,
             tail_lsn,
+            owner_incarnation: if src.len() >= 64
+                && Self::owner_checksum(src).to_le_bytes() == src[60..64]
+            {
+                u64::from_le_bytes(src[52..60].try_into().ok()?)
+            } else {
+                // Old checkpoint or damaged extension: replay data, but do
+                // not use absence of records as evidence for an empty seal.
+                0
+            },
         })
     }
 }

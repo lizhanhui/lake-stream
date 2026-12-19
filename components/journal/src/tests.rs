@@ -74,10 +74,25 @@ fn format_superblock_and_batch_header_round_trip() {
         ring_data_bytes: 16 * 1024 * 1024,
         superblock_seq: 7,
         tail_lsn: 8192,
+        owner_incarnation: 41,
     };
     let mut blk = vec![0u8; BLOCK_SIZE];
     sb.encode_into(&mut blk);
     assert_eq!(Superblock::decode(&blk), Some(sb));
+
+    let mut newer = vec![0u8; BLOCK_SIZE];
+    Superblock {
+        superblock_seq: 8,
+        ..sb
+    }
+    .encode_into(&mut newer);
+    newer[52..64].copy_from_slice(&blk[52..64]);
+    assert_eq!(Superblock::decode(&newer).unwrap().owner_incarnation, 0);
+
+    blk[52] ^= 1;
+    assert_eq!(Superblock::decode(&blk).unwrap().owner_incarnation, 0);
+    blk[52..64].fill(0);
+    assert_eq!(Superblock::decode(&blk).unwrap().owner_incarnation, 0);
 
     // Flip 1 bit -> CRC32C rejects.
     blk[40] ^= 0x01;
@@ -263,7 +278,7 @@ fn torn_write_crc_corruption_truncates_replay_cleanly_at_crash_boundary() {
     };
 
     let sink = Arc::new(RecordingSink::default());
-    let (engine, _) = JournalEngine::open_and_replay(cfg.clone(), sink).unwrap();
+    let (engine, _) = JournalEngine::open_for_incarnation(cfg.clone(), sink, 41).unwrap();
     for i in 0..5u64 {
         engine.submit(make_append(1, 1, 1, i, 2048)).unwrap();
         engine.flush_sync().unwrap();
@@ -286,7 +301,8 @@ fn torn_write_crc_corruption_truncates_replay_cleanly_at_crash_boundary() {
 
     // Replay must recover batches 0, 1, 2 cleanly and stop before torn batch #3.
     let sink2 = Arc::new(RecordingSink::default());
-    let (engine2, batches) = JournalEngine::open_and_replay(cfg, sink2).unwrap();
+    let (engine2, batches) = JournalEngine::open_for_incarnation(cfg, sink2, 42).unwrap();
+    assert_eq!(engine2.previous_owner(), 0);
     assert_eq!(batches.len(), 3, "must stop cleanly at corrupted batch #3");
     let offsets: Vec<u64> = batches
         .iter()
@@ -731,6 +747,7 @@ fn oversized_max_batch_bytes_config_and_on_disk_batch_fail_explicitly() {
         ring_data_bytes,
         superblock_seq: 0,
         tail_lsn: 0,
+        owner_incarnation: 0,
     };
     let mut sb_blk = vec![0u8; BLOCK_SIZE];
     sb.encode_into(&mut sb_blk);

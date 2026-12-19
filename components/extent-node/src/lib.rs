@@ -184,13 +184,14 @@ impl ExtentNode {
                 ..journal::JournalConfig::default()
             };
             let sink = Arc::new(crate::store::ExtentNodeJournalSink::new(&store));
-            let (engine, batches) = journal::JournalEngine::open_and_replay(jcfg, sink)
-                .unwrap_or_else(|e| {
-                    panic!(
-                        "failed to open ExtentNode journal at '{}': {e}",
-                        config.journal_path
-                    )
-                });
+            let (engine, batches) =
+                journal::JournalEngine::open_for_incarnation(jcfg, sink, store.incarnation_id)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "failed to open ExtentNode journal at '{}': {e}",
+                            config.journal_path
+                        )
+                    });
             info!(
                 "local JournalS3 ring buffer initialized at {} (direct_io={}, replayed_batches={})",
                 config.journal_path,

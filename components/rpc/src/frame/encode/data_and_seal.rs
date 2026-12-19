@@ -324,6 +324,7 @@ pub(super) fn encode<'a>(
             )
         }
         VariableHeader::SealExtentNodeRespError {
+            previous_journal_owner,
             request_id,
             stream_id,
             error_code,
@@ -332,6 +333,7 @@ pub(super) fn encode<'a>(
             fb::SealExtentNodeRespError::create(
                 fbb,
                 &fb::SealExtentNodeRespErrorArgs {
+                    previous_journal_owner: *previous_journal_owner,
                     request_id: *request_id,
                     stream_id: stream_id.0,
                     error_code: to_fb_error_code(*error_code),

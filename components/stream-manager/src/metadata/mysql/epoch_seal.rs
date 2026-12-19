@@ -616,7 +616,7 @@ impl MySqlMetadataBackend {
         epoch: Epoch,
     ) -> Result<Vec<StreamReplicaRow>, StorageError> {
         let rows = sqlx::query(
-            "SELECT stream_id, epoch, node_addr, role \
+            "SELECT stream_id, epoch, node_addr, role, node_incarnation \
              FROM stream_replica \
              WHERE stream_id = ? AND epoch = ? ORDER BY role",
         )
@@ -635,6 +635,7 @@ impl MySqlMetadataBackend {
                 epoch: Epoch(r.get::<i32, _>("epoch") as u32),
                 node_addr: r.get("node_addr"),
                 role: r.get::<i8, _>("role") as u8,
+                node_incarnation: r.get("node_incarnation"),
             })
             .collect())
     }

@@ -47,6 +47,7 @@ use crate::stream::Stream;
 /// `StreamWriterCell` (`in_flight`) pipelines, and unified `ArcSwap<StreamView>`
 /// snapshots so hot data paths run with zero `Mutex`/`RwLock` synchronization.
 pub struct ExtentNodeStore {
+    pub(crate) incarnation_id: u64,
     /// Per-stream data with fine-grained locking.
     /// Uses `IdentityBuildHasher` — StreamId is a server-assigned u32, so the
     /// identity hash (no mixing) is safe and eliminates ~15 ns of SipHash per lookup.
@@ -180,6 +181,7 @@ impl ExtentNodeStore {
     /// Create a new store in standalone mode (no replication) with default arena capacity.
     pub fn new() -> Self {
         Self {
+            incarnation_id: crate::stream_manager_client::generate_incarnation_id(),
             streams: papaya::HashMap::with_hasher(IdentityBuildHasher),
             forward_quarantine: papaya::HashMap::with_hasher(IdentityBuildHasher),
             sealed_epochs: papaya::HashMap::with_hasher(IdentityBuildHasher),

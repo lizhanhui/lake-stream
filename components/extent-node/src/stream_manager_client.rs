@@ -378,7 +378,7 @@ pub struct StreamManagerClient {
 }
 
 /// Generate a unique non-zero per-instance incarnation ID for this ExtentNode.
-fn generate_incarnation_id() -> u64 {
+pub(crate) fn generate_incarnation_id() -> u64 {
     use std::sync::atomic::AtomicU64;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -419,7 +419,7 @@ impl StreamManagerClient {
             advertise_addr,
             availability_zone,
             placement_group,
-            incarnation_id: generate_incarnation_id(),
+            incarnation_id: store.incarnation_id,
             journal_enabled: AtomicBool::new(store.has_healthy_journal()),
         };
 

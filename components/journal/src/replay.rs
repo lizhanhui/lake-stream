@@ -30,6 +30,7 @@ pub(crate) struct ReplayOutcome {
     pub(crate) superblock: Superblock,
     pub(crate) next_write_lsn: u64,
     pub(crate) batches: Vec<ReplayedBatch>,
+    pub(crate) clean_boundary: bool,
 }
 
 /// Opened backing file/block-device ready for `io_uring` or portable I/O.
@@ -152,6 +153,12 @@ pub(crate) fn open_device(
                 });
             }
             existing_len
+        } else if existing_len != 0 {
+            // Never grow a truncated checkpoint into an apparently clean, empty ring.
+            return Err(JournalError::DeviceTooSmall {
+                actual_bytes: existing_len,
+                min_bytes: min_total,
+            });
         } else if configured_size_bytes >= min_total {
             align_down_4k_u64(configured_size_bytes)
         } else {
@@ -246,6 +253,7 @@ pub(crate) fn load_or_init_superblock(
         ring_data_bytes,
         superblock_seq: 0,
         tail_lsn: 0,
+        owner_incarnation: 0,
     };
     let mut blk = AlignedBuf::new_zeroed(BLOCK_SIZE);
     fresh.encode_into(&mut blk);
@@ -260,6 +268,28 @@ pub(crate) fn load_or_init_superblock(
     Ok(fresh)
 }
 
+/// Publish the new owner in the alternate slot before accepting writes.
+pub(crate) fn checkpoint_owner(
+    file: &File,
+    sb: &mut Superblock,
+    owner: u64,
+) -> Result<(), JournalError> {
+    sb.superblock_seq =
+        sb.superblock_seq
+            .checked_add(1)
+            .ok_or_else(|| JournalError::InvalidConfig {
+                message: "journal checkpoint sequence exhausted".into(),
+            })?;
+    sb.owner_incarnation = owner;
+    let mut block = AlignedBuf::new_zeroed(BLOCK_SIZE);
+    sb.encode_into(&mut block);
+    file.write_all_at(&block, sb.physical_offset())
+        .and_then(|()| file.sync_data())
+        .context(IoSnafu {
+            op: "persist journal owner",
+        })
+}
+
 /// Scan forward from `superblock.tail_lsn` in 4 KiB steps, validating monotonic
 /// `batch_lsn` and `CRC32C` checksums until reaching the first unwritten or torn slot.
 pub(crate) fn scan_from_tail(
@@ -269,6 +299,7 @@ pub(crate) fn scan_from_tail(
 ) -> Result<ReplayOutcome, JournalError> {
     let ring_bytes = superblock.ring_data_bytes;
     let mut scan_lsn = superblock.tail_lsn;
+    let mut clean_boundary = false;
     let mut batches = Vec::new();
 
     let buf_cap = max_batch_bytes.max(BLOCK_SIZE * 4);
@@ -285,10 +316,12 @@ pub(crate) fn scan_from_tail(
             })?;
 
         let Some(hdr) = BatchHeader::decode(&read_buf[..BATCH_HEADER_SIZE]) else {
+            clean_boundary = read_buf[..BLOCK_SIZE].iter().all(|&b| b == 0);
             break;
         };
         if hdr.batch_lsn != scan_lsn {
-            // Reached a stale block from a previous lap or an un-persisted high-QD hole.
+            // Only a valid previous lap (not a future LSN) is a clean end.
+            clean_boundary = hdr.batch_lsn < scan_lsn && hdr.batch_lsn % ring_bytes == ring_off;
             break;
         }
 
@@ -367,6 +400,7 @@ pub(crate) fn scan_from_tail(
     Ok(ReplayOutcome {
         superblock,
         next_write_lsn: scan_lsn,
+        clean_boundary,
         batches,
     })
 }
