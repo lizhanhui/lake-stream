@@ -40,6 +40,8 @@ class ClusterProfile:
     previous_nodes: set[str] = field(default_factory=set)
     enable_journal: bool = False
     journal_size_bytes: int = 64 * 1024 * 1024
+    size_journal_from_disk: bool = False
+    journal_sizes: dict[str, int] = field(default_factory=dict)
     journal_io_depth: int = 64
     journal_max_batch_bytes: int = 512 * 1024
     journal_direct_io: bool = True
@@ -86,6 +88,15 @@ def _toml_str_list(items: Iterable[str]) -> str:
 
 def _toml_int_list(items: Iterable[int]) -> str:
     return "[" + ", ".join(str(x) for x in items) + "]"
+
+
+def profiling_ring_bytes(available: int) -> int:
+    """Leave room for benchmark logs and filesystem metadata on the data mount."""
+    mib = 1024**2
+    size = (available - 2 * 1024**3) // mib * mib
+    if size < 64 * mib:
+        raise ValueError("insufficient journal space after reserving 2 GiB")
+    return size
 
 
 def journal_ring_path(host: HostSpec) -> str:
@@ -267,7 +278,7 @@ def render_extent_node_toml(
     if profile.enable_journal:
         lines.extend([
             f"journal_path = {_toml_str(journal_ring_path(host))}",
-            f"journal_size_bytes = {profile.journal_size_bytes}",
+            f"journal_size_bytes = {profile.journal_sizes.get(host.name, profile.journal_size_bytes)}",
             f"journal_io_depth = {profile.journal_io_depth}",
             f"journal_max_batch_bytes = {profile.journal_max_batch_bytes}",
             f"journal_direct_io = {_toml_bool(profile.journal_direct_io)}",
@@ -866,6 +877,15 @@ class ClusterManager:
             self.reset_raft_dirs()
         if profile.enable_journal:
             self.reset_journal_files()
+            if profile.size_journal_from_disk and not self.ssh.dry_run:
+                for en in self.inv.extent_nodes():
+                    parent = shlex.quote(str(Path(journal_ring_path(en)).parent))
+                    stat = self.ssh.run(
+                        en, f"test $(stat -c %d {parent}) != $(stat -c %d /) && "
+                            f"stat -f -c '%a %S' {parent}", check=True,
+                    )
+                    blocks, unit = map(int, stat.stdout.split())
+                    profile.journal_sizes[en.name] = profiling_ring_bytes(blocks * unit)
 
         sms = self.inv.stream_managers()
         active_sms = sms[:1] if backend == "mysql" else sms
@@ -878,7 +898,17 @@ class ClusterManager:
 
         for en in self.inv.extent_nodes():
             self.start_extent_node(en, backend, profile, s3_ns)
-        self.wait_extent_nodes_alive(backend, timeout_secs=30.0)
+        self.wait_extent_nodes_alive(
+            backend, timeout_secs=60.0 if profile.size_journal_from_disk else 30.0,
+            require_journal_enabled=profile.size_journal_from_disk,
+        )
+        if profile.size_journal_from_disk and not self.ssh.dry_run:
+            for en in self.inv.extent_nodes():
+                path = shlex.quote(journal_ring_path(en))
+                info = self.ssh.run(en, f"stat -c '%s %b %B' {path}", check=True)
+                size, blocks, unit = map(int, info.stdout.split())
+                if size != profile.journal_sizes[en.name] or blocks * unit < size:
+                    raise RuntimeError(f"{en.name}: journal file is undersized or sparse")
 
         if profile.start_brokers:
             for br in self.inv.brokers():

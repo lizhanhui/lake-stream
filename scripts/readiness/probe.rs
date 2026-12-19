@@ -110,6 +110,7 @@ async fn invoke(req: &Value) -> Value {
             json!({"ep":ep.0,"primary":primary})
         }
         "describe" => metadata(&sm, sid).await,
+        "transitions" => json!(sm.describe_transitions(sid, 100).await.unwrap()),
         "cold" => cold(&sm, sid, size).await,
         "seal" => match sm.seal(sid, epoch).await {
             Ok((ep, p)) => json!({"ep":ep.0,"primary":p}),

@@ -694,6 +694,132 @@ async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
 }
 
 #[tokio::test]
+async fn rf3_journals3_second_outage_recovers_unwritten_successor() {
+    second_outage(false).await;
+}
+
+#[tokio::test]
+async fn rf3_journals3_second_outage_refuses_lost_successor_journal() {
+    second_outage(true).await;
+}
+
+async fn second_outage(lose_primary_journal: bool) {
+    let tmp = TempDir::new().unwrap();
+    std::fs::create_dir_all(tmp.path().join("s3")).unwrap();
+    let (_sm, addr) = start_raft_sm(tmp.path()).await;
+    let (cfgs, mut nodes) = start_rf3_nodes(tmp.path(), &addr).await;
+    wait_nodes_alive(&addr, 3).await;
+    let sm = StreamClient::connect(&addr).await.unwrap();
+    let sid = sm
+        .create_stream(
+            "empty-successor",
+            3,
+            StorageClass::JournalS3,
+            common::types::TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .unwrap();
+    let (_, mut epoch, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let client = ClusterClient::connect(&addr).await.unwrap();
+    for i in 0..32u8 {
+        assert_eq!(
+            client
+                .append(sid, Bytes::from(vec![i]))
+                .await
+                .unwrap()
+                .offset,
+            Offset(i.into())
+        );
+    }
+    drop(client);
+    for round in 1..=2 {
+        let old = sm.describe_node(None).await.unwrap();
+        let lost = if round == 2 && lose_primary_journal {
+            // The same SM boundary can hide a real ACK. Only the primary's
+            // disk distinguishes this case from an unwritten successor.
+            let (_, current, primary) = sm.wait_stream_ready(sid).await.unwrap();
+            assert_eq!(current, epoch);
+            let client = ClusterClient::connect(&addr).await.unwrap();
+            let ack = client
+                .append(sid, Bytes::from_static(b"must not truncate"))
+                .await
+                .unwrap();
+            assert_eq!((ack.epoch, ack.offset), (epoch, Offset(32)));
+            Some(primary)
+        } else {
+            None
+        };
+        for node in nodes.drain(..) {
+            node.kill();
+        }
+        sleep(Duration::from_millis(150)).await;
+        for mut cfg in cfgs.iter().cloned() {
+            if lost.as_ref() == Some(&cfg.advertise_addr()) {
+                cfg.journal_path = tmp
+                    .path()
+                    .join("replacement.ring")
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            nodes.push(ExtentNode::start(cfg).await);
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let now = sm.describe_node(None).await.unwrap();
+                if old.len() == 3
+                    && old.iter().all(|o| {
+                        now.iter().any(|n| {
+                            n.addr == o.addr
+                                && n.journal_enabled
+                                && n.incarnation_id != o.incarnation_id
+                        })
+                    })
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        if lost.is_some() {
+            assert!(tmp.path().join("replacement.ring").exists());
+            assert!(
+                sm.seal(sid, epoch).await.is_err(),
+                "replacement journal must not prove emptiness"
+            );
+            let rows = sm.describe_stream(sid, 10).await.unwrap();
+            assert!(
+                rows.iter()
+                    .any(|e| e.epoch == epoch && e.state == ExtentState::Mutable)
+            );
+            assert!(rows.iter().all(|e| e.epoch.0 <= epoch.0));
+            for node in nodes {
+                node.stop().await;
+            }
+            return;
+        }
+        let next = sm
+            .seal(sid, epoch)
+            .await
+            .unwrap_or_else(|e| panic!("seal after outage {round}: {e}"));
+        assert!(next.0.0 > epoch.0);
+        assert_eq!(sm.seal(sid, epoch).await.unwrap(), next);
+        epoch = next.0;
+    }
+    let client = ClusterClient::connect(&addr).await.unwrap();
+    let ack = client
+        .append(sid, Bytes::from_static(b"next"))
+        .await
+        .unwrap();
+    assert_eq!((ack.epoch, ack.offset), (epoch, Offset(32)));
+    for node in nodes {
+        node.stop().await;
+    }
+}
+
+#[tokio::test]
 async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles_journal() {
     let tmp = TempDir::new().unwrap();
     let s3_dir = tmp.path().join("s3");

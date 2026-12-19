@@ -4,6 +4,12 @@ This document summarizes the **most recent benchmark results for each scenario**
 
 ---
 
+## Disk-sized JournalS3 profiles
+
+Run `python3 scripts/run_cluster_tests.py run --suite profiling --cluster "$inventory" --backend mysql --profile-journal-s3 --dedicated-farm` on disposable Linux hosts with one ExtentNode per dedicated data filesystem. Rebuild the native benchmarks before using `--skip-build`. Without the option the distributed cases retain the original S3 baseline. The in-process and loopback cases do not use the distributed journal.
+
+For each distributed case the runner resets the test rings and measures free bytes on each journal filesystem, rejects the root filesystem, reserves 2 GiB for logs and metadata, then rounds down to MiB. The file is preallocated; the ring has two 4 KiB superblocks. Use an otherwise idle data disk. `results.json` records the configured file sizes, per-node capacity and bytes written. Capacity must match on every node and the cluster must write journal data. The recovery and wraparound tests retain their deliberately small rings.
+
 ## 1. Hardware & Network Testbed
 
 | Node | Host Specs | OS / Kernel | Fault Domain | Services |

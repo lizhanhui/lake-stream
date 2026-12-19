@@ -186,6 +186,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     cases_filter = (
         [c.strip() for c in args.cases.split(",") if c.strip()] if args.cases else None
     )
+    if args.profile_journal_s3:
+        if suites != ["profiling"] or not inv.s3.bucket:
+            raise ValueError("--profile-journal-s3 requires --suite profiling and an object-store bucket")
+        if not args.dry_run and not args.dedicated_farm:
+            raise ValueError("disk-sized journal profiling requires --dedicated-farm")
     readiness = "readiness" in suites
     if readiness:
         if suites != ["readiness"]:
@@ -269,6 +274,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
                     out_dir,
                     duration_scale=args.duration_scale,
                 )
+                if sname == "profiling":
+                    runner.journal_s3 = args.profile_journal_s3
                 if readiness:
                     runner.fault_offset = args.readiness_fault_offset
                     runner.streams = args.readiness_streams
@@ -350,7 +357,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cases", default="", help="Comma-separated case IDs (single suite only).")
     p_run.add_argument("--out", default="", help="Output directory for results.json, report.md, logs.")
     p_run.add_argument("--baseline", default="", help="Optional baseline results.json for regression gate.")
-    p_run.add_argument("--dedicated-farm", action="store_true", help="Allow readiness faults on a disposable test inventory.")
+    p_run.add_argument("--dedicated-farm", action="store_true", help="Allow disruptive tests on a disposable farm.")
+    p_run.add_argument("--profile-journal-s3", action="store_true",
+                       help="Profile JournalS3 using free space on each dedicated data disk (reserve 2 GiB).")
     p_run.add_argument("--readiness-fault-offset", type=int, default=16, help="P0-4 ACK prefix length and failing offset (1-60).")
     p_run.add_argument("--readiness-streams", type=int, default=10)
     p_run.add_argument("--readiness-rss-mib", type=int, default=4096)
