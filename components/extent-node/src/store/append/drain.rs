@@ -635,12 +635,7 @@ impl ExtentNodeStore {
                 let seq_cnt = usize::from(job.sequence.is_enabled());
                 let single_enc =
                     journal::JournalRecord::append_entries_encoded_len(raw_len, seq_cnt);
-                let total_enc = if batch_journal_res.is_none() {
-                    single_enc + journal::JournalRecord::INIT_EXTENT_ENCODED_LEN
-                } else {
-                    single_enc
-                };
-                match self.reserve_journal_bytes(total_enc, single_enc) {
+                match self.reserve_journal_bytes(single_enc, single_enc) {
                     Ok(r) => Some(r),
                     Err((code, msg)) => {
                         deferred_events.push(DeferredJobEvent::Error {
@@ -754,15 +749,6 @@ impl ExtentNodeStore {
             let batch_extent_id = committed[0].extent_id;
             let submit_res = if let Some(journal_res) = batch_journal_res.take() {
                 let mut j_recs = Vec::with_capacity(4);
-                if let Some(init_rec) = self.build_journal_init_record(
-                    stream,
-                    &view,
-                    batch_extent_id,
-                    epoch,
-                    replica.replication_factor,
-                ) {
-                    j_recs.push(init_rec);
-                }
                 let j_seqs: Vec<EntrySequence> =
                     if committed.iter().any(|e| e.sequence.is_enabled()) {
                         committed.iter().map(|e| e.sequence).collect()

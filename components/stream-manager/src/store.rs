@@ -102,21 +102,6 @@ pub enum PlannedSealOutcome {
     },
 }
 
-#[derive(Debug)]
-enum SealProbeError {
-    Missing { previous_journal_owner: u64 },
-    Failed(StorageError),
-}
-
-impl std::fmt::Display for SealProbeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Missing { .. } => f.write_str("unknown stream"),
-            Self::Failed(e) => e.fmt(f),
-        }
-    }
-}
-
 /// Parsed reply from `SealExtentNodePrepare`.
 struct SealPrepareReply {
     extent_id: ExtentId,
@@ -295,7 +280,7 @@ async fn seal_extent_node_pooled(
     epoch: Epoch,
     extent_id_from: ExtentId,
     start_offset: u64,
-) -> Result<SealPrepareReply, SealProbeError> {
+) -> Result<SealPrepareReply, StorageError> {
     let resp = pool
         .send_request(
             addr,
@@ -316,29 +301,17 @@ async fn seal_extent_node_pooled(
                 message: format!("Seal to ExtentNode {addr}: {e}"),
             }
             .build()
-        })
-        .map_err(SealProbeError::Failed)?;
+        })?;
 
     if resp.is_error_response() {
-        if let VariableHeader::SealExtentNodeRespError {
-            stream_id: sid,
-            error_code: ErrorCode::UnknownStream,
-            previous_journal_owner,
-            ..
-        } = resp.variable_header
-            && sid == stream_id
-        {
-            return Err(SealProbeError::Missing {
-                previous_journal_owner,
-            });
+        if resp.error_code() == ErrorCode::UnknownStream as u16 {
+            return Err(common::errors::UnknownStreamSnafu { stream_id }.build());
         }
         let msg = resp.error_message().to_string();
-        return Err(SealProbeError::Failed(
-            InternalSnafu {
-                message: format!("ExtentNode {addr} rejected Seal: {msg}"),
-            }
-            .build(),
-        ));
+        return Err(InternalSnafu {
+            message: format!("ExtentNode {addr} rejected Seal: {msg}"),
+        }
+        .build());
     }
 
     match resp.variable_header {
@@ -370,7 +343,6 @@ async fn seal_extent_node_pooled(
         }
         .build()),
     }
-    .map_err(SealProbeError::Failed)
 }
 
 /// Query an ExtentNode for all extents it holds for a stream (used during recovery/reconciliation).

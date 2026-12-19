@@ -331,8 +331,6 @@ pub struct StaleExtentRow {
 /// A row from the `stream_replica` table (keyed by stream_id + epoch).
 #[derive(Debug, Clone)]
 pub struct StreamReplicaRow {
-    /// Process recorded at allocation, never the current discovery identity.
-    pub node_incarnation: u64,
     pub stream_id: StreamId,
     pub epoch: Epoch,
     pub node_addr: String,

@@ -28,7 +28,7 @@ use crate::format::{
     BATCH_HEADER_SIZE, BATCH_MAGIC, BLOCK_SIZE, BatchHeader, JournalRecord, PAD_WRAP_MAGIC,
     RING_DATA_OFFSET, Superblock, align_up_4k, crc32c_checksum,
 };
-use crate::tracker::ExtentPinTracker;
+use crate::tracker::{ExtentPinTracker, MARKERS_PER_BLOCK};
 use crate::{CompletionSink, EngineCmd, JournalStats};
 
 const EVENTFD_USER_DATA: u64 = u64::MAX;
@@ -355,7 +355,7 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
 
     let ring_bytes = superblock.ring_data_bytes;
     let usable_ring_bytes = ring_bytes
-        .saturating_sub(max_batch_bytes as u64)
+        .saturating_sub(max_batch_bytes as u64 + BLOCK_SIZE as u64)
         .max(ring_bytes / 2);
     let high_watermark_bytes = (usable_ring_bytes as f64 * reclaim_high_watermark_ratio) as u64;
     let reclaim_free_target_bytes = (usable_ring_bytes as f64
@@ -403,6 +403,7 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
     arm_eventfd(&mut ring, &mut eventfd_armed);
 
     loop {
+        let mut urgent = false;
         // 1. Drain all available commands from the lock-free MPSC channel.
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
@@ -414,6 +415,12 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                     stream_id,
                     extent_id,
                 } => {
+                    crate::retire_pending(
+                        &mut pending_records,
+                        &queued_bytes_atomic,
+                        stream_id,
+                        Some(extent_id),
+                    );
                     let new_tail = tracker.unpin_extent(stream_id, extent_id, durable_lsn);
                     if new_tail > tail_lsn {
                         tail_lsn = new_tail;
@@ -428,6 +435,12 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                     }
                 }
                 EngineCmd::UnpinStream { stream_id } => {
+                    crate::retire_pending(
+                        &mut pending_records,
+                        &queued_bytes_atomic,
+                        stream_id,
+                        None,
+                    );
                     let new_tail = tracker.unpin_stream(stream_id, durable_lsn);
                     if new_tail > tail_lsn {
                         tail_lsn = new_tail;
@@ -440,6 +453,7 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                     }
                 }
                 EngineCmd::TriggerReclaim => {
+                    urgent = true;
                     if tail_lsn > persisted_tail_lsn && !sb_in_flight {
                         sb_pending_tail = Some(tail_lsn);
                     }
@@ -493,6 +507,14 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
         // 2. Pack pending records into free DMA slots (pipelined group-commit).
         let mut submitted_any = false;
         let mut blocked_on_capacity_or_pad = false;
+        // At most one wave per demand. No command processing between
+        // choosing the markers and packing the copy in a dedicated block.
+        let used = next_write_lsn.saturating_sub(persisted_tail_lsn);
+        let mut cleaning = !free_slots.is_empty()
+            && !impaired.load(Ordering::Acquire)
+            && (urgent || (!pending_records.is_empty() && used >= high_watermark_bytes))
+            && used + BLOCK_SIZE as u64 <= ring_bytes
+            && tracker.prepare_copy(&mut pending_records, next_write_lsn, durable_lsn);
         while !pending_records.is_empty()
             && !free_slots.is_empty()
             && !impaired.load(Ordering::Acquire)
@@ -515,7 +537,8 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 blocked_on_capacity_or_pad = true;
                 break;
             }
-            if used_now + pad_bytes_est + (first_rec_aligned as u64) > ring_bytes {
+            let limit = ring_bytes - if cleaning { 0 } else { BLOCK_SIZE as u64 };
+            if used_now + pad_bytes_est + (first_rec_aligned as u64) > limit {
                 free_slots.push_front(slot_idx);
                 blocked_on_capacity_or_pad = true;
                 // If unpinned tail is waiting to be persisted, flush superblock now
@@ -549,7 +572,11 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             }
 
             let max_room = ring_bytes.saturating_sub(used_now + pad_bytes_est) as usize;
-            let batch_cap = max_batch_bytes.min(max_room);
+            let batch_cap = if cleaning {
+                BLOCK_SIZE
+            } else {
+                max_batch_bytes.min(max_room.saturating_sub(BLOCK_SIZE))
+            };
             let mut batch_cap_effective = batch_cap;
             if pad_bytes_est == 0 {
                 // Keep batch within remaining contiguous bytes before physical ring end
@@ -565,10 +592,19 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             let mut payload_off = BATCH_HEADER_SIZE;
             let mut rec_count = 0u32;
             let mut notifications: SmallVec<[DurableNotification; 8]> = SmallVec::new();
-            let mut batch_pins: SmallVec<[(StreamId, ExtentId); 8]> = SmallVec::new();
+            let mut marker_count = 0;
 
             let mut popped_reserved = 0u64;
-            while let Some((front, _)) = pending_records.front() {
+            while let Some((front, reserved)) = pending_records.front() {
+                if cleaning && *reserved != 0 {
+                    break;
+                }
+                if matches!(front, JournalRecord::InitExtent { .. }) {
+                    if marker_count == MARKERS_PER_BLOCK {
+                        break;
+                    }
+                    marker_count += 1;
+                }
                 let rec_len = front.encoded_len();
                 if align_up_4k(payload_off + rec_len) > batch_cap_effective {
                     if rec_count == 0 {
@@ -584,8 +620,7 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 }
                 let (rec, res_b) = pending_records.pop_front().unwrap();
                 popped_reserved = popped_reserved.saturating_add(res_b);
-                let (sid, eid) = rec.stream_extent();
-                batch_pins.push((sid, eid));
+                tracker.track_submission(&rec, next_write_lsn + pad_bytes_est, cleaning);
                 if let JournalRecord::AppendEntries {
                     stream_id,
                     epoch,
@@ -606,6 +641,12 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 rec_count += 1;
             }
 
+            if cleaning {
+                stats
+                    .relocated_markers_total
+                    .fetch_add(rec_count as u64, Ordering::Relaxed);
+                cleaning = false;
+            }
             if rec_count == 0 {
                 free_slots.push_front(slot_idx);
                 break;
@@ -683,10 +724,6 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 payload_crc32c: payload_crc,
             };
             hdr.encode_into(&mut buf[..BATCH_HEADER_SIZE]);
-
-            for (sid, eid) in batch_pins {
-                tracker.pin(sid, eid, batch_lsn, end_lsn);
-            }
 
             let phys_off = RING_DATA_OFFSET + (batch_lsn % ring_bytes);
             let (raw_fd, fixed_files_registered) = common::fault_point!(
@@ -1058,6 +1095,10 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
         // Advance contiguous `durable_lsn` prefix across completed out-of-order batches.
         while let Some(done) = completed_ooo.remove(&durable_lsn) {
             durable_lsn = done.end_lsn;
+            if tracker.complete(durable_lsn, sink.as_ref()) {
+                tail_lsn = tail_lsn.max(tracker.reclaimable_tail_lsn(durable_lsn));
+                sb_pending_tail = Some(tail_lsn);
+            }
             for n in done.notifications {
                 sink.on_stream_durable(n.stream_id, n.epoch, n.extent_id, n.max_offset);
             }

@@ -45,7 +45,6 @@ use crate::s3_flusher::FlushRequest;
 use crate::s3_reader::S3ReadCache;
 use crate::stream::SealReason::JournalReclaim;
 use crate::stream::{SealOutcome, Stream, StreamView, StreamWriterState};
-use crate::stream_manager_client::generate_incarnation_id;
 
 // ── ExtentNodeStore ──────────────────────────────────────────────────────────
 
@@ -55,7 +54,6 @@ use crate::stream_manager_client::generate_incarnation_id;
 /// `StreamWriterCell` (`in_flight`) pipelines, and unified `ArcSwap<StreamView>`
 /// snapshots so hot data paths run with zero `Mutex`/`RwLock` synchronization.
 pub struct ExtentNodeStore {
-    pub(crate) incarnation_id: u64,
     /// Per-stream data with fine-grained locking.
     /// Uses `IdentityBuildHasher` — StreamId is a server-assigned u32, so the
     /// identity hash (no mixing) is safe and eliminates ~15 ns of SipHash per lookup.
@@ -84,6 +82,11 @@ pub struct ExtentNodeStore {
     pub(crate) s3_client: OnceLock<Arc<S3Client>>,
     /// Optional local `io_uring` ring-buffer journal engine for `StorageClass::JournalS3` Primaries.
     pub(crate) journal: OnceLock<Arc<journal::JournalEngine>>,
+    // Cold path only. Every waiter for a duplicate registration shares the
+    // original marker, including retries through the ordered update worker.
+    pending_inits: Mutex<
+        std::collections::HashMap<(StreamId, Epoch, ExtentId), tokio::sync::watch::Sender<bool>>,
+    >,
     /// Non-blocking channel carrying proactive journal tail-reclamation `(StreamId, ExtentId)`
     /// requests from `en-journal-uring` to the ExtentNode reclaim task.
     pub(crate) reclaim_tx: OnceLock<Sender<(StreamId, ExtentId)>>,
@@ -145,6 +148,56 @@ pub struct ExtentNodeStore {
     pub(crate) self_ref: OnceLock<Weak<Self>>,
 }
 
+/// Pending marker registration; cancellation before submission closes all waiters.
+struct PendingInit<'a> {
+    store: &'a ExtentNodeStore,
+    reservation: Option<JournalReservation<'a>>,
+    key: (StreamId, Epoch, ExtentId),
+}
+
+impl PendingInit<'_> {
+    fn submit(mut self, stream: &Stream) -> Result<(), (ErrorCode, String)> {
+        let (stream_id, epoch, extent_id) = self.key;
+        let view = stream.view();
+        let ext = view.find_extent(extent_id).expect("new primary extent");
+        let replica = view.primary_replica_at(epoch).expect("current primary");
+        let record = JournalRecord::InitExtent {
+            stream_id,
+            epoch,
+            extent_id,
+            start_offset: ext.start_offset.0,
+            extent_capacity: ext.capacity(),
+            replication_factor: replica.replication_factor,
+            timestamp_type: view.timestamp_type,
+            policy: ExtentPolicy {
+                cache: view.max_extents as u16,
+                min_capacity: view.min_extent_capacity,
+                max_capacity: view.max_extent_capacity,
+                scale_factor: view.growth_factor,
+                enable_extent_pool: view.enable_extent_pool,
+            },
+        };
+        if let Err(e) = self
+            .store
+            .submit_journal_reserved(self.reservation.take().unwrap(), vec![record])
+        {
+            stream.mark_epoch_sealed(epoch);
+            self.store.mark_epoch_sealed(stream_id, epoch);
+            self.store.pending_inits.lock().remove(&self.key);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PendingInit<'_> {
+    fn drop(&mut self) {
+        if self.reservation.is_some() {
+            self.store.pending_inits.lock().remove(&self.key);
+        }
+    }
+}
+
 /// Bridges contiguous durable completions from `components/journal` back into
 /// `ExtentNodeStore` without creating an `Arc` cycle or coupling `journal` to `extent-node`.
 pub(crate) struct ExtentNodeJournalSink {
@@ -172,6 +225,14 @@ impl journal::CompletionSink for ExtentNodeJournalSink {
         }
     }
 
+    fn on_init_durable(&self, sid: StreamId, epoch: Epoch, eid: ExtentId) {
+        if let Some(store) = self.store.upgrade()
+            && let Some(done) = store.pending_inits.lock().remove(&(sid, epoch, eid))
+        {
+            done.send_replace(true);
+        }
+    }
+
     fn on_fatal_io_error(&self, message: &str) {
         if let Some(store) = self.store.upgrade() {
             store.on_journal_fatal_error(message);
@@ -189,7 +250,6 @@ impl ExtentNodeStore {
     /// Create a new store in standalone mode (no replication) with default arena capacity.
     pub fn new() -> Self {
         Self {
-            incarnation_id: generate_incarnation_id(),
             streams: HashMap::with_hasher(IdentityBuildHasher),
             forward_quarantine: HashMap::with_hasher(IdentityBuildHasher),
             sealed_epochs: HashMap::with_hasher(IdentityBuildHasher),
@@ -198,6 +258,7 @@ impl ExtentNodeStore {
             urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
             journal: OnceLock::new(),
+            pending_inits: Mutex::default(),
             reclaim_tx: OnceLock::new(),
             corrupt_journal_streams: Mutex::new(HashSet::new()),
             journal_impaired_notify: Arc::new(Notify::new()),
@@ -253,38 +314,46 @@ impl ExtentNodeStore {
         let _ = self.reclaim_tx.set(tx);
     }
 
-    /// Build a lazy `JournalRecord::InitExtent` if this extent has not yet emitted one,
-    /// so empty/idle `JournalS3` extents never pin the journal ring tail.
-    pub(crate) fn build_journal_init_record(
+    /// The reservation precedes stream mutation. The marker is enqueued
+    /// before releasing the single writer, so all subsequent data follows it.
+    fn reserve_init(
         &self,
-        stream: &Stream,
-        view: &StreamView,
-        extent_id: ExtentId,
+        sid: StreamId,
         epoch: Epoch,
-        replication_factor: u8,
-    ) -> Option<JournalRecord> {
-        let (start_offset, extent_capacity) = stream
-            .with_extent(extent_id, |ext| {
-                ext.take_needs_journal_init()
-                    .then_some((ext.start_offset.0, ext.capacity()))
-            })
-            .flatten()?;
-        Some(JournalRecord::InitExtent {
-            stream_id: stream.id,
-            epoch,
-            extent_id,
-            start_offset,
-            extent_capacity,
-            replication_factor,
-            timestamp_type: view.timestamp_type,
-            policy: ExtentPolicy {
-                cache: view.max_extents as u16,
-                min_capacity: view.min_extent_capacity,
-                max_capacity: view.max_extent_capacity,
-                scale_factor: view.growth_factor,
-                enable_extent_pool: view.enable_extent_pool,
-            },
+        eid: ExtentId,
+    ) -> Result<PendingInit<'_>, (ErrorCode, String)> {
+        let size = JournalRecord::INIT_EXTENT_ENCODED_LEN;
+        let reservation = self.reserve_journal_bytes(size, size)?;
+        let key = (sid, epoch, eid);
+        let (tx, _) = tokio::sync::watch::channel(false);
+        self.pending_inits.lock().insert(key, tx);
+        Ok(PendingInit {
+            store: self,
+            reservation: Some(reservation),
+            key,
         })
+    }
+
+    pub(crate) fn init_pending(&self, sid: StreamId, epoch: Epoch, eid: ExtentId) -> bool {
+        self.pending_inits.lock().contains_key(&(sid, epoch, eid))
+    }
+
+    pub(crate) async fn wait_init(&self, sid: StreamId, epoch: Epoch, eid: ExtentId) -> bool {
+        let rx = self
+            .pending_inits
+            .lock()
+            .get(&(sid, epoch, eid))
+            .map(|tx| tx.subscribe());
+        if let Some(mut rx) = rx {
+            // A stalled reactor must not strand the ordered SM retry worker.
+            if !matches!(
+                tokio::time::timeout(self.replication_timeout, rx.wait_for(|ready| *ready)).await,
+                Ok(Ok(_))
+            ) {
+                return false;
+            }
+        }
+        !self.is_journal_impaired()
     }
 
     /// Non-blocking handoff called by `en-journal-uring` when ring usage crosses the
@@ -324,32 +393,21 @@ impl ExtentNodeStore {
             // rather than releasing un-reconstructed data on disk.
             return;
         }
-        let (stream_opt, ext_state) = {
-            let guard = self.streams.pin();
-            match guard.get(&stream_id) {
-                Some(s) => {
-                    let st = s.with_extent(extent_id, |ext| {
-                        (ext.state(), ext.is_flushed(), ext.bytes_written())
-                    });
-                    (Some(Arc::clone(s)), st)
-                }
-                None => (None, None),
-            }
-        };
-
-        let Some(stream) = stream_opt else {
-            self.unpin_journal_extent(stream_id, extent_id);
+        // Absence from RAM is not an authorization to reclaim a replay
+        // fragment. Deletes, SM reconciliation and committed truncation
+        // release their own pins explicitly.
+        let Some(stream) = self.streams.pin().get(&stream_id).cloned() else {
             return;
         };
-
+        let ext_state = stream.with_extent(extent_id, |ext| {
+            (ext.state(), ext.is_flushed(), ext.bytes_written())
+        });
         match ext_state {
-            None | Some((_, true, _)) => {
-                // Already evicted/absent or already flushed to S3 — unpin immediately.
-                self.unpin_journal_extent(stream_id, extent_id);
-            }
+            None => {}
+            Some((_, true, _)) => self.unpin_journal_extent(stream_id, extent_id),
             Some((ExtentState::Mutable, false, 0)) => {
-                // Empty active extent has no user data to lose — unpin immediately.
-                self.unpin_journal_extent(stream_id, extent_id);
+                // The reactor owns marker relocation; an empty extent still
+                // needs its durable initialization to survive a restart.
             }
             Some((ExtentState::Mutable, false, _)) => {
                 let outcome = self
@@ -438,6 +496,9 @@ impl ExtentNodeStore {
     #[inline]
     pub(crate) fn unpin_journal_extent(&self, stream_id: StreamId, extent_id: ExtentId) {
         if let Some(j) = self.journal.get() {
+            self.pending_inits
+                .lock()
+                .retain(|(sid, _, eid), _| *sid != stream_id || *eid != extent_id);
             j.unpin_extent(stream_id, extent_id);
         }
     }
@@ -446,6 +507,9 @@ impl ExtentNodeStore {
     #[inline]
     pub(crate) fn unpin_journal_stream(&self, stream_id: StreamId) {
         if let Some(j) = self.journal.get() {
+            self.pending_inits
+                .lock()
+                .retain(|(sid, _, _), _| *sid != stream_id);
             j.unpin_stream(stream_id);
         }
     }
@@ -533,8 +597,7 @@ impl ExtentNodeStore {
         }
         let seq_cnt = if has_seqs { entry_count as usize } else { 0 };
         let chunks = (raw_payload.len() / max_rec.saturating_sub(128).max(1)) + 1;
-        let total_enc =
-            JournalRecord::INIT_EXTENT_ENCODED_LEN + chunks * 53 + seq_cnt * 14 + raw_payload.len();
+        let total_enc = chunks * 53 + seq_cnt * 14 + raw_payload.len();
         Ok((total_enc, max_single))
     }
 
@@ -699,6 +762,7 @@ impl ExtentNodeStore {
     /// fail over cleanly to healthy peers, and wake `StreamManagerClient` to re-register
     /// with `journal_enabled = false`.
     pub(crate) fn on_journal_fatal_error(&self, message: &str) {
+        self.pending_inits.lock().clear();
         common::fault_point!(observe "journal.fatal", 1);
         let guard = self.streams.pin();
         for (&sid, stream) in guard.iter() {
@@ -1306,6 +1370,9 @@ impl ExtentNodeStore {
                     replica.is_standalone() && !role.storage_class.uses_journal();
                 let (extent_id, committed_offset) =
                     stream.mutable_extent_quorum_progress(epoch, is_unreplicated_no_journal)?;
+                if role.storage_class.uses_journal() && self.init_pending(*k, epoch, extent_id) {
+                    return None;
+                }
                 Some((*k, extent_id, committed_offset, epoch))
             })
             .collect()

@@ -65,9 +65,53 @@ async fn journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks() {
     let engine = Arc::new(engine);
     store.set_journal(Arc::clone(&engine));
 
+    // Force seal-only rollover: all but the cleaner and wrap reserve
+    // are held, so no successor initializer can be admitted.
+    register_journals3_primary(&store, 41, 1, 1, 1, 16 * 1024).await;
+    let held = engine
+        .reserve(
+            4 * 1024 * 1024
+                - journal::RING_DATA_OFFSET as usize
+                - 64 * 1024
+                - 2 * journal::BLOCK_SIZE
+                - journal::BATCH_HEADER_SIZE,
+            4096,
+        )
+        .unwrap();
+    assert!(matches!(
+        store.seal_and_create(StreamId(41), SealReason::ExtentFull),
+        SealOutcome::SealedOnly { .. }
+    ));
+    let deferred = store.streams.pin().get(&StreamId(41)).cloned().unwrap();
+    assert!(deferred.has_deferred_successor());
+    assert!(deferred.mutable_extent_at_epoch(Epoch(1)).is_none());
+    drop(held);
+    store
+        .try_resume_deferred_successors_after_flush(StreamId(41))
+        .await;
+    assert_eq!(
+        deferred.mutable_extent_at_epoch(Epoch(1)),
+        Some(ExtentId(2))
+    );
+    assert!(store.wait_init(StreamId(41), Epoch(1), ExtentId(2)).await);
+    engine.flush_sync().unwrap();
+    let previous_writes = engine.stats().writes_total.load(Ordering::Relaxed);
+    assert!(previous_writes >= 2);
+
     // Register RF=1 JournalS3 stream with 16 KiB extent capacity so an AppendBatch
     // larger than 16 KiB exercises `split_batch.rs`.
     register_journals3_primary(&store, 42, 1, 1, 1, 16 * 1024).await;
+
+    // Concurrent retries must not emit another initializer.
+    tokio::join!(
+        register_journals3_primary(&store, 42, 1, 1, 1, 16 * 1024),
+        register_journals3_primary(&store, 42, 1, 1, 1, 16 * 1024)
+    );
+    engine.flush_sync().unwrap();
+    assert_eq!(
+        engine.stats().writes_total.load(Ordering::Relaxed),
+        previous_writes + 1
+    );
 
     // 1. Multi-frame same-stream Append batch (`handle_append_batch_inner`) MUST
     //    journal all entries and gate ACKs via AckQueue -> JournalEngine.
@@ -491,6 +535,44 @@ fn journal_replay_rf2_not_standalone_tracks_older_epochs_and_fails_closed_on_cor
         !ri.is_standalone(),
         "replayed RF>=2 Primary must never be misclassified as standalone"
     );
+}
+
+#[test]
+fn replay_copies_are_idempotent_and_empty_extents_do_not_reserve_payload_capacity() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(4096);
+    let make = |sid, ep, id, start| JournalRecord::InitExtent {
+        stream_id: StreamId(sid),
+        epoch: Epoch(ep),
+        extent_id: ExtentId(id),
+        start_offset: start,
+        extent_capacity: 64 * 1024 * 1024,
+        replication_factor: 3,
+        timestamp_type: TimestampType::LogAppendTime,
+        policy: ExtentPolicy::default(),
+    };
+    let summary = store.apply_replayed_journal_batches(&[ReplayedBatch {
+        batch_lsn: 0,
+        end_lsn: 4096,
+        records: vec![
+            make(1, 1, 1, 0),
+            make(1, 2, 2, 0),
+            make(1, 1, 1, 0),
+            make(2, 1, 1, 0),
+            make(2, 1, 1, 7),
+        ],
+    }]);
+    assert_eq!(summary.len(), 1);
+    assert_eq!(summary[0].epoch, Epoch(2));
+    assert_eq!(summary[0].extent_ids, vec![ExtentId(2)]);
+    assert_eq!(
+        summary[0].older_epoch_extents,
+        vec![(Epoch(1), ExtentId(1))]
+    );
+    assert!(store.is_corrupt_journal_stream(StreamId(2)));
+    let stream = store.streams.pin().get(&StreamId(1)).cloned().unwrap();
+    assert_eq!(stream.epoch(), Epoch(2));
+    assert!(stream.is_epoch_sealed(Epoch(2)));
 }
 
 #[tokio::test]

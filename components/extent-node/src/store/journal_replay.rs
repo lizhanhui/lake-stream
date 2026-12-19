@@ -82,12 +82,66 @@ impl ExtentNodeStore {
             return Vec::new();
         }
 
+        // A copied initializer can appear after a newer extent in physical
+        // order. Restore each logical extent once, in epoch/extent order,
+        // retaining the original order of records *within* the extent.
+        let mut records: BTreeMap<(u32, u32, u32), Vec<&JournalRecord>> = BTreeMap::new();
+        for rec in batches.iter().flat_map(|b| &b.records) {
+            let (sid, eid) = rec.stream_extent();
+            let epoch = match rec {
+                JournalRecord::InitExtent { epoch, .. }
+                | JournalRecord::AppendEntries { epoch, .. }
+                | JournalRecord::SealExtent { epoch, .. } => *epoch,
+            };
+            records
+                .entry((sid.0, epoch.0, eid.0))
+                .or_default()
+                .push(rec);
+        }
         let mut recovered_extents: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
         let mut latest_epoch_by_stream: BTreeMap<u32, u32> = BTreeMap::new();
         let mut corrupt_streams: BTreeSet<u32> = BTreeSet::new();
 
-        for batch in batches {
-            for record in &batch.records {
+        for (&(sid, ep, eid), group) in &records {
+            latest_epoch_by_stream
+                .entry(sid)
+                .and_modify(|v| *v = (*v).max(ep))
+                .or_insert(ep);
+            let first = group[0];
+            if !matches!(first, JournalRecord::InitExtent { .. }) {
+                // Tail is a batch boundary shared by unrelated streams. A
+                // *retired* extent can have trailing records in this window
+                // after its pin was released. Live data pins always include
+                // the initializer. Never skip an orphan in a fresh journal.
+                if batches[0].batch_lsn > 0
+                    && !group
+                        .iter()
+                        .any(|r| matches!(r, JournalRecord::InitExtent { .. }))
+                {
+                    // Keep the physical pin for SM reconciliation. No RAM
+                    // writer and no seal evidence are synthesized for it.
+                    recovered_extents.entry((sid, ep)).or_default().insert(eid);
+                    continue;
+                }
+                corrupt_streams.insert(sid);
+                continue;
+            }
+            // Copies form an identical prefix. Any later init would
+            // otherwise reset producer state and discard acknowledged data.
+            let copies = group.iter().take_while(|r| **r == first).count();
+            let changes = &group[copies..];
+            if changes
+                .iter()
+                .any(|r| matches!(r, JournalRecord::InitExtent { .. }))
+            {
+                corrupt_streams.insert(sid);
+                continue;
+            }
+            recovered_extents.entry((sid, ep)).or_default().insert(eid);
+            let empty = !changes
+                .iter()
+                .any(|r| matches!(r, JournalRecord::AppendEntries { .. }));
+            for record in std::iter::once(first).chain(changes.iter().copied()) {
                 match record {
                     JournalRecord::InitExtent {
                         stream_id,
@@ -106,7 +160,7 @@ impl ExtentNodeStore {
                                 (policy.cache > 0).then_some(policy.cache as usize),
                                 StorageClass::JournalS3,
                                 *timestamp_type,
-                                policy.enable_extent_pool,
+                                !empty && policy.enable_extent_pool,
                                 policy.min_capacity,
                                 policy.max_capacity,
                                 policy.scale_factor,
@@ -119,7 +173,13 @@ impl ExtentNodeStore {
                                 replication_factor: *replication_factor,
                                 replica_addrs: Vec::new(),
                             });
-                            let cap = (*extent_capacity).max(policy.min_capacity);
+                            // Recovered writers are fenced. An init-only marker needs
+                            // no payload arena or standby pool at its nominal capacity.
+                            let cap = if empty {
+                                crate::extent::ENTRY_HEADER_SIZE as u32
+                            } else {
+                                (*extent_capacity).max(policy.min_capacity)
+                            };
                             if let Err(e) = stream.try_register_extent_with_role_with_state(
                                 state,
                                 *extent_id,
@@ -139,14 +199,6 @@ impl ExtentNodeStore {
                                 corrupt_streams.insert(stream_id.0);
                             }
                         });
-                        recovered_extents
-                            .entry((stream_id.0, epoch.0))
-                            .or_default()
-                            .insert(extent_id.0);
-                        latest_epoch_by_stream
-                            .entry(stream_id.0)
-                            .and_modify(|e| *e = (*e).max(epoch.0))
-                            .or_insert(epoch.0);
                     }
                     JournalRecord::AppendEntries {
                         stream_id,
@@ -199,18 +251,9 @@ impl ExtentNodeStore {
                                 corrupt_streams.insert(stream_id.0);
                             }
                         });
-                        recovered_extents
-                            .entry((stream_id.0, epoch.0))
-                            .or_default()
-                            .insert(extent_id.0);
-                        latest_epoch_by_stream
-                            .entry(stream_id.0)
-                            .and_modify(|e| *e = (*e).max(epoch.0))
-                            .or_insert(epoch.0);
                     }
                     JournalRecord::SealExtent {
                         stream_id,
-                        epoch,
                         extent_id,
                         end_offset,
                         producer_state,
@@ -230,14 +273,6 @@ impl ExtentNodeStore {
                                 self.producer_id_expiration_ms,
                             );
                         });
-                        recovered_extents
-                            .entry((stream_id.0, epoch.0))
-                            .or_default()
-                            .insert(extent_id.0);
-                        latest_epoch_by_stream
-                            .entry(stream_id.0)
-                            .and_modify(|e| *e = (*e).max(epoch.0))
-                            .or_insert(epoch.0);
                     }
                 }
             }
@@ -258,15 +293,10 @@ impl ExtentNodeStore {
                 .unwrap_or_default();
             let eids: Vec<ExtentId> = latest_set.iter().copied().map(ExtentId).collect();
             let mut older_by_eid: BTreeMap<u32, u32> = BTreeMap::new();
-            for ((s, ep), set) in &recovered_extents {
-                if *s == sid_u32 && *ep < latest_ep {
-                    for &eid in set {
-                        if !latest_set.contains(&eid) {
-                            older_by_eid
-                                .entry(eid)
-                                .and_modify(|prev| *prev = (*prev).max(*ep))
-                                .or_insert(*ep);
-                        }
+            for ((_, ep), set) in recovered_extents.range((sid_u32, 0)..(sid_u32, latest_ep)) {
+                for &eid in set {
+                    if !latest_set.contains(&eid) {
+                        older_by_eid.insert(eid, *ep);
                     }
                 }
             }
@@ -292,6 +322,9 @@ impl ExtentNodeStore {
                 self.mark_epoch_sealed(sid, epoch);
                 stream.with_standalone_state(|state| {
                     for &eid in &eids {
+                        if stream.with_extent(eid, |_| ()).is_none() {
+                            continue;
+                        }
                         let _ = stream.seal_with_state(
                             state,
                             eid,
@@ -439,10 +472,10 @@ impl ExtentNodeStore {
                         }
                         return false;
                     }
-                } else if !has_local && allow_unpin_absent {
-                    // We hold no local RAM copy to upload for this older extent;
-                    // unpin only if allowed so another replica/DR can handle it.
-                    self.unpin_journal_extent(stream_id, eid);
+                } else if !has_local {
+                    // A suffix without an initializer proves neither an empty
+                    // extent nor a successful upload. Wait for SM confirmation.
+                    return false;
                 }
                 true
             }
@@ -450,8 +483,8 @@ impl ExtentNodeStore {
                 if sm_ext.state != ExtentState::Mutable
                     && sm_ext.start_offset >= sm_ext.end_offset =>
             {
-                // Confirmed empty sealed extent in SM — no user data to lose.
-                self.unpin_journal_extent(stream_id, eid);
+                // The marker can be retired and its metadata-only writer evicted.
+                self.confirm_extent_flushed(stream_id, eid).await;
                 true
             }
             SmExtentResolution::ConfirmedAbsent if allow_unpin_absent => {
@@ -465,7 +498,7 @@ impl ExtentNodeStore {
             }
             SmExtentResolution::Found(_) | SmExtentResolution::ConfirmedAbsent => {
                 // Still Mutable in SM or waiting on Phase 1 SealPrepare — keep pin.
-                true
+                false
             }
         }
     }

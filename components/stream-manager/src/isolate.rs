@@ -374,7 +374,6 @@ impl StreamManagerStore {
                         epoch: ext.epoch,
                         node_addr: r.node_addr,
                         role: r.role,
-                        node_incarnation: 0,
                     })
                     .collect();
                 if !alive_replicas.is_empty() {
@@ -403,7 +402,6 @@ impl StreamManagerStore {
                         epoch: ext.epoch,
                         node_addr: r.node_addr,
                         role: r.role,
-                        node_incarnation: 0,
                     })
                     .collect();
                 if !target_peers.is_empty() {

@@ -89,6 +89,9 @@ pub trait CompletionSink: Send + Sync + 'static {
         max_offset: u64,
     );
 
+    /// Initial creation only, after the containing batch joins the durable prefix.
+    fn on_init_durable(&self, _stream_id: StreamId, _epoch: Epoch, _extent_id: ExtentId) {}
+
     /// Called if the backing disk reports a fatal I/O error.
     fn on_fatal_io_error(&self, message: &str);
 
@@ -111,6 +114,7 @@ pub struct JournalStats {
     pub sync_duration_us_sum: AtomicU64,
     pub sync_duration_us_max: AtomicU64,
     pub reclaim_triggers_total: AtomicU64,
+    pub relocated_markers_total: AtomicU64,
 }
 
 impl JournalStats {
@@ -118,6 +122,30 @@ impl JournalStats {
     pub(crate) fn record_sync_us(&self, us: u64) {
         self.sync_duration_us_sum.fetch_add(us, Ordering::Relaxed);
         self.sync_duration_us_max.fetch_max(us, Ordering::Relaxed);
+    }
+}
+
+/// A retire command also covers earlier records still waiting to be packed.
+/// Dropping these here prevents a pending seal/initializer from recreating a
+/// pin after the metadata or delete acknowledgement has retired it.
+fn retire_pending(
+    queue: &mut std::collections::VecDeque<(JournalRecord, u64)>,
+    queued_bytes: &AtomicU64,
+    sid: StreamId,
+    eid: Option<ExtentId>,
+) {
+    let mut released = 0;
+    queue.retain(|(rec, reserved)| {
+        let (stream, extent) = rec.stream_extent();
+        if stream == sid && eid.is_none_or(|id| id == extent) {
+            released += reserved;
+            false
+        } else {
+            true
+        }
+    });
+    if released != 0 {
+        queued_bytes.fetch_sub(released, Ordering::AcqRel);
     }
 }
 
@@ -170,7 +198,6 @@ impl Drop for JournalReservation<'_> {
 
 /// Handle to the running ring-buffer journal reactor thread.
 pub struct JournalEngine {
-    previous_owner: u64,
     tx: Sender<EngineCmd>,
     #[cfg(target_os = "linux")]
     wakeup: Option<Arc<uring_engine::ReactorWakeup>>,
@@ -193,16 +220,6 @@ impl JournalEngine {
         config: JournalConfig,
         sink: Arc<C>,
     ) -> Result<(Self, Vec<ReplayedBatch>), JournalError> {
-        Self::open_for_incarnation(config, sink, 0)
-    }
-
-    /// Bind this ring to the node incarnation before the node advertises itself.
-    /// This is one checkpoint per boot, not a record or pin per empty extent.
-    pub fn open_for_incarnation<C: CompletionSink>(
-        config: JournalConfig,
-        sink: Arc<C>,
-        incarnation: u64,
-    ) -> Result<(Self, Vec<ReplayedBatch>), JournalError> {
         if config.path.as_os_str().is_empty() {
             return Err(JournalError::InvalidConfig {
                 message: "journal_path must not be empty".to_string(),
@@ -220,27 +237,16 @@ impl JournalEngine {
 
         let dev = replay::open_device(&config.path, config.size_bytes, config.direct_io)?;
         let superblock = replay::load_or_init_superblock(&dev.file, dev.ring_data_bytes)?;
-        let mut outcome = replay::scan_from_tail(&dev.file, superblock, max_batch_bytes)?;
-        let previous_owner = if outcome.clean_boundary
-            && incarnation != 0
-            && incarnation != superblock.owner_incarnation
-        {
-            superblock.owner_incarnation
-        } else {
-            0
-        };
-        if incarnation != 0 || superblock.owner_incarnation != 0 {
-            replay::checkpoint_owner(&dev.file, &mut outcome.superblock, incarnation)?;
-        }
+        let outcome = replay::scan_from_tail(&dev.file, superblock, max_batch_bytes)?;
 
         // Restore per-extent LSN pins for every recovered batch so ring tail cannot
         // overwrite recovered data before `ExtentNode` flushes or truncates it.
         let mut tracker = ExtentPinTracker::new();
         for batch in &outcome.batches {
             for rec in &batch.records {
-                let (sid, eid) = rec.stream_extent();
-                tracker.pin(sid, eid, batch.batch_lsn, batch.end_lsn);
+                tracker.record(rec, batch.batch_lsn, batch.end_lsn);
             }
+            tracker.commit_copies(batch.end_lsn);
         }
 
         let ring_data_bytes = outcome.superblock.ring_data_bytes;
@@ -340,7 +346,6 @@ impl JournalEngine {
         };
 
         let engine = Self {
-            previous_owner,
             tx,
             #[cfg(target_os = "linux")]
             wakeup,
@@ -363,15 +368,6 @@ impl JournalEngine {
         #[cfg(target_os = "linux")]
         if let Some(ref w) = self.wakeup {
             w.wake();
-        }
-    }
-
-    /// Prior process identity only for an intact checkpoint and a clean replay boundary.
-    pub fn previous_owner(&self) -> u64 {
-        if self.is_impaired() {
-            0
-        } else {
-            self.previous_owner
         }
     }
 
@@ -441,7 +437,9 @@ impl JournalEngine {
             });
         }
         let needed = format::align_up_4k(BATCH_HEADER_SIZE + total_encoded_bytes) as u64;
-        let safety_needed = needed.saturating_add(self.max_batch_bytes as u64);
+        // PadWrap plus one dedicated marker-cleaning block. Application
+        // batches cannot consume the last block even under queue pressure.
+        let safety_needed = needed.saturating_add(self.max_batch_bytes as u64 + BLOCK_SIZE as u64);
         let reserve_bytes = needed;
 
         loop {
@@ -477,13 +475,12 @@ impl JournalEngine {
     }
 
     /// Fast fail-closed admission check verifying that the ring buffer has room
-    /// for `approx_payload_bytes` (plus worst-case `AppendEntries` + `InitExtent`
+    /// for `approx_payload_bytes` (plus worst-case `AppendEntries`
     /// metadata) without holding a reservation. Prefer [`Self::reserve`] when
     /// mutating RAM before calling [`Self::submit_reserved_batch`].
     pub fn check_writable(&self, approx_payload_bytes: usize) -> Result<(), JournalError> {
         let est_single = JournalRecord::append_entries_encoded_len(approx_payload_bytes, 1);
-        let est_total = est_single.saturating_add(JournalRecord::INIT_EXTENT_ENCODED_LEN);
-        let _res = self.reserve(est_total, est_single)?;
+        let _res = self.reserve(est_single, est_single)?;
         Ok(())
     }
 

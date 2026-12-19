@@ -190,6 +190,13 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
         .await
         .unwrap();
     let (_, _, pri_addr) = sm.wait_stream_ready(jsid).await.unwrap();
+    for node in &nodes {
+        assert_eq!(
+            journal_writes(node),
+            u64::from(node.addr().to_string() == pri_addr),
+            "activation must wait for exactly one primary marker before any append"
+        );
+    }
     for seq in 0..30u64 {
         cluster
             .append(jsid, Bytes::from(format!("j-rec-{seq}")))
@@ -964,7 +971,7 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
         .unwrap();
     sm.wait_stream_ready(quiet_sid).await.unwrap();
 
-    // Stream C: completely empty idle JournalS3 stream — verifies lazy InitExtent never pins tail.
+    // Stream C: the cleaner must copy its marker instead of sealing or discarding it.
     let empty_sid = sm
         .create_stream(
             "empty-idle-stream",
@@ -975,7 +982,7 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
         )
         .await
         .unwrap();
-    sm.wait_stream_ready(empty_sid).await.unwrap();
+    let (_, empty_epoch, _) = sm.wait_stream_ready(empty_sid).await.unwrap();
 
     const QUIET_COUNT: u64 = 5;
     for seq in 0..QUIET_COUNT {
@@ -1040,11 +1047,21 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
         "quiet Stream A extent 1 must be proactively sealed and flushed to S3 despite flush_interval_secs=0"
     );
 
-    // Empty idle Stream C must NOT have been sealed (lazy InitExtent never pinned the ring).
+    assert!(
+        en.store()
+            .journal()
+            .unwrap()
+            .stats()
+            .relocated_markers_total
+            .load(Ordering::Relaxed)
+            >= 2
+    );
+    // Cleaning must not change the logical extent or epoch.
     let empty_exts = sm.describe_stream(empty_sid, 10).await.unwrap();
     assert_eq!(empty_exts.len(), 1);
     assert_eq!(empty_exts[0].state, ExtentState::Mutable);
     assert_eq!(empty_exts[0].end_offset, 0);
+    assert_eq!(empty_exts[0].epoch, empty_epoch);
 
     // Abrupt crash + restart -> 100% of Stream A and Stream B records must survive (RPO = 0).
     en.kill();
@@ -1052,6 +1069,9 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
     let en2 = ExtentNode::start(cfg).await;
     wait_nodes_alive(&sm_addr, 1).await;
 
+    // The retained empty marker must be sufficient to seal without repair.
+    let (next_empty, _) = sm.seal(empty_sid, empty_epoch).await.unwrap();
+    assert!(next_empty.0 > empty_epoch.0);
     // Trigger epoch recovery on hot Stream B so its final mutable extent replays from journal to S3.
     let (hot_ep2, _) = sm.seal(hot_sid, hot_ep1).await.unwrap();
     assert!(hot_ep2.0 > hot_ep1.0);

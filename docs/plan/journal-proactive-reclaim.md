@@ -6,20 +6,21 @@ In `components/journal` (`2a2de2a`), the durability safety invariant already hol
 
 This plan wires proactive tail reclamation across `components/journal` and `components/extent-node` with zero new pointer complexity:
 
-1. **Lazy `InitExtent` on first append**: Stop writing `InitExtent` on empty `RegisterExtent` / rollover; emit `InitExtent` lazily alongside the first `AppendEntries` for each extent so empty/idle `JournalS3` streams never pin `tail_lsn`.
+1. **Eager `InitExtent` and relocation**: [Eager initialization and safe reclamation](eager-journal-initialization.md) supersedes the original first-append policy. Empty markers are live recovery evidence, not disposable records.
 2. **High-watermark reclaim discovery in `components/journal`**: Track a reclaim horizon (`reclaim_high_watermark = 80%` of `ring_data_bytes` by default) in `ExtentPinTracker`, emit pinned tail `(StreamId, ExtentId)` targets with a per-extent cooldown via `CompletionSink::on_reclaim_needed`, and account for in-channel queued bytes in `check_writable`.
-3. **Non-blocking `SealReason::JournalReclaim` worker in `components/extent-node`**: Handle every signaled `(StreamId, ExtentId)` off the `en-journal-uring` reactor thread — sealing non-empty `Mutable` extents, re-enqueuing `Immutable` extents to `S3Flusher`, or directly unpinning already-`Flushed`/absent extents so `tail_lsn` always advances ahead of `write_index`.
+3. **Non-blocking `SealReason::JournalReclaim` worker in `components/extent-node`**: Handle every signaled `(StreamId, ExtentId)` off the `en-journal-uring` reactor thread — sealing non-empty `Mutable` extents, re-enqueuing `Immutable` extents to `S3Flusher`, or unpinning confirmed `Flushed` extents so `tail_lsn` always advances ahead of `write_index`.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     Hot["Hot JournalS3 Streams (filling ring >= 80%)"] --> Reactor["en-journal-uring Reactor"]
+    Reactor -->|"idle marker: copy, sync, checkpoint"| Reactor
     Reactor -->|"used >= high_watermark"| Tracker["ExtentPinTracker::collect_reclaim_candidates(horizon, cooldown)"]
     Tracker -->|"CompletionSink::on_reclaim_needed (non-blocking try_send)"| Worker["ExtentNode Reclaim Task"]
     Worker -->|"Mutable extent"| Seal["SealReason::JournalReclaim -> Rollover + UpdateExtentSealed"]
     Worker -->|"Immutable extent"| Flush["S3Flusher (re-enqueue if idle)"]
-    Worker -->|"Flushed / Absent"| Unpin["JournalEngine::unpin_extent"]
+    Worker -->|"Confirmed Flushed"| Unpin["JournalEngine::unpin_extent"]
     Seal --> Flush
     Flush -->|"UpdateExtentFlushed ACK"| Unpin
     Unpin -->|"advance tail_lsn + ping-pong superblock"| Reactor
@@ -40,17 +41,14 @@ flowchart LR
   - After advancing `next_write_lsn` on each batch (and whenever `RingFull` is encountered inside the reactor), compute `high_water = (ring_bytes as f64 * reclaim_high_watermark_ratio) as u64`.
   - When `next_write_lsn.saturating_sub(tail_lsn) >= high_water`, set `reclaim_horizon = next_write_lsn.saturating_sub(ring_bytes - reserve_target)` (targeting `~30%` free ring headroom so `tail_lsn` advances smoothly ahead of `write_index`), call `tracker.collect_reclaim_candidates(reclaim_horizon, now, cooldown, 32)`, and invoke `sink.on_reclaim_needed(&targets)`.
 
-## 2. Lazy `InitExtent` & Non-Blocking Reclaim Handler (`components/extent-node`)
+## 2. Eager initialization and non-blocking reclaim
 
-- **Lazy `InitExtent` on first append**:
-  - Add `journal_init_emitted: AtomicBool` on `Extent` ([components/extent-node/src/extent.rs](../../components/extent-node/src/extent.rs)) with `take_needs_journal_init() -> bool` (`!swap(true, AcqRel)`).
-  - Remove eager `InitExtent` emission on empty `RegisterExtent` ([components/extent-node/src/store/register.rs](../../components/extent-node/src/store/register.rs)) and empty successor creation in `seal_and_create_on_stream` ([components/extent-node/src/store/append/rollover.rs](../../components/extent-node/src/store/append/rollover.rs)).
-  - In Primary `JournalS3` append paths ([components/extent-node/src/store/append.rs](../../components/extent-node/src/store/append.rs), [components/extent-node/src/store/append/drain.rs](../../components/extent-node/src/store/append/drain.rs), [components/extent-node/src/store/append/raw_batch.rs](../../components/extent-node/src/store/append/raw_batch.rs)), when `ext.take_needs_journal_init()` is `true`, submit `JournalRecord::InitExtent` immediately before `JournalRecord::AppendEntries` (packed into the same group-commit batch). Result: empty `JournalS3` extents write `0` bytes and never pin the ring.
+- Reserve before creating a primary. The reactor relocates idle markers in log order and never moves a data-bearing pin. EN workers deal with data-bearing candidates only.
 - **`SealReason::JournalReclaim` & Reclaim Worker**:
   - Add `SealReason::JournalReclaim` in [components/extent-node/src/stream.rs](../../components/extent-node/src/stream.rs), handling it alongside `SealReason::TimeBasedFlush` in [components/extent-node/src/stream/lifecycle_and_seal.rs](../../components/extent-node/src/stream/lifecycle_and_seal.rs) (keeps `next_extent_capacity` unchanged, bypasses `flush_interval` age check in [components/extent-node/src/store/append/rollover.rs](../../components/extent-node/src/store/append/rollover.rs)).
   - Add a bounded `reclaim_tx: OnceLock<mpsc::Sender<(StreamId, ExtentId)>>` (capacity `1024`) on `ExtentNodeStore` ([components/extent-node/src/store/mod.rs](../../components/extent-node/src/store/mod.rs)) and implement `CompletionSink::on_reclaim_needed` via non-blocking `try_send` so `en-journal-uring` never blocks.
   - Spawn a lightweight Tokio worker in [components/extent-node/src/lib.rs](../../components/extent-node/src/lib.rs) (when `journal_path` is non-empty, terminated via `shutdown_tx`) that processes each `(stream_id, extent_id)`:
-    - Stream or extent absent, or extent already `Flushed` -> `store.unpin_journal_extent(stream_id, extent_id)`.
+    - Extent confirmed `Flushed` -> `store.unpin_journal_extent(stream_id, extent_id)`.
     - Extent is `Mutable` and non-empty -> submit `SealReason::JournalReclaim` via `submit_stream_op_inline`, then call `dispatch_seal_outcome(stream_id, &outcome)`.
     - Extent is `Immutable` (not yet `Flushed`) -> call `store.reconcile_unflushed_extents()` so it is guaranteed queued in `S3Flusher`.
   - Add counter `en_journal_reclaim_triggers_total` to Prometheus/OTLP metrics ([components/extent-node/src/metrics.rs](../../components/extent-node/src/metrics.rs), `prometheus.rs`, `otlp.rs`).

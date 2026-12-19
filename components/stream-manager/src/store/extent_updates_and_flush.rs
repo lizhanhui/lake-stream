@@ -381,7 +381,6 @@ impl StreamManagerStore {
                     epoch: extent.epoch,
                     node_addr: r.node_addr,
                     role: r.role,
-                    node_incarnation: 0,
                 })
                 .collect();
 

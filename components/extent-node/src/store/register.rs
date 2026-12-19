@@ -17,6 +17,35 @@ use crate::stream::{Stream, StreamWriterState};
 impl ExtentNodeStore {
     /// Handle RegisterExtent from StreamManager: assign this ExtentNode a role in broadcast replication.
     pub(crate) async fn handle_register_extent(&self, frame: Frame) -> Frame {
+        let init = match &frame.variable_header {
+            VariableHeader::RegisterExtent {
+                config,
+                role,
+                extent_id,
+                ..
+            } if *role == ROLE_PRIMARY && config.storage_class.uses_journal() => {
+                Some((config.stream_id, config.epoch, *extent_id))
+            }
+            _ => None,
+        };
+        let reply = self.register_extent(frame).await;
+        // No stream token, papaya guard or control lock crosses this wait.
+        if let Some((sid, epoch, eid)) = init
+            && !reply.is_error_response()
+            && (!self.wait_init(sid, epoch, eid).await || self.is_epoch_sealed(sid, epoch))
+        {
+            return Frame::register_extent_ack_error(
+                reply.request_id(),
+                sid,
+                eid,
+                ErrorCode::EpochSealed,
+                "journal initialization failed or epoch fenced",
+            );
+        }
+        reply
+    }
+
+    async fn register_extent(&self, frame: Frame) -> Frame {
         let request_id = frame.request_id();
         let (
             extent_id,
@@ -298,6 +327,18 @@ impl ExtentNodeStore {
                 );
             }
         }
+        let init = if storage_class.uses_journal()
+            && role == ROLE_PRIMARY
+            && !(prev_view.primary_replica_at(epoch).is_some()
+                && prev_view.find_extent(extent_id).is_some())
+        {
+            match self.reserve_init(stream_id, epoch, extent_id) {
+                Ok(ticket) => Some(ticket),
+                Err((code, msg)) => return err_frame(code, &msg),
+            }
+        } else {
+            None
+        };
         drop(prev_view);
 
         self.clear_older_forward_quarantine(stream_id, epoch);
@@ -385,6 +426,11 @@ impl ExtentNodeStore {
             }
         }
 
+        if let Some(ticket) = init
+            && let Err((code, msg)) = ticket.submit(stream)
+        {
+            return err_frame(code, &msg);
+        }
         if !ri.is_primary() {
             stream.deactivate_ack_queue();
         }

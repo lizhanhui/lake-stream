@@ -292,8 +292,7 @@ impl ExtentNodeStore {
                     let seq_cnt = usize::from(seq.is_enabled());
                     let single_enc =
                         journal::JournalRecord::append_entries_encoded_len(raw_len, seq_cnt);
-                    let total_enc = single_enc + journal::JournalRecord::INIT_EXTENT_ENCODED_LEN;
-                    match self.reserve_journal_bytes(total_enc, single_enc) {
+                    match self.reserve_journal_bytes(single_enc, single_enc) {
                         Ok(r) => Some(r),
                         Err((code, msg)) => {
                             let err = Frame::append_ack_error(
@@ -327,16 +326,7 @@ impl ExtentNodeStore {
                                 replica.required_secondary_acks(),
                                 self.replication_timeout,
                             );
-                            let mut j_recs = Vec::with_capacity(2);
-                            if let Some(init_rec) = self.build_journal_init_record(
-                                stream,
-                                &cur_view,
-                                eid,
-                                epoch,
-                                replica.replication_factor,
-                            ) {
-                                j_recs.push(init_rec);
-                            }
+                            let mut j_recs = Vec::with_capacity(1);
                             let raw_entries = state
                                 .active_writer_mut()
                                 .map(|w| {

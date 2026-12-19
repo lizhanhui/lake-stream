@@ -8,9 +8,8 @@ use log::{info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::{
-    PRIMARY_SEAL_PROBE_TIMEOUT, SealPrepareReply, SealProbeError, SealResolution,
-    SealResolutionSource, StreamManagerStore, resolve_secondary_seal_quorum,
-    seal_extent_node_pooled,
+    PRIMARY_SEAL_PROBE_TIMEOUT, SealPrepareReply, SealResolution, SealResolutionSource,
+    StreamManagerStore, resolve_secondary_seal_quorum, seal_extent_node_pooled,
 };
 
 impl StreamManagerStore {
@@ -105,12 +104,10 @@ impl StreamManagerStore {
 
         // Partition replicas into primary and secondaries.
         let mut primary_addr: Option<String> = None;
-        let mut assigned_owner = 0;
         let mut secondary_replicas: Vec<(String, u8)> = Vec::new();
         for replica in replicas {
             if replica.role == 0 {
                 primary_addr = Some(replica.node_addr.clone());
-                assigned_owner = replica.node_incarnation;
             } else {
                 secondary_replicas.push((replica.node_addr.clone(), replica.role));
             }
@@ -176,6 +173,15 @@ impl StreamManagerStore {
                 // IDP-002: Distinguish corrupt blob (fail seal) vs truncated-to-empty / empty live
                 // table (Replace(None) -> clears stale MySQL checkpoint to NULL).
                 let producer_state = match reply.producer_state.as_deref() {
+                    // An init-only replay has no new producer sequences. Do
+                    // not clear the checkpoint inherited at this boundary.
+                    _ if reply.recovered_from_journal
+                        && reply.start_offset == reply.end_offset
+                        && reply.end_offset == start_offset
+                        && reply.predecessors.is_empty() =>
+                    {
+                        common::producer_state::ProducerStateUpdate::Preserve
+                    }
                     Some(blob) if !blob.is_empty() => {
                         let truncated =
                             common::producer_state::truncate_producer_state_blob(blob, reply.end_offset)
@@ -209,7 +215,6 @@ impl StreamManagerStore {
 
         let mut unreachable_addrs: Vec<String> = Vec::new();
         let mut unknown_stream_addrs: Vec<String> = Vec::new();
-        let mut replayed_owner = 0;
         let mut journal_primary_fallback: Option<SealPrepareReply> = None;
         let mut probe_failure = if let Some(ref addr) = primary_addr {
             match tokio::time::timeout(
@@ -249,11 +254,7 @@ impl StreamManagerStore {
                         "Primary {addr} seal failed for stream {}, falling back to secondary quorum: {e}",
                         stream_id
                     );
-                    if let SealProbeError::Missing {
-                        previous_journal_owner,
-                    } = e
-                    {
-                        replayed_owner = previous_journal_owner;
+                    if matches!(e, StorageError::UnknownStream { .. }) {
                         unknown_stream_addrs.push(addr.clone());
                         PrimaryProbeFailure::UnknownStream
                     } else {
@@ -351,7 +352,7 @@ impl StreamManagerStore {
                     }
                 }
                 Err(e) => {
-                    if matches!(e, SealProbeError::Missing { .. }) {
+                    if matches!(e, StorageError::UnknownStream { .. }) {
                         unknown_stream_addrs.push(addr.clone());
                     } else {
                         all_secondaries_unknown_stream = false;
@@ -439,11 +440,7 @@ impl StreamManagerStore {
                                 "Full-timeout Primary retry to {addr} failed for stream {} epoch {}: {e}",
                                 stream_id, epoch
                             );
-                            if let SealProbeError::Missing {
-                                previous_journal_owner,
-                            } = e
-                            {
-                                replayed_owner = previous_journal_owner;
+                            if matches!(e, StorageError::UnknownStream { .. }) {
                                 unreachable_addrs.retain(|a| a != addr);
                                 unknown_stream_addrs.push(addr.clone());
                                 probe_failure = PrimaryProbeFailure::UnknownStream;
@@ -455,43 +452,6 @@ impl StreamManagerStore {
                 let all_replicas_unknown_stream = probe_failure
                     == PrimaryProbeFailure::UnknownStream
                     && all_secondaries_unknown_stream;
-
-                // An unflushed JournalS3 append cannot be ACKed without a
-                // pinned record on the assigned primary. Only a clean replay
-                // of that very process's journal can attest to absence. Never
-                // extrapolate from an unresponsive replica or a fresh disk.
-                if storage_class.uses_journal()
-                    && all_replicas_unknown_stream
-                    && assigned_owner != 0
-                    && replayed_owner == assigned_owner
-                    && let Some(row) = self.store.get_advance_transition(stream_id, epoch).await?
-                    && row.is_ready()
-                    && row.new_extent_id == Some(extent_id)
-                    && row.prev_end_offset == Some(start_offset)
-                    && let Some(active) = self.store.get_mutable_extent(stream_id).await?
-                    && active.epoch == epoch
-                    && active.extent_id == extent_id
-                    && active.start_offset == start_offset
-                    && active.end_offset == start_offset
-                {
-                    info!(
-                        "Sealing unwritten JournalS3 successor for stream {stream_id} epoch {epoch} at {start_offset} after verified primary replay"
-                    );
-                    return Ok(SealResolution {
-                        sealed_extent_id: extent_id,
-                        sealed_start_offset: start_offset,
-                        end_offset: start_offset,
-                        first_timestamp_ms: 0,
-                        max_timestamp_ms: 0,
-                        primary_lost_state: false,
-                        reconciled_extents: Vec::new(),
-                        failed_addrs: Vec::new(),
-                        producer_state: common::producer_state::ProducerStateUpdate::Preserve,
-                        data_loss: false,
-                        resolution_source: SealResolutionSource::NormalQuorum,
-                        lost_unflushed_extents: 0,
-                    });
-                }
 
                 // Automatic recovery for Memory/S3 when every replica affirmatively
                 // returned UnknownStream (confirmed full volatile RAM wipe; never

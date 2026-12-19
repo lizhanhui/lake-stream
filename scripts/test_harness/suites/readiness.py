@@ -222,14 +222,15 @@ class Trial:
 
     def drain(self):
         def empty():
-            # Used bytes include the uncheckpointed prefix even after the last unpin.
+            # Idle markers stay pinned and relocate. Only outstanding data
+            # and upload work must drain; a zero-length successor remains live.
             snapshot = self.sample()
             for node in self.nodes:
                 values = snapshot[node.name]
                 if values['s3_flush_in_flight'] or values['s3_flush_queued']:
                     return False
                 if values['journal_used_bytes']:
-                    if self.control(node)['observed'].get('journal.pins') != 0:
+                    if self.control(node)['observed'].get('journal.data_pins') != 0:
                         return False
             return True
         self.wait(empty, 'journal or upload backlog did not drain', self.suite.recovery_secs)

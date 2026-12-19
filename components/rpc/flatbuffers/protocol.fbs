@@ -381,8 +381,6 @@ table SealExtentNodeRespError {
     request_id: uint32;
     stream_id: uint32;
     error_code: ErrorCode = InternalError;
-    // UnknownStream only: prior owner of a cleanly replayed journal, or zero.
-    previous_journal_owner: uint64 = 0;
 }
 
 table SealExtentNodeCommit {
