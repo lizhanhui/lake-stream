@@ -268,10 +268,12 @@ async fn async_main() {
     let mut primary_dist: BTreeMap<String, usize> = BTreeMap::new();
 
     let rf = replication_factor();
+    let storage = std::env::var("BENCH_STORAGE_CLASS").unwrap_or_else(|_| "s3".into());
+    let storage = StorageClass::from_config_str(&storage).expect("invalid BENCH_STORAGE_CLASS");
     for i in 0..n_streams {
         let name = format!("{prefix}-{i}");
         let stream_id = sm_client
-            .open(&name, rf, StorageClass::S3, policy)
+            .open(&name, rf, storage, policy)
             .await
             .expect("open stream");
         let primary = sm_client
@@ -288,7 +290,7 @@ async fn async_main() {
     }
 
     info!(
-        "[setup] Opened {n_streams} S3 streams (RF={rf}, max_extent={}MiB); primary distribution: {primary_dist:?}",
+        "[setup] Opened {n_streams} {storage} streams (RF={rf}, max_extent={}MiB); primary distribution: {primary_dist:?}",
         max_cap / (1024 * 1024)
     );
 

@@ -100,14 +100,27 @@ class ReadinessTests(unittest.TestCase):
                 self.assertEqual({c['case_id'] for c in suite['cases']}, set(CASES))
             self.assertEqual(len(list(Path(out).glob('logs/*/*/events.json'))), 18)
 
+    def test_only_superseded_placements_may_be_skipped(self):
+        from test_harness.suites.readiness import verify_successor
+
+        pending = dict(kind='Advance', epoch=2, activation='Superseded', prev_end_offset=32)
+        ready = dict(pending, epoch=3, activation='Ready')
+        verify_successor(1, 3, [ready, pending])
+        for bad in ([ready], [ready, ready], [ready, dict(pending, activation='Ready')],
+                    [ready, dict(pending, activation='Pending')],
+                    [ready, dict(pending, prev_end_offset=31)],
+                    [pending, dict(ready, activation='Superseded')]):
+            with self.subTest(history=bad), self.assertRaises(AssertionError):
+                verify_successor(1, 3, bad)
+
     def test_range_proof(self):
         old = dict(id=1, ep=1, start=0, end=2, state='Flushed', key='object')
         tail = dict(id=2, ep=2, start=2, end=2, state='Mutable', key=None)
-        self.assertTrue(verify_ranges([old, tail], 2, epoch=1, ids=[1, 1]))
+        self.assertTrue(verify_ranges([old, tail], 2, successor_epoch=2, ids=[1, 1]))
         self.assertFalse(verify_ranges([dict(old, key=None), tail], 2))
         for bad in (dict(tail, ep=3), dict(tail, start=1), dict(tail, id=1)):
             with self.assertRaises(AssertionError):
-                verify_ranges([old, bad], 2, epoch=1)
+                verify_ranges([old, bad], 2, successor_epoch=2)
         with self.assertRaises(AssertionError):
             verify_ranges([old, tail], 2, ids=[1, 2])
 

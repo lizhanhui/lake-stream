@@ -42,11 +42,25 @@ def require(condition, message):
         raise AssertionError(message)
 
 
-def verify_ranges(rows, expected, *, epoch=None, ids=None):
+def verify_successor(previous, current, transitions):
+    """Only never-activated placements may be skipped between writable epochs."""
+    require(current > previous, 'seal did not advance')
+    chain = sorted((t for t in transitions if previous < t['epoch'] <= current
+                    and t['kind'] == 'Advance'), key=lambda t: t['epoch'])
+    require(len(chain) == current - previous, 'incomplete successor history')
+    for i, t in enumerate(chain, start=previous + 1):
+        require(t['epoch'] == i, 'missing or duplicate transition')
+        require(t['activation'] == ('Ready' if i == current else 'Superseded'),
+                f'unexpected activation at epoch {i}: {t["activation"]}')
+        require(t['prev_end_offset'] is not None and t['prev_end_offset'] == chain[0]['prev_end_offset'],
+                'replacement changed seal boundary')
+
+
+def verify_ranges(rows, expected, *, successor_epoch=None, ids=None):
     """Return False only for pending uploads; never silently discard metadata holes."""
     require(rows and rows[-1]["state"] == "Mutable", "missing mutable successor")
-    if epoch is not None:
-        require(rows[-1]["ep"] == epoch + 1, "not exactly one epoch transition")
+    if successor_epoch is not None:
+        require(rows[-1]["ep"] == successor_epoch, "mutable tail differs from seal result")
     cursor = 0
     previous = 0
     ready = True
@@ -236,11 +250,12 @@ class Trial:
             result.update(self.call('seal', sid=sid, ep=ep))
             return 'ep' in result
         self.wait(advance, 'seal did not complete', self.suite.recovery_secs)
-        require(result['ep'] == ep + 1, 'duplicate epoch transition')
+        if result['ep'] != ep + 1:
+            verify_successor(ep, result['ep'], self.call('transitions', sid=sid))
         return dict(sid=sid, ep=result['ep'], primary=result['primary'])
 
     def verify(self, sid, count, *, size=4096, ep=None, ids=None):
-        self.wait(lambda: verify_ranges(self.call('describe', sid=sid), count, epoch=ep, ids=ids),
+        self.wait(lambda: verify_ranges(self.call('describe', sid=sid), count, successor_epoch=ep, ids=ids),
                   'unflushed ACK ranges', self.suite.recovery_secs)
         verified = self.call('cold', sid=sid, size=size, timeout=180)['verified']
         require(verified == count > 0, 'incomplete cold read')
@@ -262,15 +277,17 @@ class Trial:
         primary = self.inv.host_by_en_addr(stream['primary'])
         self.hit(primary, 's3.upload')
         rows = self.call('describe', sid=sid)
-        require(len(rows) == 2 and rows[0]['state'] == 'Immutable' and not rows[0]['key']
-                and rows[1]['start'] == 32, 'missed unflushed commit window')
+        verify_ranges(rows, 32, successor_epoch=successor['ep'], ids=ids)
+        require(rows[0]['state'] == 'Immutable' and not rows[0]['key']
+                and rows[0]['end'] == 32, 'missed unflushed commit window')
         self.down(self.nodes)
         self.profile.startup_faults = {}
         self.up(self.nodes)
-        self.verify(sid, 32, ep=stream['ep'], ids=ids)
+        # Proactive failover can already have advanced the empty successor.
+        resumed = self.seal(successor)
+        self.verify(sid, 32, ep=resumed['ep'], ids=ids)
         self.drain()
-        # The second outage also fenced the now-empty successor.
-        self.write(self.seal(successor), 32, 1)
+        self.write(resumed, 32, 1)
 
     def pressure(self):
         self.arm(self.nodes, 's3.upload', fail=True)
@@ -334,13 +351,16 @@ class Trial:
         self.cluster.restart_stream_manager(leader)
         self.check_retry(stream, ids)
 
-    def check_retry(self, stream, ids):
+    def check_retry(self, stream, ids, epochs=None):
         successor = self.seal(stream)
+        if epochs is not None:
+            require(len(epochs) == 12 and {ep for ep in epochs if ep is not None} == {successor['ep']},
+                    f'conflicting concurrent seals: {epochs}')
         require(self.seal(stream) == successor, 'seal retry changed successor')
         stale = self.write(stream, len(ids), 1, allow_error=True)
         require(stale.get('error') in ('EpochSealed', 'EpochStale', 'NotPrimary', 'UnknownStream'),
                 f'old primary was not fenced: {stale}')
-        self.verify(stream['sid'], len(ids), ep=stream['ep'], ids=ids)
+        self.verify(stream['sid'], len(ids), ep=successor['ep'], ids=ids)
         self.write(successor, len(ids), 1)
 
     def failed_write(self):
@@ -360,7 +380,7 @@ class Trial:
         require(self.control(node)['observed'].get('journal.fatal') == 1, 'missing fatal I/O')
         self.outage()
         successor = self.seal(stream)
-        self.verify(stream['sid'], count, ep=stream['ep'], ids=ids)
+        self.verify(stream['sid'], count, ep=successor['ep'], ids=ids)
         self.write(successor, count, 1)
 
     def concurrent(self):
@@ -368,9 +388,7 @@ class Trial:
         ids = self.write(stream, 0, 32)['ids']
         self.outage()
         epochs = self.call('race', sid=stream['sid'], ep=stream['ep'])['epochs']
-        require(len(epochs) == 12 and {ep for ep in epochs if ep is not None} == {stream['ep'] + 1},
-                f'conflicting concurrent seals: {epochs}')
-        self.check_retry(stream, ids)
+        self.check_retry(stream, ids, epochs)
 
     def progress(self, active):
         files = [f"{self.root(self.driver)}/progress-{sid}" for sid in active]

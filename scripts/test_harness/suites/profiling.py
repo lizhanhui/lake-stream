@@ -438,6 +438,7 @@ class ProfilingSuite(SuiteRunner):
     """Runs micro-benchmarks, loopback, cluster S3, and Kafka benchmarks."""
 
     name = "profiling"
+    journal_s3 = False
 
     @classmethod
     def list_cases(cls) -> list[CaseSpec]:
@@ -534,10 +535,13 @@ class ProfilingSuite(SuiteRunner):
                     use_local_s3=True,
                     start_brokers=scenario.requires_brokers,
                     broker_default_rf=scenario.rf,
-                    broker_storage_class=1,
+                    enable_journal=self.journal_s3,
+                    size_journal_from_disk=self.journal_s3,
+                    broker_storage_class=2 if self.journal_s3 else 1,
                 )
-                self.cluster.start_cluster(backend, profile)
                 started_cluster = True
+                self.cluster.start_cluster(backend, profile)
+                env["BENCH_STORAGE_CLASS"] = "journal_s3" if self.journal_s3 else "s3"
                 sm_addr = self.cluster.inv.stream_managers()[0].sm_addr
                 env.update({
                     "STREAM_MANAGER_ADDR": sm_addr,
@@ -584,10 +588,25 @@ class ProfilingSuite(SuiteRunner):
                     float(t.get("s3_flushes_ok", 0.0)) for t in en_telemetry
                 )
 
+            if started_cluster and self.journal_s3 and not self.cluster.ssh.dry_run:
+                parsed["details"]["storage_class"] = "journal_s3"
+                parsed["details"]["journal_sizes"] = profile.journal_sizes
+                metrics["journal_bytes_written"] = sum(
+                    t["journal_bytes_written_total"] for t in en_telemetry
+                )
+                # The two 4 KiB superblocks are not part of the usable ring.
+                inv["journal_verified"] = (
+                    len(profile.journal_sizes) == len(ens)
+                    and {t["host"]: t["journal_capacity_bytes"] + 8192 for t in en_telemetry}
+                    == profile.journal_sizes
+                    and metrics["journal_bytes_written"] > 0
+                )
+
             if self.cluster.ssh.dry_run:
-                status = CaseStatus.PASS
+                status = CaseStatus.SKIP if self.journal_s3 else CaseStatus.PASS
             else:
-                ok = res.returncode == 0 and bool(inv.get("summary_found"))
+                ok = (res.returncode == 0 and bool(inv.get("summary_found"))
+                      and inv.get("journal_verified", True))
                 if scenario.kind == "kafka":
                     ok = ok and inv.get("produce_errors", 0) == 0 and inv.get("consume_errors", 0) == 0
                 status = CaseStatus.PASS if ok else CaseStatus.FAIL
@@ -622,3 +641,5 @@ class ProfilingSuite(SuiteRunner):
         finally:
             if started_cluster:
                 self.cluster.stop_cluster(fetch_logs_dir=case_log_dir)
+                if self.journal_s3 and profile.journal_sizes:
+                    self.cluster.reset_journal_files()

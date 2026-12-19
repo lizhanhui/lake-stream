@@ -201,11 +201,13 @@ async fn main() {
     let stream_manager_client = StreamClient::connect(&stream_manager_addr)
         .await
         .expect("connect to StreamManager");
+    let storage = std::env::var("BENCH_STORAGE_CLASS").unwrap_or_else(|_| "s3".into());
+    let storage = StorageClass::from_config_str(&storage).expect("invalid BENCH_STORAGE_CLASS");
     let stream_id = stream_manager_client
         .open(
             "bench-pipeline-cluster",
             replication_factor(),
-            StorageClass::S3,
+            storage,
             ExtentPolicy {
                 min_capacity: MIN_EXTENT_CAPACITY,
                 max_capacity: MAX_EXTENT_CAPACITY,

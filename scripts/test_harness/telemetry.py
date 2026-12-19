@@ -221,6 +221,9 @@ def collect_en_telemetry(
         "s3_flushes_ok": snap.s3_flushes_ok,
         "s3_flushes_error": snap.s3_flushes_error,
         "ack_timeouts_total": snap.ack_timeouts_total,
+        "journal_capacity_bytes": sum_metric(metrics, "en_journal_capacity_bytes"),
+        "journal_bytes_written_total": sum_metric(metrics, "en_journal_bytes_written_total"),
+        "journal_used_bytes": sum_metric(metrics, "en_journal_used_bytes"),
         "downstream_dropped_frames_total": snap.downstream_dropped_frames_total,
         "vma_count": float(snap.vma_count),
     }

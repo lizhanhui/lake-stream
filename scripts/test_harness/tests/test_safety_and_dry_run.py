@@ -19,6 +19,16 @@ CLUSTERS_DIR = _SCRIPTS_DIR / "test_harness" / "clusters"
 
 
 class SafetyAndDryRunTests(unittest.TestCase):
+    def test_disk_profile_requires_explicit_dedicated_farm(self) -> None:
+        args = ["run", "--cluster", str(CLUSTERS_DIR / "cloud-split.example.toml"),
+                "--profile-journal-s3", "--backend", "mysql"]
+        self.assertNotEqual(cli.main(args + ["--suite", "profiling"]), 0)
+        self.assertNotEqual(cli.main(args + ["--suite", "sla", "--dry-run"]), 0)
+        with tempfile.TemporaryDirectory() as out:
+            self.assertEqual(cli.main(args + ["--suite", "profiling", "--dry-run", "--out", out]), 0)
+            summary = json.loads((Path(out) / "results.json").read_text())["summary"]
+            self.assertEqual(summary["skip"], summary["total"])
+
     def test_blade_safety_rejects_missing_or_unbounded_timeout(self) -> None:
         with self.assertRaises(ChaosBladeSafetyError):
             validate_blade_create_args(["cpu", "fullload", "--cpu-percent", "90"], {22, 36000})

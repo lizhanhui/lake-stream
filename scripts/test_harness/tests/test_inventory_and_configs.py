@@ -31,6 +31,21 @@ CLUSTERS_DIR = _SCRIPTS_DIR / "test_harness" / "clusters"
 
 
 class InventoryAndConfigTests(unittest.TestCase):
+    def test_disk_profile_uses_per_node_space_without_changing_recovery(self) -> None:
+        from test_harness.cluster import profiling_ring_bytes
+
+        inv = load_inventory(CLUSTERS_DIR / "cloud-split.example.toml")
+        gib = 1024**3
+        self.assertEqual(profiling_ring_bytes(195 * gib + 123), 193 * gib)
+        with self.assertRaises(ValueError):
+            profiling_ring_bytes(2 * gib)
+        profile = ClusterProfile(enable_journal=True, size_journal_from_disk=True,
+                                 journal_sizes={"en1": 193 * gib, "en2": 191 * gib})
+        for name, expected in profile.journal_sizes.items():
+            cfg = render_extent_node_toml(inv, inv.host_by_name(name), "mysql", profile, "test")
+            self.assertEqual(tomllib.loads(cfg)["journal_size_bytes"], expected)
+        self.assertEqual(ClusterProfile().journal_size_bytes, 64 * 1024**2)
+
     def test_load_tx_3node_example_inventory(self) -> None:
         inv = load_inventory(CLUSTERS_DIR / "tx-3node.example.toml")
         self.assertEqual(inv.name, "tx-3node")
