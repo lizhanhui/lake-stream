@@ -1,12 +1,16 @@
-use common::config::DEFAULT_MAX_EXTENT_CAPACITY;
-use common::types::{Epoch, ExtentId, Offset, StreamId};
+use common::config::{DEFAULT_MAX_EXTENT_CAPACITY, MIN_EXTENT_CAPACITY_FLOOR};
+use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
-use tokio::sync::oneshot;
+use smallvec::SmallVec;
+use tokio::sync::oneshot::{self, Receiver};
 
 use super::{ExtentNodeStore, ForwardJob, StreamJob};
 use crate::metrics::EnLatencyPhase;
-use crate::stream::{ForwardInitOutcome, SecondaryGate, Stream, StreamWriterState};
+use crate::producer_state::unix_now_ms;
+use crate::stream::{
+    ForwardInitOutcome, OwnedLeaderGuard, SecondaryGate, Stream, StreamWriterState,
+};
 
 impl ExtentNodeStore {
     fn init_forward_target(frame: &Frame) -> Option<(ExtentId, Option<Epoch>)> {
@@ -66,9 +70,7 @@ impl ExtentNodeStore {
             _ => return,
         };
 
-        if !(common::config::MIN_EXTENT_CAPACITY_FLOOR..=DEFAULT_MAX_EXTENT_CAPACITY)
-            .contains(&extent_capacity)
-        {
+        if !(MIN_EXTENT_CAPACITY_FLOOR..=DEFAULT_MAX_EXTENT_CAPACITY).contains(&extent_capacity) {
             warn!(
                 "invalid ForwardInitExtent extent_capacity={extent_capacity} for stream={}, extent={}, epoch={} — quarantining",
                 stream_id, extent_id, epoch,
@@ -223,8 +225,8 @@ impl ExtentNodeStore {
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
-            Inline(Option<Frame>, Option<crate::stream::OwnedLeaderGuard>),
-            Queued(oneshot::Receiver<Option<Frame>>),
+            Inline(Option<Frame>, Option<OwnedLeaderGuard>),
+            Queued(Receiver<Option<Frame>>),
         }
 
         let step = {
@@ -331,7 +333,7 @@ impl ExtentNodeStore {
                         offset.0,
                         offset_span,
                         timestamp_ms,
-                        crate::producer_state::unix_now_ms(),
+                        unix_now_ms(),
                         self.producer_id_expiration_ms,
                     );
                 }
@@ -409,8 +411,8 @@ impl ExtentNodeStore {
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
-            Inline(Option<Frame>, Option<crate::stream::OwnedLeaderGuard>),
-            Queued(oneshot::Receiver<Option<Frame>>),
+            Inline(Option<Frame>, Option<OwnedLeaderGuard>),
+            Queued(Receiver<Option<Frame>>),
         }
 
         let step = {
@@ -476,10 +478,8 @@ impl ExtentNodeStore {
         }
 
         type ForwardEntry<'a> = (Offset, u64, u32, u64, &'a [u8]);
-        let mut records: smallvec::SmallVec<[ForwardEntry<'_>; 32]> =
-            smallvec::SmallVec::with_capacity(frames.len());
-        let mut seqs: smallvec::SmallVec<[(common::types::EntrySequence, u64, u32, u64); 32]> =
-            smallvec::SmallVec::new();
+        let mut records: SmallVec<[ForwardEntry<'_>; 32]> = SmallVec::with_capacity(frames.len());
+        let mut seqs: SmallVec<[(EntrySequence, u64, u32, u64); 32]> = SmallVec::new();
         for frame in frames {
             match &frame.variable_header {
                 VariableHeader::Forward {
@@ -517,7 +517,7 @@ impl ExtentNodeStore {
             }
             Ok(SecondaryGate::Applied(res)) => {
                 if !seqs.is_empty() {
-                    let now_ms = crate::producer_state::unix_now_ms();
+                    let now_ms = unix_now_ms();
                     for (seq, off, span, ts) in seqs {
                         stream.record_producer_committed_with_state(
                             state,
@@ -596,8 +596,8 @@ impl ExtentNodeStore {
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
-            Inline(Option<Frame>, Option<crate::stream::OwnedLeaderGuard>),
-            Queued(oneshot::Receiver<Option<Frame>>),
+            Inline(Option<Frame>, Option<OwnedLeaderGuard>),
+            Queued(Receiver<Option<Frame>>),
         }
 
         let step = {
@@ -714,9 +714,9 @@ impl ExtentNodeStore {
                         start_offset.0,
                         raw_entries,
                         entry_count,
-                        common::types::TimestampType::CreateTime,
+                        TimestampType::CreateTime,
                         0,
-                        crate::producer_state::unix_now_ms(),
+                        unix_now_ms(),
                         self.producer_id_expiration_ms,
                     );
                 }
@@ -916,8 +916,8 @@ impl ExtentNodeStore {
 
         #[allow(clippy::large_enum_variant)]
         enum Step {
-            Inline(Frame, Option<crate::stream::OwnedLeaderGuard>),
-            Queued(oneshot::Receiver<Frame>),
+            Inline(Frame, Option<OwnedLeaderGuard>),
+            Queued(Receiver<Frame>),
         }
 
         let step = {
@@ -962,7 +962,7 @@ impl ExtentNodeStore {
                 Frame::update_extent_error(
                     request_id,
                     stream_id,
-                    common::types::ErrorCode::InternalError,
+                    ErrorCode::InternalError,
                     "stream leader cancelled or panicked",
                 )
             }),

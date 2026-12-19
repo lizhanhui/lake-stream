@@ -10,11 +10,17 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+use common::stats::StatsLevel;
+use journal::{JournalError, JournalRecord, JournalReservation};
+use papaya::HashMap;
+use parking_lot::Mutex;
+use tokio::sync::Notify;
 pub(crate) use types::{AppendJob, ForwardJob, StreamJob, StreamOps, UrgentHealEvent};
 pub use types::{ExtentUpdate, ReplicaInfo};
 
-use std::sync::OnceLock;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
 use common::config::{
@@ -23,7 +29,7 @@ use common::config::{
     DEFAULT_PRODUCER_ID_EXPIRATION_MS, DEFAULT_S3_FAILOVER_ERROR_THRESHOLD,
 };
 use common::hasher::IdentityBuildHasher;
-use common::types::{Epoch, ErrorCode, ExtentId, Opcode, StreamId};
+use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, ExtentState, Opcode, StreamId};
 use log::warn;
 use rpc::frame::{Frame, VariableHeader};
 use server::handler::RequestHandler;
@@ -32,12 +38,14 @@ use tokio::sync::mpsc::Sender;
 
 use crate::ack_queue::DEFAULT_REPLICATION_TIMEOUT;
 use crate::downstream::DownstreamPool;
-use crate::extent::ArenaBudget;
+use crate::extent::{ArenaBudget, ENTRY_HEADER_SIZE, decode_entry_header};
 use crate::metrics::{ExtentNodeMetrics, ResourceMetricsSnapshot, ResourceSampler};
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
 use crate::s3_reader::S3ReadCache;
-use crate::stream::Stream;
+use crate::stream::SealReason::JournalReclaim;
+use crate::stream::{SealOutcome, Stream, StreamView, StreamWriterState};
+use crate::stream_manager_client::generate_incarnation_id;
 
 // ── ExtentNodeStore ──────────────────────────────────────────────────────────
 
@@ -51,20 +59,20 @@ pub struct ExtentNodeStore {
     /// Per-stream data with fine-grained locking.
     /// Uses `IdentityBuildHasher` — StreamId is a server-assigned u32, so the
     /// identity hash (no mixing) is safe and eliminates ~15 ns of SipHash per lookup.
-    pub(crate) streams: papaya::HashMap<StreamId, Arc<Stream>, IdentityBuildHasher>,
+    pub(crate) streams: HashMap<StreamId, Arc<Stream>, IdentityBuildHasher>,
     /// Epoch in which a Secondary rejected replication and must remain excluded.
     /// Lock-free `papaya::HashMap` with identity hashing so Secondary hot-path
     /// checks never contend on a global Mutex across streams/cores.
-    pub(crate) forward_quarantine: papaya::HashMap<StreamId, Epoch, IdentityBuildHasher>,
+    pub(crate) forward_quarantine: HashMap<StreamId, Epoch, IdentityBuildHasher>,
     /// Store-level monotonic highest sealed epoch per stream (persisted even for
     /// absent streams so fallback seals on uninitialized Secondaries permanently
     /// fence delayed old-epoch `ForwardInitExtent` / `Forward*` frames).
-    pub(crate) sealed_epochs: papaya::HashMap<StreamId, u64, IdentityBuildHasher>,
+    pub(crate) sealed_epochs: HashMap<StreamId, u64, IdentityBuildHasher>,
     /// Cold-path store mutex guarding stream-table creation/removal, absent-stream
     /// `sealed_epochs` fencing, and graceful-shutdown `rejecting_seal_prepare` admission.
     /// NEVER acquired by hot data paths (`handle_append`, `handle_read`, `handle_forward*`,
     /// or `drain_follower_jobs`).
-    pub(crate) control_lock: parking_lot::Mutex<()>,
+    pub(crate) control_lock: Mutex<()>,
     /// Direct TCP connection pool for broadcast replication (None for standalone/test mode).
     /// Initialized via `set_downstream()` after construction (OnceLock breaks circular dep).
     pub(crate) downstream: OnceLock<Arc<DownstreamPool>>,
@@ -82,11 +90,11 @@ pub struct ExtentNodeStore {
     /// Streams whose startup journal reconstruction failed (e.g. arena OOM or
     /// replication error). Their journal pins are preserved rather than unpinned
     /// by `handle_journal_reclaim` until resolved.
-    pub(crate) corrupt_journal_streams: parking_lot::Mutex<std::collections::HashSet<StreamId>>,
+    pub(crate) corrupt_journal_streams: Mutex<HashSet<StreamId>>,
     /// Signaled when the local journal suffers a fatal disk I/O error so
     /// `StreamManagerClient` immediately re-sends `Connect(journal_enabled = false)`
     /// to withdraw `JournalS3` Primary placement eligibility.
-    pub(crate) journal_impaired_notify: Arc<tokio::sync::Notify>,
+    pub(crate) journal_impaired_notify: Arc<Notify>,
     /// Channel to send ExtentUpdate notifications to SM (Primary only).
     /// The SM connection task receives these and sends UPDATE_EXTENT frames.
     pub(crate) update_tx: Option<Sender<ExtentUpdate>>,
@@ -134,13 +142,13 @@ pub struct ExtentNodeStore {
     /// Weak self-reference wired when the store is wrapped in `Arc<ExtentNodeStore>`
     /// (propagated to each created `Stream` so abnormal `LeaderGuard` /
     /// `OwnedLeaderGuard` drops can spawn the real follower drainer).
-    pub(crate) self_ref: OnceLock<std::sync::Weak<Self>>,
+    pub(crate) self_ref: OnceLock<Weak<Self>>,
 }
 
 /// Bridges contiguous durable completions from `components/journal` back into
 /// `ExtentNodeStore` without creating an `Arc` cycle or coupling `journal` to `extent-node`.
 pub(crate) struct ExtentNodeJournalSink {
-    store: std::sync::Weak<ExtentNodeStore>,
+    store: Weak<ExtentNodeStore>,
 }
 
 impl ExtentNodeJournalSink {
@@ -181,18 +189,18 @@ impl ExtentNodeStore {
     /// Create a new store in standalone mode (no replication) with default arena capacity.
     pub fn new() -> Self {
         Self {
-            incarnation_id: crate::stream_manager_client::generate_incarnation_id(),
-            streams: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            forward_quarantine: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            sealed_epochs: papaya::HashMap::with_hasher(IdentityBuildHasher),
-            control_lock: parking_lot::Mutex::new(()),
+            incarnation_id: generate_incarnation_id(),
+            streams: HashMap::with_hasher(IdentityBuildHasher),
+            forward_quarantine: HashMap::with_hasher(IdentityBuildHasher),
+            sealed_epochs: HashMap::with_hasher(IdentityBuildHasher),
+            control_lock: Mutex::new(()),
             downstream: OnceLock::new(),
             urgent_heal_tx: OnceLock::new(),
             s3_client: OnceLock::new(),
             journal: OnceLock::new(),
             reclaim_tx: OnceLock::new(),
-            corrupt_journal_streams: parking_lot::Mutex::new(std::collections::HashSet::new()),
-            journal_impaired_notify: Arc::new(tokio::sync::Notify::new()),
+            corrupt_journal_streams: Mutex::new(HashSet::new()),
+            journal_impaired_notify: Arc::new(Notify::new()),
             update_tx: None,
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             last_snapshot_appends: AtomicU64::new(0),
@@ -217,7 +225,7 @@ impl ExtentNodeStore {
     }
 
     /// Set the runtime statistics level for append latency histograms.
-    pub fn set_stats_level(&self, level: common::stats::StatsLevel) {
+    pub fn set_stats_level(&self, level: StatsLevel) {
         self.metrics.latency.set_level(level);
     }
 
@@ -250,18 +258,18 @@ impl ExtentNodeStore {
     pub(crate) fn build_journal_init_record(
         &self,
         stream: &Stream,
-        view: &crate::stream::StreamView,
+        view: &StreamView,
         extent_id: ExtentId,
         epoch: Epoch,
         replication_factor: u8,
-    ) -> Option<journal::JournalRecord> {
+    ) -> Option<JournalRecord> {
         let (start_offset, extent_capacity) = stream
             .with_extent(extent_id, |ext| {
                 ext.take_needs_journal_init()
                     .then_some((ext.start_offset.0, ext.capacity()))
             })
             .flatten()?;
-        Some(journal::JournalRecord::InitExtent {
+        Some(JournalRecord::InitExtent {
             stream_id: stream.id,
             epoch,
             extent_id,
@@ -269,7 +277,7 @@ impl ExtentNodeStore {
             extent_capacity,
             replication_factor,
             timestamp_type: view.timestamp_type,
-            policy: common::types::ExtentPolicy {
+            policy: ExtentPolicy {
                 cache: view.max_extents as u16,
                 min_capacity: view.min_extent_capacity,
                 max_capacity: view.max_extent_capacity,
@@ -295,18 +303,18 @@ impl ExtentNodeStore {
     pub(crate) fn execute_journal_reclaim_seal(
         &self,
         stream: &Stream,
-        state: &mut crate::stream::StreamWriterState,
+        state: &mut StreamWriterState,
         target_extent_id: ExtentId,
-    ) -> crate::stream::SealOutcome {
+    ) -> SealOutcome {
         let is_target_mutable_non_empty = stream
             .with_extent(target_extent_id, |ext| {
-                ext.state() == common::types::ExtentState::Mutable && ext.bytes_written() > 0
+                ext.state() == ExtentState::Mutable && ext.bytes_written() > 0
             })
             .unwrap_or(false);
         if !is_target_mutable_non_empty {
-            return crate::stream::SealOutcome::Skipped;
+            return SealOutcome::Skipped;
         }
-        self.seal_and_create_on_stream(stream, state, crate::stream::SealReason::JournalReclaim)
+        self.seal_and_create_on_stream(stream, state, JournalReclaim)
     }
 
     /// Process a single proactive journal tail-reclamation target off the reactor thread.
@@ -339,11 +347,11 @@ impl ExtentNodeStore {
                 // Already evicted/absent or already flushed to S3 — unpin immediately.
                 self.unpin_journal_extent(stream_id, extent_id);
             }
-            Some((common::types::ExtentState::Mutable, false, 0)) => {
+            Some((ExtentState::Mutable, false, 0)) => {
                 // Empty active extent has no user data to lose — unpin immediately.
                 self.unpin_journal_extent(stream_id, extent_id);
             }
-            Some((common::types::ExtentState::Mutable, false, _)) => {
+            Some((ExtentState::Mutable, false, _)) => {
                 let outcome = self
                     .submit_stream_op_inline(
                         &stream,
@@ -357,7 +365,7 @@ impl ExtentNodeStore {
                     self.dispatch_seal_outcome(stream_id, &outcome);
                 }
             }
-            Some((common::types::ExtentState::Immutable, false, _)) => {
+            Some((ExtentState::Immutable, false, _)) => {
                 // Already sealed; ensure S3 flush is enqueued if a prior try_send was dropped.
                 self.reconcile_unflushed_extents();
             }
@@ -407,7 +415,7 @@ impl ExtentNodeStore {
     }
 
     #[inline]
-    pub(crate) fn journal_impaired_notify(&self) -> Arc<tokio::sync::Notify> {
+    pub(crate) fn journal_impaired_notify(&self) -> Arc<Notify> {
         Arc::clone(&self.journal_impaired_notify)
     }
 
@@ -449,7 +457,7 @@ impl ExtentNodeStore {
         &self,
         total_encoded_bytes: usize,
         max_single_record_bytes: usize,
-    ) -> Result<journal::JournalReservation<'_>, (ErrorCode, String)> {
+    ) -> Result<JournalReservation<'_>, (ErrorCode, String)> {
         let Some(j) = self.journal.get() else {
             return Err((
                 ErrorCode::ResourceExhausted,
@@ -458,12 +466,8 @@ impl ExtentNodeStore {
         };
         j.reserve(total_encoded_bytes, max_single_record_bytes)
             .map_err(|e| match e {
-                journal::JournalError::RecordTooLarge { .. } => {
-                    (ErrorCode::PayloadTooLarge, e.to_string())
-                }
-                journal::JournalError::RingFull { .. } => {
-                    (ErrorCode::ResourceExhausted, e.to_string())
-                }
+                JournalError::RecordTooLarge { .. } => (ErrorCode::PayloadTooLarge, e.to_string()),
+                JournalError::RingFull { .. } => (ErrorCode::ResourceExhausted, e.to_string()),
                 other => (ErrorCode::InternalError, other.to_string()),
             })
     }
@@ -473,8 +477,8 @@ impl ExtentNodeStore {
     #[inline]
     pub(crate) fn submit_journal_reserved(
         &self,
-        reservation: journal::JournalReservation<'_>,
-        records: Vec<journal::JournalRecord>,
+        reservation: JournalReservation<'_>,
+        records: Vec<JournalRecord>,
     ) -> Result<(), (ErrorCode, String)> {
         let Some(j) = self.journal.get() else {
             return Err((
@@ -484,12 +488,8 @@ impl ExtentNodeStore {
         };
         j.submit_reserved_batch(reservation, records)
             .map_err(|e| match e {
-                journal::JournalError::RecordTooLarge { .. } => {
-                    (ErrorCode::PayloadTooLarge, e.to_string())
-                }
-                journal::JournalError::RingFull { .. } => {
-                    (ErrorCode::ResourceExhausted, e.to_string())
-                }
+                JournalError::RecordTooLarge { .. } => (ErrorCode::PayloadTooLarge, e.to_string()),
+                JournalError::RingFull { .. } => (ErrorCode::ResourceExhausted, e.to_string()),
                 other => (ErrorCode::InternalError, other.to_string()),
             })
     }
@@ -522,12 +522,10 @@ impl ExtentNodeStore {
         let mut max_single = 0usize;
         let mut pos = 0usize;
         for _ in 0..entry_count {
-            let (len, _, _) = crate::extent::decode_entry_header(&raw_payload[pos..]);
-            let entry_bytes = crate::extent::ENTRY_HEADER_SIZE + len;
-            let single_enc = journal::JournalRecord::append_entries_encoded_len(
-                entry_bytes,
-                usize::from(has_seqs),
-            );
+            let (len, _, _) = decode_entry_header(&raw_payload[pos..]);
+            let entry_bytes = ENTRY_HEADER_SIZE + len;
+            let single_enc =
+                JournalRecord::append_entries_encoded_len(entry_bytes, usize::from(has_seqs));
             if single_enc > max_single {
                 max_single = single_enc;
             }
@@ -535,10 +533,8 @@ impl ExtentNodeStore {
         }
         let seq_cnt = if has_seqs { entry_count as usize } else { 0 };
         let chunks = (raw_payload.len() / max_rec.saturating_sub(128).max(1)) + 1;
-        let total_enc = journal::JournalRecord::INIT_EXTENT_ENCODED_LEN
-            + chunks * 53
-            + seq_cnt * 14
-            + raw_payload.len();
+        let total_enc =
+            JournalRecord::INIT_EXTENT_ENCODED_LEN + chunks * 53 + seq_cnt * 14 + raw_payload.len();
         Ok((total_enc, max_single))
     }
 
@@ -548,7 +544,7 @@ impl ExtentNodeStore {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_chunked_journal_append_records(
         &self,
-        out: &mut Vec<journal::JournalRecord>,
+        out: &mut Vec<JournalRecord>,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
@@ -567,17 +563,16 @@ impl ExtentNodeStore {
         }
         let has_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
         let full_seq_cnt = if has_seqs { sequences.len() } else { 0 };
-        if journal::JournalRecord::append_entries_encoded_len(raw_arena_slice.len(), full_seq_cnt)
-            <= max_rec
+        if JournalRecord::append_entries_encoded_len(raw_arena_slice.len(), full_seq_cnt) <= max_rec
         {
             let mut total_span = 0u32;
             let mut pos = 0usize;
             for _ in 0..entry_count {
-                let (len, _, span) = crate::extent::decode_entry_header(&raw_arena_slice[pos..]);
+                let (len, _, span) = decode_entry_header(&raw_arena_slice[pos..]);
                 total_span = total_span.saturating_add(span);
-                pos += crate::extent::ENTRY_HEADER_SIZE + len;
+                pos += ENTRY_HEADER_SIZE + len;
             }
-            out.push(journal::JournalRecord::AppendEntries {
+            out.push(JournalRecord::AppendEntries {
                 stream_id,
                 epoch,
                 extent_id,
@@ -608,8 +603,8 @@ impl ExtentNodeStore {
             let mut chunk_count = 0u32;
 
             while idx < entry_count as usize {
-                let (len, _, span) = crate::extent::decode_entry_header(&raw_arena_slice[pos..]);
-                let entry_bytes = crate::extent::ENTRY_HEADER_SIZE + len;
+                let (len, _, span) = decode_entry_header(&raw_arena_slice[pos..]);
+                let entry_bytes = ENTRY_HEADER_SIZE + len;
                 let next_raw_len = (pos - chunk_start_pos) + entry_bytes;
                 let next_seq_cnt = if has_seqs {
                     (idx - chunk_start_idx) + 1
@@ -617,7 +612,7 @@ impl ExtentNodeStore {
                     0
                 };
                 let next_enc =
-                    journal::JournalRecord::append_entries_encoded_len(next_raw_len, next_seq_cnt);
+                    JournalRecord::append_entries_encoded_len(next_raw_len, next_seq_cnt);
                 if next_enc > max_rec {
                     if chunk_count == 0 {
                         return Err((
@@ -641,7 +636,7 @@ impl ExtentNodeStore {
             } else {
                 Vec::new()
             };
-            out.push(journal::JournalRecord::AppendEntries {
+            out.push(JournalRecord::AppendEntries {
                 stream_id,
                 epoch,
                 extent_id,
@@ -661,7 +656,7 @@ impl ExtentNodeStore {
     /// local `io_uring` reactor. Data records must use [`Self::reserve_journal_bytes`]
     /// + [`Self::submit_journal_reserved`].
     #[inline]
-    pub(crate) fn submit_journal_record(&self, record: journal::JournalRecord) {
+    pub(crate) fn submit_journal_record(&self, record: JournalRecord) {
         if let Some(j) = self.journal.get()
             && let Err(e) = j.submit(record)
         {
@@ -790,7 +785,7 @@ impl ExtentNodeStore {
     ///   is pending (e.g. an SM-fenced epoch).
     pub(crate) fn classify_immutable_append_error_view(
         &self,
-        view: &crate::stream::StreamView,
+        view: &StreamView,
     ) -> (ErrorCode, &'static str) {
         if let Some(d) = view.deferred_successor {
             if !self.backpressure_failover_grace.is_zero()
