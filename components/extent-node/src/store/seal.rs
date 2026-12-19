@@ -44,6 +44,7 @@ impl ExtentNodeStore {
         let extents = stream
             .report_extents(epoch)
             .into_iter()
+            .filter(|(eid, ..)| !self.init_pending(stream_id, epoch, *eid))
             .map(
                 |(extent_id, start, end_offset, state, first_timestamp_ms, max_timestamp_ms)| {
                     ExtentSummary {
@@ -66,35 +67,6 @@ impl ExtentNodeStore {
                 extents,
             },
             None,
-        )
-    }
-
-    fn missing_epoch_reply(
-        &self,
-        request_id: u32,
-        stream_id: common::types::StreamId,
-        epoch: Epoch,
-    ) -> Frame {
-        // A failed reconstruction is NOT an empty journal. Never attest to
-        // absence if this epoch (or a newer one) was present in memory.
-        let absent = self
-            .streams
-            .pin()
-            .get(&stream_id)
-            .is_none_or(|s| s.epoch().0 < epoch.0);
-        let previous_journal_owner = if absent && !self.is_corrupt_journal_stream(stream_id) {
-            self.journal().map_or(0, |j| j.previous_owner())
-        } else {
-            0
-        };
-        Frame::with_error_message(
-            VariableHeader::SealExtentNodeRespError {
-                request_id,
-                stream_id,
-                error_code: ErrorCode::UnknownStream,
-                previous_journal_owner,
-            },
-            "replica state missing for epoch",
         )
     }
 
@@ -152,38 +124,57 @@ impl ExtentNodeStore {
                 "seal for absent stream {} epoch {}: fenced epoch and returning UnknownStream",
                 stream_id, epoch
             );
-            return self.missing_epoch_reply(request_id, stream_id, epoch);
+            return Frame::seal_extent_node_resp_error(
+                request_id,
+                stream_id,
+                ErrorCode::UnknownStream,
+                "replica state missing for epoch (node restarted or uninitialized)",
+            );
         };
 
-        self.submit_stream_op_inline(
-            &stream,
-            |state| {
-                self.execute_seal_prepare_on_stream(
-                    &stream,
-                    state,
+        let response = self
+            .submit_stream_op_inline(
+                &stream,
+                |state| {
+                    self.execute_seal_prepare_on_stream(
+                        &stream,
+                        state,
+                        request_id,
+                        epoch,
+                        extent_id_from,
+                        req_start_offset,
+                    )
+                },
+                |reply| StreamOps::SealPrepare {
                     request_id,
                     epoch,
                     extent_id_from,
                     req_start_offset,
+                    reply,
+                },
+            )
+            .await
+            .unwrap_or_else(|| {
+                Frame::seal_extent_node_resp_error(
+                    request_id,
+                    stream_id,
+                    ErrorCode::InternalError,
+                    "stream leader cancelled or panicked",
                 )
-            },
-            |reply| StreamOps::SealPrepare {
-                request_id,
-                epoch,
-                extent_id_from,
-                req_start_offset,
-                reply,
-            },
-        )
-        .await
-        .unwrap_or_else(|| {
-            Frame::seal_extent_node_resp_error(
+            });
+        if let VariableHeader::SealExtentNodeResp { extent_id, .. } = &response.variable_header
+            && stream.storage_class().uses_journal()
+            && self.init_pending(stream_id, epoch, *extent_id)
+            && !self.wait_init(stream_id, epoch, *extent_id).await
+        {
+            return Frame::seal_extent_node_resp_error(
                 request_id,
                 stream_id,
                 ErrorCode::InternalError,
-                "stream leader cancelled or panicked",
-            )
-        })
+                "journal initialization was not durable",
+            );
+        }
+        response
     }
 
     /// Execute Phase 1 `SealExtentNodePrepare` with exclusive single-writer
@@ -231,8 +222,21 @@ impl ExtentNodeStore {
                             "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
                             stream_id, epoch
                         );
-                        return self.missing_epoch_reply(request_id, stream_id, epoch);
+                        return Frame::seal_extent_node_resp_error(
+                            request_id,
+                            stream_id,
+                            ErrorCode::UnknownStream,
+                            "replica state missing for epoch",
+                        );
                     };
+                if stream.is_recovered_from_journal_at(epoch) && extent_id.0 < extent_id_from.0 {
+                    return Frame::seal_extent_node_resp_error(
+                        request_id,
+                        stream_id,
+                        ErrorCode::UnknownStream,
+                        "replayed journal does not cover the requested extent",
+                    );
+                }
                 let producer_state = stream.cache_sealed_producer_state_with_state(
                     state,
                     extent_id,
@@ -784,6 +788,16 @@ impl ExtentNodeStore {
         if cur_epoch == epoch {
             stream.deactivate_ack_queue();
         }
+        if stream.storage_class().uses_journal() {
+            for ext in &stream.view().extents {
+                if ext.epoch == epoch
+                    && (ext.id.0 > extent_id.0
+                        || (ext.id == extent_id && end_offset == ext.start_offset.0))
+                {
+                    self.unpin_journal_extent(stream_id, ext.id);
+                }
+            }
+        }
         stream.prune_superseded_extents_in_epoch_with_state(state, epoch, extent_id);
         if cur_epoch.0 <= epoch.0 {
             stream.truncate_producer_state_with_state(state, end_offset);
@@ -812,6 +826,9 @@ impl ExtentNodeStore {
             flush_start_offset = ext.start_offset.0;
             ext.mark_quorum_sealed();
             ext.mark_sm_seal_acked();
+            if stream.storage_class().uses_journal() && end_offset == flush_start_offset {
+                ext.mark_flushed();
+            }
             let was_pending = ext.take_seal_flush_pending();
             if was_pending {
                 was_primary_for_epoch = true;
@@ -841,7 +858,7 @@ impl ExtentNodeStore {
         let mut flush_enqueue_failed = false;
         if !was_primary_for_epoch && is_s3 {
             // If `RegisterExtent(epoch + 1)` already advanced `view.epoch` AND the
-            // committed tail `extent_id` was an empty lazy `JournalS3` successor not
+            // committed tail `extent_id` was a `JournalS3` successor no longer
             // present in local RAM after replay, check predecessor extents at `epoch`
             // for pending Phase 1 / journal-recovery flushes so they still upload.
             let has_pending_pred =

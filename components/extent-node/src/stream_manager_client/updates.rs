@@ -328,6 +328,27 @@ impl StreamManagerClient {
             return Err(InternalSnafu { message: "injected notification failure" }.build()),
             if matches!(update, ExtentUpdate::Sealed { .. })
         );
+        // Includes retry, reconciliation and deferred successor notifications.
+        if let ExtentUpdate::Sealed {
+            stream_id,
+            epoch,
+            new_extent_id,
+            ..
+        } = update
+            && new_extent_id.0 != 0
+            && store.journal().is_some()
+            && store
+                .streams
+                .pin()
+                .get(stream_id)
+                .is_some_and(|s| s.storage_class().uses_journal())
+            && !store.wait_init(*stream_id, *epoch, *new_extent_id).await
+        {
+            return Err(InternalSnafu {
+                message: "successor initialization was not durable",
+            }
+            .build());
+        }
         let (frame, desc) = match update {
             ExtentUpdate::Sealed {
                 stream_id,
@@ -408,7 +429,11 @@ impl StreamManagerClient {
                         ..
                     } => {
                         store.mark_extent_sm_seal_acked(*stream_id, *sealed_extent_id);
-                        if epoch_active {
+                        if epoch_active && start_offset == end_offset {
+                            store
+                                .confirm_extent_flushed(*stream_id, *sealed_extent_id)
+                                .await;
+                        } else if epoch_active {
                             store.enqueue_acked_flush(
                                 *stream_id,
                                 *sealed_extent_id,

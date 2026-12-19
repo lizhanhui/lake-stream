@@ -65,6 +65,95 @@ fn make_append(sid: u32, epoch: u32, eid: u32, offset: u64, payload_len: usize) 
     }
 }
 
+fn marker(sid: u32) -> JournalRecord {
+    JournalRecord::InitExtent {
+        stream_id: StreamId(sid),
+        epoch: Epoch(1),
+        extent_id: ExtentId(1),
+        start_offset: 0,
+        extent_capacity: 65536,
+        replication_factor: 1,
+        timestamp_type: TimestampType::LogAppendTime,
+        policy: ExtentPolicy::default(),
+    }
+}
+
+#[test]
+fn marker_relocation_waits_for_durability_and_orders_first_append() {
+    let mut pins = crate::tracker::ExtentPinTracker::new();
+    let mut queue = std::collections::VecDeque::new();
+    let init = marker(1);
+    pins.record(&init, 0, 4096);
+    assert!(!pins.prepare_copy(&mut queue, 8192, 0));
+    assert!(pins.prepare_copy(&mut queue, 8192, 8192));
+    assert_eq!(queue.pop_front().unwrap().0, init);
+    pins.track_submission(&init, 8192, true);
+    pins.track_submission(&make_append(1, 1, 1, 0, 8), 12288, false);
+    assert!(!pins.commit_copies(8192));
+    assert_eq!(pins.reclaimable_tail_lsn(8192), 0);
+    assert!(pins.commit_copies(12288));
+    assert_eq!(pins.reclaimable_tail_lsn(16384), 8192);
+    assert!(!pins.prepare_copy(&mut queue, 16384, 16384));
+    // Never relocate past a record if a duplicate marker follows data.
+    pins.record(&init, 16384, 20480);
+    assert!(!pins.commit_copies(20480));
+    assert_eq!(pins.reclaimable_tail_lsn(20480), 8192);
+}
+
+#[test]
+fn retired_marker_cannot_be_resurrected_by_late_completion() {
+    let mut pins = crate::tracker::ExtentPinTracker::new();
+    let init = marker(1);
+    pins.record(&init, 0, 4096);
+    pins.track_submission(&init, 4096, true);
+    pins.unpin_stream(StreamId(1), 4096);
+    assert!(!pins.commit_copies(8192));
+    assert_eq!(pins.reclaimable_tail_lsn(8192), 8192);
+}
+
+#[test]
+fn marker_survives_repeated_wrap_and_first_append_on_both_engines() {
+    for force_portable_engine in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = JournalConfig {
+            path: dir.path().join("idle.ring"),
+            size_bytes: 1024 * 1024 + RING_DATA_OFFSET,
+            max_batch_bytes: 65536,
+            force_portable_engine,
+            ..JournalConfig::default()
+        };
+        let open = || {
+            JournalEngine::open_and_replay(cfg.clone(), Arc::new(RecordingSink::default())).unwrap()
+        };
+        let (engine, _) = open();
+        engine.submit(marker(1)).unwrap();
+        engine.flush_sync().unwrap();
+        for eid in 1..=100 {
+            engine.submit(make_append(2, 1, eid, 0, 30000)).unwrap();
+            engine.flush_sync().unwrap();
+            engine.unpin_extent(StreamId(2), ExtentId(eid));
+        }
+        assert!(
+            engine
+                .stats()
+                .relocated_markers_total
+                .load(Ordering::Relaxed)
+                >= 2
+        );
+        engine.submit(make_append(1, 1, 1, 0, 40)).unwrap();
+        engine.flush_sync().unwrap();
+        engine.shutdown();
+        let (again, batches) = open();
+        let records: Vec<_> = batches
+            .iter()
+            .flat_map(|b| &b.records)
+            .filter(|r| r.stream_extent().0 == StreamId(1))
+            .collect();
+        assert_eq!(records, vec![&marker(1), &make_append(1, 1, 1, 0, 40)]);
+        again.shutdown();
+    }
+}
+
 #[test]
 fn format_superblock_and_batch_header_round_trip() {
     // Verify canonical RFC 3720 CRC32C (Castagnoli / iSCSI) check value via crc-fast SIMD.
@@ -74,25 +163,10 @@ fn format_superblock_and_batch_header_round_trip() {
         ring_data_bytes: 16 * 1024 * 1024,
         superblock_seq: 7,
         tail_lsn: 8192,
-        owner_incarnation: 41,
     };
     let mut blk = vec![0u8; BLOCK_SIZE];
     sb.encode_into(&mut blk);
     assert_eq!(Superblock::decode(&blk), Some(sb));
-
-    let mut newer = vec![0u8; BLOCK_SIZE];
-    Superblock {
-        superblock_seq: 8,
-        ..sb
-    }
-    .encode_into(&mut newer);
-    newer[52..64].copy_from_slice(&blk[52..64]);
-    assert_eq!(Superblock::decode(&newer).unwrap().owner_incarnation, 0);
-
-    blk[52] ^= 1;
-    assert_eq!(Superblock::decode(&blk).unwrap().owner_incarnation, 0);
-    blk[52..64].fill(0);
-    assert_eq!(Superblock::decode(&blk).unwrap().owner_incarnation, 0);
 
     // Flip 1 bit -> CRC32C rejects.
     blk[40] ^= 0x01;
@@ -278,7 +352,7 @@ fn torn_write_crc_corruption_truncates_replay_cleanly_at_crash_boundary() {
     };
 
     let sink = Arc::new(RecordingSink::default());
-    let (engine, _) = JournalEngine::open_for_incarnation(cfg.clone(), sink, 41).unwrap();
+    let (engine, _) = JournalEngine::open_and_replay(cfg.clone(), sink).unwrap();
     for i in 0..5u64 {
         engine.submit(make_append(1, 1, 1, i, 2048)).unwrap();
         engine.flush_sync().unwrap();
@@ -301,8 +375,7 @@ fn torn_write_crc_corruption_truncates_replay_cleanly_at_crash_boundary() {
 
     // Replay must recover batches 0, 1, 2 cleanly and stop before torn batch #3.
     let sink2 = Arc::new(RecordingSink::default());
-    let (engine2, batches) = JournalEngine::open_for_incarnation(cfg, sink2, 42).unwrap();
-    assert_eq!(engine2.previous_owner(), 0);
+    let (engine2, batches) = JournalEngine::open_and_replay(cfg, sink2).unwrap();
     assert_eq!(batches.len(), 3, "must stop cleanly at corrupted batch #3");
     let offsets: Vec<u64> = batches
         .iter()
@@ -747,7 +820,6 @@ fn oversized_max_batch_bytes_config_and_on_disk_batch_fail_explicitly() {
         ring_data_bytes,
         superblock_seq: 0,
         tail_lsn: 0,
-        owner_incarnation: 0,
     };
     let mut sb_blk = vec![0u8; BLOCK_SIZE];
     sb.encode_into(&mut sb_blk);

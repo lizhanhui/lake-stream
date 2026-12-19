@@ -709,8 +709,7 @@ impl ExtentNodeStore {
             let raw_len = crate::extent::ENTRY_HEADER_SIZE + payload_len;
             let seq_cnt = usize::from(sequence.is_enabled());
             let single_enc = journal::JournalRecord::append_entries_encoded_len(raw_len, seq_cnt);
-            let total_enc = single_enc + journal::JournalRecord::INIT_EXTENT_ENCODED_LEN;
-            match self.reserve_journal_bytes(total_enc, single_enc) {
+            match self.reserve_journal_bytes(single_enc, single_enc) {
                 Ok(r) => Some(r),
                 Err((code, msg)) => {
                     let err = Frame::append_ack_error(
@@ -840,16 +839,7 @@ impl ExtentNodeStore {
         // enqueueing a PendingAck so a reactor failure fails the request explicitly
         // rather than parking an ack or committing an un-journaled sequence.
         if let Some(journal_res) = journal_reservation {
-            let mut j_recs = Vec::with_capacity(2);
-            if let Some(init_rec) = self.build_journal_init_record(
-                stream,
-                &view,
-                extent_id,
-                epoch,
-                replica.replication_factor,
-            ) {
-                j_recs.push(init_rec);
-            }
+            let mut j_recs = Vec::with_capacity(1);
             let raw_entries = state
                 .active_writer_mut()
                 .map(|w| {

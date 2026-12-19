@@ -466,15 +466,6 @@ impl ExtentNodeStore {
         // or enqueueing PendingAck so a reactor error fails closed explicitly.
         if let Some(journal_res) = journal_reservation {
             let mut j_recs = Vec::with_capacity(4);
-            if let Some(init_rec) = self.build_journal_init_record(
-                stream,
-                &view,
-                extent_id,
-                epoch,
-                replica.replication_factor,
-            ) {
-                j_recs.push(init_rec);
-            }
             let raw_slice = arena_slice.clone().unwrap_or_default();
             let seqs_slice: &[EntrySequence] = if has_idempotent_seqs {
                 eff_sequences

@@ -43,10 +43,33 @@ impl ExtentNodeStore {
             SealReason::ExtentFull | SealReason::JournalReclaim => {}
         }
 
+        let init = {
+            let view = stream.view();
+            if view.storage_class.uses_journal() {
+                match self.reserve_init(stream.id, view.epoch, view.next_extent_id) {
+                    Ok(ticket) => Some(ticket),
+                    // Under pressure reclaim must still be able to seal and
+                    // flush data without publishing an unjournaled successor.
+                    Err(_)
+                        if matches!(
+                            reason,
+                            SealReason::JournalReclaim | SealReason::ExtentFull
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(_) => return SealOutcome::Skipped,
+                }
+            } else {
+                None
+            }
+        };
+        let allow_successor = !stream.storage_class().uses_journal() || init.is_some();
         let t0 = std::time::Instant::now();
         let outcome = stream.seal_and_create_next_as_primary_with_state(
             state,
             reason,
+            allow_successor,
             self.producer_id_expiration_ms,
         );
         let seal_us = t0.elapsed().as_micros();
@@ -69,6 +92,12 @@ impl ExtentNodeStore {
                     });
                 }
                 drop(view);
+                if let Some(ticket) = init
+                    && let Err((_, msg)) = ticket.submit(stream)
+                {
+                    warn!("journal rollover failed for stream {stream_id}: {msg}");
+                    return SealOutcome::Skipped;
+                }
                 self.send_forward_checksum_on_stream(stream, stream_id, n.sealed_extent_id);
                 info!(
                     "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
@@ -149,7 +178,22 @@ impl ExtentNodeStore {
                 return None;
             }
         }
-        stream.try_create_deferred_successor_as_primary_with_state(state)
+        let init = {
+            let view = stream.view();
+            if view.storage_class.uses_journal() {
+                Some(
+                    self.reserve_init(stream.id, view.epoch, view.next_extent_id)
+                        .ok()?,
+                )
+            } else {
+                None
+            }
+        };
+        let notification = stream.try_create_deferred_successor_as_primary_with_state(state)?;
+        if let Some(ticket) = init {
+            ticket.submit(stream).ok()?;
+        }
+        Some(notification)
     }
 
     /// Post-resume notification dispatch (outside `&mut StreamWriterState`).

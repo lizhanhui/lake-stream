@@ -655,16 +655,25 @@ impl Stream {
     }
 
     pub fn seal_and_create_next(&self, reason: SealReason) -> SealOutcome {
-        self.with_standalone_state(|state| self.seal_and_create_next_inner(state, reason, false, 0))
+        self.with_standalone_state(|state| {
+            self.seal_and_create_next_inner(state, reason, false, true, 0)
+        })
     }
 
     pub(crate) fn seal_and_create_next_as_primary_with_state(
         &self,
         state: &mut StreamWriterState,
         reason: SealReason,
+        allow_successor: bool,
         producer_id_expiration_ms: u64,
     ) -> SealOutcome {
-        self.seal_and_create_next_inner(state, reason, true, producer_id_expiration_ms)
+        self.seal_and_create_next_inner(
+            state,
+            reason,
+            true,
+            allow_successor,
+            producer_id_expiration_ms,
+        )
     }
 
     fn seal_and_create_next_inner(
@@ -672,6 +681,7 @@ impl Stream {
         state: &mut StreamWriterState,
         reason: SealReason,
         require_primary_role: bool,
+        allow_successor: bool,
         producer_id_expiration_ms: u64,
     ) -> SealOutcome {
         {
@@ -689,10 +699,12 @@ impl Stream {
         let mut to_drop: Vec<ExtentWriter> = Vec::new();
         let mut pre_reservation: Option<ArenaReservation> = None;
 
-        if matches!(
-            reason,
-            SealReason::IdleShrink | SealReason::TimeBasedFlush | SealReason::JournalReclaim
-        ) {
+        if allow_successor
+            && matches!(
+                reason,
+                SealReason::IdleShrink | SealReason::TimeBasedFlush | SealReason::JournalReclaim
+            )
+        {
             if state.is_s3_backpressured()
                 || state
                     .extents
@@ -786,8 +798,9 @@ impl Stream {
         }
 
         let epoch = state.epoch;
-        let Some((new_id, _, evicted)) =
-            state.try_create_next_extent(self, epoch, &self.arena_budget, pre_reservation)
+        let Some((new_id, _, evicted)) = allow_successor
+            .then(|| state.try_create_next_extent(self, epoch, &self.arena_budget, pre_reservation))
+            .flatten()
         else {
             state.deferred_successor = Some(DeferredSuccessor {
                 sealed_extent_id: active_id,

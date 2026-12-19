@@ -73,11 +73,6 @@ pub const FLAG_FLUSH_AUTHORIZED: u16 = 0x80;
 /// durability even if a newer epoch is subsequently registered on this node.
 const FLAG_STANDALONE_PRIMARY: u16 = 0x0100;
 
-/// Primary has emitted `JournalRecord::InitExtent` for this `JournalS3` extent
-/// on its first append (lazy initialization keeps empty extents from pinning
-/// the local journal ring-buffer tail).
-const FLAG_JOURNAL_INIT_EMITTED: u16 = 0x0200;
-
 /// Result of a single-entry append: base logical offset, offset span, byte
 /// position within the arena, and stored timestamp (`LogAppendTime` or `CreateTime`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -468,17 +463,6 @@ impl ExtentWriter {
 }
 
 impl Extent {
-    /// Atomically mark `FLAG_JOURNAL_INIT_EMITTED` and return `true` iff this
-    /// is the first append to this extent (caller must emit `JournalRecord::InitExtent`
-    /// immediately before `AppendEntries`).
-    #[inline]
-    pub fn take_needs_journal_init(&self) -> bool {
-        self.flags
-            .fetch_or(FLAG_JOURNAL_INIT_EMITTED, Ordering::AcqRel)
-            & FLAG_JOURNAL_INIT_EMITTED
-            == 0
-    }
-
     /// Atomically check and clear the `FLAG_INIT_FORWARD` bit.
     /// Returns `true` if the flag was set (i.e., caller should prepend ForwardInitExtent).
     pub fn take_init_forward(&self) -> bool {
