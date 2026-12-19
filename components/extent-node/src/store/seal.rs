@@ -69,6 +69,35 @@ impl ExtentNodeStore {
         )
     }
 
+    fn missing_epoch_reply(
+        &self,
+        request_id: u32,
+        stream_id: common::types::StreamId,
+        epoch: Epoch,
+    ) -> Frame {
+        // A failed reconstruction is NOT an empty journal. Never attest to
+        // absence if this epoch (or a newer one) was present in memory.
+        let absent = self
+            .streams
+            .pin()
+            .get(&stream_id)
+            .is_none_or(|s| s.epoch().0 < epoch.0);
+        let previous_journal_owner = if absent && !self.is_corrupt_journal_stream(stream_id) {
+            self.journal().map_or(0, |j| j.previous_owner())
+        } else {
+            0
+        };
+        Frame::with_error_message(
+            VariableHeader::SealExtentNodeRespError {
+                request_id,
+                stream_id,
+                error_code: ErrorCode::UnknownStream,
+                previous_journal_owner,
+            },
+            "replica state missing for epoch",
+        )
+    }
+
     pub(crate) async fn handle_seal(&self, frame: Frame) -> Frame {
         let (request_id, stream_id, epoch, extent_id_from, req_start_offset) =
             match &frame.variable_header {
@@ -123,12 +152,7 @@ impl ExtentNodeStore {
                 "seal for absent stream {} epoch {}: fenced epoch and returning UnknownStream",
                 stream_id, epoch
             );
-            return Frame::seal_extent_node_resp_error(
-                request_id,
-                stream_id,
-                ErrorCode::UnknownStream,
-                "replica state missing for epoch (node restarted or uninitialized)",
-            );
+            return self.missing_epoch_reply(request_id, stream_id, epoch);
         };
 
         self.submit_stream_op_inline(
@@ -207,12 +231,7 @@ impl ExtentNodeStore {
                             "seal for stream {} epoch {}: no extent state for epoch, returning UnknownStream",
                             stream_id, epoch
                         );
-                        return Frame::seal_extent_node_resp_error(
-                            request_id,
-                            stream_id,
-                            ErrorCode::UnknownStream,
-                            "replica state missing for epoch",
-                        );
+                        return self.missing_epoch_reply(request_id, stream_id, epoch);
                     };
                 let producer_state = stream.cache_sealed_producer_state_with_state(
                     state,

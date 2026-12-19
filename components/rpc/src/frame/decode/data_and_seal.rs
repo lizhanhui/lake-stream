@@ -248,6 +248,7 @@ pub(super) fn decode(meta: &fb::FrameMetadata<'_>) -> Option<Result<VariableHead
                 Err(e) => return Some(Err(e)),
             };
             VariableHeader::SealExtentNodeRespError {
+                previous_journal_owner: m.previous_journal_owner(),
                 request_id: m.request_id(),
                 stream_id: StreamId(m.stream_id()),
                 error_code,

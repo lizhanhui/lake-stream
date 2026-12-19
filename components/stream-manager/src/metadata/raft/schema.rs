@@ -770,6 +770,7 @@ impl ReplicaRecord {
             epoch: self.epoch,
             node_addr: self.node_addr.clone(),
             role: self.role,
+            node_incarnation: self.node_incarnation,
         }
     }
 

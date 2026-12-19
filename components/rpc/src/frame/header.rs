@@ -162,6 +162,7 @@ pub enum VariableHeader {
         request_id: u32,
         stream_id: StreamId,
         error_code: ErrorCode,
+        previous_journal_owner: u64,
     },
     /// Phase 2 seal commit (SealExtentNode, flag=0x02).
     /// SM broadcasts the authoritative committed offset so replicas commit

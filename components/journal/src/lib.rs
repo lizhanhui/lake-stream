@@ -170,6 +170,7 @@ impl Drop for JournalReservation<'_> {
 
 /// Handle to the running ring-buffer journal reactor thread.
 pub struct JournalEngine {
+    previous_owner: u64,
     tx: Sender<EngineCmd>,
     #[cfg(target_os = "linux")]
     wakeup: Option<Arc<uring_engine::ReactorWakeup>>,
@@ -192,6 +193,16 @@ impl JournalEngine {
         config: JournalConfig,
         sink: Arc<C>,
     ) -> Result<(Self, Vec<ReplayedBatch>), JournalError> {
+        Self::open_for_incarnation(config, sink, 0)
+    }
+
+    /// Bind this ring to the node incarnation before the node advertises itself.
+    /// This is one checkpoint per boot, not a record or pin per empty extent.
+    pub fn open_for_incarnation<C: CompletionSink>(
+        config: JournalConfig,
+        sink: Arc<C>,
+        incarnation: u64,
+    ) -> Result<(Self, Vec<ReplayedBatch>), JournalError> {
         if config.path.as_os_str().is_empty() {
             return Err(JournalError::InvalidConfig {
                 message: "journal_path must not be empty".to_string(),
@@ -209,7 +220,18 @@ impl JournalEngine {
 
         let dev = replay::open_device(&config.path, config.size_bytes, config.direct_io)?;
         let superblock = replay::load_or_init_superblock(&dev.file, dev.ring_data_bytes)?;
-        let outcome = replay::scan_from_tail(&dev.file, superblock, max_batch_bytes)?;
+        let mut outcome = replay::scan_from_tail(&dev.file, superblock, max_batch_bytes)?;
+        let previous_owner = if outcome.clean_boundary
+            && incarnation != 0
+            && incarnation != superblock.owner_incarnation
+        {
+            superblock.owner_incarnation
+        } else {
+            0
+        };
+        if incarnation != 0 || superblock.owner_incarnation != 0 {
+            replay::checkpoint_owner(&dev.file, &mut outcome.superblock, incarnation)?;
+        }
 
         // Restore per-extent LSN pins for every recovered batch so ring tail cannot
         // overwrite recovered data before `ExtentNode` flushes or truncates it.
@@ -318,6 +340,7 @@ impl JournalEngine {
         };
 
         let engine = Self {
+            previous_owner,
             tx,
             #[cfg(target_os = "linux")]
             wakeup,
@@ -340,6 +363,15 @@ impl JournalEngine {
         #[cfg(target_os = "linux")]
         if let Some(ref w) = self.wakeup {
             w.wake();
+        }
+    }
+
+    /// Prior process identity only for an intact checkpoint and a clean replay boundary.
+    pub fn previous_owner(&self) -> u64 {
+        if self.is_impaired() {
+            0
+        } else {
+            self.previous_owner
         }
     }
 
