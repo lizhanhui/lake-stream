@@ -1062,7 +1062,14 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         .local_subs()
         .subscribe("m14/churn", make_sub("c2"))
         .unwrap();
-    b1.mqtt.local_subs().flush_route_deltas().await;
+    // Poll the first flush until it yields on SQL, then race an explicit flush
+    // against it without relying on the background timer firing at the right time.
+    let subs = b1.mqtt.local_subs();
+    tokio::select! {
+        biased;
+        () = subs.flush_route_deltas() => {}
+        () = subs.flush_route_deltas() => panic!("second flush overtook an in-flight route write"),
+    }
 
     let b1_local = b1.ctx.registry.local();
     let persisted = b1
