@@ -41,12 +41,25 @@ impl StreamWriterState {
                 && self.next_extent_capacity >= self.max_extent_capacity)
     }
 
+    /// A flushed S3 cache is optional. Leave the last quarter of a bounded
+    /// node budget for concurrent primary and secondary rollovers. The atomic
+    /// reservation remains the hard limit even if readers pin evicted views.
+    fn cache_under_pressure(&self, stream: &Stream) -> bool {
+        if self.max_extents == 0 || !self.storage_class.uses_s3() {
+            return false;
+        }
+        let budget = &stream.arena_budget;
+        let limit = budget.max_bytes();
+        limit != 0 && budget.reserved_bytes() >= limit - limit / 4
+    }
+
     /// Whether the stream should asynchronously pre-warm one standby arena of
     /// `target_capacity`.
     pub(super) fn needs_standby_prealloc(&self, stream: &Stream, target_capacity: u32) -> bool {
         self.extent_pool_active()
             && self.max_extents > 0
             && target_capacity > 0
+            && !self.cache_under_pressure(stream)
             && stream
                 .standby
                 .count
@@ -142,7 +155,12 @@ impl StreamWriterState {
         if self.max_extents == 0 {
             return Vec::new();
         }
-        self.evict_oldest_extents_to(stream, self.max_extents.saturating_sub(1))
+        let retain = if self.cache_under_pressure(stream) {
+            1
+        } else {
+            self.max_extents.saturating_sub(1)
+        };
+        self.evict_oldest_extents_to(stream, retain)
     }
 
     #[inline]
@@ -200,7 +218,17 @@ impl StreamWriterState {
     /// Returns any non-recycled evicted extents so the caller can drop them
     /// off the hot append thread.
     pub(super) fn evict_oldest_extents(&mut self, stream: &Stream) -> Vec<ExtentWriter> {
-        self.evict_oldest_extents_to(stream, self.max_extents)
+        if !self.cache_under_pressure(stream) {
+            return self.evict_oldest_extents_to(stream, self.max_extents);
+        }
+
+        // Unlike pre-eviction, there is no pending allocation to reuse the
+        // victims. Return their reservations to the node, not the local pool.
+        let mut dropped = self.evict_oldest_extents_to(stream, 1);
+        dropped.extend(self.extent_pool.drain(..));
+        stream.standby.drain(|spare| dropped.push(spare));
+        stream.sync_pool_stats(self);
+        dropped
     }
 
     /// Recycle oldest extents into the pool while `extents.len() > max_after`
