@@ -1,6 +1,19 @@
 # ChaosBlade verification — MySQL and three-member Raft
 
-**37 executions passed; 36,845,483 / 36,845,483 ACKs verified.** No missing or duplicate ACKs, corrupt records, live corruption or offset gaps were reported. **K2 remains unverified.** K1 stressed the manager disk rather than the backing disks of managed COS. These S3 tests do not clear the [Raft readiness](sla.md) or [Kafka JournalS3](profiling.md) failures.
+## Isolated K2 follow-up · 2026-12-20 UTC+8
+
+**PASS on both backends.** Each 30-second S3 run used a fresh Silo instance on a private 2 GiB `tmpfs` named `lake-stream-k2`, with separate temporary credentials. ChaosBlade filled only this mount for 12 seconds with a 4 MiB reserve. All 2,029,242 unique ACKs were read back without duplicates, corruption or offset gaps. Write errors occurred during the tests; this is an integrity and recovery result, not uninterrupted availability.
+
+| Run | Free bytes during fill | EN flush errors | Write errors | Flushed / sealed | Verified / ACKed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `k2-b-mysql` | 4,194,304 | 96 | 2,352 | 175 / 175 | 1,022,122 / 1,022,122 |
+| `k2-b-raft` | 4,337,664 | 96 | 2,208 | 168 / 168 | 1,007,120 / 1,007,120 |
+
+Both fixtures regained capacity and every sealed extent had an S3 key. Silo stopped and the mounts were removed. This tests object-store capacity pressure and retry, not physical SSD exhaustion, an exact kernel `ENOSPC` errno, or managed COS failure.
+
+## Original COS campaign
+
+**37 executions passed; 36,845,483 / 36,845,483 ACKs verified.** No missing or duplicate ACKs, corrupt records, live corruption or offset gaps were reported. K2 was outside this campaign. K1 stressed the manager disk rather than the backing disks of managed COS. These S3 tests are separate from [Raft readiness](sla.md) and [Kafka JournalS3](profiling.md).
 
 [Previous reports](chaos-testing-history.md) · [Readiness procedure](readiness.md) · [JournalS3 design](../plan/eager-journal-initialization.md)
 
