@@ -35,9 +35,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /build
 COPY . .
 
-# Official rust images set CARGO_HOME=/usr/local/cargo.
-COPY deploy/config.toml /usr/local/cargo/config.toml
-
 # Build release binaries (and optionally the cluster benchmark binary) with --locked.
 RUN mkdir -p /out \
     && cargo build --release --locked --bin stream-manager --bin extent-node --bin lsctl --bin lake-broker \
