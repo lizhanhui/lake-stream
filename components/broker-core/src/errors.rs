@@ -74,6 +74,14 @@ pub enum BrokerError {
         location: Location,
     },
 
+    #[snafu(display("timed out locating retained offset {offset} on stream {stream_id}"))]
+    FetchMetadataTimeout {
+        stream_id: common::types::StreamId,
+        offset: u64,
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("not coordinator for group {group_id}"))]
     NotCoordinator {
         group_id: String,

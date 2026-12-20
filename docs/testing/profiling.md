@@ -1,5 +1,20 @@
 # Performance qualification — S3 and JournalS3
 
+## Kafka Fetch rollover smoke · 2026-12-20 UTC+8
+
+**Both final 120-second RF=3 checks passed.** Four brokers, 100 partitions, JournalS3 and Shanghai COS. Across the eight broker logs there were no `Fetch failed` or `Produce failed` entries. Both drivers reported zero producer errors, consumer errors and reconnects. The harness verified journal use in each run.
+
+| Run | Produced | Successful / failed EN flushes |
+| --- | ---: | ---: |
+| `final-mysql` | 14,105,006 | 394 / 0 |
+| `final-raft` | 13,443,922 | 390 / 0 |
+
+A fresh Seek can still select an already-sealed mutable predecessor (code 6). An intermediate MySQL smoke also surfaced a valid offset rejected as out of range (code 1: 24,111 with trim 0 and HWM 24,128). The broker now re-seeks with a shared bounded backoff for both cases. A persistent metadata gap inside the retained range returns a retryable timeout, not an offset reset. A deterministic RPC regression covers both transitions and true out-of-range requests.
+
+This is a robustness check, not an offset-by-offset audit or a new endurance baseline. The partial RF=2 control was cancelled and excluded. Of 11 previously flagged short metrics, four remained above threshold on three-run medians before the final broker change: MySQL RF2 1 KiB pipeline p99.9 and S2 p99.9, and Raft S2 mean and p99. The RF=2 memory comparison was not completed. No performance clearance is implied.
+
+## Earlier RF=3 endurance runs
+
 **Follow-up · 2026-12-20 UTC+8 · RF=3: PASS on both backends.** The working tree based on `375b3ff` repeated the same JournalS3 workload with the original Kafka driver, four ENs, 12 GiB arena budgets and disk-sized rings. Each run covered 60 producer and 60 consumer intervals ending at 1,800.0 s, with zero producer errors, consumer errors or reconnects. All four ENs per trial reported journal capacity matching the allocated ring minus its headers and had `io_uring` descriptors.
 
 | Run | Producer errors before → after | Produced records | rec/s | Produce p99 / max ms | E2E p99 ms | Highest sampled arena GiB/EN |
