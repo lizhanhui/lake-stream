@@ -1,159 +1,109 @@
-# Stream Density & Capacity Evaluation (`3 × 4C16G` Cluster)
+# Stream density — release sizing through 10,000 streams
 
-This report evaluates how many concurrent streams a **3-node × `4C16G` (`4 vCPU`, `16 GiB RAM`)** Lake Stream `ExtentNode` cluster can sustainably serve across different `ExtentPolicy` profiles on **`v0.18.0`** — incorporating the heap-allocated interleaved 4 KiB **`SparseExtentIndex`** (replacing dense `mmap` `ExtentIndex`, cutting index memory **57×–134×** and eliminating per-extent VMAs), lock-free RAII **`ArenaBudget`** enforcement, and the 3-stage **`ExtentPolicy::enable_extent_pool`** heuristic.
+**10,000 uniform RF=3 streams passed the short capacity check on both backends.** MySQL measured 567,824 successful appends/s and Raft 626,492, with no driver errors in this case. **No skewed scenario was error-free.** Do not use the number of created streams as a sustained production capacity guarantee.
 
-Live 3-node measurements confirm that a `3 × 4C16G` cluster (`11 GiB/node` arena budget) now sustains:
-- **`10,000` RF=3 / `15,000` RF=2** concurrent streams at `min_capacity = 1 MiB` (`173k` / `209k ops/s`, `1.9–3.1 GiB` physical RSS, **`92–120` VMAs**).
-- **`25,000` RF=3** concurrent streams at `min_capacity = 256 KiB` with **zero throughput degradation (`171.4k ops/s`, `167.3 MB/s`)** and only **`86–95` VMAs** across **45,056 in-memory extents per node**.
-- **`40,000` RF=3** concurrent streams (**120,000 replicas** across 3 nodes) at `min_capacity = 256 KiB` (`107.3k ops/s`, **`3.39–3.47 GiB` physical RSS**, **`91–93` VMAs**, exact `11.00 GiB` hard cap with `0 B` budget overshoot) — **~6.7×** higher density than the pre-`SparseExtentIndex` `6,000`-stream test.
+[Previous reports](stream-density-history.md) · [Readiness procedure](readiness.md) · [JournalS3 design](../plan/eager-journal-initialization.md)
 
----
+**Release candidate:** `develop` at `375b3ff` (eager JournalS3 change `51f7178`), Linux release build. **Campaign:** 2026-12-19 UTC. The six-host Tencent Cloud farm used a dedicated controller, four 4-vCPU / 15 GiB ExtentNode hosts with 200 GiB SSDs and a separate workload driver. The EN arena budget was 12 GiB per host. Objects used a fresh namespace in Shanghai COS. Tests ran serially, at the harness's full duration.
 
-## 1. Test Methodology & Simulated `3 × 4C16G` Environment
+**Metadata:** MySQL 8.4.13 on the controller, or three OpenRaft/RocksDB StreamManagers on the controller, EN1 and EN2. Killing an EN process does not kill its co-located SM. Raft here refers to stream metadata, not the data replication factor. For Kafka, the four EN hosts also ran brokers; broker metadata still used MySQL. Compare changes **within** a backend, not Raft versus MySQL as if topology were identical.
 
-### Hardware & Resource Constraints
-| Node | IP | Fault Domain | Applied Constraints (Simulating `4C16G`) | S3 Backend |
-|---|---|---|---|---|
-| **`en-tx1`** | `9.134.132.135` | `az-1` / `pg-1` | `taskset -c 0-3`, `worker_cores = [0,1,2,3]`, `max_memory_bytes = 11 GiB` (`11,811,160,064 B`) | Local Silo (`127.0.0.1:9000`) |
-| **`en-tx2`** | `9.134.135.80` | `az-2` / `pg-1` | `taskset -c 0-3`, `worker_cores = [0,1,2,3]`, `max_memory_bytes = 11 GiB` (`11,811,160,064 B`) | Local Silo (`127.0.0.1:9100`) |
-| **`en-tx3`** | `21.6.29.178` | `az-3` / `pg-1` | `taskset -c 0-3`, `worker_cores = [0,1,2,3]`, `max_memory_bytes = 11 GiB` (`11,811,160,064 B`) | Local Silo (`127.0.0.1:9000`) |
+## 1. Why stop at 10,000?
 
-- Common `ExtentNode` config: `flushed_cache_ttl_secs = 60`, `s3_flush_concurrency = 4`, `downstream_conns_per_peer = 4`, `s3_compression = "none"`, `metrics_port = 9811`, fresh MySQL database (`mysql_max_connections = 64`) per experiment.
-- Why `11 GiB` arena budget on `16 GiB` RAM: leaves `~5 GiB` per node for OS/kernel, jemalloc metadata, per-stream Rust structs & `SparseExtentIndex` (`~44 KiB` physical RSS per idle stream at `256 KiB` extent), `DownstreamPool` bounded buffers (`≤ 256 MiB` across 2 peers × 4 shards × `32 MiB`), `s3_flusher` encode buffers (`4 × max_extent`), and `S3ReadCache`.
-- **Workload Driver (`examples/stream_density_bench.rs`):** Creates `DENSITY_STREAMS` S3 streams concurrently (`DENSITY_CREATE_WORKERS=32`, supporting both `DENSITY_MIN_EXTENT_MB` and sub-MiB `DENSITY_MIN_EXTENT_KB`) and drives all of them round-robin over **8 multiplexed `StreamClient` TCP connections per Primary ExtentNode** (`32` in-flight appends/conn, `1 KiB` payload) — modeling a realistic gateway/broker connection pool without client-side socket explosion.
-- **Telemetry collected per run:** Prometheus `GET http://<node>:9811/metrics` (`en_memory_process_rss_bytes`, `en_memory_arena_active_bytes`, `en_memory_arena_pool_bytes`, `en_memory_arena_written_bytes`, `en_memory_budget_remaining_bytes`, `en_extents_total`, `en_streams_backpressured`, `en_s3_flushes_total`) + `/proc/<pid>/maps` VMA count.
+Calder et al., [Windows Azure Storage: A Highly Available Cloud Storage Service with Strong Consistency](https://doi.org/10.1145/2043556.2043571) (SOSP 2011), describe a storage stamp typically comprising 10–20 racks of 18 disk-heavy nodes each. Its partition and stream layers were co-designed to keep the stamp within 100,000 streams and 50 million extents so the Stream Manager's metadata would fit in 32 GB. That is a **stamp-wide metadata design envelope**, not an EN throughput claim. The performance-oriented approach of Li et al., [More Than Capacity: Performance-oriented Evolution of Pangu in Alibaba](https://www.usenix.org/conference/fast23/presentation/li-qiang-deployed) (FAST 2023), also motivates checking tail latency and errors, not count alone.
 
----
+The **10,000-stream cap is a test-scope decision for this four-EN farm**, not a proportional extrapolation from either system. At RF=3, 10,000 streams mean 30,000 active replicas, or 7,500 per EN if perfectly balanced. At 1 MiB each that is about 7.32 GiB of minimum payload arena per EN, before growth, retained extents, pools and non-arena memory. It is not a 32 GB Stream Manager estimate. An earlier broad sweep completed before the scope changed; larger cases are excluded from this comparison and were not repeated.
 
-## 2. Analytical Capacity Model (`v0.18.0` with `SparseExtentIndex`)
+## 2. Workload and acceptance
 
-With safe cluster arena budget \(B_{\text{cluster}} = 3 \times 11\text{ GiB} = 33\text{ GiB}\):
+The [density runner](../../scripts/test_harness/suites/density.py) uses [stream_density_bench](../../examples/stream_density_bench.rs), S3 storage, 1 KiB records, 32 creation workers, eight connections per primary and 32 in-flight requests per connection. Cache depth is two. Uniform cases run for 15 s after creation, skewed cases for 30 s. In skewed tests, 10% / 40% / 50% of streams are assigned 85% / 14% / 1% of traffic; growth is 4×, flush interval 300 s and upload concurrency 16. The standard cases use 2× growth, 60 s and four uploads. These are **not** JournalS3 density measurements.
 
-\[
-N_{\text{streams}} \approx \frac{B_{\text{cluster}}}{\text{RF} \times F_{\text{replica}}}
-\]
+The harness checks exit status, a parsed summary, at least one successful creation and zero sampled arena overshoot. This report additionally checks that every requested stream was created. A driver error is not counted as a successful append; `bp_sealed` counts `EpochSealed` / `SealRequired` separately. Percentiles cover successful operations. Error-heavy runs may have deceptively low successful-operation latency. RSS, arena and VMA values are maxima across ENs at the terminal scrape, **not continuous peaks**. p99 and p99.9 are the worst reported five-second interval percentiles.
 
-where per-replica footprint \(F_{\text{replica}}\) depends on stream temperature and `ExtentPolicy`:
-- **All-hot stream (at `max_capacity`, `enable_extent_pool = true`):** \((\text{cache} + 1) \times \text{max\_capacity}\)
-- **Warm stream (at `min_capacity`, `enable_extent_pool = false` default heuristic):** **`1 × min_capacity`** (`0` standby pool bytes until `next_extent_capacity >= max_capacity`)
-- **`SparseExtentIndex` overhead (heap-allocated, 0 `mmap` VMAs):** `16 B` per `4 KiB` byte-sparse anchor (`capacity / 256` bytes — **only `1 KiB`** for a `256 KiB` extent, **`4 KiB`** for `1 MiB`, **`32 KiB`** for `8 MiB`, **`1 MiB`** max for `256 MiB`).
-- **Measured per-stream physical RSS (untouched `256 KiB` extent + `StreamInner` + `SparseExtentIndex` + `papaya` entry):** **`~44 KiB/stream`** (`1.62 GiB` RSS at `38,172` live active streams prior to write load).
+## 3. Matched comparison against `8e53cc1`
 
-Because `SparseExtentIndex` eliminates both per-extent `mmap` VMAs and multi-MiB dense indices, sub-MiB `min_capacity` (e.g., `256 KiB`) becomes practical for ultra-high-density multi-tenant clusters:
-- `1 MiB` `min_capacity` @ `11 GiB/node`: up to `11,264` replicas/node (`~10,000` RF=3 / `~15,000` RF=2 with rollover headroom)
-- `256 KiB` `min_capacity` @ `11 GiB/node`: up to `45,056` replicas/node (`~25,000–40,000` RF=3 / `~40,000–60,000` RF=2)
+All 16 candidate cases and all 16 matched controls created the requested stream count without sampled arena overshoot. Each backend uses the same case IDs and hardware on both builds. The MySQL pair ran control first; the Raft pair ran candidate first. Each pair is one sample. `EXP1` enables pooling; the other cases do not explicitly enable it.
+### MySQL
 
----
+| ID | Streams | RF | Min KiB / max MiB | Create s | Control ops/s | New ops/s | Δ | Old p99 ms | New p99 ms | New p99.9 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| EXP1 | 180 | 2 | 4096/32 | 0.23 | 627,246 | 626,962 | -0.0% | 4.82 | 4.78 | 209.41 |
+| EXP2 | 600 | 3 | 8192/64 | 0.7 | 612,616 | 613,221 | +0.1% | 4.13 | 4.2 | 6.56 |
+| EXP3 | 10,000 | 3 | 1024/16 | 27.66 | 574,876 | 567,824 | -1.2% | 3.42 | 3.46 | 5.17 |
+| S1 | 1,000 | 3 | 1024/16 | 1.17 | 599,862 | 561,917 | -6.3% | 5.1 | 6.1 | 209.53 |
+| S2 | 5,000 | 3 | 256/16 | 11.35 | 298,344 | 335,219 | +12.4% | 4.82 | 4.84 | 10.89 |
+| S3 | 10,000 | 2 | 256/16 | 26.98 | 343,099 | 411,162 | +19.8% | 4.9 | 4.96 | 208.9 |
+| S4 | 10,000 | 2 | 256/4 | 27.5 | 584,957 | 600,275 | +2.6% | 5.62 | 5.75 | 208.51 |
+| S5 | 10,000 | 3 | 256/4 | 27.59 | 466,615 | 451,998 | -3.1% | 7.56 | 7.38 | 12.83 |
 
-## 3. Live `v0.18.0` Measurements on `3 × 4C16G` (`SparseExtentIndex` + Heuristic Pool + `ArenaBudget`)
+| ID | Successes | Old errors | New errors | New bp_sealed | RSS GiB | Arena GiB | VMAs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EXP1 | 9,404,430 | 0 | 0 | 0 | 3.6652 | 7.1875 | 211 |
+| EXP2 | 9,198,320 | 143,172 | 0 | 0 | 6.8513 | 10.5469 | 135 |
+| EXP3 | 8,517,357 | 0 | 0 | 0 | 6.6871 | 7.3262 | 74 |
+| S1 | 16,857,516 | 542,857 | 1,675,987 | 2,320 | 3.9818 | 10.3535 | 212 |
+| S2 | 10,056,582 | 1,721,777 | 1,743,092 | 487,767 | 7.1668 | 12 | 345 |
+| S3 | 12,334,862 | 3,171,347 | 2,969,928 | 1,811,900 | 6.1431 | 12 | 304 |
+| S4 | 18,008,247 | 516,806 | 196,767 | 0 | 6.7487 | 8.8733 | 380 |
+| S5 | 13,559,939 | 1,623,752 | 2,192,557 | 4,149 | 8.9118 | 11.989 | 368 |
 
-| Exp | Profile (`ExtentPolicy`) | RF | Streams Tested | Create Time | Measured Throughput (15s) | Latency (`avg / p99`) | Allocated Arena / Node (`active + pool`) | Extents / Node (`active / sealed / flushed`) | Physical RSS / Node | VMA Count (`maps`) |
-|---|---|---:|---:|---:|---|---|---|---|---|---|
-| **1** | **All-Hot** (`4 / 32 MiB`, `cache=2`, `pool=true`) | **2** | `180` | `0.27 s` | **`217,572 ops/s`** (`212.5 MB/s`), `0` errs | `3.5 ms / 20–25 ms` | `4.46–6.15 GiB` (`4.85–6.54 GiB` left) | `357–363` (`120a / 5–16s / 103–115f / 120p`) | **`1.69–2.03 GiB`** | **`164–197`** |
-| **2** | **Warm** (`8 / 64 MiB`, `cache=2`, `pool=false`) | **3** | `600` | `1.02 s` | **`170,374 ops/s`** (`166.4 MB/s`) | `4.4 ms / 19–25 ms` | `5.41–5.42 GiB` (`5.58 GiB` left, `0 B` pool) | `693–694` (`600a / 0–4s / 90–94f`) | **`0.93–2.63 GiB`** | **`95–103`** |
-| **3** | **High-Density** (`1 / 16 MiB`, `cache=2`, `pool=false`) | **3** | **`10,000`** | `31.9 s` | **`173,118 ops/s`** (`169.1 MB/s`) | `4.4 ms / 19–23 ms` | **`9.84–9.85 GiB`** (`1.15 GiB` left, `0 B` pool, `bp=0`) | `10,080–10,084` (`10,000a / 0s / 80–84f`) | **`1.90–3.06 GiB`** | **`92–95`** |
-| **4** | **High-Density** (`1 / 16 MiB`, `cache=2`, `pool=false`) | **2** | **`15,000`** | `68.0 s` | **`209,073 ops/s`** (`204.2 MB/s`) | **`1.56 ms / 3.97 ms`** | **`11.00 GiB` exact** (`0 B` overshoot, `bp=0`) | `11,264` (`9,704–9,833a / 0–94s / 1,337–1,560f`) | **`2.01–3.09 GiB`** | **`103–120`** |
-| **5** | **Ultra-High-Density** (`256 KiB / 16 MiB`, `cache=2`, `pool=false`) | **3** | **`25,000`** | `188.4 s` | **`171,358 ops/s`** (`167.3 MB/s`) | `4.4 ms / 17–27 ms` | **`11.00 GiB` exact** (`0 B` overshoot) | **`45,056`** (`24,969–24,981a / 17.1–17.7k s / 2.3–3.0k f`) | **`3.01–3.77 GiB`** | **`86–95`** |
-| **6** | **Ultra-High-Density Ceiling** (`256 KiB / 16 MiB`, `cache=2`, `pool=false`) | **3** | **`40,000`** | `490.4 s` | **`107,334 ops/s`** (`104.8 MB/s`) | **`2.86 ms / 8.2–15.8 ms`** | **`11.00 GiB` exact** (`0 B` overshoot) | **`45,056`** (`37,636–37,658a / 5.1–5.3k s / 2.1–2.3k f`) | **`3.39–3.47 GiB`** | **`91–93`** |
+### Raft
 
-### Skewed Multi-Tenant Workload (`10%` Busy / `40%` Warm / `50%` Almost-Idle, 30s)
+| ID | Streams | RF | Min KiB / max MiB | Create s | Control ops/s | New ops/s | Δ | Old p99 ms | New p99 ms | New p99.9 ms |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| EXP1 | 180 | 2 | 4096/32 | 0.14 | 628,268 | 627,787 | -0.1% | 5.12 | 4.99 | 209.53 |
+| EXP2 | 600 | 3 | 8192/64 | 0.48 | 629,478 | 629,858 | +0.1% | 4.05 | 4.28 | 204.16 |
+| EXP3 | 10,000 | 3 | 1024/16 | 16.01 | 629,035 | 626,492 | -0.4% | 3.42 | 3.27 | 4.97 |
+| S1 | 1,000 | 3 | 1024/16 | 0.82 | 458,662 | 532,109 | +16.0% | 5.63 | 5.85 | 210.43 |
+| S2 | 5,000 | 3 | 256/16 | 5.6 | 338,700 | 386,392 | +14.1% | 6.28 | 12.55 | 210.94 |
+| S3 | 10,000 | 2 | 256/16 | 15.11 | 347,385 | 367,088 | +5.7% | 3.95 | 3.71 | 207.23 |
+| S4 | 10,000 | 2 | 256/4 | 14.58 | 519,638 | 527,745 | +1.6% | 5.34 | 5.54 | 210.94 |
+| S5 | 10,000 | 3 | 256/4 | 15.67 | 433,270 | 435,240 | +0.5% | 4.88 | 4.53 | 205.95 |
 
-Real multi-tenant streaming clusters rarely have uniform per-stream traffic. We tested a **3-tier skewed workload** (`DENSITY_SKEW=1`: **10% hot streams receiving 85% of writes**, **40% warm streams receiving 14%**, and **50% almost-idle streams receiving 1%**) with `enable_extent_pool = false` (`scale_factor = 4x`, `cache = 2`, `s3_flush_concurrency = 16`, `flush_interval_secs = 300`, 30s per run):
+| ID | Successes | Old errors | New errors | New bp_sealed | RSS GiB | Arena GiB | VMAs |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EXP1 | 9,416,799 | 0 | 0 | 0 | 3.6672 | 7.2656 | 234 |
+| EXP2 | 9,447,872 | 0 | 0 | 0 | 7.058 | 10.5469 | 126 |
+| EXP3 | 9,397,377 | 3,212 | 0 | 0 | 7.3491 | 9.1504 | 97 |
+| S1 | 15,963,270 | 4,723,775 | 2,592,145 | 3,244 | 3.9806 | 10.291 | 244 |
+| S2 | 11,591,747 | 2,133,791 | 2,182,819 | 559,181 | 8.0984 | 12 | 203 |
+| S3 | 11,012,638 | 3,453,970 | 2,967,980 | 766,342 | 7.0808 | 12 | 288 |
+| S4 | 15,832,356 | 2,934,441 | 2,699,500 | 7,921 | 6.5259 | 8.8691 | 285 |
+| S5 | 13,057,190 | 5,139,360 | 5,094,527 | 68,455 | 9.1952 | 11.9983 | 249 |
 
-| Exp | Policy (`min / max`, `scale`) | RF | Streams (`Hot / Warm / Idle`) | Throughput (30s) | `errors` / `bp_sealed` | Avg / p99 | Allocated Arena / Node (`active + pool`) | Hot Pool Replicas (`p`) | Physical RSS / Node | S3 Flushed | VMA Count |
-|---|---|---:|---|---|---|---|---|---|---|---|---|
-| **S1** | `1 / 16 MiB`, `4x` | **3** | `1,000` (`100 / 400 / 500`) | **`150,334 ops/s`** (`146.8 MB/s`) | `1.26M`* / `2,304` | `4.8 ms / 25–204 ms` | **`3.38–5.87 GiB`** (`5.1–7.6 GiB` left) | `30–78` (`0.47–1.22 GiB`) | `1.55–3.83 GiB` | `971` | `132–168` |
-| **S2** | `256 KiB / 16 MiB`, `4x` | **3** | `5,000` (`500 / 2,000 / 2,500`) | **`157,923 ops/s`** (`154.2 MB/s`) | `225k`* / `169k` | `4.3 ms / 17–42 ms` | `7.04–11.00 GiB` *(hot `16 MiB` hits cap)* | `148–231` (`2.31–3.61 GiB`) | `1.69–4.71 GiB` | `4,310` | `194–304` |
-| **S3** | `256 KiB / 16 MiB`, `4x` | **2** | `10,000` (`1k / 4k / 5k`) | **`189,008 ops/s`** (`184.6 MB/s`) | **`0`** / `428k` *(after 20s)* | `4.0 ms / 18–44 ms` | `6.05–11.00 GiB` *(hot `16 MiB` hits cap)* | `47–209` (`0.73–3.27 GiB`) | `3.27–4.15 GiB` | `4,472` | `107–279` |
-| **S4** | **`256 KiB / 4 MiB`, `4x`** | **2** | **`10,000`** (`1k / 4k / 5k`) | **`202,537 ops/s`** (`197.8 MB/s`) | **`0` / `0`** | **`3.8 ms / 18.8–23.6 ms`** | **`8.57–9.22 GiB`** (**`1.78–2.43 GiB` left!**) | **`602–726`** (`2.35–2.84 GiB`) | **`3.94–4.16 GiB`** | **`5,869`** | `192–417` |
-| **S5** | **`256 KiB / 4 MiB`, `4x`** | **3** | **`10,000`** (`1k / 4k / 5k`) | **`167,970 ops/s`** (`164.0 MB/s`) | `139k`* / `36.8k` | **`4.3 ms / 17.2–24.4 ms`** | **`6.91–10.98 GiB`** (`0.02–4.09 GiB` left) | **`473–733`** (`1.85–2.86 GiB`) | **`2.77–5.15 GiB`** | **`5,096`** | `153–391` |
+## 4. Capacity decision
 
-*\*In RF=3 runs, `errors` are non-fatal `EpochStale` responses from `HealReplica` epoch seals when slow-secondary forward channels saturate under `180k ops/s` bursts (because `stream_density_bench` keeps static initial epochs).*
+- `EXP1`–`EXP3` had no candidate errors or seal-required responses. `EXP3` is the largest uniform case in scope. Its short window does not establish sustained stability across a full flush interval.
+- **Do not certify the skewed profiles.** At 10,000 RF=3 streams with 256 KiB/4 MiB arenas (`S5`), the candidate counted 2,192,557 other errors on MySQL and 5,094,527 on Raft. The latter is close to 5,139,360 on the pre-fix Raft build. Across all eight cases, the MySQL error count increased from 7,719,711 to 8,778,331 and the Raft count fell from 18,388,549 to 15,536,971. These are raw counts under varying achieved load. This is an existing saturation risk, not evidence of lost ACKs. The driver is not an end-to-end data-integrity oracle.
+- `S2` and `S3` reached 12 GiB in the MySQL endpoint scrape. Raft S2 and S3 also reached 12 GiB. Neither the lower maximum capacity in `S4` nor the presence of three metadata managers guarantees an error-free run. Bound admission by successful throughput, errors, latency, outstanding flushes and arena headroom under the intended skew.
+- No matched density throughput drop crossed 10%. The exceptions below concern latency and mappings. In particular, Raft S2 p99 rose from 6.28 to 12.55 ms even as achieved throughput rose. These are unresolved screening flags, not proof of causality.
 
-**Key skew findings:**
-- **Selective Stage-3 pool promotion works cleanly:** In **S4 (`10,000` RF=2, `256 KiB / 4 MiB`)**, out of `~6,667` replicas per node, **only the `602–726` hot replicas (`~10%`)** scaled to `4 MiB` and automatically engaged `extent_pool` (`2.35–2.84 GiB`), while the **`~6,000` warm+idle replicas (`90%`)** stayed compact at `256 KiB` with `0 B` standby pool — achieving **`202.5k ops/s` (`197.8 MB/s`), `0` errors, `0` backpressure seals, `5,869` S3 flushes, and `1.78–2.43 GiB/node` headroom remaining**!
-- **Size `max_capacity` for the hot tier (`N_hot × RF / 3`), not the cold tier:** Comparing **S3 (`max=16 MiB`)** vs **S4 (`max=4 MiB`)** at `10,000` skewed RF=2 streams shows why capping `max_capacity` matters: with `max=16 MiB`, `~667` hot replicas/node quickly consume `>9.5 GiB` once they hit Stage 3 (`(cache + 1) × 16 MiB = 48 MiB` per hot replica), triggering `bp_sealed` backpressure after 20s; capping `max=4 MiB` cuts hot-stream steady footprint **4×** (`12 MiB` per hot replica), eliminating all backpressure (`bp_sealed = 0`) and lifting sustained throughput from `189k` to **`202.5k ops/s`**.
-- **Rule of thumb for skewed `10%` hot / `40%` warm / `50%` idle sizing:**
-  \[
-  B_{\text{node}} \approx \frac{\text{RF}}{3} \Big[ N_{\text{hot}} \cdot (\text{cache} + 1) \cdot \text{max\_capacity} + (N_{\text{warm}} + N_{\text{idle}}) \cdot \text{min\_capacity} \Big]
-  \]
-  At `10,000` streams (`1,000` hot + `9,000` warm/idle) with `256 KiB / 4 MiB` (`cache=2`):
-  - **RF=2:** `(667 × 12 MiB) + (6,000 × 0.25 MiB) ≈ 9.3 GiB/node` (measured: `8.57–9.22 GiB`, `0` backpressure)
-  - **RF=3:** `(1,000 × 12 MiB) + (9,000 × 0.25 MiB) ≈ 13.9 GiB` peak / `~9–11 GiB` steady (measured: `6.91–10.98 GiB`, `168k ops/s`)
+| Pair | Case | Flagged metric | Control | Candidate | Change |
+| --- | --- | --- | --- | --- | --- |
+| MySQL | `S2` | `max_vma_count` | 278 | 345 | +24.1% |
+| MySQL | `S2` | `p999_ms` | 8.95 | 10.89 | +21.7% |
+| Raft | `S2` | `avg_ms` | 1.283 | 1.672 | +30.3% |
+| Raft | `S2` | `p99_ms` | 6.28 | 12.55 | +99.8% |
+| Raft | `S3` | `max_vma_count` | 225 | 288 | +28.0% |
 
-### Before (`mmap` `ExtentIndex` + Eager Pool) vs. After (`v0.18.0` `SparseExtentIndex` + Heuristic Pool + `ArenaBudget`)
+The [repository comparator](../../scripts/test_harness/report.py) flags throughput drops >10%; latency increases >20% and >0.1 ms; RTO increases >20% and >25 ms; RSS increases >20% and >0.05 GiB; and VMA increases >20% and >10 mappings. These are screening thresholds, not statistical confidence intervals. Only matching PASS/PASS cases get metric comparisons. Multiple metrics can flag one case. A failed pair cannot earn a performance pass.
 
-| Metric (`3 × 4C16G`, `11 GiB/node` cap) | Legacy Baseline (`mmap` `ExtentIndex`, eager pool) | Intermediate (Heuristic pool, `mmap` `ExtentIndex`) | **`v0.18.0` (`SparseExtentIndex` + Heuristic + `ArenaBudget`)** | Improvement |
-|---|---|---|---|---|
-| **Max Verified RF=3 Streams** | `6,500` *(overshot `11 GiB` to `12.70 GiB`)* | `6,000` (`1 MiB` min, `5.86 GiB` alloc) | **`10,000`** (`1 MiB` min, `9.84 GiB`) / **`25,000`** (`256 KiB`, full `171k ops/s`) / **`40,000`** (`256 KiB`, `107k ops/s`) | **4×–6.7× more streams** |
-| **Max Verified RF=2 Streams** | `180` (All-Hot) | ~`10,000–15,000` (projected) | **`15,000`** (`1 MiB` min, `209k ops/s`, `3.97 ms` p99) | Verified live @ `15k` (`1 MiB`) / `~40–60k` (`256 KiB`) |
-| **VMA Count (`/proc/<pid>/maps`)** | `455–1,814` (at `7,002` extents) | `152–1,814` | **`86–120` VMAs flat** (even at **`45,056` extents/node!**) | **~20× fewer VMAs**, O(1) constant |
-| **All-Hot `180` RF=2 Peak RSS** | `1.90–3.05 GiB` (`358–429` VMAs) | — | **`1.69–2.03 GiB`** (`164–197` VMAs) | **-33% peak RSS**, **>2× fewer VMAs** |
-| **`ArenaBudget` Enforcement** | Overshot `11 GiB` cap (`12.70 GiB` at `6,500` streams) | — | **Exact `11.00 GiB` hard ceiling** (`11,264 × 1 MiB` / `45,056 × 256 KiB`, **`0 B` overshoot**) | Hard budget guarantee |
+## 5. Reproduction
 
----
-
-## 4. Key Architectural Findings (`v0.18.0`)
-
-1. **Flat O(1) VMA footprint (`86–120` VMAs up to `45,056` extents/node):** Replacing per-extent `mmap` `ExtentIndex` with heap-allocated `SparseExtentIndex` completely eliminated `vm.max_map_count` pressure and page-table/TLB shootdowns. Even with **45,056 in-memory extents per node**, `/proc/<pid>/maps` stayed at **`86–95` VMAs** (compared to `1,814` VMAs at `7,002` extents previously).
-2. **Flat 4-vCPU throughput from `600` to `25,000` concurrent RF=3 streams:** `170.4k ops/s` (`600` streams) → `173.1k ops/s` (`10,000` streams) → **`171.4k ops/s` (`25,000` streams)**, and **`209.1k ops/s` (`p99 3.97 ms`)** at **`15,000` RF=2 streams** — confirming zero per-stream task/scheduler or lock-contention overhead (`papaya` + `IdentityHasher` + `SparseExtentIndex`).
-3. **Hard `ArenaBudget` enforcement eliminates memory overshoot:** In Exps 4, 5, and 6, `en_memory_arena_active_bytes` capped at **`11.00 GiB` exact** (`11,264 × 1 MiB` and `45,056 × 256 KiB`) with `0 B` overshoot while physical RSS remained **`2.01–3.77 GiB`** due to Linux demand paging and the `~44 KiB/stream` base footprint.
-4. **New scaling bottlenecks beyond `25,000` streams (non-memory):**
-   - **Time-based flush storms (`flush_interval_secs = 60`):** In Exp 5 (`25,000` streams) and Exp 6 (`40,000` streams), streams created >60s earlier crossed `flush_interval_secs` as soon as they received writes and sealed simultaneously (`17,744` sealed extents queued behind `s3_flush_concurrency = 4`), temporarily consuming the remaining rollover budget and causing `bp` backpressure (`171k → 107k ops/s` at `40,000` streams). For deployments with `>10,000` trickling S3 streams, raise `flush_interval_secs` (e.g., `300–600s`) and `s3_flush_concurrency` (e.g., `16–32`).
-   - **Control-plane creation throughput:** Creating `40,000` streams with per-stream MySQL transactions + 3-way eager `RegisterExtent` took `490s` (`~82 streams/s` avg across 32 workers, `31.9s` / `~314 streams/s` for `10,000` streams), bounded by MySQL transaction commit fsync latency and table growth rather than `ExtentNode` RAM.
-   - **RF=3 `DownstreamSender` quarantine under sustained `180k ops/s` burst:** Under 4-vCPU RF=3 saturation across the `1.15 Gbps` (`143.8 MB/s`) `tx1 ↔ tx2` single-flow link, occasional slow-secondary forward drops trigger proactive `HealReplica` epoch seals (which `examples/stream_density_bench.rs` logs as non-fatal `EpochStale` errors because it keeps static initial epochs; production clients and `confluent-kafka` refresh epochs transparently with `0` errors).
-
----
-
-## 5. Updated Production Sizing Guide for `3 × 4C16G` (`v0.18.0`)
-
-With `max_memory_bytes = 11 GiB/node`, `flushed_cache_ttl_secs = 60`, `SparseExtentIndex`, and default `enable_extent_pool = false`:
-
-| Workload Profile | Recommended `ExtentPolicy` | **RF = 2** Sustainable Streams | **RF = 3** Sustainable Streams | Primary Bottleneck |
-|---|---|---:|---:|---|
-| **All-Hot (Latency-Critical)** | `4 / 32 MiB`, `cache=2`, `enable_extent_pool=true` | **~180–210** | **~115–130** | Arena RAM & 4-vCPU (`~180–220k ops/s`) |
-| **Mixed (20% Hot / 80% Warm)** | `4 / 32 MiB`, `cache=2`, `enable_extent_pool=false` | **~1,200–1,500** | **~800–1,000** | Arena RAM |
-| **Skewed Multi-Tenant (`10%` Hot / `40%` Warm / `50%` Idle)** | `256 KiB / 4 MiB`, `scale=4x`, `cache=2`, `enable_extent_pool=false` | **~10,000–12,000** *(verified `10k`, `0` errs/`0` bp)* | **~7,500–10,000** *(verified `10k` @ `168k ops/s`)* | Hot-tier `max_capacity` RAM (`(cache+1) × max`) |
-| **Warm / Moderate** | `8 / 64 MiB`, `cache=2`, `enable_extent_pool=false` | **~1,500–2,000** | **~1,000–1,350** | Arena RAM |
-| **High-Density (`1 MiB` min)** | `1 / 16 MiB`, `cache=2`, `enable_extent_pool=false` | **~15,000** *(verified)* | **~10,000** *(verified)* | Arena budget (`11 GiB / 1 MiB = 11,264` replicas/node) |
-| **Ultra-High-Density (`256 KiB` min)** | `256 KiB / 16 MiB`, `cache=2`, `enable_extent_pool=false` | **~40,000–60,000** | **~25,000–40,000** *(verified)* | S3 flush rate (`flush_interval_secs`, `s3_flush_concurrency`) & MySQL create rate |
-
-> **Tip for `>10,000` trickling S3 streams:** Use `min_capacity = 256 KiB` (or `512 KiB`), keep `enable_extent_pool = false` (default), raise `s3_flush_concurrency` (`16–32`), and increase `flush_interval_secs` (`300–600s`) so periodic time-based S3 flushes stay smooth and avoid synchronized rollover spikes.
-
----
-
-## 6. Reproducing These Experiments
+Always pass the allowlist: the unfiltered catalog also includes out-of-scope high-density scenarios. Run once per backend and revision in a fresh namespace; use the corresponding inventory for each.
 
 ```bash
-# Build release binary
-CARGO_TARGET_DIR=/data/repo/lake-stream/target cargo build --release --example stream_density_bench
-
-# High-density 10,000 RF=3 streams (1 MiB min_capacity)
-STREAM_MANAGER_ADDR=9.134.132.135:9800 \
-  DENSITY_PREFIX=v018-10k DENSITY_STREAMS=10000 DENSITY_RF=3 \
-  DENSITY_MIN_EXTENT_MB=1 DENSITY_MAX_EXTENT_MB=16 DENSITY_CACHE_EXTENTS=2 \
-  DENSITY_EXTENT_POOL=0 DENSITY_CREATE_WORKERS=32 \
-  DENSITY_CONNS_PER_NODE=8 DENSITY_IN_FLIGHT_PER_CONN=32 DENSITY_DURATION_SECS=15 \
-  ./target/release/examples/stream_density_bench
-
-# Ultra-high-density 25,000–40,000 RF=3 streams (256 KiB min_capacity, SparseExtentIndex)
-STREAM_MANAGER_ADDR=9.134.132.135:9800 \
-  DENSITY_PREFIX=v018-25k DENSITY_STREAMS=25000 DENSITY_RF=3 \
-  DENSITY_MIN_EXTENT_KB=256 DENSITY_MAX_EXTENT_MB=16 DENSITY_CACHE_EXTENTS=2 \
-  DENSITY_EXTENT_POOL=0 DENSITY_CREATE_WORKERS=32 \
-  DENSITY_CONNS_PER_NODE=8 DENSITY_IN_FLIGHT_PER_CONN=32 DENSITY_DURATION_SECS=15 \
-  ./target/release/examples/stream_density_bench
-
-# Skewed 10,000-stream multi-tenant workload (10% hot/85%, 40% warm/14%, 50% idle/1%)
-STREAM_MANAGER_ADDR=9.134.132.135:9800 \
-  DENSITY_PREFIX=v018-skew10k DENSITY_STREAMS=10000 DENSITY_RF=2 \
-  DENSITY_MIN_EXTENT_KB=256 DENSITY_MAX_EXTENT_MB=4 DENSITY_SCALE_FACTOR=4 \
-  DENSITY_CACHE_EXTENTS=2 DENSITY_EXTENT_POOL=0 DENSITY_SKEW=1 \
-  DENSITY_HOT_PCT=10 DENSITY_WARM_PCT=40 DENSITY_HOT_TRAFFIC_PCT=85 DENSITY_WARM_TRAFFIC_PCT=14 \
-  DENSITY_CREATE_WORKERS=32 DENSITY_CONNS_PER_NODE=8 DENSITY_IN_FLIGHT_PER_CONN=32 \
-  DENSITY_DURATION_SECS=30 ./target/release/examples/stream_density_bench
-
-# Inspect per-node arena vs RSS & VMA metrics
-curl -s http://9.134.132.135:9811/metrics | grep -E '^(en_memory_|en_extents_total|en_streams_)'
-wc -l /proc/$(pgrep -x extent-node)/maps
+python3 scripts/run_cluster_tests.py run --cluster "$INVENTORY" --suite density --backend "$BACKEND" --dedicated-farm --cases EXP1,EXP2,EXP3,S1,S2,S3,S4,S5 --out "$OUT"
+python3 scripts/run_cluster_tests.py compare "$CONTROL/results.json" "$CANDIDATE/results.json"
 ```
+
+## Evidence index
+
+Run labels are relative to `results/` under the test controller's `/data/ls-375b3ff-fba9/`. Each contains `results.json`, `report.md` and case logs. Times are the recorded artifact timestamps, not start times. The controller ran exported sources without `.git`; revision labels come from the isolated local builds, not the JSON's `unknown` Git field. No credentials are needed to read these tables.
+
+| Run | Backend | UTC timestamp | Pass / fail / error / skip |
+| --- | --- | --- | --- |
+| `old-density` | mysql | 2026-12-19T07:10:30Z | 8 / 0 / 0 / 0 |
+| `retry-density` | mysql | 2026-12-19T07:19:05Z | 8 / 0 / 0 / 0 |
+| `raft-density` | raft | 2026-12-19T07:31:13Z | 8 / 0 / 0 / 0 |
+| `old-raft-density` | raft | 2026-12-19T08:28:22Z | 8 / 0 / 0 / 0 |
