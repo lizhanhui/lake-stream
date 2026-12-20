@@ -262,7 +262,7 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
 3. **`StreamManager` Snapshot Persistence & Failover Handoff** — Done:
    - Added `stream.producer_state` in `components/stream-manager/migrations/V1__initial_schema.sql` and threaded truncated `producer_state` snapshots through `UpdateExtentImmutable`, `resolve_committed_offset`, `bump_epoch_and_seal_allocate`, `seal_epoch_only`, and `register_epoch_replicas`.
 4. **`StreamClient` & `ClusterClient` Sequence Plumbing** — Done:
-   - Threaded `EntrySequence` through `AppendEntryInput` / `append_entries`, surfaced typed sequence `StorageError`s with `trim_offset`, and added `append_entries_with_gate` split enqueue/await pipelining.
+   - Threaded `EntrySequence` through `AppendEntryInput` / `append_entries`, surfaced typed sequence `StorageError`s with `trim_offset`, and added an optional enqueue gate to `append_entries` for pipelining.
 5. **`broker-core` & `protocol-kafka` Handlers** — Done:
    - Added `broker_producer_id_block` in `components/broker-core/migrations/V1__broker_initial_schema.sql`, `ProducerIdAllocator`, `RecordBatch v2` producer header validation, `InitProducerId` (`v0..v5`), `Produce` (`v3..v12`) error & `log_start_offset` handling, `CreateTopicsResponse` `config_source = 5`, per-connection `ProduceEnqueueGate`, metrics, and docs/config updates.
 6. **End-to-End Verification & Stock Java SDK Validation** — Done:

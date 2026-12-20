@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -40,7 +40,10 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     let en4 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-4", 1000, None)).await;
     let en5 = ExtentNode::start(make_en_cfg(&sm_addr, "c2-en-5", 1000, None)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
 
     // Create an RF=5 stream across all 5 nodes, then decommission 2 nodes so the
@@ -57,7 +60,10 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
         )
         .await
         .unwrap();
-    let (_, ep, _) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_, ep, _) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep, Epoch(1));
     cluster
         .append(sid, Bytes::from("before-degrade"))
@@ -69,7 +75,10 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     // Stopping two Secondaries leaves 3/5 quorum intact with zero epoch bumps.
     // Explicitly seal so the surviving 3 Alive nodes form a degraded 3-replica
     // epoch (`epoch_quorum = 2`, `rf_quorum = 3`) for the C2 guard test below.
-    let cur = sm_client.describe_stream(sid, 1).await.unwrap();
+    let cur = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     if cur[0].replicas.len() > 3 {
         sm_client.seal(sid, cur[0].epoch).await.unwrap();
     }
@@ -79,7 +88,10 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     let degraded_primary_addr;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.state == ExtentState::Mutable
             && ext.replicas.len() == 3
@@ -111,7 +123,7 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     // `NodeController` MUST skip before Phase 1 so the
     // degraded RF=5 stream is NEVER fenced!
     let iso = sm_client
-        .isolate_node(&degraded_primary_addr)
+        .isolate_node(&degraded_primary_addr, common::types::IsolateMode::Planned)
         .await
         .unwrap();
     assert_eq!(iso.state, NodeState::Draining);
@@ -120,7 +132,10 @@ async fn degraded_rf5_stream_never_fenced_by_drain_sweep_or_isolate() {
     // Wait across multiple controller ticks (200ms interval -> ~4 ticks).
     sleep(Duration::from_millis(900)).await;
 
-    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(exts[0].epoch, degraded_epoch);
 
     // Stream MUST remain writable at `degraded_epoch`!
@@ -175,7 +190,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         ("sla-en-3".to_string(), en3.addr().to_string(), en3),
     ];
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -189,7 +207,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         )
         .await
         .unwrap();
-    let (_, _, pri_sec_addr) = cluster.wait_stream_ready(sid_sec_test).await.unwrap();
+    let (_, _, pri_sec_addr) = cluster
+        .wait_stream_ready(sid_sec_test, cluster.request_timeout())
+        .await
+        .unwrap();
     let sid_pri_test = cluster
         .create_stream(
             "sla-rf3-pri-reexpand",
@@ -224,7 +245,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     let stopped_port: u16 = stopped_addr.rsplit_once(':').unwrap().1.parse().unwrap();
     stopped_en.stop().await;
 
-    let exts_sec = sm_client.describe_stream(sid_sec_test, 1).await.unwrap();
+    let exts_sec = sm_client
+        .describe_stream(sid_sec_test, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         exts_sec[0].epoch,
         Epoch(1),
@@ -247,7 +271,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     // P1-6: `sid_sec_test` MUST re-expand from 2/3 live replicas back to 3/3 live!
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let cur = sm_client.describe_stream(sid_sec_test, 1).await.unwrap();
+        let cur = sm_client
+            .describe_stream(sid_sec_test, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         let live_cnt = cur[0].replicas.iter().filter(|r| r.is_alive).count();
         if live_cnt == 3 {
             break;
@@ -262,7 +289,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     // Wait briefly if `sid_pri_test` re-expanded back to RF=3.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let cur_pri_addr = loop {
-        let cur = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+        let cur = sm_client
+            .describe_stream(sid_pri_test, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if cur[0].replicas.len() == 3 {
             break cur[0]
                 .replicas
@@ -296,7 +326,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
         .await
         .unwrap();
 
-    let before = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+    let before = sm_client
+        .describe_stream(sid_pri_test, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let degraded_ep = before[0].epoch;
     assert_eq!(before[0].replicas.len(), 2);
     assert!(
@@ -310,7 +343,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     // Wait across ~6 controller ticks (150ms each). `ReexpandDegraded`
     // MUST filter/probe out `crashed_addr` and leave `degraded_ep` untouched!
     sleep(Duration::from_millis(950)).await;
-    let after_ticks = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+    let after_ticks = sm_client
+        .describe_stream(sid_pri_test, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         after_ticks[0].epoch, degraded_ep,
         "ReexpandDegraded must NOT bump epoch onto dead unexpired node {crashed_addr}: {after_ticks:?}"
@@ -325,7 +361,10 @@ async fn sla_rf3_reexpand_skips_dead_unexpired_node_and_secondary_stop_zero_bump
     let restarted_en = ExtentNode::start(make_en_cfg(&sm_addr, &crashed_id, 30_000, None)).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let cur = sm_client.describe_stream(sid_pri_test, 1).await.unwrap();
+        let cur = sm_client
+            .describe_stream(sid_pri_test, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if cur[0].replicas.len() == 3 && cur[0].epoch.0 > degraded_ep.0 {
             break;
         }
@@ -358,7 +397,7 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
         bind_ip: "127.0.0.1".into(),
         port: 0,
         // Periodic controller interval (500ms); IsolateNode wakes NodeController immediately.
-        // not race our explicit `isolate_node_with_mode` assertions; Part B drives
+        // not race our explicit `isolate_node` assertions; Part B drives
         // `check_expired_and_recover` or waits on a short-interval SM? Use 150ms
         // after Part A by testing ISO-2 first with a short-interval SM? No — we
         // can run Part A and Part B cleanly on a single 250ms SM (Part A takes
@@ -378,7 +417,10 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "iso26-en-2", 30_000, None)).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "iso26-en-3", 30_000, None)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -392,7 +434,10 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
         )
         .await
         .unwrap();
-    let (_, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_, _, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster.append(sid, Bytes::from("msg-0")).await.unwrap();
 
     let all_nodes = [
@@ -411,13 +456,16 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     // 1. Panic-isolate Secondary #1: Primary + Secondary #2 are strictly Alive (2 >= quorum 2),
     //    no spare node (2 < RF 3) -> Secondary #1 skips (0 epoch bumps).
     let iso1 = sm_client
-        .isolate_node_with_mode(secondaries[0].0, common::types::IsolateMode::Panic)
+        .isolate_node(secondaries[0].0, common::types::IsolateMode::Panic)
         .await
         .unwrap();
     assert_eq!(iso1.state, NodeState::Draining);
     assert_eq!(iso1.drain_mode, Some(common::types::IsolateMode::Panic));
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let exts_after_iso1 = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts_after_iso1 = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         exts_after_iso1[0].state,
         ExtentState::Mutable,
@@ -429,14 +477,17 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     //    Only Primary is strictly Alive (1 < quorum 2). NodeController MUST NOT count
     //    Draining Secondary #1 as a surviving peer -> MUST seal SealedOnly!
     let iso2 = sm_client
-        .isolate_node_with_mode(secondaries[1].0, common::types::IsolateMode::Panic)
+        .isolate_node(secondaries[1].0, common::types::IsolateMode::Panic)
         .await
         .unwrap();
     assert_eq!(iso2.state, NodeState::Draining);
     assert_eq!(iso2.drain_mode, Some(common::types::IsolateMode::Panic));
     let seal_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if exts
             .first()
             .is_some_and(|e| e.state != ExtentState::Mutable)
@@ -462,7 +513,10 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
     // Wait for `sid` to reopen as Active on 3 Alive nodes.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if exts
             .first()
             .is_some_and(|e| e.state == ExtentState::Mutable)
@@ -481,15 +535,27 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
 
     // Isolate `iso26-en-4` (stays Draining for the rest of the test!) AND Planned-isolate
     // one replica of `sid` so only 2 Alive nodes remain -> `sid` degrades to 2 replicas.
-    sm_client.isolate_node("iso26-en-4").await.unwrap();
-    let active_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    sm_client
+        .isolate_node("iso26-en-4", common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
+    let active_before = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let victim_addr = active_before[0].replicas[0].node_addr.clone();
-    let victim_iso = sm_client.isolate_node(&victim_addr).await.unwrap();
+    let victim_iso = sm_client
+        .isolate_node(&victim_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(victim_iso.state, NodeState::Draining);
 
     let degrade_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let degraded = sm_client.describe_stream(sid, 1).await.unwrap();
+        let degraded = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if degraded[0].replicas.len() == 2 {
             break;
         }
@@ -506,7 +572,10 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
 
     let reexpand_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.state == ExtentState::Mutable
             && ext.replicas.len() == 3

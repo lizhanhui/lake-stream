@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -47,7 +47,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "en-3", 1000, Some(&s3))).await;
     let en4 = ExtentNode::start(make_en_cfg(&sm_addr, "en-4", 1000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 4, Duration::from_secs(5)).await;
 
     let cluster = Arc::new(ClusterClient::connect(&sm_addr).await.unwrap());
@@ -61,7 +64,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         )
         .await
         .unwrap();
-    let (_, ep_rf3, primary_rf3_addr) = cluster.wait_stream_ready(s_rf3).await.unwrap();
+    let (_, ep_rf3, primary_rf3_addr) = cluster
+        .wait_stream_ready(s_rf3, cluster.request_timeout())
+        .await
+        .unwrap();
     let s_rf1 = cluster
         .create_stream(
             "iso-rf1",
@@ -72,7 +78,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         )
         .await
         .unwrap();
-    let (_, ep_rf1, _) = cluster.wait_stream_ready(s_rf1).await.unwrap();
+    let (_, ep_rf1, _) = cluster
+        .wait_stream_ready(s_rf1, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep_rf3, Epoch(1));
     assert_eq!(ep_rf1, Epoch(1));
 
@@ -149,7 +158,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     wait_counter_at_least(&rf1_written, 25, Duration::from_secs(5)).await;
 
     // 1. Isolate the Primary of the RF=3 stream by address (3 Alive peers remain -> full RF=3).
-    let iso_res = sm_client.isolate_node(&primary_rf3_addr).await.unwrap();
+    let iso_res = sm_client
+        .isolate_node(&primary_rf3_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso_res.state, NodeState::Draining);
     assert_eq!(
         iso_res.drain_mode,
@@ -157,7 +169,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
     );
     wait_node_drained(&sm_client, &iso_res.node_id, Duration::from_secs(15)).await;
 
-    let rf3_extents = sm_client.describe_stream(s_rf3, 0).await.unwrap();
+    let rf3_extents = sm_client
+        .describe_stream(s_rf3, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let active_rf3 = rf3_extents
         .iter()
         .find(|e| e.state == ExtentState::Mutable)
@@ -185,7 +200,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         .expect("secondary replica")
         .node_addr
         .clone();
-    let iso_sec = sm_client.isolate_node(&secondary_addr).await.unwrap();
+    let iso_sec = sm_client
+        .isolate_node(&secondary_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso_sec.state, NodeState::Draining);
     assert_eq!(
         iso_sec.drain_mode,
@@ -210,7 +228,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         );
         sleep(Duration::from_millis(50)).await;
     }
-    let rf3_after_sec = sm_client.describe_stream(s_rf3, 1).await.unwrap();
+    let rf3_after_sec = sm_client
+        .describe_stream(s_rf3, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         rf3_after_sec[0].epoch, epoch_before_sec_iso,
         "Model 1: Planned Secondary isolation on N=3 RF=3 must not bump epoch"
@@ -225,14 +246,20 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
         .expect("primary replica")
         .node_addr
         .clone();
-    let iso_pri2 = sm_client.isolate_node(&current_primary_addr).await.unwrap();
+    let iso_pri2 = sm_client
+        .isolate_node(&current_primary_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso_pri2.state, NodeState::Draining);
     assert_eq!(
         iso_pri2.drain_mode,
         Some(common::types::IsolateMode::Planned)
     );
     wait_node_drained(&sm_client, &iso_pri2.node_id, Duration::from_secs(15)).await;
-    let degraded_rf3 = sm_client.describe_stream(s_rf3, 1).await.unwrap();
+    let degraded_rf3 = sm_client
+        .describe_stream(s_rf3, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         degraded_rf3[0].replicas.len(),
         2,
@@ -257,7 +284,10 @@ async fn isolate_primary_and_secondary_under_live_writes_with_s3_flush_and_reexp
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let exts = sm_client.describe_stream(s_rf3, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(s_rf3, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(active) = exts.first()
             && active.state == ExtentState::Mutable
             && active.replicas.len() == 3
@@ -336,11 +366,17 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "node-beta", 400, Some(&s3))).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "node-gamma", 400, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     // 1. Isolate node-alpha -> Draining.
-    let iso = sm_client.isolate_node("node-alpha").await.unwrap();
+    let iso = sm_client
+        .isolate_node("node-alpha", common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso.state, NodeState::Draining);
 
     // 2. Heartbeats MUST NOT revive Draining -> Alive.
@@ -364,7 +400,10 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
 
     // 5. Re-isolate node-alpha, stop it, and restart with same node_id (new incarnation_id):
     //    it MUST automatically rejoin as Alive (rolling upgrade behavior).
-    let iso2 = sm_client.isolate_node("node-alpha").await.unwrap();
+    let iso2 = sm_client
+        .isolate_node("node-alpha", common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso2.state, NodeState::Draining);
     en1.stop().await;
 
@@ -399,7 +438,10 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
         )
         .await
         .unwrap();
-    let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid, _, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..12u64 {
         cluster
             .append(sid, Bytes::from(format!("crash-rec-{i}")))
@@ -453,7 +495,12 @@ async fn draining_state_durability_unisolate_auto_rejoin_and_crash_mid_drain_s3_
     assert_eq!(recs[12].payload, Bytes::from("post-crash-12"));
 
     // Isolating or unisolating a Dead node must be rejected cleanly.
-    assert!(sm_client.isolate_node(&victim_id).await.is_err());
+    assert!(
+        sm_client
+            .isolate_node(&victim_id, common::types::IsolateMode::Planned)
+            .await
+            .is_err()
+    );
     assert!(sm_client.unisolate_node(&victim_id).await.is_err());
 
     for n in nodes {
@@ -484,7 +531,10 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "sw-en-2", 1000, None)).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "sw-en-3", 1000, None)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -498,7 +548,10 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
         )
         .await
         .unwrap();
-    let (_eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_eid, _, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster.append(sid, Bytes::from("rec-0")).await.unwrap();
 
     // 1. Mark primary Draining directly in MySQL (simulating SM crash before controller
@@ -512,7 +565,10 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if exts[0].epoch.0 >= 2 && exts[0].replicas.iter().all(|r| r.node_addr != primary_addr) {
             break;
         }
@@ -525,7 +581,11 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
 
     // 2. Inject an unready (`primary_ready = 0`) successor extent targeting the Draining node
     //    and verify `repair_unready_extents` reallocates it onto Alive peers automatically.
-    let cur_ext = sm_client.describe_stream(sid, 1).await.unwrap()[0].clone();
+    let cur_ext = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap()[0]
+        .clone();
     let alive_peer_addr = cur_ext.replicas[0].node_addr.clone();
     let _ = meta
         .bump_epoch_and_seal_allocate(
@@ -545,7 +605,10 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if exts[0].epoch.0 > cur_ext.epoch.0
             && exts[0].state == ExtentState::Mutable
             && exts[0].replicas.iter().all(|r| r.node_addr != primary_addr)
@@ -590,7 +653,10 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "cc-en-1", 5000, None)).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "cc-en-2", 5000, None)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -604,7 +670,10 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
         )
         .await
         .unwrap();
-    let (eid, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid, ep1, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("m0")).await.unwrap();
 
@@ -659,7 +728,10 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     let r = cluster.append(sid, Bytes::from("m1")).await.unwrap();
     assert_eq!(r.offset, Offset(1));
 
-    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(exts[0].epoch, Epoch(2));
     assert_eq!(exts[0].replicas[0].node_addr, new_primary_addr);
 
@@ -692,7 +764,10 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
     let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "g1-en-1", 5000, Some(&s3))).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "g1-en-2", 5000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     // 1. G1: Create an RF=1 S3 stream, write records, isolate its Primary (so it stays
@@ -710,7 +785,10 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
         )
         .await
         .unwrap();
-    let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid, _, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..5u64 {
         cluster
             .append(sid, Bytes::from(format!("cold-{i}")))
@@ -718,7 +796,10 @@ async fn cold_read_steers_away_from_draining_dead_node_counts_and_unisolate_conf
             .unwrap();
     }
 
-    let iso = sm_client.isolate_node(&primary_addr).await.unwrap();
+    let iso = sm_client
+        .isolate_node(&primary_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso.state, NodeState::Draining);
     wait_extent_flushed(&sm_client, sid, eid.0, Duration::from_secs(10)).await;
 

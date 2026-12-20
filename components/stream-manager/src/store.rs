@@ -213,12 +213,7 @@ impl EnClientPool {
             }
         }
         let fresh = Arc::new(
-            client::StreamClient::connect_with_timeouts(
-                addr,
-                self.connect_timeout,
-                self.request_timeout,
-            )
-            .await?,
+            client::StreamClient::connect(addr, self.connect_timeout, self.request_timeout).await?,
         );
         let mut map = self.clients.lock().await;
         match map.get(addr) {
@@ -247,12 +242,12 @@ impl EnClientPool {
             .get(addr)
             .is_some_and(|c| !c.is_closed());
         let c = self.get(addr).await?;
-        match c.send_frame(frame.clone()).await {
+        match c.send_frame(frame.clone(), c.request_timeout()).await {
             Ok(resp) => Ok(resp),
             Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
                 self.evict(addr, &c).await;
                 let fresh = self.get(addr).await?;
-                match fresh.send_frame(frame).await {
+                match fresh.send_frame(frame, fresh.request_timeout()).await {
                     Ok(resp) => Ok(resp),
                     Err(retry_err) => {
                         if matches!(retry_err, StorageError::Network { .. }) {

@@ -13,7 +13,7 @@ use std::time::Duration;
 use serial_test::serial;
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -105,9 +105,10 @@ async fn multi_sm_leadership_failover() {
     // ── Phase 4: Create stream via standby SM-2 (verifying MySQL Follower -> Leader forwarding) ──
 
     info!("Phase 4: creating stream via standby SM-2 and appending data");
-    let sm_client = StreamClient::connect(&sm2_addr)
-        .await
-        .expect("connect to standby SM-2");
+    let sm_client =
+        StreamClient::connect(&sm2_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .expect("connect to standby SM-2");
     let stream_id = sm_client
         .create_stream(
             "failover-test",
@@ -125,7 +126,7 @@ async fn multi_sm_leadership_failover() {
         .await
         .expect("create_stream via standby SM-2");
     let (_extent_id, epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready via standby SM-2");
     assert!(
@@ -138,9 +139,13 @@ async fn multi_sm_leadership_failover() {
     info!("Phase 4: stream={stream_id}, primary={primary_addr}");
 
     // Connect to the Primary EN and append messages.
-    let en_client = StreamClient::connect(&primary_addr)
-        .await
-        .expect("connect to primary EN");
+    let en_client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("connect to primary EN");
     let num_messages = 10u64;
     for i in 0..num_messages {
         en_client
@@ -175,14 +180,15 @@ async fn multi_sm_leadership_failover() {
     sleep(Duration::from_secs(6)).await;
 
     // Client-driven seal: seal the stream at its initial epoch.
-    let sm2_client = StreamClient::connect(&sm2_addr)
-        .await
-        .expect("connect to SM-2");
+    let sm2_client =
+        StreamClient::connect(&sm2_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .expect("connect to SM-2");
     let seal_result = sm2_client.seal(stream_id, Epoch(1)).await;
     info!("Phase 6: seal result: {:?}", seal_result);
 
     let extents = sm2_client
-        .describe_stream(stream_id, 100)
+        .describe_stream(stream_id, 100, sm2_client.request_timeout())
         .await
         .expect("describe_stream after failover");
 
@@ -235,9 +241,13 @@ async fn multi_sm_leadership_failover() {
         .find(|r| r.is_alive)
         .expect("no live replica for sealed extent");
 
-    let reader = StreamClient::connect(&live_replica.node_addr)
-        .await
-        .expect("connect to live replica for read");
+    let reader = StreamClient::connect(
+        &live_replica.node_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("connect to live replica for read");
     let messages = reader
         .read(
             stream_id,
@@ -315,9 +325,10 @@ async fn mysql_expired_lease_forwards_from_old_leader_without_split_execution() 
 
     // Client RPC sent directly to old leader SM-1 must forward to new leader SM-2
     // rather than executing locally on SM-1's expired in-memory flag.
-    let sm1_client = StreamClient::connect(&sm1_addr)
-        .await
-        .expect("connect to old leader SM-1");
+    let sm1_client =
+        StreamClient::connect(&sm1_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .expect("connect to old leader SM-1");
     sm1_client
         .connect_extent_node("en-lease-test", "127.0.0.1:49999", 5000, "", "")
         .await

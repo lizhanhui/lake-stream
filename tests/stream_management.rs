@@ -14,7 +14,7 @@ mod support;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::errors::StorageError;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
@@ -77,7 +77,10 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
         sleep(Duration::from_millis(100)).await;
     }
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // ── Part 1: open() create-if-absent, idempotency, primary cache, describe_by_name ──
     let stream_id = sm_client
@@ -140,7 +143,9 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     );
 
     // Unknown stream_id returns UnknownStream; missing extent_id returns error.
-    let missing_id = sm_client.describe_stream(StreamId(99_999), 0).await;
+    let missing_id = sm_client
+        .describe_stream(StreamId(99_999), 0, sm_client.request_timeout())
+        .await;
     assert!(
         matches!(missing_id, Err(StorageError::UnknownStream { .. })),
         "expected UnknownStream for nonexistent stream_id, got: {missing_id:?}"
@@ -153,7 +158,13 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     );
 
     // ── Part 2: Append, query_offset, multi-epoch seals, describe pagination ──
-    let en_client = StreamClient::connect(&cached_primary).await.unwrap();
+    let en_client = StreamClient::connect(
+        &cached_primary,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     for i in 0u64..5 {
         let r = en_client
             .append(stream_id, Epoch(1), Bytes::from(format!("msg-{i}")))
@@ -166,7 +177,10 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     assert_eq!(sm_client.query_offset(stream_id).await.unwrap(), Offset(0));
 
     // Verify RF=2 replica metadata on active extent.
-    let active = sm_client.describe_stream(stream_id, 1).await.unwrap();
+    let active = sm_client
+        .describe_stream(stream_id, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].extent_id, first_extent_id.0);
     assert_eq!(active[0].state, ExtentState::Mutable);
@@ -189,10 +203,17 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     let (epoch2, primary2) = sm_client.seal(stream_id, Epoch(1)).await.unwrap();
     assert_eq!(epoch2, Epoch(2));
     assert_eq!(sm_client.query_offset(stream_id).await.unwrap(), Offset(5));
-    let second_extent_id = sm_client.describe_stream(stream_id, 1).await.unwrap()[0].extent_id;
+    let second_extent_id = sm_client
+        .describe_stream(stream_id, 1, sm_client.request_timeout())
+        .await
+        .unwrap()[0]
+        .extent_id;
 
     // Append 10 messages at epoch 2 and seal epoch 2 -> epoch 3.
-    let en_client1 = StreamClient::connect(&primary2).await.unwrap();
+    let en_client1 =
+        StreamClient::connect(&primary2, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     for i in 0u64..10 {
         let r = en_client1
             .append(stream_id, epoch2, Bytes::from(format!("msg2-{i}")))
@@ -203,10 +224,17 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     let (epoch3, _primary3) = sm_client.seal(stream_id, epoch2).await.unwrap();
     assert_eq!(epoch3, Epoch(3));
     assert_eq!(sm_client.query_offset(stream_id).await.unwrap(), Offset(15));
-    let third_extent_id = sm_client.describe_stream(stream_id, 1).await.unwrap()[0].extent_id;
+    let third_extent_id = sm_client
+        .describe_stream(stream_id, 1, sm_client.request_timeout())
+        .await
+        .unwrap()[0]
+        .extent_id;
 
     // describe_stream(count=0) returns all 3 extents ordered DESC.
-    let all = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let all = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(all.len(), 3);
     assert_eq!(
         (
@@ -243,10 +271,16 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     }
 
     // Pagination: count=1 and count=2.
-    let top1 = sm_client.describe_stream(stream_id, 1).await.unwrap();
+    let top1 = sm_client
+        .describe_stream(stream_id, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(top1.len(), 1);
     assert_eq!(top1[0].extent_id, third_extent_id);
-    let top2 = sm_client.describe_stream(stream_id, 2).await.unwrap();
+    let top2 = sm_client
+        .describe_stream(stream_id, 2, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(top2.len(), 2);
     assert_eq!(top2[0].extent_id, third_extent_id);
     assert_eq!(top2[1].extent_id, second_extent_id);
@@ -295,7 +329,11 @@ async fn stream_management_lifecycle_open_describe_and_seek() {
     }
 
     // describe_stream & describe_extent reflect is_alive=false for dead EN, true for surviving EN.
-    for ext in sm_client.describe_stream(stream_id, 0).await.unwrap() {
+    for ext in sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap()
+    {
         assert_eq!(ext.replicas.len(), 2);
         for r in &ext.replicas {
             assert_eq!(r.is_alive, r.node_addr != dead_addr);
@@ -336,9 +374,13 @@ async fn create_stream_rejects_rf_zero() {
     let _meta = support::clean_database(&cfg.mysql_url()).await;
 
     let sm = StreamManager::start(cfg).await;
-    let client = StreamClient::connect(&sm.addr().to_string())
-        .await
-        .expect("connect to SM");
+    let client = StreamClient::connect(
+        &sm.addr().to_string(),
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("connect to SM");
 
     let err = client
         .create_stream(
@@ -376,7 +418,10 @@ async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
     let en = ExtentNode::start(en_config(&sm_addr)).await;
     sleep(Duration::from_millis(600)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "carbon011-initial-epoch-fencing",
@@ -388,12 +433,18 @@ async fn initial_epoch_zombie_writer_fenced_when_primary_reelected() {
         .await
         .expect("create_stream");
     let (_e1, initial_epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
     assert_eq!(initial_epoch, Epoch(1));
 
-    let zombie_client = StreamClient::connect(&primary_addr).await.unwrap();
+    let zombie_client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let r0 = zombie_client
         .append(stream_id, initial_epoch, Bytes::from_static(b"ep1-rec-0"))
         .await
@@ -462,7 +513,10 @@ async fn sm_query_offset_returns_unknown_stream_for_missing_stream() {
     let en = ExtentNode::start(en_config(&sm_addr)).await;
     sleep(Duration::from_millis(600)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // Nonexistent stream must fail with UnknownStream.
     let err = sm_client
@@ -510,7 +564,10 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
     let en = ExtentNode::start(en_config(&sm_addr)).await;
     sleep(Duration::from_millis(600)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let pool = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(2)
         .connect(&mysql_url)
@@ -528,11 +585,16 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
         )
         .await
         .unwrap();
-    let (e1, ep1, pri) = sm_client.wait_stream_ready(s3_sid).await.unwrap();
+    let (e1, ep1, pri) = sm_client
+        .wait_stream_ready(s3_sid, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(e1, ExtentId(1));
     assert_eq!(ep1, Epoch(1));
 
-    let en_client = StreamClient::connect(&pri).await.unwrap();
+    let en_client = StreamClient::connect(&pri, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     for i in 0..10u64 {
         let r = en_client
             .append(s3_sid, ep1, Bytes::from(format!("s3-e1-{i}")))
@@ -634,14 +696,20 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
     let s3_row2 = meta.get_stream(s3_sid).await.unwrap().unwrap();
     assert_eq!(s3_row2.trim_offset, 30);
 
-    let remaining = sm_client.describe_stream(s3_sid, 0).await.unwrap();
+    let remaining = sm_client
+        .describe_stream(s3_sid, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].extent_id, 4);
     assert_eq!(remaining[0].epoch, Epoch(4));
     assert_eq!(remaining[0].replicas.len(), 1);
 
     // Scoped DescribeStream(count = 1) returns only the active extent with its epoch's replica.
-    let latest = sm_client.describe_stream(s3_sid, 1).await.unwrap();
+    let latest = sm_client
+        .describe_stream(s3_sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].extent_id, 4);
     assert_eq!(latest[0].replicas.len(), 1);
@@ -663,8 +731,13 @@ async fn metadata_retention_gc_contiguous_trim_memory_sealed_and_seek() {
         )
         .await
         .unwrap();
-    let (_m1, mem_ep1, mem_pri) = sm_client.wait_stream_ready(mem_sid).await.unwrap();
-    let mem_en = StreamClient::connect(&mem_pri).await.unwrap();
+    let (_m1, mem_ep1, mem_pri) = sm_client
+        .wait_stream_ready(mem_sid, sm_client.request_timeout())
+        .await
+        .unwrap();
+    let mem_en = StreamClient::connect(&mem_pri, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     for i in 0..5u64 {
         let r = mem_en
             .append(mem_sid, mem_ep1, Bytes::from(format!("mem-{i}")))
@@ -736,7 +809,10 @@ async fn sm_metrics_and_health_http_scrape() {
     let en = ExtentNode::start(en_config(&sm_addr)).await;
     sleep(Duration::from_millis(700)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let sid = sm_client
         .create_stream(
             "carbon015-metrics",
@@ -747,7 +823,10 @@ async fn sm_metrics_and_health_http_scrape() {
         )
         .await
         .unwrap();
-    let (_eid, ep1, _) = sm_client.wait_stream_ready(sid).await.unwrap();
+    let (_eid, ep1, _) = sm_client
+        .wait_stream_ready(sid, sm_client.request_timeout())
+        .await
+        .unwrap();
     let (_ep2, _) = sm_client.seal(sid, ep1).await.unwrap();
     sleep(Duration::from_millis(1200)).await;
 

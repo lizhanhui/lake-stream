@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -48,7 +48,10 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "sig-en-2", 5000, Some(&s3))).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "sig-en-3", 5000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = Arc::new(ClusterClient::connect(&sm_addr).await.unwrap());
@@ -62,7 +65,10 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
         )
         .await
         .unwrap();
-    let (_, _, primary_addr) = cluster.wait_stream_ready(s_rf2).await.unwrap();
+    let (_, _, primary_addr) = cluster
+        .wait_stream_ready(s_rf2, cluster.request_timeout())
+        .await
+        .unwrap();
     let mut s_rf1_on_primary = None;
     for i in 0..8 {
         let sid = cluster
@@ -75,7 +81,10 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
             )
             .await
             .unwrap();
-        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+        let (_, _, p_addr) = cluster
+            .wait_stream_ready(sid, cluster.request_timeout())
+            .await
+            .unwrap();
         if p_addr == primary_addr {
             s_rf1_on_primary = Some(sid);
             break;
@@ -130,7 +139,10 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
 
     // Verify RF=2 and RF=1 both moved off primary_addr and flushed extent 1 to S3.
     for sid in [s_rf2, s_rf1] {
-        let extents = sm_client.describe_stream(sid, 0).await.unwrap();
+        let extents = sm_client
+            .describe_stream(sid, 0, sm_client.request_timeout())
+            .await
+            .unwrap();
         let active = extents
             .iter()
             .find(|e| e.state == ExtentState::Mutable)
@@ -179,7 +191,10 @@ async fn extent_node_sigterm_self_isolation_rf2_rf1_and_timeout_zero_fallback() 
             )
             .await
             .unwrap();
-        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+        let (_, _, p_addr) = cluster
+            .wait_stream_ready(sid, cluster.request_timeout())
+            .await
+            .unwrap();
         if p_addr == en_zero.addr().to_string() {
             s_zero = Some(sid);
             break;
@@ -234,7 +249,10 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
     let en1 = ExtentNode::start(cfg1).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "c1-en-2", 5000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -250,7 +268,10 @@ async fn rf1_sigterm_when_phase2_never_arrives_preserves_all_s3_data() {
             )
             .await
             .unwrap();
-        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+        let (_, _, p_addr) = cluster
+            .wait_stream_ready(sid, cluster.request_timeout())
+            .await
+            .unwrap();
         if p_addr == en1.addr().to_string() {
             target_sid = Some(sid);
             break;
@@ -328,7 +349,10 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
     let en1 = ExtentNode::start(cfg1).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "r2-en-2", 5000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -344,7 +368,10 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
             )
             .await
             .unwrap();
-        let (_, _, p_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+        let (_, _, p_addr) = cluster
+            .wait_stream_ready(sid, cluster.request_timeout())
+            .await
+            .unwrap();
         if p_addr == en1.addr().to_string() {
             target_sid = Some(sid);
             break;
@@ -451,9 +478,16 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
 
     // Stop 1 node -> 4 Alive nodes remain; isolate 2 nodes concurrently!
     en6.stop().await;
-    let c_a = StreamClient::connect(&sm_addr).await.unwrap();
-    let c_b = StreamClient::connect(&sm_addr).await.unwrap();
-    let (res_a, res_b) = tokio::join!(c_a.isolate_node("r2-en-2"), c_b.isolate_node("r2-en-3"));
+    let c_a = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    let c_b = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    let (res_a, res_b) = tokio::join!(
+        c_a.isolate_node("r2-en-2", common::types::IsolateMode::Planned),
+        c_b.isolate_node("r2-en-3", common::types::IsolateMode::Planned)
+    );
     assert!(res_a.is_ok(), "first concurrent isolate failed: {res_a:?}");
     assert!(res_b.is_ok(), "second concurrent isolate failed: {res_b:?}");
 
@@ -497,7 +531,10 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-1", 1000, Some(&s3))).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "n2-en-2", 1000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -511,7 +548,10 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
         )
         .await
         .unwrap();
-    let (eid, ep, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid, ep, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep, Epoch(1));
     assert_eq!(eid, ExtentId(1));
 
@@ -537,7 +577,10 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     primary_en.stop().await;
 
     // Immediately verify extent 1 is Flushed in MySQL at exact [0, 15) and readable from S3.
-    let exts = sm_client.describe_stream(sid, 0).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(exts.len(), 1);
     assert_eq!(exts[0].extent_id, 1);
     assert_eq!(exts[0].state, ExtentState::Flushed);
@@ -561,7 +604,10 @@ async fn n2_rf2_sigterm_seals_and_flushes_to_s3_and_reopens_cleanly_on_restart()
     // Poll until StreamController proactively reopens Epoch(2) as Active at start_offset=15.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let cur = sm_client.describe_stream(sid, 1).await.unwrap();
+        let cur = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(top) = cur.first()
             && top.state == ExtentState::Mutable
             && top.epoch.0 >= 2
@@ -628,7 +674,10 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
     let en2 = ExtentNode::start(cfg2).await;
     let en1_addr = en1.addr().to_string();
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -642,7 +691,10 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
         )
         .await
         .unwrap();
-    let (_, _, pri_rf1) = cluster.wait_stream_ready(sid_rf1).await.unwrap();
+    let (_, _, pri_rf1) = cluster
+        .wait_stream_ready(sid_rf1, cluster.request_timeout())
+        .await
+        .unwrap();
     let sid_rf2 = cluster
         .create_stream(
             "sm-down-rf2",
@@ -653,7 +705,10 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
         )
         .await
         .unwrap();
-    let (_, _, pri_rf2) = cluster.wait_stream_ready(sid_rf2).await.unwrap();
+    let (_, _, pri_rf2) = cluster
+        .wait_stream_ready(sid_rf2, cluster.request_timeout())
+        .await
+        .unwrap();
 
     for i in 0..8u64 {
         cluster

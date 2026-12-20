@@ -7,7 +7,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{InternalSnafu, NetworkSnafu, StorageError};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId, StreamRecord,
@@ -15,7 +14,7 @@ use common::types::{
 };
 use tokio::sync::Mutex;
 
-use crate::StreamClient;
+use crate::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 
 /// Cached routing entry for a stream's active Primary replica.
 #[derive(Debug, Clone)]
@@ -107,8 +106,8 @@ impl ClusterClient {
             sm_client: Mutex::new(None),
             en_pool: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
-            connect_timeout: Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
-            request_timeout: Duration::from_millis(DEFAULT_SM_REQUEST_TIMEOUT_MS),
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             hedge_delay: DEFAULT_HEDGE_DELAY,
         }
     }
@@ -122,15 +121,16 @@ impl ClusterClient {
     /// Connect to a single Stream Manager address.
     pub async fn connect(sm_addr: &str) -> Result<Self, StorageError> {
         let client = Self::new(vec![sm_addr.to_string()]);
-        let _ = client.get_sm_client().await?;
+        let _ = client.get_sm_client(None).await?;
         Ok(client)
     }
 
-    pub(super) async fn get_sm_client(&self) -> Result<Arc<StreamClient>, StorageError> {
-        self.get_sm_client_with_deadline(None).await
+    /// The per-request budget used for cluster RPCs.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
-    pub(super) async fn get_sm_client_with_deadline(
+    pub(super) async fn get_sm_client(
         &self,
         deadline: Option<Instant>,
     ) -> Result<Arc<StreamClient>, StorageError> {
@@ -171,9 +171,7 @@ impl ClusterClient {
                 None => self.connect_timeout,
             };
             let addr = &self.sm_addrs[idx];
-            match StreamClient::connect_with_timeouts(addr, connect_timeout, self.request_timeout)
-                .await
-            {
+            match StreamClient::connect(addr, connect_timeout, self.request_timeout).await {
                 Ok(c) => {
                     let arc = Arc::new(c);
                     *self.sm_client.lock().await = Some((Arc::clone(&arc), idx));
@@ -242,8 +240,7 @@ impl ClusterClient {
             }
         }
         let client = Arc::new(
-            StreamClient::connect_with_timeouts(addr, self.connect_timeout, self.request_timeout)
-                .await?,
+            StreamClient::connect(addr, self.connect_timeout, self.request_timeout).await?,
         );
         self.en_pool
             .lock()
@@ -362,7 +359,7 @@ impl ClusterClient {
     /// Wait until `stream_id` has a ready writable primary route (`ExtentState::Mutable`
     /// with a live Primary) published by StreamManager (up to `timeout`), caching
     /// the route and returning `(ExtentId, Epoch, primary_addr)`.
-    pub async fn wait_stream_ready_with_timeout(
+    pub async fn wait_stream_ready(
         &self,
         stream_id: StreamId,
         timeout: Duration,
@@ -389,7 +386,7 @@ impl ClusterClient {
                 if remaining.is_zero() {
                     return Err(timeout_err());
                 }
-                let sm = match self.get_sm_client_with_deadline(Some(deadline)).await {
+                let sm = match self.get_sm_client(Some(deadline)).await {
                     Ok(c) => c,
                     Err(_) if Instant::now() >= deadline => return Err(timeout_err()),
                     Err(e) if attempt + 1 < attempts => {
@@ -402,7 +399,7 @@ impl ClusterClient {
                 if rpc_rem.is_zero() {
                     return Err(timeout_err());
                 }
-                match sm.describe_stream_with_timeout(stream_id, 1, rpc_rem).await {
+                match sm.describe_stream(stream_id, 1, rpc_rem).await {
                     Ok(e) => {
                         extents_opt = Some(e);
                         break;
@@ -445,21 +442,13 @@ impl ClusterClient {
         }
     }
 
-    /// Wait until `stream_id` has a ready primary route published by StreamManager
-    /// using this client's `request_timeout`.
-    pub async fn wait_stream_ready(
-        &self,
-        stream_id: StreamId,
-    ) -> Result<(ExtentId, Epoch, String), StorageError> {
-        self.wait_stream_ready_with_timeout(stream_id, self.request_timeout)
-            .await
-    }
-
     pub(super) async fn refresh_route_wait_ready(
         &self,
         stream_id: StreamId,
     ) -> Result<StreamRoute, StorageError> {
-        let (_, epoch, primary_addr) = self.wait_stream_ready(stream_id).await?;
+        let (_, epoch, primary_addr) = self
+            .wait_stream_ready(stream_id, self.request_timeout)
+            .await?;
         Ok(StreamRoute {
             epoch,
             primary_addr,
@@ -480,7 +469,7 @@ impl ClusterClient {
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
-        let sm = self.get_sm_client().await?;
+        let sm = self.get_sm_client(None).await?;
         sm.create_stream(
             name,
             replication_factor,
@@ -500,7 +489,7 @@ impl ClusterClient {
         storage_class: StorageClass,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
-        let sm = self.get_sm_client().await?;
+        let sm = self.get_sm_client(None).await?;
         let stream_id = sm
             .open(stream_name, replication_factor, storage_class, policy)
             .await?;
@@ -519,7 +508,7 @@ impl ClusterClient {
         stream_id: StreamId,
         prev_route: &StreamRoute,
     ) -> Result<(bool, Option<StorageError>), StorageError> {
-        let sm = self.get_sm_client().await?;
+        let sm = self.get_sm_client(None).await?;
         match sm.seal(stream_id, prev_route.epoch).await {
             Ok((new_epoch, new_primary)) if !new_primary.is_empty() => {
                 let advanced =

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{Epoch, ExtentPolicy, StorageClass, StreamId};
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
@@ -117,9 +117,10 @@ async fn main() {
         let by_primary = Arc::clone(&by_primary);
 
         create_handles.push(tokio::spawn(async move {
-            let sm = StreamClient::connect(&sm_addr)
-                .await
-                .expect("connect to SM for creation");
+            let sm =
+                StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                    .await
+                    .expect("connect to SM for creation");
             loop {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed) as usize;
                 if idx >= n_streams {
@@ -136,7 +137,7 @@ async fn main() {
                     )
                     .await
                 {
-                    Ok(sid) => match sm.wait_stream_ready(sid).await {
+                    Ok(sid) => match sm.wait_stream_ready(sid, sm.request_timeout()).await {
                         Ok((_eid, epoch, primary)) => {
                             created_ok.fetch_add(1, Ordering::Relaxed);
                             by_primary.lock().await.entry(primary).or_default().push(
@@ -224,7 +225,13 @@ async fn main() {
             let payload = payload.clone();
 
             worker_handles.push(tokio::spawn(async move {
-                let mut client = match StreamClient::connect(&primary_addr).await {
+                let mut client = match StreamClient::connect(
+                    &primary_addr,
+                    DEFAULT_CONNECT_TIMEOUT,
+                    DEFAULT_REQUEST_TIMEOUT,
+                )
+                .await
+                {
                     Ok(c) => Arc::new(c),
                     Err(_) => return,
                 };
@@ -344,7 +351,12 @@ async fn main() {
                                     e,
                                     common::errors::StorageError::Network { .. }
                                         | common::errors::StorageError::Io { .. }
-                                ) && let Ok(nc) = StreamClient::connect(&primary_addr).await
+                                ) && let Ok(nc) = StreamClient::connect(
+                                    &primary_addr,
+                                    DEFAULT_CONNECT_TIMEOUT,
+                                    DEFAULT_REQUEST_TIMEOUT,
+                                )
+                                .await
                                 {
                                     client = Arc::new(nc);
                                 }

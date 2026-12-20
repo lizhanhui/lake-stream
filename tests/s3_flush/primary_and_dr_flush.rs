@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -37,7 +37,10 @@ async fn primary_flushes_sealed_extent_to_s3() {
         setup_cluster_with_s3(2, &bucket, &namespace, path_style).await;
 
     // Create stream RF=2, StorageClass::S3.
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "test-s3-flush",
@@ -49,13 +52,19 @@ async fn primary_flushes_sealed_extent_to_s3() {
         .await
         .expect("create_stream");
     let (_eid, epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
     info!("[test] Stream {stream_id} created, primary={primary_addr}");
 
     // Append messages.
-    let client = StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let appended = append_messages(&client, stream_id, epoch, 0, 100).await;
     assert_eq!(appended, 100, "should append all 100 messages");
     info!("[test] Appended 100 messages");
@@ -69,7 +78,10 @@ async fn primary_flushes_sealed_extent_to_s3() {
     assert!(flushed, "extent should be flushed within 30s");
 
     // Verify S3 object.
-    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let flushed_extent = extents
         .iter()
         .find(|e| e.state == ExtentState::Flushed)
@@ -116,7 +128,10 @@ async fn dr_flush_after_primary_killed() {
         setup_cluster_with_s3(3, &bucket, &namespace, path_style).await;
 
     // Create stream RF=3.
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "test-dr-flush",
@@ -128,13 +143,19 @@ async fn dr_flush_after_primary_killed() {
         .await
         .expect("create_stream");
     let (_eid, epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
     info!("[test] Stream {stream_id}, RF=3, primary={primary_addr}");
 
     // Append messages.
-    let client = StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let appended = append_messages(&client, stream_id, epoch, 0, 50).await;
     assert_eq!(appended, 50, "should append all 50 messages");
     info!("[test] Appended 50 messages");
@@ -149,7 +170,10 @@ async fn dr_flush_after_primary_killed() {
     sleep(Duration::from_secs(5)).await;
 
     // Client-driven seal triggers fallback seal + immediate DR flush.
-    let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client2 =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let seal_result = sm_client2.seal(stream_id, epoch).await;
     info!("[test] Seal result: {:?}", seal_result);
 
@@ -158,7 +182,10 @@ async fn dr_flush_after_primary_killed() {
     assert!(flushed, "extent should be flushed via DR within 30s");
 
     // Verify S3 object.
-    let extents = sm_client2.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client2
+        .describe_stream(stream_id, 0, sm_client2.request_timeout())
+        .await
+        .unwrap();
     let flushed_extent = extents
         .iter()
         .find(|e| e.state == ExtentState::Flushed)
@@ -202,7 +229,10 @@ async fn staleness_scan_triggers_dr_flush() {
         setup_cluster_with_s3(2, &bucket, &namespace, path_style).await;
 
     // Create stream RF=2 with tiny extent capacity to trigger extent-full quickly.
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "test-staleness-flush",
@@ -218,13 +248,19 @@ async fn staleness_scan_triggers_dr_flush() {
         .await
         .expect("create_stream");
     let (_eid, _epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
     info!("[test] Stream {stream_id}, RF=2, primary={primary_addr}, capacity=1024");
 
     // Append enough to fill the 1KiB extent and trigger EN-initiated seal.
-    let client = StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let mut total = 0;
     for i in 0..200u32 {
         match client
@@ -253,7 +289,10 @@ async fn staleness_scan_triggers_dr_flush() {
     sleep(Duration::from_secs(10)).await;
 
     // Check if any extent transitioned to Flushed.
-    let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client2 =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let flushed = wait_for_flushed(&sm_client2, stream_id, Duration::from_secs(30)).await;
     assert!(
         flushed,
@@ -261,7 +300,10 @@ async fn staleness_scan_triggers_dr_flush() {
     );
 
     // Verify S3 object.
-    let extents = sm_client2.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client2
+        .describe_stream(stream_id, 0, sm_client2.request_timeout())
+        .await
+        .unwrap();
     let flushed_ext = extents.iter().find(|e| e.state == ExtentState::Flushed);
     if let Some(ext) = flushed_ext {
         let key = s3_key(&namespace, stream_id, ext.start_offset, ext.end_offset);
@@ -315,7 +357,10 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
     sleep(Duration::from_millis(700)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // Create RF=1 S3 stream and append 12 records into E1 (Active in EN RAM).
     let stream_id = cluster
@@ -328,7 +373,10 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
         )
         .await
         .unwrap();
-    let (e1, _, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (e1, _, _) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..12u64 {
         let r = cluster
             .append(stream_id, Bytes::from(format!("rf1-stale-{i}")))
@@ -364,7 +412,10 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
         "CARBON-005: RF=1 stale sealed extent must be rescued by flush_stale_extents"
     );
 
-    let exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let exts = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let flushed = exts
         .iter()
         .find(|e| e.state == ExtentState::Flushed)
@@ -411,7 +462,10 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
     let en_addr = en.addr().to_string();
     sleep(Duration::from_millis(600)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "carbon016-unrecoverable-partial",
@@ -422,11 +476,17 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
         )
         .await
         .unwrap();
-    let (extent_id, epoch, primary_addr) = sm_client.wait_stream_ready(stream_id).await.unwrap();
+    let (extent_id, epoch, primary_addr) = sm_client
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(primary_addr, en_addr);
 
     // Write 3 records ([0, 3)) to the EN.
-    let en_client = StreamClient::connect(&en_addr).await.unwrap();
+    let en_client =
+        StreamClient::connect(&en_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     for i in 0..3u32 {
         en_client
             .append(stream_id, epoch, Bytes::from(format!("partial-rec-{i}")))

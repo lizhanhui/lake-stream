@@ -37,7 +37,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
 
         match &resp.variable_header {
@@ -99,7 +99,7 @@ impl StreamClient {
             },
             Some(payload),
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
 
         match &resp.variable_header {
@@ -165,19 +165,9 @@ impl StreamClient {
 
     /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps and
     /// idempotent producer sequences) in a single universally framed `AppendBatch` RPC.
-    pub async fn append_entries(
-        &self,
-        stream_id: StreamId,
-        epoch: Epoch,
-        entries: &[AppendEntryInput],
-    ) -> Result<AppendBatchResult, StorageError> {
-        self.append_entries_with_gate(stream_id, epoch, entries, None)
-            .await
-    }
-
-    /// Like [`Self::append_entries`], but notifies `on_enqueued` immediately after the
+    /// If provided, `on_enqueued` is notified immediately after the
     /// `AppendBatch` frame is pushed onto the FIFO TCP writer channel (before awaiting ACK).
-    pub async fn append_entries_with_gate(
+    pub async fn append_entries(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
@@ -276,11 +266,13 @@ impl StreamClient {
             },
             Some(packed_payload),
         );
-        let (request_id, rx) = self.enqueue_request(req).await?;
+        let (request_id, rx) = self.enqueue_request(req, self.request_timeout).await?;
         if let Some(gate) = on_enqueued {
             let _ = gate.send(());
         }
-        let resp = self.await_enqueued_response(request_id, rx).await?;
+        let resp = self
+            .await_enqueued_response(request_id, rx, self.request_timeout)
+            .await?;
         Self::check_error(&resp)?;
 
         match &resp.variable_header {
@@ -396,7 +388,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
 
         let (base_offset, entry_count, high_watermark, is_active_primary) =
@@ -508,7 +500,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::LookupTimestampResp {
@@ -557,7 +549,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match &resp.variable_header {
             VariableHeader::QueryOffsetResp { offset, .. } => Ok(*offset),

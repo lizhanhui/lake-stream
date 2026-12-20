@@ -356,7 +356,7 @@ async fn execute_prepared_partition(
     let mut effective_stream_id = stream_id;
     let mut append_res = ctx
         .log_manager
-        .append_record_batches_with_gate(
+        .append_record_batches(
             stream_id,
             topic.timestamp_type,
             batches.clone(),
@@ -380,7 +380,7 @@ async fn execute_prepared_partition(
             effective_stream_id = fresh_sid;
             append_res = ctx
                 .log_manager
-                .append_record_batches(fresh_sid, fresh_topic.timestamp_type, batches)
+                .append_record_batches(fresh_sid, fresh_topic.timestamp_type, batches, None)
                 .await;
         }
     }

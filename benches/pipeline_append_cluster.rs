@@ -37,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{DEFAULT_CACHE_EXTENTS, DEFAULT_EXTENT_GROWTH_FACTOR};
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentPolicy, StorageClass, StreamId};
@@ -198,9 +198,13 @@ async fn main() {
     let duration = bench_duration();
 
     // -- 1. Open a single stream via StreamManager ----------------------------
-    let stream_manager_client = StreamClient::connect(&stream_manager_addr)
-        .await
-        .expect("connect to StreamManager");
+    let stream_manager_client = StreamClient::connect(
+        &stream_manager_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("connect to StreamManager");
     let storage = std::env::var("BENCH_STORAGE_CLASS").unwrap_or_else(|_| "s3".into());
     let storage = StorageClass::from_config_str(&storage).expect("invalid BENCH_STORAGE_CLASS");
     let stream_id = stream_manager_client
@@ -224,7 +228,7 @@ async fn main() {
         .expect("primary address cached after open");
     // Discover the current epoch from the active extent so senders can track it.
     let extents = stream_manager_client
-        .describe_stream(stream_id, 1)
+        .describe_stream(stream_id, 1, stream_manager_client.request_timeout())
         .await
         .expect("describe_stream for initial epoch");
     let initial_epoch = extents.first().map(|e| e.epoch).unwrap_or(Epoch(0));
@@ -470,7 +474,13 @@ async fn sender_task(
         }
 
         // Connect to primary. On failure, rediscover via SM (describe only, no seal).
-        let extent_node_client = match StreamClient::connect(&primary_addr).await {
+        let extent_node_client = match StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await
+        {
             Ok(c) => Arc::new(c),
             Err(e) => {
                 warn!("sender {sender_id}: connect to {primary_addr} failed: {e}");
@@ -618,8 +628,15 @@ async fn try_reconnect(
     stream_manager_addr: &str,
     stream_id: StreamId,
 ) -> Result<(Arc<StreamClient>, String, Epoch), StorageError> {
-    let stream_manager_client = StreamClient::connect(stream_manager_addr).await?;
-    let extents = stream_manager_client.describe_stream(stream_id, 1).await?;
+    let stream_manager_client = StreamClient::connect(
+        stream_manager_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await?;
+    let extents = stream_manager_client
+        .describe_stream(stream_id, 1, stream_manager_client.request_timeout())
+        .await?;
     let primary_addr = stream_manager_client
         .cached_primary(stream_id)
         .await
@@ -633,7 +650,14 @@ async fn try_reconnect(
         .first()
         .map(|e| Epoch(e.epoch.0))
         .unwrap_or(Epoch(0));
-    let en_client = Arc::new(StreamClient::connect(&primary_addr).await?);
+    let en_client = Arc::new(
+        StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await?,
+    );
     Ok((en_client, primary_addr, epoch))
 }
 
@@ -645,14 +669,26 @@ async fn try_reconnect_with_seal(
     stream_id: StreamId,
     epoch: Epoch,
 ) -> Result<(Arc<StreamClient>, String, Epoch), StorageError> {
-    let sm_client = StreamClient::connect(stream_manager_addr).await?;
+    let sm_client = StreamClient::connect(
+        stream_manager_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await?;
     match sm_client.seal(stream_id, epoch).await {
         Ok((new_epoch, primary_addr)) => {
             info!(
                 "sealed stream {} epoch {} -> new epoch {}, new primary {}",
                 stream_id, epoch, new_epoch, primary_addr
             );
-            let en_client = Arc::new(StreamClient::connect(&primary_addr).await?);
+            let en_client = Arc::new(
+                StreamClient::connect(
+                    &primary_addr,
+                    DEFAULT_CONNECT_TIMEOUT,
+                    DEFAULT_REQUEST_TIMEOUT,
+                )
+                .await?,
+            );
             Ok((en_client, primary_addr, new_epoch))
         }
         Err(e) => {

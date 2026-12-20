@@ -50,13 +50,9 @@ async fn coalesced_append_timeout_cleans_pending_map() {
     });
 
     let client = Arc::new(
-        StreamClient::connect_with_timeouts(
-            &addr,
-            Duration::from_secs(2),
-            Duration::from_millis(120),
-        )
-        .await
-        .expect("connect to blackhole server"),
+        StreamClient::connect(&addr, Duration::from_secs(2), Duration::from_millis(120))
+            .await
+            .expect("connect to blackhole server"),
     );
 
     let mut futs = Vec::new();
@@ -87,11 +83,11 @@ async fn coalesced_append_timeout_cleans_pending_map() {
 
 /// Regression test for the stale-socket EOF-before-send race:
 /// When the remote server closes the TCP connection while no request is in
-/// flight (`reader_task` exits on EOF), a subsequent `send_request()` must
+/// flight (`reader_task` exits on EOF), a subsequent `send_frame()` must
 /// fail immediately with `StorageError::Network` instead of stalling for
 /// the full `request_timeout`.
 #[tokio::test]
-async fn send_request_fails_fast_after_peer_eof_without_waiting_for_timeout() {
+async fn send_frame_fails_fast_after_peer_eof_without_waiting_for_timeout() {
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -103,10 +99,9 @@ async fn send_request_fails_fast_after_peer_eof_without_waiting_for_timeout() {
         drop(sock);
     });
 
-    let client =
-        StreamClient::connect_with_timeouts(&addr, Duration::from_secs(2), Duration::from_secs(5))
-            .await
-            .expect("connect to ephemeral listener");
+    let client = StreamClient::connect(&addr, Duration::from_secs(2), Duration::from_secs(5))
+        .await
+        .expect("connect to ephemeral listener");
 
     accept_task.await.unwrap();
     // Give reader_task a moment to observe EOF and exit.
@@ -137,7 +132,7 @@ async fn send_request_fails_fast_after_peer_eof_without_waiting_for_timeout() {
 /// request is already registered in `inner.pending`: `writer_task` must
 /// drain `pending` immediately rather than leaving the caller to time out.
 #[tokio::test]
-async fn send_request_fails_fast_when_peer_drops_concurrently() {
+async fn send_frame_fails_fast_when_peer_drops_concurrently() {
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -149,10 +144,9 @@ async fn send_request_fails_fast_when_peer_drops_concurrently() {
         drop(sock);
     });
 
-    let client =
-        StreamClient::connect_with_timeouts(&addr, Duration::from_secs(2), Duration::from_secs(5))
-            .await
-            .expect("connect");
+    let client = StreamClient::connect(&addr, Duration::from_secs(2), Duration::from_secs(5))
+        .await
+        .expect("connect");
 
     let t0 = std::time::Instant::now();
     let res = client
@@ -242,7 +236,7 @@ async fn cluster_client_rotates_past_failed_sm_endpoint() {
     good_task.abort();
 }
 
-/// Issue 03 regression: `wait_stream_ready_with_timeout` must NOT accept an
+/// Issue 03 regression: `wait_stream_ready` must NOT accept an
 /// `Immutable` predecessor while a successor epoch is still registering.
 #[tokio::test]
 async fn wait_stream_ready_rejects_immutable_predecessor_until_mutable_appears() {
@@ -314,7 +308,7 @@ async fn wait_stream_ready_rejects_immutable_predecessor_until_mutable_appears()
 
     let client = crate::ClusterClient::new(vec![addr]);
     let (eid, ep, pri) = client
-        .wait_stream_ready_with_timeout(StreamId(9), Duration::from_secs(2))
+        .wait_stream_ready(StreamId(9), Duration::from_secs(2))
         .await
         .expect("must wait for Mutable successor");
     assert_eq!(eid, ExtentId(10));
@@ -325,7 +319,7 @@ async fn wait_stream_ready_rejects_immutable_predecessor_until_mutable_appears()
     srv.abort();
 }
 
-/// Issue 04 regression: `wait_stream_ready_with_timeout` must bound the entire
+/// Issue 04 regression: `wait_stream_ready` must bound the entire
 /// operation (connect + RPC + retry + backoff) to the requested timeout even
 /// against a completely silent manager.
 #[tokio::test]
@@ -342,13 +336,13 @@ async fn wait_stream_ready_bounds_total_deadline_against_silent_sm() {
     let client = crate::ClusterClient::new(vec![addr]);
     let t0 = std::time::Instant::now();
     let res = client
-        .wait_stream_ready_with_timeout(StreamId(1), Duration::from_millis(40))
+        .wait_stream_ready(StreamId(1), Duration::from_millis(40))
         .await;
     let elapsed = t0.elapsed();
     assert!(res.is_err());
     assert!(
         elapsed < Duration::from_millis(250),
-        "wait_stream_ready_with_timeout(40ms) must bound silent SM within <250ms (took {elapsed:?})"
+        "wait_stream_ready(40ms) must bound silent SM within <250ms (took {elapsed:?})"
     );
 }
 
@@ -366,15 +360,14 @@ async fn cancelled_requests_clean_up_pending_waiters_on_live_socket() {
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
 
-    let client =
-        StreamClient::connect_with_timeouts(&addr, Duration::from_secs(2), Duration::from_secs(5))
-            .await
-            .expect("connect");
+    let client = StreamClient::connect(&addr, Duration::from_secs(2), Duration::from_secs(5))
+        .await
+        .expect("connect");
 
     for _ in 0..5 {
         let res = tokio::time::timeout(
             Duration::from_millis(12),
-            client.describe_stream(StreamId(1), 1),
+            client.describe_stream(StreamId(1), 1, client.request_timeout()),
         )
         .await;
         assert!(res.is_err(), "outer timeout should cancel silent RPC");
@@ -388,7 +381,7 @@ async fn cancelled_requests_clean_up_pending_waiters_on_live_socket() {
     );
 }
 
-/// Regression (#1): `StreamClient::repair_stream` must apply at least the 30s
+/// Regression (#1): `StreamClient::default_repair_timeout` must allow at least the 30s
 /// timeout floor (matching SM's router forwarding budget) rather than failing
 /// prematurely at a short default `request_timeout` (e.g. 10s in `lsctl`).
 #[tokio::test]
@@ -429,25 +422,37 @@ async fn repair_stream_applies_minimum_30s_timeout_floor() {
         }
     });
 
-    let client = StreamClient::connect_with_timeouts(
-        &addr,
-        Duration::from_secs(2),
-        Duration::from_millis(60),
-    )
-    .await
-    .expect("connect");
+    let client = StreamClient::connect(&addr, Duration::from_secs(2), Duration::from_millis(60))
+        .await
+        .expect("connect");
 
-    // Default `repair_stream` uses `request_timeout.max(30s)`, so a 160ms server
-    // response succeeds despite the client's 60ms default timeout.
+    assert_eq!(
+        client.default_repair_timeout(),
+        StreamClient::MIN_REPAIR_STREAM_TIMEOUT
+    );
+    let long_timeout = StreamClient::MIN_REPAIR_STREAM_TIMEOUT + Duration::from_secs(1);
+    let long_client = StreamClient::connect(&addr, crate::DEFAULT_CONNECT_TIMEOUT, long_timeout)
+        .await
+        .expect("connect with a longer request timeout");
+    assert_eq!(long_client.default_repair_timeout(), long_timeout);
+
+    // The normal repair budget permits a 160ms response despite the 60ms request timeout.
     let res = client
-        .repair_stream(StreamId(1), None, false, true, false)
+        .repair_stream(
+            StreamId(1),
+            None,
+            false,
+            true,
+            false,
+            client.default_repair_timeout(),
+        )
         .await
         .expect("repair_stream should honor 30s minimum timeout floor");
     assert!(res.is_empty());
 
     // Explicit short override still times out as requested.
     let short_err = client
-        .repair_stream_with_timeout(
+        .repair_stream(
             StreamId(1),
             None,
             false,

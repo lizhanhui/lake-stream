@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass};
 use extent_node::ExtentNode;
@@ -390,7 +390,10 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "m1-en-2", 30_000, None)).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "m1-en-3", 30_000, None)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -404,7 +407,10 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
         )
         .await
         .unwrap();
-    let (_, _, primary_addr) = cluster.wait_stream_ready(sid_s3).await.unwrap();
+    let (_, _, primary_addr) = cluster
+        .wait_stream_ready(sid_s3, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster.append(sid_s3, Bytes::from("m1-0")).await.unwrap();
 
     // Simulate an autonomous rollover leaving Extent(1) [0, 1) Sealed (unflushed)
@@ -470,7 +476,10 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
         sec_detail[0].drain_safe,
         "quorum-safe RF=3 Secondary with 2 strictly-Alive copies of Sealed S3 extent must report drain_safe=true: {sec_detail:?}"
     );
-    let s3_exts = sm_client.describe_stream(sid_s3, 1).await.unwrap();
+    let s3_exts = sm_client
+        .describe_stream(sid_s3, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         s3_exts[0].epoch,
         Epoch(1),
@@ -507,14 +516,20 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
         )
         .await
         .unwrap();
-    let (_, _, mem_primary_addr) = cluster.wait_stream_ready(sid_mem).await.unwrap();
+    let (_, _, mem_primary_addr) = cluster
+        .wait_stream_ready(sid_mem, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster.append(sid_mem, Bytes::from("mem-0")).await.unwrap();
     let mem_secondary_id = if en1.addr().to_string() == mem_primary_addr {
         "m1-en-2"
     } else {
         "m1-en-1"
     };
-    let mem_iso = sm_client.isolate_node(mem_secondary_id).await.unwrap();
+    let mem_iso = sm_client
+        .isolate_node(mem_secondary_id, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(mem_iso.state, NodeState::Draining);
     assert!(
         !mem_iso.drain_safe,

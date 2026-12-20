@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -148,7 +148,10 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .await
         .unwrap();
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     // ── Part 1 (ISSUE4-002): RF=2 with dead Secondary + slow (>100ms) live Primary ──
@@ -214,35 +217,41 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .unwrap();
 
     // Seed Secondary (en_live_1) via eager RegisterExtent(role=1) + 4 replicated records [0..4) on E1.
-    let sec_client = StreamClient::connect(&sec_addr).await.unwrap();
+    let sec_client =
+        StreamClient::connect(&sec_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let reg_sec = sec_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::RegisterExtent {
-                request_id: 1001,
-                extent_id: e1,
-                role: 1,
-                start_offset: Offset(0),
-                config: common::types::StreamConfig {
-                    stream_id: s_disjoint,
-                    replication_factor: 2,
-                    epoch: Epoch(0),
-                    storage_class: StorageClass::S3,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    policy: ExtentPolicy {
-                        cache: 4,
-                        min_capacity: 65_536,
-                        max_capacity: 65_536,
-                        scale_factor: 2,
-                        enable_extent_pool: false,
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::RegisterExtent {
+                    request_id: 1001,
+                    extent_id: e1,
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: common::types::StreamConfig {
+                        stream_id: s_disjoint,
+                        replication_factor: 2,
+                        epoch: Epoch(0),
+                        storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        policy: ExtentPolicy {
+                            cache: 4,
+                            min_capacity: 65_536,
+                            max_capacity: 65_536,
+                            scale_factor: 2,
+                            enable_extent_pool: false,
+                        },
                     },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
                 },
-                replica_addrs: Vec::new(),
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-                producer_state: None,
-            },
-            None,
-        ))
+                None,
+            ),
+            sec_client.request_timeout(),
+        )
         .await
         .unwrap();
     assert!(!reg_sec.is_error_response());
@@ -327,33 +336,36 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .unwrap();
     // Seed 2 records on live Secondary via eager RegisterExtent(role=1) + Forward.
     let reg_rs = sec_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::RegisterExtent {
-                request_id: 1002,
-                extent_id: e_rs,
-                role: 1,
-                start_offset: Offset(0),
-                config: common::types::StreamConfig {
-                    stream_id: s_restarted_slow,
-                    replication_factor: 2,
-                    epoch: Epoch(0),
-                    storage_class: StorageClass::S3,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    policy: ExtentPolicy {
-                        cache: 4,
-                        min_capacity: 65_536,
-                        max_capacity: 65_536,
-                        scale_factor: 2,
-                        enable_extent_pool: false,
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::RegisterExtent {
+                    request_id: 1002,
+                    extent_id: e_rs,
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: common::types::StreamConfig {
+                        stream_id: s_restarted_slow,
+                        replication_factor: 2,
+                        epoch: Epoch(0),
+                        storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        policy: ExtentPolicy {
+                            cache: 4,
+                            min_capacity: 65_536,
+                            max_capacity: 65_536,
+                            scale_factor: 2,
+                            enable_extent_pool: false,
+                        },
                     },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
                 },
-                replica_addrs: Vec::new(),
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-                producer_state: None,
-            },
-            None,
-        ))
+                None,
+            ),
+            sec_client.request_timeout(),
+        )
         .await
         .unwrap();
     assert!(!reg_rs.is_error_response());
@@ -468,7 +480,10 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // ── Case A: RF=2 S3 stream, E1 [0, 4) -> E2 [4, 9) in DB, killed Primary ──
     let s_killed = cluster
@@ -481,7 +496,10 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
         )
         .await
         .unwrap();
-    let (e1_k, _, pri_k) = cluster.wait_stream_ready(s_killed).await.unwrap();
+    let (e1_k, _, pri_k) = cluster
+        .wait_stream_ready(s_killed, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..4u64 {
         let r = cluster
             .append(s_killed, Bytes::from(format!("k-ep0-{i}")))
@@ -551,7 +569,10 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
         )
         .await
         .unwrap();
-    let (e1_r, _, pri_r) = cluster.wait_stream_ready(s_restarted).await.unwrap();
+    let (e1_r, _, pri_r) = cluster
+        .wait_stream_ready(s_restarted, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..5u64 {
         let r = cluster
             .append(s_restarted, Bytes::from(format!("r-ep0-{i}")))
@@ -703,29 +724,38 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
         .await
         .unwrap();
 
-    let sec_c = StreamClient::connect(&sec_live_addr).await.unwrap();
+    let sec_c = StreamClient::connect(
+        &sec_live_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let _ = sec_c
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::RegisterExtent {
-                request_id: 2001,
-                extent_id: e1_s,
-                role: 1,
-                start_offset: Offset(0),
-                config: common::types::StreamConfig {
-                    stream_id: s_slow,
-                    replication_factor: 2,
-                    epoch: Epoch(0),
-                    storage_class: StorageClass::S3,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    policy: ExtentPolicy::default(),
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::RegisterExtent {
+                    request_id: 2001,
+                    extent_id: e1_s,
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: common::types::StreamConfig {
+                        stream_id: s_slow,
+                        replication_factor: 2,
+                        epoch: Epoch(0),
+                        storage_class: StorageClass::S3,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        policy: ExtentPolicy::default(),
+                    },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
                 },
-                replica_addrs: Vec::new(),
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-                producer_state: None,
-            },
-            None,
-        ))
+                None,
+            ),
+            sec_c.request_timeout(),
+        )
         .await
         .unwrap();
     let mut bp = 0u64;

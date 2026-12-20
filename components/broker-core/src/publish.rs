@@ -249,7 +249,7 @@ impl PublishRouter {
                     )?;
                     let res = self
                         .log_manager
-                        .append_record_batches(sid, topic_info.timestamp_type, validated)
+                        .append_record_batches(sid, topic_info.timestamp_type, validated, None)
                         .await?;
                     self.mesh.broadcast_peers(&MeshMsg::PartitionHwmAdvance {
                         stream_id: sid,
@@ -273,7 +273,7 @@ impl PublishRouter {
             let validated = parse_and_validate_record_batches(raw_batch.clone(), usize::MAX)?;
             let res = self
                 .log_manager
-                .append_record_batches(atg_sid, TimestampType::CreateTime, validated)
+                .append_record_batches(atg_sid, TimestampType::CreateTime, validated, None)
                 .await?;
             canonical_stream_id = Some(atg_sid);
             canonical_offset = Some(res.base_offset as u64);
@@ -311,7 +311,7 @@ impl PublishRouter {
                         )?;
                         let res = self
                             .log_manager
-                            .append_record_batches(sid, topic_info.timestamp_type, validated)
+                            .append_record_batches(sid, topic_info.timestamp_type, validated, None)
                             .await?;
                         self.mesh.broadcast_peers(&MeshMsg::PartitionHwmAdvance {
                             stream_id: sid,

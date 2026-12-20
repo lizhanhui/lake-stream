@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -55,8 +55,14 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
         ens.push((format!("heal-edge-en-{i}"), en.addr().to_string(), en));
     }
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
-    let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+    let sm_client2 =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -72,12 +78,18 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
         )
         .await
         .unwrap();
-    let (_, ep_conc, _) = cluster.wait_stream_ready(sid_conc).await.unwrap();
+    let (_, ep_conc, _) = cluster
+        .wait_stream_ready(sid_conc, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(sid_conc, Bytes::from("conc-0"))
         .await
         .unwrap();
-    let conc_exts = sm_client.describe_stream(sid_conc, 1).await.unwrap();
+    let conc_exts = sm_client
+        .describe_stream(sid_conc, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let conc_sec = conc_exts[0]
         .replicas
         .iter()
@@ -133,7 +145,10 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
         )
         .await
         .unwrap();
-    let (_, ep1, primary_addr) = cluster.wait_stream_ready(sid_keep_pri).await.unwrap();
+    let (_, ep1, primary_addr) = cluster
+        .wait_stream_ready(sid_keep_pri, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(sid_keep_pri, Bytes::from("keep-0"))
         .await
@@ -141,7 +156,10 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
 
     // Create extra streams to give `primary_addr` higher active-primary count so
     // an unconstrained Allocator would otherwise promote `stalled_sec` to role 0.
-    let exts = sm_client.describe_stream(sid_keep_pri, 1).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid_keep_pri, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let secondaries: Vec<String> = exts[0]
         .replicas
         .iter()
@@ -166,7 +184,10 @@ async fn heal_replica_preserves_primary_when_other_secondary_down_and_concurrent
     assert_eq!(action, common::types::HealReplicaAction::Healed);
     assert!(new_ep.0 > ep1.0);
 
-    let after = sm_client.describe_stream(sid_keep_pri, 1).await.unwrap();
+    let after = sm_client
+        .describe_stream(sid_keep_pri, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let new_primary = after[0]
         .replicas
         .iter()
@@ -236,7 +257,10 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
         ens.push((format!("heal5-en-{i}"), en.addr().to_string(), en));
     }
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 5, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -250,11 +274,17 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
         )
         .await
         .unwrap();
-    let (eid1, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid1, ep1, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("rf5-0")).await.unwrap();
 
-    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts_before = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let secondaries: Vec<String> = exts_before[0]
         .replicas
         .iter()
@@ -280,7 +310,10 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
     // Wait for Primary's heal sweeper to bump Epoch(1) -> Epoch(2) in one round.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let (healed_epoch, healed_eid) = loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
             && ext.state == ExtentState::Mutable
@@ -320,7 +353,10 @@ async fn proactive_heal_rf5_heals_two_stalled_secondaries_in_one_round() {
         .unwrap();
     assert_eq!(post.epoch, healed_epoch);
     for addr in [&q1, &q2] {
-        let sec_client = StreamClient::connect(addr).await.unwrap();
+        let sec_client =
+            StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                .await
+                .unwrap();
         let read_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
             if let Ok(recs) = sec_client.read(sid, healed_eid, post.offset, 1).await
@@ -386,7 +422,10 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
         (en3.addr().to_string(), en3),
     ];
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
@@ -400,7 +439,10 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
         )
         .await
         .unwrap();
-    let (_eid1, ep1, _primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_eid1, ep1, _primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
 
     for i in 0..10u64 {
@@ -411,7 +453,10 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
         assert_eq!(res.offset, Offset(i));
     }
 
-    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts_before = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let sec_addr = exts_before[0]
         .replicas
         .iter()
@@ -428,7 +473,10 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let healed_epoch = loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
             && ext.state == ExtentState::Mutable
@@ -475,7 +523,10 @@ async fn rf2_secondary_crash_heals_fast_via_primary_and_n2_skips_no_spare() {
 
     // Part 2: Kill the new Secondary when no 3rd spare node exists (N=2 alive -> 1 alive).
     // Explicit HealReplica must return SkippedNoSpare without bumping healed_epoch.
-    let exts_after = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts_after = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let sec2_addr = exts_after[0]
         .replicas
         .iter()
@@ -540,7 +591,10 @@ async fn connect_incarnation_change_wakes_controller_immediately() {
         ("wake-en-3".into(), en3.addr().to_string(), en3),
     ];
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
@@ -554,7 +608,10 @@ async fn connect_incarnation_change_wakes_controller_immediately() {
         )
         .await
         .unwrap();
-    let (_eid1, ep1, _primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_eid1, ep1, _primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
 
     for i in 0..8u64 {
@@ -565,7 +622,10 @@ async fn connect_incarnation_change_wakes_controller_immediately() {
         assert_eq!(res.offset, Offset(i));
     }
 
-    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts_before = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let sec_addr = exts_before[0]
         .replicas
         .iter()
@@ -591,7 +651,10 @@ async fn connect_incarnation_change_wakes_controller_immediately() {
     // Must fail over within 2s (vs 30s controller_interval_ms).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let new_epoch = loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
             && ext.state == ExtentState::Mutable

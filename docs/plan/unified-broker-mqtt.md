@@ -173,7 +173,7 @@ Consistent with [`components/broker-core/src/routing.rs`](../../components/broke
 
 ### 3.2 Kafka Producer -> MQTT Subscriber Flow
 
-In [`components/protocol-kafka/src/handlers/produce.rs`](../../components/protocol-kafka/src/handlers/produce.rs), immediately after `ctx.log_manager.append_record_batches_with_gate` receives quorum `AppendBatchAck { base_offset, next_offset }` on `(topic, partition_index, stream_id)`:
+In [`components/protocol-kafka/src/handlers/produce.rs`](../../components/protocol-kafka/src/handlers/produce.rs), immediately after `ctx.log_manager.append_record_batches` receives quorum `AppendBatchAck { base_offset, next_offset }` on `(topic, partition_index, stream_id)`:
 
 1. **Fast Zero-Subscriber Short-Circuit (~30 ns)**:
    - Compute `routing_topic = kafka_topic_to_routing_filter(&topic.name)`.

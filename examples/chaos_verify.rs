@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::errors::StorageError;
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
 use futures_util::StreamExt;
@@ -185,8 +185,11 @@ async fn resolve_latest_primary(
     sm_addr: &str,
     stream_id: StreamId,
 ) -> Result<(Epoch, String), StorageError> {
-    let sm = StreamClient::connect(sm_addr).await?;
-    let extents = sm.describe_stream(stream_id, 1).await?;
+    let sm =
+        StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await?;
+    let extents = sm
+        .describe_stream(stream_id, 1, sm.request_timeout())
+        .await?;
     let active = extents
         .iter()
         .find(|e| e.state == ExtentState::Mutable)
@@ -238,7 +241,7 @@ async fn main() {
         enable_extent_pool: true,
     };
 
-    let sm = StreamClient::connect(&sm_addr)
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("connect to StreamManager");
 
@@ -262,7 +265,7 @@ async fn main() {
         }
     };
     let (_eid, initial_epoch, initial_primary) = sm
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm.request_timeout())
         .await
         .expect("wait for stream ready");
 
@@ -338,14 +341,23 @@ async fn main() {
 
         handles.push(tokio::spawn(async move {
             let mut client: Option<Arc<StreamClient>> =
-                StreamClient::connect(&primary).await.ok().map(Arc::new);
+                StreamClient::connect(&primary, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                    .await
+                    .ok()
+                    .map(Arc::new);
             let mut seq: u64 = 0;
 
             while !stop.load(Ordering::Relaxed) {
                 let c = match client {
                     Some(ref c) => Arc::clone(c),
                     None => {
-                        match StreamClient::connect(&primary).await {
+                        match StreamClient::connect(
+                            &primary,
+                            DEFAULT_CONNECT_TIMEOUT,
+                            DEFAULT_REQUEST_TIMEOUT,
+                        )
+                        .await
+                        {
                             Ok(nc) => {
                                 let arc = Arc::new(nc);
                                 client = Some(Arc::clone(&arc));
@@ -355,7 +367,13 @@ async fn main() {
                                 state.record_error();
                                 // Trigger seal / refresh after failed connect.
                                 let _guard = seal_lock.lock().await;
-                                if let Ok(sm_c) = StreamClient::connect(&sm_addr).await {
+                                if let Ok(sm_c) = StreamClient::connect(
+                                    &sm_addr,
+                                    DEFAULT_CONNECT_TIMEOUT,
+                                    DEFAULT_REQUEST_TIMEOUT,
+                                )
+                                .await
+                                {
                                     match sm_c.seal(stream_id, epoch).await {
                                         Ok((new_ep, new_pri)) => {
                                             epoch = new_ep;
@@ -439,7 +457,13 @@ async fn main() {
                         continue;
                     }
                     if should_seal {
-                        if let Ok(sm_c) = StreamClient::connect(&sm_addr).await {
+                        if let Ok(sm_c) = StreamClient::connect(
+                            &sm_addr,
+                            DEFAULT_CONNECT_TIMEOUT,
+                            DEFAULT_REQUEST_TIMEOUT,
+                        )
+                        .await
+                        {
                             match sm_c.seal(stream_id, epoch).await {
                                 Ok((new_ep, new_pri)) => {
                                     epoch = new_ep;
@@ -539,11 +563,11 @@ async fn main() {
     }
 
     // 1. Metadata continuity check across all extents
-    let sm = StreamClient::connect(&sm_addr)
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("reconnect SM for verification");
     let mut extents = sm
-        .describe_stream(stream_id, 10_000)
+        .describe_stream(stream_id, 10_000, sm.request_timeout())
         .await
         .expect("describe_stream for verification");
     extents.sort_by_key(|e| e.extent_id);

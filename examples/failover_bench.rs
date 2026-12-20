@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
 use hdrhistogram::Histogram;
 use log::warn;
@@ -245,7 +245,7 @@ async fn setup_streams(
     rf: u8,
     storage_class: StorageClass,
 ) -> Vec<StreamMeta> {
-    let sm = StreamClient::connect(sm_addr)
+    let sm = StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("connect to StreamManager");
     let policy = ExtentPolicy {
@@ -270,11 +270,11 @@ async fn setup_streams(
             .await
             .unwrap_or_else(|e| panic!("create_stream({name}) failed: {e}"));
         let (_eid, epoch, primary) = sm
-            .wait_stream_ready(sid)
+            .wait_stream_ready(sid, sm.request_timeout())
             .await
             .unwrap_or_else(|e| panic!("wait_stream_ready({name}) failed: {e}"));
         let extents = sm
-            .describe_stream(sid, 1)
+            .describe_stream(sid, 1, sm.request_timeout())
             .await
             .expect("describe newly created stream");
         let active = extents.first().expect("created stream has active extent");
@@ -333,7 +333,7 @@ async fn verify_all_streams(
         sleep(Duration::from_secs(post_settle_secs)).await;
     }
 
-    let sm = StreamClient::connect(sm_addr)
+    let sm = StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("reconnect SM for verification");
     let cluster = ClusterClient::connect(sm_addr)
@@ -355,7 +355,7 @@ async fn verify_all_streams(
         let live_corrupt = rt.read_corrupt.load(Ordering::Relaxed);
 
         let mut extents = sm
-            .describe_stream(sid, 10_000)
+            .describe_stream(sid, 10_000, sm.request_timeout())
             .await
             .expect("describe_stream for verify");
         extents.sort_by_key(|e| e.extent_id);
@@ -668,7 +668,7 @@ async fn run_active_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
     let victim = markers.victim_addr.as_deref();
 
     // Query final primary & epoch for each stream.
-    let sm = StreamClient::connect(&sm_addr)
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("connect SM for final topology");
 
@@ -747,7 +747,7 @@ async fn run_active_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
         }
 
         let final_extents = sm
-            .describe_stream(rt.meta.stream_id, 1)
+            .describe_stream(rt.meta.stream_id, 1, sm.request_timeout())
             .await
             .unwrap_or_default();
         let (final_ep, final_pri) = final_extents
@@ -857,7 +857,7 @@ async fn run_idle_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
     // Determine which streams SM `StreamController` MUST proactively fail over:
     // - Primary == victim (always)
     // - RF == 2 and Secondary == victim (alive_count 1 < quorum 2)
-    let sm = StreamClient::connect(&sm_addr)
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("idle SM poll client");
     let mut completed: HashMap<u32, (u64, u32, String)> = HashMap::new();
@@ -877,7 +877,7 @@ async fn run_idle_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
             if !expected_failover_sids.contains(&sid.0) || completed.contains_key(&sid.0) {
                 continue;
             }
-            if let Ok(extents) = sm.describe_stream(sid, 1).await
+            if let Ok(extents) = sm.describe_stream(sid, 1, sm.request_timeout()).await
                 && let Some(active) = extents.first()
                 && active.epoch.0 > rt.meta.initial_epoch.0
             {
@@ -989,7 +989,7 @@ async fn assert_extents_still_mutable(sm: &StreamClient, metas: &[StreamMeta]) -
     let mut ok = true;
     for meta in metas {
         let extents = sm
-            .describe_stream(meta.stream_id, 10_000)
+            .describe_stream(meta.stream_id, 10_000, sm.request_timeout())
             .await
             .unwrap_or_else(|e| {
                 panic!("describe_stream({}) before power loss: {e}", meta.stream_id)
@@ -1047,7 +1047,10 @@ async fn wait_prekill_extent_flushed(
 ) -> bool {
     let deadline = now_unix_ms().saturating_add(deadline_secs.saturating_mul(1000));
     loop {
-        match sm.describe_stream(stream_id, 10_000).await {
+        match sm
+            .describe_stream(stream_id, 10_000, sm.request_timeout())
+            .await
+        {
             Ok(extents) => {
                 let flushed = extents.iter().any(|ext| {
                     ext.state == ExtentState::Flushed
@@ -1142,7 +1145,7 @@ async fn run_power_loss_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
         }
     }
 
-    let sm = StreamClient::connect(&sm_addr)
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("power-loss StreamClient");
     let metas_snapshot: Vec<StreamMeta> = runtimes.iter().map(|rt| rt.meta.clone()).collect();
@@ -1155,7 +1158,7 @@ async fn run_power_loss_mode(cfg: BenchConfig, metas: Vec<StreamMeta>) {
     wait_phase_marker(&phase_file, "OUTAGE_START", fallback_duration_secs).await;
     wait_phase_marker(&phase_file, "RESTART_START", fallback_duration_secs).await;
 
-    let sm = StreamClient::connect(&sm_addr)
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
         .await
         .expect("reconnect StreamClient after restart");
     let mut seal_ok = true;

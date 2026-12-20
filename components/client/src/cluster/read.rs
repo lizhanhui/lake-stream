@@ -101,7 +101,7 @@ impl ClusterClient {
         let mut retried_io = false;
         let mut rollover_delays = [1, 2, 4, 8, 16, 32, 64].into_iter();
         loop {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             let extent_info = match sm.seek(stream_id, offset).await {
                 Ok(info) => info,
                 Err(StorageError::Network { .. }) if !retried_io => {
@@ -115,15 +115,17 @@ impl ClusterClient {
                     match self.try_refresh_route(stream_id).await {
                         Ok(None) => {
                             waited_for_ready = true;
-                            let _ = self.wait_stream_ready(stream_id).await?;
-                            let sm = self.get_sm_client().await?;
+                            let _ = self
+                                .wait_stream_ready(stream_id, self.request_timeout)
+                                .await?;
+                            let sm = self.get_sm_client(None).await?;
                             sm.seek(stream_id, offset).await?
                         }
                         Ok(Some(_)) => {
                             // Stream finished initial placement while `sm.seek` was in flight:
                             // retry `seek` once against the newly ready extent.
                             waited_for_ready = true;
-                            let sm = self.get_sm_client().await?;
+                            let sm = self.get_sm_client(None).await?;
                             sm.seek(stream_id, offset).await?
                         }
                         Err(unknown @ StorageError::UnknownStream { .. }) => return Err(unknown),

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::errors::StorageError;
 use common::types::{
     Epoch, ExtentId, ExtentInfo, ExtentState, Offset, ROLE_PRIMARY, StorageClass, StreamId,
@@ -39,7 +40,7 @@ enum SmExtentResolution {
 }
 
 async fn resolve_sm_extent(
-    sm: &client::StreamClient,
+    sm: &StreamClient,
     stream_id: StreamId,
     eid: ExtentId,
     sm_by_eid: &BTreeMap<u32, &ExtentInfo>,
@@ -523,7 +524,7 @@ impl ExtentNodeStore {
         }
 
         let mut pending = recovered;
-        let mut sm_client: Option<client::StreamClient> = None;
+        let mut sm_client: Option<StreamClient> = None;
         let mut sm_addr_idx = 0usize;
         let mut backoff = Duration::from_millis(250);
         const MAX_BACKOFF: Duration = Duration::from_secs(5);
@@ -533,7 +534,13 @@ impl ExtentNodeStore {
                 let n = sm_addrs.len();
                 for offset in 0..n {
                     let idx = (sm_addr_idx + offset) % n;
-                    if let Ok(c) = client::StreamClient::connect(&sm_addrs[idx]).await {
+                    if let Ok(c) = StreamClient::connect(
+                        &sm_addrs[idx],
+                        DEFAULT_CONNECT_TIMEOUT,
+                        DEFAULT_REQUEST_TIMEOUT,
+                    )
+                    .await
+                    {
                         sm_client = Some(c);
                         sm_addr_idx = idx;
                         break;
@@ -559,7 +566,11 @@ impl ExtentNodeStore {
 
             for item in std::mem::take(&mut pending) {
                 match sm
-                    .describe_stream(item.stream_id, RECONCILE_DESCRIBE_WINDOW)
+                    .describe_stream(
+                        item.stream_id,
+                        RECONCILE_DESCRIBE_WINDOW,
+                        sm.request_timeout(),
+                    )
                     .await
                 {
                     Err(StorageError::UnknownStream { .. }) => {

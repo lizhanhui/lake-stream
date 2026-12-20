@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, Offset, StorageClass, TimestampLookupResult};
 use extent_node::ExtentNode;
@@ -51,7 +51,10 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // 1. Create RF=2 Memory stream (exercises quorum-bounded Primary fast path).
     let stream_id = cluster
@@ -64,7 +67,10 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
         )
         .await
         .unwrap();
-    let (e1, epoch1, _primary) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (e1, epoch1, _primary) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(epoch1, Epoch(1));
 
     // 2. MQTT SUBSCRIBE on an empty stream -> tail offset 0, matched = None.
@@ -178,7 +184,10 @@ async fn mqtt_subscribe_hot_tail_failover_monotonicity_and_trim_floor() {
     //    Epoch 3's Primary receives `timestamp_floor_ms = future_ts` via `RegisterExtent`.
     let (ep2, _) = sm_client.seal(stream_id, Epoch(1)).await.unwrap();
     assert_eq!(ep2, Epoch(2));
-    let exts_after_seal = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let exts_after_seal = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let sealed_e1 = exts_after_seal
         .iter()
         .find(|e| e.extent_id == e1.0)
@@ -298,7 +307,10 @@ async fn read_bytes_respects_max_bytes_across_extents() {
         )
         .await
         .unwrap();
-    let (_, ep1, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (_, ep1, _) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
 
     // Extent 1: 4 entries of 1,000 wire bytes each (16B header + 984B payload = 4,000B total).
     let small_payload = Bytes::from(vec![b'a'; 984]);
@@ -310,7 +322,10 @@ async fn read_bytes_respects_max_bytes_across_extents() {
     }
 
     // Seal Epoch 1 -> Epoch 2 so Extent 1 is Sealed [0..4) and Extent 2 is Active [4..?).
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let _ = sm_client.seal(stream_id, ep1).await.unwrap();
 
     // Extent 2: 1 large 64 KiB RecordBatch entry (65,536B payload + 16B header = 65,552B).

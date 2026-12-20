@@ -36,7 +36,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match &resp.variable_header {
             VariableHeader::ConnectAck { .. } => Ok(()),
@@ -61,7 +61,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match &resp.variable_header {
             VariableHeader::HeartbeatAck { .. } => Ok(()),
@@ -81,7 +81,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match &resp.variable_header {
             VariableHeader::DisconnectAck { .. } => Ok(()),
@@ -113,7 +113,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         if resp.opcode() != Opcode::SealStreamManager {
             return Err(InternalSnafu {
@@ -152,15 +152,6 @@ impl StreamClient {
         &self,
         stream_id: StreamId,
         count: u32,
-    ) -> Result<Vec<ExtentInfo>, StorageError> {
-        self.describe_stream_with_timeout(stream_id, count, self.request_timeout)
-            .await
-    }
-
-    pub(crate) async fn describe_stream_with_timeout(
-        &self,
-        stream_id: StreamId,
-        count: u32,
         timeout: Duration,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
         let req = Frame::new(
@@ -172,7 +163,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request_with_timeout(req, timeout).await?;
+        let resp = self.send_frame(req, timeout).await?;
         Self::check_error(&resp)?;
         let extents = match resp.variable_header {
             VariableHeader::DescribeStreamResp { extents, .. } => extents,
@@ -197,7 +188,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::DeleteStreamResp { .. } => {
@@ -225,7 +216,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         let extents = match resp.variable_header {
             VariableHeader::DescribeExtentResp { extents, .. } => extents,
@@ -261,7 +252,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         let extents = match resp.variable_header {
             VariableHeader::SeekResp { extents, .. } => extents,
@@ -294,7 +285,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::SeekTimestampResp {
@@ -326,7 +317,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::DescribeNodeResp { nodes, .. } => Ok(nodes),
@@ -352,7 +343,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::DescribeTransitionsResp { transitions, .. } => Ok(transitions),
@@ -367,31 +358,17 @@ impl StreamClient {
     /// StreamManager's 30s leader-forwarding floor in `router.rs`.
     pub const MIN_REPAIR_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
+    /// Allow at least the StreamManager forwarding budget unless the caller
+    /// explicitly chooses a different timeout for [`Self::repair_stream`].
+    pub fn default_repair_timeout(&self) -> Duration {
+        self.request_timeout.max(Self::MIN_REPAIR_STREAM_TIMEOUT)
+    }
+
     /// Inspect (`dry_run = true`) or force-seal (`accept_data_loss = true`) one
     /// stream or all stuck streams (`all_stuck = true`) that lost both Primary
     /// and intersecting Secondary seal quorum.
+    /// Use [`Self::default_repair_timeout`] for the normal forwarding budget.
     pub async fn repair_stream(
-        &self,
-        stream_id: StreamId,
-        stream_name: Option<&str>,
-        all_stuck: bool,
-        dry_run: bool,
-        accept_data_loss: bool,
-    ) -> Result<Vec<RepairStreamItem>, StorageError> {
-        let timeout = self.request_timeout.max(Self::MIN_REPAIR_STREAM_TIMEOUT);
-        self.repair_stream_with_timeout(
-            stream_id,
-            stream_name,
-            all_stuck,
-            dry_run,
-            accept_data_loss,
-            timeout,
-        )
-        .await
-    }
-
-    /// Like [`Self::repair_stream`], with an explicit per-RPC timeout override.
-    pub async fn repair_stream_with_timeout(
         &self,
         stream_id: StreamId,
         stream_name: Option<&str>,
@@ -411,7 +388,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request_with_timeout(req, timeout).await?;
+        let resp = self.send_frame(req, timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::RepairStreamResp { results, .. } => Ok(results),
@@ -422,19 +399,13 @@ impl StreamClient {
         }
     }
 
-    /// Declaratively isolate an ExtentNode (`Alive -> Draining`) in `IsolateMode::Planned` mode.
-    pub async fn isolate_node(&self, target: &str) -> Result<NodeDetail, StorageError> {
-        self.isolate_node_with_mode(target, IsolateMode::Planned)
-            .await
-    }
-
     /// Declaratively isolate an ExtentNode (`Alive -> Draining`) with an explicit [`IsolateMode`]
     /// (`Planned` for rolling upgrades / maintenance, or `Panic` for Spot reclaim /
     /// emergency drains with `SealedOnly` durability safety nets and peer S3 offload).
     ///
     /// Persists the desired `Draining` state + `drain_mode` on StreamManager, wakes
     /// `NodeController`, and returns the node's current [`NodeDetail`] immediately.
-    pub async fn isolate_node_with_mode(
+    pub async fn isolate_node(
         &self,
         target: &str,
         mode: IsolateMode,
@@ -447,7 +418,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::IsolateNodeResp { node, .. } => Ok(node),
@@ -532,7 +503,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::UnisolateNodeResp { node, .. } => Ok(node),
@@ -560,7 +531,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::HealReplicaResp {
@@ -590,7 +561,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_request(req).await?;
+        let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
         let (stream_id, extents) = match resp.variable_header {
             VariableHeader::DescribeStreamResp {
@@ -607,22 +578,12 @@ impl StreamClient {
         Ok((stream_id, extents))
     }
 
-    /// Wait until `stream_id` has a ready primary route published by StreamManager,
-    /// using this client's `request_timeout`.
-    pub async fn wait_stream_ready(
-        &self,
-        stream_id: StreamId,
-    ) -> Result<(ExtentId, Epoch, String), StorageError> {
-        self.wait_stream_ready_with_timeout(stream_id, self.request_timeout)
-            .await
-    }
-
     /// Wait up to `timeout` for `stream_id` to publish a ready primary route.
     ///
-    /// Polls `describe_stream(stream_id, 1)` with capped backoff (`2ms -> 50ms`)
+    /// Polls `describe_stream(stream_id, 1, remaining)` with capped backoff (`2ms -> 50ms`)
     /// while StreamManager reports an existing `Pending` stream (`Ok([])`), and
     /// fails immediately on `UnknownStream` or other server errors.
-    pub async fn wait_stream_ready_with_timeout(
+    pub async fn wait_stream_ready(
         &self,
         stream_id: StreamId,
         timeout: Duration,
@@ -641,10 +602,7 @@ impl StreamClient {
                 .build());
             }
             let remaining = deadline - now;
-            let extents = match self
-                .describe_stream_with_timeout(stream_id, 1, remaining)
-                .await
-            {
+            let extents = match self.describe_stream(stream_id, 1, remaining).await {
                 Ok(e) => e,
                 Err(StorageError::Network { .. }) if std::time::Instant::now() >= deadline => {
                     return Err(InternalSnafu {
@@ -704,9 +662,12 @@ impl StreamClient {
         match self.describe_stream_by_name(stream_name, 1).await {
             Ok((stream_id, extents)) => {
                 if extents.is_empty() {
-                    let _ = self.wait_stream_ready(stream_id).await?;
+                    let _ = self
+                        .wait_stream_ready(stream_id, self.request_timeout)
+                        .await?;
                 } else if self.cached_primary(stream_id).await.is_none() {
-                    self.describe_stream(stream_id, 0).await?;
+                    self.describe_stream(stream_id, 0, self.request_timeout)
+                        .await?;
                 }
                 Ok(stream_id)
             }
@@ -731,7 +692,9 @@ impl StreamClient {
                     }
                     Err(e) => return Err(e),
                 };
-                let _ = self.wait_stream_ready(stream_id).await?;
+                let _ = self
+                    .wait_stream_ready(stream_id, self.request_timeout)
+                    .await?;
                 Ok(stream_id)
             }
             Err(e) => Err(e),

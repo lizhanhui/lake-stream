@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use broker_core::config::BrokerConfig;
 use bytes::Bytes;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::StorageClass;
 use confluent_kafka::common::TopicPartition;
@@ -368,8 +369,13 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         .unwrap()
         .unwrap();
     let stream_id = topic_info.stream_id_for_partition(0).unwrap();
-    let sm_cli = client::StreamClient::connect(&sm_addr).await.unwrap();
-    let exts = sm_cli.describe_stream(stream_id, 1).await.unwrap();
+    let sm_cli = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    let exts = sm_cli
+        .describe_stream(stream_id, 1, sm_cli.request_timeout())
+        .await
+        .unwrap();
     let old_primary_addr = exts[0]
         .replicas
         .iter()
@@ -377,7 +383,10 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         .unwrap()
         .node_addr
         .clone();
-    let iso = sm_cli.isolate_node(&old_primary_addr).await.unwrap();
+    let iso = sm_cli
+        .isolate_node(&old_primary_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso.state, common::types::NodeState::Draining);
     sm_cli
         .wait_node_drained(
@@ -852,7 +861,9 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         }
     ));
     // Trigger SM seal/readiness repair so ExtentNode receives RegisterExtent(epoch=3, wrap_blob).
-    let sm_cli = client::StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_cli = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let (repaired_epoch, _) = sm_cli.seal(wrap_sid, Epoch(2)).await.unwrap();
     assert!(repaired_epoch.0 >= 3);
 

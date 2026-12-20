@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::StorageClass;
 use extent_node::ExtentNode;
@@ -155,7 +156,9 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         .unwrap()
         .unwrap();
     let stream_id = topic_info.stream_id_for_partition(0).unwrap();
-    let sm_cli = client::StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_cli = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let (ep2, _) = sm_cli
         .seal(stream_id, common::types::Epoch(1))
         .await
@@ -165,7 +168,10 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
     let flush_deadline = Instant::now() + Duration::from_secs(15);
     let mut flushed_s3_key = None;
     while Instant::now() < flush_deadline {
-        let exts = sm_cli.describe_stream(stream_id, 0).await.unwrap();
+        let exts = sm_cli
+            .describe_stream(stream_id, 0, sm_cli.request_timeout())
+            .await
+            .unwrap();
         if let Some(flushed) = exts
             .iter()
             .find(|e| e.state == common::types::ExtentState::Flushed && e.s3_key.is_some())
@@ -371,7 +377,10 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
     let flush2_deadline = Instant::now() + Duration::from_secs(15);
     let mut flushed_s3_key_2 = None;
     while Instant::now() < flush2_deadline {
-        let exts = sm_cli.describe_stream(stream_id, 0).await.unwrap();
+        let exts = sm_cli
+            .describe_stream(stream_id, 0, sm_cli.request_timeout())
+            .await
+            .unwrap();
         if let Some(flushed) = exts
             .iter()
             .find(|e| e.state == common::types::ExtentState::Flushed && e.s3_key.is_some())
@@ -836,8 +845,13 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         .unwrap()
         .unwrap();
     let stream_id = topic_info.stream_id_for_partition(0).unwrap();
-    let sm_cli = client::StreamClient::connect(&sm_addr).await.unwrap();
-    let exts = sm_cli.describe_stream(stream_id, 1).await.unwrap();
+    let sm_cli = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    let exts = sm_cli
+        .describe_stream(stream_id, 1, sm_cli.request_timeout())
+        .await
+        .unwrap();
     let old_primary_addr = exts[0]
         .replicas
         .iter()
@@ -845,7 +859,10 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         .unwrap()
         .node_addr
         .clone();
-    let iso = sm_cli.isolate_node(&old_primary_addr).await.unwrap();
+    let iso = sm_cli
+        .isolate_node(&old_primary_addr, common::types::IsolateMode::Planned)
+        .await
+        .unwrap();
     assert_eq!(iso.state, common::types::NodeState::Draining);
     sm_cli
         .wait_node_drained(

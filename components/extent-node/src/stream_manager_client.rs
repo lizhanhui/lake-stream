@@ -139,20 +139,16 @@ impl StreamManagerSession {
             let idx = state.addr_index.wrapping_add(attempt) % count;
             let addr = &self.stream_manager_addrs[idx];
 
-            let client = match StreamClient::connect_with_timeouts(
-                addr,
-                self.connect_timeout,
-                self.request_timeout,
-            )
-            .await
-            {
-                Ok(c) => Arc::new(c),
-                Err(e) => {
-                    warn!("failed to connect to StreamManager at {addr}: {e}");
-                    last_err = Some(e);
-                    continue;
-                }
-            };
+            let client =
+                match StreamClient::connect(addr, self.connect_timeout, self.request_timeout).await
+                {
+                    Ok(c) => Arc::new(c),
+                    Err(e) => {
+                        warn!("failed to connect to StreamManager at {addr}: {e}");
+                        last_err = Some(e);
+                        continue;
+                    }
+                };
 
             if !self.shutting_down.load(Ordering::Acquire) {
                 let connect_frame = Frame::new(
@@ -169,10 +165,7 @@ impl StreamManagerSession {
                     None,
                 );
                 let connect_rpc_timeout = self.request_timeout.max(Duration::from_secs(5));
-                match client
-                    .send_frame_with_timeout(connect_frame, connect_rpc_timeout)
-                    .await
-                {
+                match client.send_frame(connect_frame, connect_rpc_timeout).await {
                     Ok(resp) if resp.opcode() == Opcode::Connect && !resp.is_error_response() => {
                         info!(
                             "registered with StreamManager at {addr} (single multiplexed session)"
@@ -238,7 +231,7 @@ impl StreamManagerSession {
         invalidate_on_timeout: bool,
     ) -> Result<(Arc<StreamClient>, Frame, String), StorageError> {
         let (client, addr) = self.get_or_connect().await?;
-        match client.send_frame_with_timeout(frame, timeout).await {
+        match client.send_frame(frame, timeout).await {
             Ok(resp) => Ok((client, resp, addr)),
             Err(e) => {
                 if client.is_closed() || invalidate_on_timeout {
@@ -273,7 +266,12 @@ impl StreamManagerSession {
             None,
         );
         info!("shutdown signal received; sending Disconnect to StreamManager");
-        match tokio::time::timeout(Duration::from_millis(500), client.send_frame(frame)).await {
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            client.send_frame(frame, client.request_timeout()),
+        )
+        .await
+        {
             Ok(Ok(resp)) if resp.opcode() == Opcode::Disconnect => {
                 info!("received DisconnectAck from StreamManager");
             }

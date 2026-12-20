@@ -9,6 +9,7 @@ mod support;
 use std::sync::Arc;
 
 use bytes::Bytes;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, Offset, Opcode, StorageClass, StreamConfig, StreamId,
 };
@@ -134,7 +135,13 @@ async fn broadcast_replication_rf2() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let client = client::StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     for i in 0u64..5 {
         let r = client
             .append(
@@ -160,9 +167,13 @@ async fn broadcast_replication_rf2() {
         assert_eq!(msg.payload, Bytes::from(format!("msg-{i}")));
     }
 
-    let secondary_client = client::StreamClient::connect(&secondary_addr)
-        .await
-        .unwrap();
+    let secondary_client = StreamClient::connect(
+        &secondary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         secondary_client
             .query_offset(StreamId(stream_id))
@@ -205,7 +216,13 @@ async fn broadcast_replication_rf3() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let client = client::StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     for i in 0u64..3 {
         let r = client
             .append(
@@ -223,7 +240,9 @@ async fn broadcast_replication_rf3() {
         ("secondary1", &secondary1_addr),
         ("secondary2", &secondary2_addr),
     ] {
-        let c = client::StreamClient::connect(addr).await.unwrap();
+        let c = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
         assert_eq!(
             c.query_offset(StreamId(stream_id)).await.unwrap(),
             Offset(3),
@@ -262,7 +281,13 @@ async fn multi_stream_shared_downstream() {
 
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let client = client::StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     for i in 0u64..3 {
         client
             .append(
@@ -301,9 +326,13 @@ async fn multi_stream_shared_downstream() {
         2
     );
 
-    let sec_client = client::StreamClient::connect(&secondary_addr)
-        .await
-        .unwrap();
+    let sec_client = StreamClient::connect(
+        &secondary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         sec_client
             .read(StreamId(stream_a), ExtentId(1), Offset(0), 10)
@@ -333,7 +362,13 @@ async fn broadcast_replication_rf1_immediate_ack() {
 
     register_extent(&primary_addr, stream_id, extent_id, 0, 1, &[]).await;
 
-    let client = client::StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     for i in 0u64..5 {
         let r = client
             .append(
@@ -375,7 +410,15 @@ async fn append_batch_and_auto_coalescing_rf2() {
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let client = Arc::new(client::StreamClient::connect(&primary_addr).await.unwrap());
+    let client = Arc::new(
+        StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+    );
 
     // 1. Explicit `append_batch` of 16 records.
     let batch_payloads: Vec<Bytes> = (0..16)
@@ -411,7 +454,9 @@ async fn append_batch_and_auto_coalescing_rf2() {
 
     // 3. Verify all 48 records match bit-for-bit on both Primary and Secondary.
     for (label, addr) in [("primary", &primary_addr), ("secondary", &secondary_addr)] {
-        let c = client::StreamClient::connect(addr).await.unwrap();
+        let c = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
         assert_eq!(
             c.query_offset(StreamId(stream_id)).await.unwrap(),
             Offset(48),
@@ -459,7 +504,15 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let client = Arc::new(client::StreamClient::connect(&primary_addr).await.unwrap());
+    let client = Arc::new(
+        StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+    );
 
     // 1. Single variable-stride RecordBatch appends with out-of-order CreateTime
     //    (including span > u16::MAX).
@@ -527,6 +580,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
                     sequence: None,
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -579,7 +633,9 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     // 4. Verify floor-aligned mid-batch reads, max_offset clamp (ISSUE5-001), and max_bytes
     //    match identically on BOTH Primary and Secondary.
     for (label, addr) in [("primary", &primary_addr), ("secondary", &secondary_addr)] {
-        let c = client::StreamClient::connect(addr).await.unwrap();
+        let c = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
         assert_eq!(
             c.query_offset(StreamId(stream_id)).await.unwrap(),
             Offset(expected_off),
@@ -687,7 +743,15 @@ async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
     .await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let client = Arc::new(client::StreamClient::connect(&primary_addr).await.unwrap());
+    let client = Arc::new(
+        StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap(),
+    );
     let bogus_client_ts = 12345u64; // far in the past (1970)
 
     // 1. Single append_entry with bogus client timestamp -> server overwrites with LogAppendTime!
@@ -726,6 +790,7 @@ async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
                     sequence: None,
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -758,7 +823,9 @@ async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
 
     // Verify stored timestamps on both Primary and Secondary are monotonic LogAppendTime.
     for addr in [&primary_addr, &secondary_addr] {
-        let c = client::StreamClient::connect(addr).await.unwrap();
+        let c = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
         let recs = c
             .read(StreamId(stream_id), ExtentId(1), Offset(0), 32)
             .await

@@ -5,7 +5,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -40,7 +40,10 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-2", 500, Some(&s3))).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "cli-en-3", 500, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -54,7 +57,10 @@ async fn lsctl_cli_end_to_end_describe_isolate_unisolate_and_dead_node_wait_fail
         )
         .await
         .unwrap();
-    let (extent_id, _, primary_addr) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (extent_id, _, primary_addr) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..10u64 {
         cluster
             .append(stream_id, Bytes::from(format!("cli-msg-{i}")))
@@ -257,7 +263,10 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "p-en-1", 1000, Some(&s3))).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "p-en-2", 1000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -271,7 +280,10 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
         )
         .await
         .unwrap();
-    let (eid, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid, _, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..10u64 {
         cluster
             .append(sid, Bytes::from(format!("panic-rec-{i}")))
@@ -293,7 +305,7 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
 
     // 1. `IsolateMode::Planned` on Secondary (N=2, RF=2) MUST skip without fencing.
     let planned = sm_client
-        .isolate_node_with_mode(&secondary_id, common::types::IsolateMode::Planned)
+        .isolate_node(&secondary_id, common::types::IsolateMode::Planned)
         .await
         .unwrap();
     assert_eq!(planned.state, NodeState::Draining);
@@ -343,7 +355,10 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     assert_eq!(val["final_node"]["drain_safe"].as_bool(), Some(true));
 
     // Extent 1 MUST already be Flushed in S3 at exact [0, 11)!
-    let exts = sm_client.describe_stream(sid, 0).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(exts.len(), 1);
     assert_eq!(exts[0].extent_id, eid.0);
     assert_eq!(exts[0].state, ExtentState::Flushed);
@@ -354,7 +369,10 @@ async fn isolate_mode_panic_seals_secondary_on_n2_rf2_and_lsctl_panic_flag() {
     sm_client.unisolate_node(&secondary_id).await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let cur = sm_client.describe_stream(sid, 1).await.unwrap();
+        let cur = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(top) = cur.first()
             && top.state == ExtentState::Mutable
             && top.epoch.0 >= 2
@@ -411,7 +429,10 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
     let en1 = ExtentNode::start(make_en_cfg(&sm_addr, "panic-so-en-1", 1000, Some(&s3))).await;
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "panic-so-en-2", 1000, Some(&s3))).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 2, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -425,7 +446,10 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
         )
         .await
         .unwrap();
-    let _ = cluster.wait_stream_ready(sid_empty).await.unwrap();
+    let _ = cluster
+        .wait_stream_ready(sid_empty, cluster.request_timeout())
+        .await
+        .unwrap();
     let sid_data = cluster
         .create_stream(
             "panic-so-data",
@@ -446,7 +470,10 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
         )
         .await
         .unwrap();
-    let _ = cluster.wait_stream_ready(sid_mem).await.unwrap();
+    let _ = cluster
+        .wait_stream_ready(sid_mem, cluster.request_timeout())
+        .await
+        .unwrap();
 
     for i in 0..10u64 {
         cluster
@@ -515,9 +542,18 @@ async fn panic_isolate_seals_empty_and_memory_streams_with_sealed_only_reads() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let e_empty = sm_client.describe_stream(sid_empty, 1).await.unwrap();
-        let e_data = sm_client.describe_stream(sid_data, 1).await.unwrap();
-        let e_mem = sm_client.describe_stream(sid_mem, 1).await.unwrap();
+        let e_empty = sm_client
+            .describe_stream(sid_empty, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
+        let e_data = sm_client
+            .describe_stream(sid_data, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
+        let e_mem = sm_client
+            .describe_stream(sid_mem, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if e_empty[0].state == ExtentState::Mutable
             && e_data[0].state == ExtentState::Mutable
             && e_mem[0].state == ExtentState::Mutable
@@ -579,7 +615,10 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
     let en2 = ExtentNode::start(make_en_cfg(&sm_addr, "iso5-en-2", 30_000, None)).await;
     let en3 = ExtentNode::start(make_en_cfg(&sm_addr, "iso5-en-3", 30_000, None)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -593,7 +632,10 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
         )
         .await
         .unwrap();
-    let (_, _, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_, _, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster.append(sid, Bytes::from("iso5-0")).await.unwrap();
 
     let secondary_id = [
@@ -634,7 +676,10 @@ async fn heartbeat_drain_sweep_preserves_rf3_secondary_skip_and_lsctl_panic_wait
     // Let several 150ms `NodeController` ticks run while `secondary_id` stays Draining.
     tokio::time::sleep(Duration::from_millis(600)).await;
 
-    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         exts[0].epoch,
         Epoch(1),

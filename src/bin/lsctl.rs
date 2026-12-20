@@ -345,7 +345,7 @@ async fn connect_sm(sm_addrs: &[String], timeout: Duration) -> Result<StreamClie
     let connect_timeout = timeout.min(Duration::from_secs(3));
     let mut last_err = None;
     for addr in sm_addrs {
-        match StreamClient::connect_with_timeouts(addr, connect_timeout, timeout).await {
+        match StreamClient::connect(addr, connect_timeout, timeout).await {
             Ok(client) => return Ok(client),
             Err(e) => last_err = Some(format!("{addr}: {e}")),
         }
@@ -813,7 +813,9 @@ async fn resolve_stream_and_describe(
     count: u32,
 ) -> Result<(StreamId, Vec<ExtentInfo>), StorageError> {
     if let Ok(id) = stream.parse::<u32>() {
-        let extents = client.describe_stream(StreamId(id), count).await?;
+        let extents = client
+            .describe_stream(StreamId(id), count, client.request_timeout())
+            .await?;
         Ok((StreamId(id), extents))
     } else {
         client.describe_stream_by_name(stream, count).await
@@ -1007,7 +1009,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let target = parse_node_target(&args.target)?;
             let mode: IsolateMode = args.mode.into();
             let isolate_res = client
-                .isolate_node_with_mode(&target, mode)
+                .isolate_node(&target, mode)
                 .await
                 .map_err(|e| format!("isolate extent-node '{target}' failed: {e}"))?;
 
@@ -1174,6 +1176,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         args.all,
                         args.dry_run,
                         args.accept_data_loss,
+                        client.default_repair_timeout(),
                     )
                     .await
                     .map_err(|e| format!("repair stream failed: {e}"))?;

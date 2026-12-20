@@ -21,7 +21,7 @@ use std::time::Duration;
 use serial_test::serial;
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
 use extent_node::ExtentNode;
@@ -114,7 +114,10 @@ async fn client_recovers_after_primary_killed() {
 
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
     // (quorum=2 preserved) instead of failing allocation.
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "test-primary-outage",
@@ -126,13 +129,19 @@ async fn client_recovers_after_primary_killed() {
         .await
         .expect("create_stream");
     let (_extent_id, initial_epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
     info!("[test] Stream {stream_id} created with RF=3, primary={primary_addr}");
 
     // Append some messages before the outage.
-    let client = StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let appended_before = append_messages(&client, stream_id, initial_epoch, 0, 10).await;
     assert_eq!(
         appended_before, 10,
@@ -172,12 +181,18 @@ async fn client_recovers_after_primary_killed() {
 
     // Client-driven recovery: client observed append error, now seals by epoch on SM.
     // SM seals secondaries (primary is dead), allocates new extent with degraded RF.
-    let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client2 =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let seal_result = sm_client2.seal(stream_id, initial_epoch).await;
     info!("[test] seal result: {:?}", seal_result);
 
     // Discover the new primary via describe_stream.
-    let extents = sm_client2.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client2
+        .describe_stream(stream_id, 0, sm_client2.request_timeout())
+        .await
+        .unwrap();
     info!(
         "[test] describe_stream: {} extents, states: {:?}",
         extents.len(),
@@ -219,7 +234,13 @@ async fn client_recovers_after_primary_killed() {
     // Resume appending on the new primary.
     // Wait briefly for RegisterExtent to propagate to the new primary.
     sleep(Duration::from_millis(200)).await;
-    let new_client = StreamClient::connect(&new_primary.node_addr).await.unwrap();
+    let new_client = StreamClient::connect(
+        &new_primary.node_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let mut appended_after = 0;
     for i in 100..120 {
         match new_client
@@ -252,9 +273,13 @@ async fn client_recovers_after_primary_killed() {
         .find(|r| r.is_alive)
         .expect("should have a live replica for sealed extent");
 
-    let reader = StreamClient::connect(&live_replica.node_addr)
-        .await
-        .unwrap();
+    let reader = StreamClient::connect(
+        &live_replica.node_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let messages = reader
         .read(
             stream_id,
@@ -292,7 +317,10 @@ async fn client_recovers_after_secondary_killed() {
 
     // Create stream with RF=3. When one node dies, SM should degrade to RF=2
     // (quorum=2 preserved) instead of failing allocation.
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "test-secondary-outage",
@@ -304,13 +332,19 @@ async fn client_recovers_after_secondary_killed() {
         .await
         .expect("create_stream");
     let (_extent_id, initial_epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
     info!("[test] Stream {stream_id} created with RF=3, primary={primary_addr}");
 
     // Append some messages before the outage.
-    let client = StreamClient::connect(&primary_addr).await.unwrap();
+    let client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let appended_before = append_messages(&client, stream_id, initial_epoch, 0, 10).await;
     assert_eq!(
         appended_before, 10,
@@ -355,8 +389,14 @@ async fn client_recovers_after_secondary_killed() {
 
     // SM should NOT seal when only a secondary dies — primary still has quorum.
     // The extent should remain active with the same extent_id.
-    let sm_client2 = StreamClient::connect(&sm_addr).await.unwrap();
-    let extents = sm_client2.describe_stream(stream_id, 0).await.unwrap();
+    let sm_client2 =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+    let extents = sm_client2
+        .describe_stream(stream_id, 0, sm_client2.request_timeout())
+        .await
+        .unwrap();
 
     assert_eq!(
         extents.len(),

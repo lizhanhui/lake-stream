@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
 use common::types::{ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -97,7 +97,9 @@ fn make_en_config(
 }
 
 async fn wait_nodes_alive(sm_addr: &str, expected: usize) {
-    let sm = StreamClient::connect(sm_addr).await.unwrap();
+    let sm = StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     for _ in 0..40 {
         if let Ok(nodes) = sm.describe_node(None).await {
             let alive = nodes
@@ -142,7 +144,9 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
     }
     wait_nodes_alive(&sm_addr, 3).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let policy = ExtentPolicy::default();
 
@@ -161,7 +165,9 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
             )
             .await
             .unwrap();
-        sm.wait_stream_ready(sid).await.unwrap();
+        sm.wait_stream_ready(sid, sm.request_timeout())
+            .await
+            .unwrap();
         for seq in 0..25u64 {
             cluster
                 .append(sid, Bytes::from(format!("{name}-{seq}")))
@@ -189,7 +195,10 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
         )
         .await
         .unwrap();
-    let (_, _, pri_addr) = sm.wait_stream_ready(jsid).await.unwrap();
+    let (_, _, pri_addr) = sm
+        .wait_stream_ready(jsid, sm.request_timeout())
+        .await
+        .unwrap();
     for node in &nodes {
         assert_eq!(
             journal_writes(node),
@@ -248,7 +257,9 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
     let en = ExtentNode::start(cfg.clone()).await;
     wait_nodes_alive(&sm_addr, 1).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = sm
         .create_stream(
@@ -260,7 +271,10 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
         )
         .await
         .unwrap();
-    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, _) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     const N: u64 = 80;
     for seq in 0..N {
@@ -286,7 +300,10 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
     // Wait for S3 flush of the journal-recovered extent so cold read works cleanly.
     let mut flushed = false;
     for _ in 0..120 {
-        let exts = sm.describe_stream(sid, 10).await.unwrap();
+        let exts = sm
+            .describe_stream(sid, 10, sm.request_timeout())
+            .await
+            .unwrap();
         if exts
             .iter()
             .any(|e| e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == N)
@@ -429,7 +446,9 @@ async fn recover_unreported_extents(order: RestartOrder) {
     let (cfgs, nodes) = start_rf3_nodes(tmp.path(), &proxy_addr).await;
     wait_nodes_alive(&sm_addr, 3).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let originals = sm.describe_node(None).await.unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = sm
@@ -447,7 +466,10 @@ async fn recover_unreported_extents(order: RestartOrder) {
         )
         .await
         .unwrap();
-    let (_, epoch, primary) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, epoch, primary) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
     let primary_idx = nodes
         .iter()
         .position(|n| n.addr().to_string() == primary)
@@ -468,7 +490,10 @@ async fn recover_unreported_extents(order: RestartOrder) {
         .await
         .expect("no rollover update intercepted");
     assert_eq!(first, Some(2));
-    let before = sm.describe_stream(sid, 10).await.unwrap();
+    let before = sm
+        .describe_stream(sid, 10, sm.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(before.len(), 1, "unexpected metadata: {before:?}");
     assert_eq!(
         (before[0].extent_id, before[0].state),
@@ -533,7 +558,10 @@ async fn recover_unreported_extents(order: RestartOrder) {
                 sm.seal(sid, epoch).await.is_err(),
                 "premature seal on partial restart"
             );
-            let pending = sm.describe_stream(sid, 10).await.unwrap();
+            let pending = sm
+                .describe_stream(sid, 10, sm.request_timeout())
+                .await
+                .unwrap();
             assert_eq!(pending.len(), 1, "premature allocation: {pending:?}");
             let tail = &pending[0];
             assert_eq!(
@@ -546,7 +574,10 @@ async fn recover_unreported_extents(order: RestartOrder) {
     let (new_epoch, _) = sm.seal(sid, epoch).await.unwrap();
     assert!(new_epoch.0 > epoch.0);
 
-    let mut extents = sm.describe_stream(sid, 10).await.unwrap();
+    let mut extents = sm
+        .describe_stream(sid, 10, sm.request_timeout())
+        .await
+        .unwrap();
     for _ in 0..120 {
         if extents
             .iter()
@@ -557,7 +588,10 @@ async fn recover_unreported_extents(order: RestartOrder) {
             break;
         }
         sleep(Duration::from_millis(100)).await;
-        extents = sm.describe_stream(sid, 10).await.unwrap();
+        extents = sm
+            .describe_stream(sid, 10, sm.request_timeout())
+            .await
+            .unwrap();
     }
     extents.sort_by_key(|e| e.extent_id);
     assert_eq!(extents.len(), ranges.len() + 1, "{extents:?}");
@@ -618,7 +652,9 @@ async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
     let (cfgs, nodes) = start_rf3_nodes(tmp.path(), &sm_addr).await;
     wait_nodes_alive(&sm_addr, 3).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = sm
         .create_stream(
@@ -630,7 +666,10 @@ async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
         )
         .await
         .unwrap();
-    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, _) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     const N: u64 = 100;
     for seq in 0..N {
@@ -661,7 +700,10 @@ async fn rf3_journals3_full_cluster_power_loss_recovers_all_acked_records() {
 
     let mut flushed = false;
     for _ in 0..60 {
-        let exts = sm.describe_stream(sid, 10).await.unwrap();
+        let exts = sm
+            .describe_stream(sid, 10, sm.request_timeout())
+            .await
+            .unwrap();
         if exts
             .iter()
             .any(|e| e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == N)
@@ -716,7 +758,9 @@ async fn second_outage(lose_primary_journal: bool) {
     let (_sm, addr) = start_raft_sm(tmp.path()).await;
     let (cfgs, mut nodes) = start_rf3_nodes(tmp.path(), &addr).await;
     wait_nodes_alive(&addr, 3).await;
-    let sm = StreamClient::connect(&addr).await.unwrap();
+    let sm = StreamClient::connect(&addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let sid = sm
         .create_stream(
             "empty-successor",
@@ -727,7 +771,10 @@ async fn second_outage(lose_primary_journal: bool) {
         )
         .await
         .unwrap();
-    let (_, mut epoch, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, mut epoch, _) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
     let client = ClusterClient::connect(&addr).await.unwrap();
     for i in 0..32u8 {
         assert_eq!(
@@ -745,7 +792,10 @@ async fn second_outage(lose_primary_journal: bool) {
         let lost = if round == 2 && lose_primary_journal {
             // The same SM boundary can hide a real ACK. Only the primary's
             // disk distinguishes this case from an unwritten successor.
-            let (_, current, primary) = sm.wait_stream_ready(sid).await.unwrap();
+            let (_, current, primary) = sm
+                .wait_stream_ready(sid, sm.request_timeout())
+                .await
+                .unwrap();
             assert_eq!(current, epoch);
             let client = ClusterClient::connect(&addr).await.unwrap();
             let ack = client
@@ -796,7 +846,10 @@ async fn second_outage(lose_primary_journal: bool) {
                 sm.seal(sid, epoch).await.is_err(),
                 "replacement journal must not prove emptiness"
             );
-            let rows = sm.describe_stream(sid, 10).await.unwrap();
+            let rows = sm
+                .describe_stream(sid, 10, sm.request_timeout())
+                .await
+                .unwrap();
             assert!(
                 rows.iter()
                     .any(|e| e.epoch == epoch && e.state == ExtentState::Mutable)
@@ -851,7 +904,9 @@ async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles
     }
     wait_nodes_alive(&sm_addr, 3).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let sid = sm
         .create_stream(
@@ -863,7 +918,10 @@ async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles
         )
         .await
         .unwrap();
-    let (_, ep1, pri_addr) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, pri_addr) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     const N: u64 = 60;
     for seq in 0..N {
@@ -888,7 +946,10 @@ async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles
     // Wait for Secondary DR flush to S3 to complete.
     let mut flushed = false;
     for _ in 0..60 {
-        let exts = sm.describe_stream(sid, 10).await.unwrap();
+        let exts = sm
+            .describe_stream(sid, 10, sm.request_timeout())
+            .await
+            .unwrap();
         if exts
             .iter()
             .any(|e| e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == N)
@@ -950,7 +1011,9 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
     let en = ExtentNode::start(cfg.clone()).await;
     wait_nodes_alive(&sm_addr, 1).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
     let hot_policy = ExtentPolicy {
         min_capacity: 512 * 1024,
@@ -969,7 +1032,9 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
         )
         .await
         .unwrap();
-    sm.wait_stream_ready(quiet_sid).await.unwrap();
+    sm.wait_stream_ready(quiet_sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     // Stream C: the cleaner must copy its marker instead of sealing or discarding it.
     let empty_sid = sm
@@ -982,7 +1047,10 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
         )
         .await
         .unwrap();
-    let (_, empty_epoch, _) = sm.wait_stream_ready(empty_sid).await.unwrap();
+    let (_, empty_epoch, _) = sm
+        .wait_stream_ready(empty_sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     const QUIET_COUNT: u64 = 5;
     for seq in 0..QUIET_COUNT {
@@ -1003,7 +1071,10 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
         )
         .await
         .unwrap();
-    let (_, hot_ep1, _) = sm.wait_stream_ready(hot_sid).await.unwrap();
+    let (_, hot_ep1, _) = sm
+        .wait_stream_ready(hot_sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     const HOT_COUNT: u64 = 350;
     const HOT_PAYLOAD_LEN: usize = 32 * 1024; // 350 * 32 KiB = 11.2 MiB (> 2.8x 4 MiB ring)
@@ -1033,7 +1104,10 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
 
     let mut quiet_flushed = false;
     for _ in 0..60 {
-        let exts = sm.describe_stream(quiet_sid, 10).await.unwrap();
+        let exts = sm
+            .describe_stream(quiet_sid, 10, sm.request_timeout())
+            .await
+            .unwrap();
         if exts.iter().any(|e| {
             e.extent_id == 1 && e.state == ExtentState::Flushed && e.end_offset == QUIET_COUNT
         }) {
@@ -1057,7 +1131,10 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
             >= 2
     );
     // Cleaning must not change the logical extent or epoch.
-    let empty_exts = sm.describe_stream(empty_sid, 10).await.unwrap();
+    let empty_exts = sm
+        .describe_stream(empty_sid, 10, sm.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(empty_exts.len(), 1);
     assert_eq!(empty_exts[0].state, ExtentState::Mutable);
     assert_eq!(empty_exts[0].end_offset, 0);

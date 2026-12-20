@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::errors::{
     EpochSealedSnafu, EpochStaleSnafu, InternalSnafu, InvalidOffsetSnafu,
     InvalidProducerEpochSnafu, InvalidRequestSnafu, NetworkSnafu, NodeShuttingDownSnafu,
@@ -61,7 +60,7 @@ struct Inner {
 impl Inner {
     /// Atomically mark this connection closed and fail all pending waiters.
     ///
-    /// Serialized under the `pending` lock so `send_request` can never insert
+    /// Serialized under the `pending` lock so `send_frame` can never insert
     /// a waiter after `reader_task` or `writer_task` has drained the map.
     fn close_and_fail_pending(&self, msg: &str) {
         let mut state = self.pending.lock();
@@ -119,18 +118,15 @@ impl Drop for StreamClient {
 }
 
 impl StreamClient {
-    /// Connect to a storage service endpoint with default timeouts.
-    pub async fn connect(addr: &str) -> Result<Self, StorageError> {
-        Self::connect_with_timeouts(
-            addr,
-            Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS),
-            Duration::from_millis(DEFAULT_SM_REQUEST_TIMEOUT_MS),
-        )
-        .await
+    /// The per-request budget configured at connection time.
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout
     }
 
-    /// Connect to a storage service endpoint with custom timeouts.
-    pub async fn connect_with_timeouts(
+    /// Connect with separate TCP connection and per-request budgets.
+    /// For the standard budgets, use [`crate::DEFAULT_CONNECT_TIMEOUT`] and
+    /// [`crate::DEFAULT_REQUEST_TIMEOUT`].
+    pub async fn connect(
         addr: &str,
         connect_timeout: Duration,
         request_timeout: Duration,
@@ -478,20 +474,9 @@ impl StreamClient {
         self.inner.next_request_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Enqueue a request frame onto `write_tx` and register its response waiter without
-    /// waiting for the peer's reply yet, allowing callers to release an enqueue ordering
-    /// gate before awaiting the network RTT.
-    pub(super) async fn enqueue_request(
-        &self,
-        frame: Frame,
-    ) -> Result<(u32, oneshot::Receiver<Result<Frame, StorageError>>), StorageError> {
-        self.enqueue_request_with_timeout(frame, self.request_timeout)
-            .await
-    }
-
     /// Enqueue a request frame onto `write_tx` bounded by `timeout`, cleaning up
     /// the registered waiter if the enqueue times out or is cancelled externally.
-    pub(super) async fn enqueue_request_with_timeout(
+    pub(super) async fn enqueue_request(
         &self,
         frame: Frame,
         timeout: Duration,
@@ -541,15 +526,6 @@ impl StreamClient {
         &self,
         request_id: u32,
         rx: oneshot::Receiver<Result<Frame, StorageError>>,
-    ) -> Result<Frame, StorageError> {
-        self.await_enqueued_response_with_timeout(request_id, rx, self.request_timeout)
-            .await
-    }
-
-    pub(super) async fn await_enqueued_response_with_timeout(
-        &self,
-        request_id: u32,
-        rx: oneshot::Receiver<Result<Frame, StorageError>>,
         timeout: Duration,
     ) -> Result<Frame, StorageError> {
         // Declare `guard` BEFORE rebinding `rx` so on cancellation or timeout `rx`
@@ -585,39 +561,14 @@ impl StreamClient {
         }
     }
 
-    /// Supports pipelining: multiple send_request calls can be in flight concurrently.
-    pub(super) async fn send_request(&self, frame: Frame) -> Result<Frame, StorageError> {
-        self.send_request_with_timeout(frame, self.request_timeout)
-            .await
-    }
-
     /// Send a request frame and await its response under one shared `timeout`
     /// deadline covering both writer-channel enqueue and network RTT.
-    pub(super) async fn send_request_with_timeout(
-        &self,
-        frame: Frame,
-        timeout: Duration,
-    ) -> Result<Frame, StorageError> {
+    pub async fn send_frame(&self, frame: Frame, timeout: Duration) -> Result<Frame, StorageError> {
         let deadline = std::time::Instant::now() + timeout;
-        let (request_id, rx) = self.enqueue_request_with_timeout(frame, timeout).await?;
+        let (request_id, rx) = self.enqueue_request(frame, timeout).await?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        self.await_enqueued_response_with_timeout(request_id, rx, remaining)
+        self.await_enqueued_response(request_id, rx, remaining)
             .await
-    }
-
-    /// Send a raw frame and return the response. Used by StreamManager to communicate with ExtentNodes.
-    pub async fn send_frame(&self, frame: Frame) -> Result<Frame, StorageError> {
-        self.send_request(frame).await
-    }
-
-    /// Send a raw frame and wait for the response using a per-call timeout
-    /// override instead of the client's default `request_timeout`.
-    pub async fn send_frame_with_timeout(
-        &self,
-        frame: Frame,
-        timeout: Duration,
-    ) -> Result<Frame, StorageError> {
-        self.send_request_with_timeout(frame, timeout).await
     }
 
     /// Send a raw frame without waiting for a response (fire-and-forget).

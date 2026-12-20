@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -52,7 +52,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // ── Case 1: Unreachable Primary leaves successor unready & hidden ──
     let s1 = cluster
@@ -65,7 +68,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
-    let (e1, ep1, _) = cluster.wait_stream_ready(s1).await.unwrap();
+    let (e1, ep1, _) = cluster
+        .wait_stream_ready(s1, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
     for i in 0..3u64 {
         let r = cluster
@@ -105,7 +111,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     };
 
     // Client discovery MUST NOT expose the unready successor extent.
-    let visible = sm_client.describe_stream(s1, 0).await.unwrap();
+    let visible = sm_client
+        .describe_stream(s1, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert!(
         visible.iter().all(|e| e.extent_id != new_e1.0),
         "DescribeStream must hide unready successor extent {}: {visible:?}",
@@ -136,7 +145,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
-    let (e2, _, _) = cluster.wait_stream_ready(s2).await.unwrap();
+    let (e2, _, _) = cluster
+        .wait_stream_ready(s2, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..2u64 {
         cluster
             .append(s2, Bytes::from(format!("s2-rec-{i}")))
@@ -166,7 +178,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     };
 
     // Hidden before repair.
-    let before = sm_client.describe_stream(s2, 0).await.unwrap();
+    let before = sm_client
+        .describe_stream(s2, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert!(before.iter().all(|e| e.extent_id != new_e2.0));
 
     // Stale-seal retry drives idempotent RegisterExtent and flips primary_ready=1.
@@ -178,7 +193,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     assert_eq!(repaired_primary, en2_addr);
 
     // Now visible and writable.
-    let after = sm_client.describe_stream(s2, 0).await.unwrap();
+    let after = sm_client
+        .describe_stream(s2, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert!(
         after
             .iter()
@@ -203,7 +221,10 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         )
         .await
         .unwrap();
-    let (e3, _, _) = cluster.wait_stream_ready(s3).await.unwrap();
+    let (e3, _, _) = cluster
+        .wait_stream_ready(s3, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(s3, Bytes::from_static(b"s3-rec-0"))
         .await
@@ -230,7 +251,7 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     };
     assert!(
         sm_client
-            .describe_stream(s3, 0)
+            .describe_stream(s3, 0, sm_client.request_timeout())
             .await
             .unwrap()
             .iter()
@@ -242,8 +263,14 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
     sm.stop().await;
     let sm2 = StreamManager::start(sm_cfg.clone()).await;
     let sm2_addr = sm2.addr().to_string();
-    let sm2_client = StreamClient::connect(&sm2_addr).await.unwrap();
-    let after_restart = sm2_client.describe_stream(s3, 0).await.unwrap();
+    let sm2_client =
+        StreamClient::connect(&sm2_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+    let after_restart = sm2_client
+        .describe_stream(s3, 0, sm2_client.request_timeout())
+        .await
+        .unwrap();
     assert!(
         after_restart
             .iter()
@@ -267,13 +294,17 @@ async fn unready_successor_hidden_until_registered_and_recovered() {
         let addr = sm3_addr.clone();
         let req_epoch = if i % 2 == 0 { Epoch(2) } else { Epoch(1) };
         seal_tasks.push(tokio::spawn(async move {
-            let c = StreamClient::connect(&addr).await.unwrap();
+            let c = StreamClient::connect(&addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                .await
+                .unwrap();
             c.seal(s3, req_epoch).await.unwrap()
         }));
     }
     let addr_bump = sm2_addr.clone();
     let bump_task = tokio::spawn(async move {
-        let c = StreamClient::connect(&addr_bump).await.unwrap();
+        let c = StreamClient::connect(&addr_bump, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
         let _ = c.seal(s3, Epoch(2)).await;
         let _ = c.seal(s3, Epoch(3)).await;
     });
@@ -375,7 +406,10 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
     });
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // ── Part 1: Stale-seal path (`ensure_epoch_ready`) ──
     let s1 = cluster
@@ -388,7 +422,10 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
-    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
+    let (e1, _, _) = cluster
+        .wait_stream_ready(s1, cluster.request_timeout())
+        .await
+        .unwrap();
     let (res1, _) = meta
         .bump_epoch_and_seal_allocate(
             s1,
@@ -430,7 +467,10 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
-    let _ = cluster.wait_stream_ready(s2).await.unwrap();
+    let _ = cluster
+        .wait_stream_ready(s2, cluster.request_timeout())
+        .await
+        .unwrap();
     // Register mock EN through SM's Connect RPC (clearing Part 1 suspect state)
     // with high available memory and depress real EN metrics so the allocator
     // picks mock_addr for Epoch(2).
@@ -488,7 +528,10 @@ async fn register_extent_rejected_after_concurrent_prepare_succeeds_when_already
         )
         .await
         .unwrap();
-    let (e3, _, en_addr) = cluster.wait_stream_ready(s3).await.unwrap();
+    let (e3, _, en_addr) = cluster
+        .wait_stream_ready(s3, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(s3, Bytes::from_static(b"s3-before-unready"))
         .await
@@ -597,7 +640,10 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let s1 = cluster
         .create_stream(
             "transition-reconciler",
@@ -608,7 +654,10 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
         )
         .await
         .unwrap();
-    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
+    let (e1, _, _) = cluster
+        .wait_stream_ready(s1, cluster.request_timeout())
+        .await
+        .unwrap();
     let r0 = cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
@@ -676,7 +725,10 @@ async fn reconciler_recovers_pending_and_failed_activation_transitions() {
     );
 
     // Successor stays hidden while Pending.
-    let visible = sm_client.describe_stream(s1, 0).await.unwrap();
+    let visible = sm_client
+        .describe_stream(s1, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert!(visible.iter().all(|e| e.extent_id != e2.0));
 
     // Stale seal drives the reconciler: Pending -> Ready.
@@ -859,7 +911,10 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let s1 = cluster
         .create_stream(
             "transition-superseded-phase2",
@@ -870,7 +925,10 @@ async fn superseded_transition_phase2_eventually_commits_via_sweep() {
         )
         .await
         .unwrap();
-    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
+    let (e1, _, _) = cluster
+        .wait_stream_ready(s1, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
@@ -1019,7 +1077,10 @@ async fn phase2_cas_does_not_disturb_registration_and_errors_are_bounded() {
         )
         .await
         .unwrap();
-    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
+    let (e1, _, _) = cluster
+        .wait_stream_ready(s1, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
@@ -1142,7 +1203,10 @@ async fn pending_transition_on_dead_replica_supersedes_with_short_heartbeat_inte
         )
         .await
         .unwrap();
-    let (e1, _, _) = cluster.wait_stream_ready(s1).await.unwrap();
+    let (e1, _, _) = cluster
+        .wait_stream_ready(s1, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(s1, Bytes::from_static(b"rec0"))
         .await
