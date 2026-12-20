@@ -115,6 +115,20 @@ class SafetyAndDryRunTests(unittest.TestCase):
             {22},
         )
 
+    def test_k2_requires_bounded_dedicated_mount(self) -> None:
+        from test_harness.suites.chaos import validate_k2_mount
+
+        path = '/data/silo-k2'
+        for source in ('/dev/loop2 ext4', 'lake-stream-k2 tmpfs'):
+            info = f'{path} {source} 2147483648 4194304'
+            self.assertEqual(validate_k2_mount(path, 2048, info), 4194304)
+        for info in ('', '/data /dev/loop1 ext4 1024 512',
+                     f'{path} /dev/vdb xfs 1024 512', f'{path} tmpfs tmpfs 1024 512',
+                     f'{path} /dev/loop1 ext4 2147483649 1024',
+                     f'{path} lake-stream-k2 tmpfs 0 0'):
+            with self.subTest(info=info), self.assertRaises(ChaosBladeSafetyError):
+                validate_k2_mount(path, 2048, info)
+
     def test_cli_list_and_doctor_dry_run(self) -> None:
         rc = cli.main(["list", "--suite", "all"])
         self.assertEqual(rc, 0)

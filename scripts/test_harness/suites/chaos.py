@@ -136,6 +136,22 @@ def validate_blade_create_args(
             raise ChaosBladeSafetyError(f"disk fill --reserve must be > 0, got {reserve_val}")
 
 
+def validate_k2_mount(path: str, size_mb: int, mount: str) -> int:
+    """Require an exact, bounded mount, not a directory on a shared disk."""
+    fields = mount.split()
+    if len(fields) != 5 or fields[0] != path:
+        raise ChaosBladeSafetyError('K2 requires an exact mount point')
+    _, source, fs_type, size, available = fields
+    loop = re.fullmatch(r'/dev/loop[0-9]+', source)
+    if not loop and (fs_type, source) != ('tmpfs', 'lake-stream-k2'):
+        raise ChaosBladeSafetyError('K2 requires a loop device or dedicated lake-stream-k2 tmpfs')
+    if not size.isdecimal() or not available.isdecimal() or not (
+        0 <= int(available) <= int(size) <= size_mb * 1024**2 and int(size) > 0
+    ):
+        raise ChaosBladeSafetyError('K2 mount has invalid or excessive capacity')
+    return int(available)
+
+
 def parse_blade_uid(stdout: str) -> str:
     """Extract the ChaosBlade experiment UID from JSON or plain output."""
     text = stdout.strip()
@@ -660,22 +676,40 @@ class ChaosSuite(SuiteRunner):
             self._sleep(fault_dur)
             blade.destroy(burn_host, uid)
         elif cid == "K2":
-            loop_host = self.cluster.inv.host_by_name(self.cluster.inv.s3.k2_loop_host)
-            uid = blade.create(
-                loop_host,
-                [
-                    "disk",
-                    "fill",
-                    "--path",
-                    self.cluster.inv.s3.k2_loop_dir,
-                    "--reserve",
-                    "4",
-                    "--timeout",
-                    timeout_arg,
-                ],
-            )
-            self._sleep(fault_dur)
-            blade.destroy(loop_host, uid)
+            fixture = self.cluster.inv.s3
+            loop_host = self.cluster.inv.host_by_name(fixture.k2_loop_host)
+            path = fixture.k2_loop_dir
+            if not fixture.k2_loop_bucket or not re.fullmatch(r'/[\w.-]+(?:/[\w.-]+)+', path) or any(
+                part in ('.', '..') for part in path.split('/')
+            ):
+                raise ChaosBladeSafetyError('K2 requires a dedicated bucket and absolute mount path')
+
+            def available() -> int:
+                result = self.cluster.ssh.run(
+                    loop_host, shlex.join(['findmnt', '-bnro', 'TARGET,SOURCE,FSTYPE,SIZE,AVAIL', '-M', path]),
+                    check=True, timeout=5.0,
+                )
+                return validate_k2_mount(path, fixture.k2_loop_size_mb, result.stdout)
+
+            live = not self.cluster.ssh.dry_run
+            if live and available() < 64 * 1024**2:
+                raise ChaosBladeSafetyError('K2 fixture is already full')
+            uid = blade.create(loop_host, [
+                'disk', 'fill', '--path', path, '--reserve', '4', '--timeout', timeout_arg,
+            ])
+            if not uid:
+                raise ChaosBladeSafetyError('K2 did not return an experiment ID')
+            try:
+                self._sleep(fault_dur)
+                if live:
+                    free = available()
+                    LOG.info('K2 remaining bytes during fill: %d', free)
+                    if free > 8 * 1024**2:
+                        raise RuntimeError('K2 did not exhaust the isolated filesystem')
+            finally:
+                blade.destroy(loop_host, uid)
+            if live and available() < 64 * 1024**2:
+                raise RuntimeError('K2 capacity was not restored')
         elif cid == "K3":
             uid = blade.create(
                 sm_host,
@@ -868,6 +902,15 @@ class ChaosSuite(SuiteRunner):
                 status = CaseStatus.PASS
             else:
                 ok = chaos_case_ok(parsed, live_reader=scenario.live_reader)
+                if scenario.requires_k2_loop:
+                    # A healthy read-back alone cannot prove the storage fault fired.
+                    metrics = parsed["metrics"]
+                    metrics["s3_flush_errors"] = sum(t["s3_flushes_error"] for t in en_telemetry)
+                    inv["storage_failure_observed"] = metrics["s3_flush_errors"] > 0
+                    inv["flush_backlog_drained"] = (
+                        metrics.get("flushed_extents", 0) == metrics.get("sealed_extents", 0) > 0
+                    )
+                    ok = ok and inv["storage_failure_observed"] and inv["flush_backlog_drained"]
                 status = CaseStatus.PASS if ok else CaseStatus.FAIL
 
             return CaseResult(
