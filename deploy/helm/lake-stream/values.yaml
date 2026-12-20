@@ -1,5 +1,5 @@
 image:
-  repository: ccr.ccs.tencentyun.com/zhanhuili/lake-stream
+  repository: ghcr.io/lizhanhui/lake-stream
   # Defaults to Chart.appVersion when empty (avoid mutable `latest` in production).
   tag: ""
   # Optional immutable digest (e.g. "sha256:..."); takes precedence over tag when set.
