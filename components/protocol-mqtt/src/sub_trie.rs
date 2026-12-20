@@ -14,7 +14,7 @@ use bytes::Bytes;
 use common::types::StreamId;
 use log::warn;
 use parking_lot::RwLock;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::codec::QoS;
@@ -200,6 +200,7 @@ struct LocalSubState {
 pub struct LocalSubTrie {
     ctx: Arc<BrokerContext>,
     state: RwLock<LocalSubState>,
+    route_flush: Mutex<()>,
     route_seq: AtomicU64,
 }
 
@@ -208,6 +209,7 @@ impl LocalSubTrie {
         Arc::new(Self {
             ctx,
             state: RwLock::new(LocalSubState::default()),
+            route_flush: Mutex::new(()),
             route_seq: AtomicU64::new(0),
         })
     }
@@ -261,6 +263,9 @@ impl LocalSubTrie {
     /// Persist pending `0 -> 1` / `1 -> 0` route deltas (and `$share` member-count updates) to
     /// MySQL, reconciling against the authoritative in-memory state under the write lock.
     pub async fn flush_route_deltas(&self) {
+        // Even an empty batch must wait for a previous flush to commit or requeue
+        // its deltas. Keep the trie lock out of the SQL awaits.
+        let _flush = self.route_flush.lock().await;
         let (adds, removes, shared_updates) = {
             let mut st = self.state.write();
             if st.pending_route_dirty.is_empty() && st.pending_shared_dirty.is_empty() {
