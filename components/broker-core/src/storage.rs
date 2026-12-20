@@ -537,59 +537,80 @@ impl PartitionLogManager {
         self.metrics
             .add_ticker(&self.metrics.extent_cache_misses_total, 1);
 
-        match self
-            .cluster_client
-            .seek_extent(stream_id, Offset(cursor))
-            .await
-        {
-            Ok(ext_info) => {
-                cache.write().record_extent(ext_info.clone());
-                let (recs, hwm, tail, is_active_primary) = self
-                    .cluster_client
-                    .read_extent_bounded(
-                        stream_id,
-                        &ext_info,
-                        Offset(cursor),
-                        MAX_FETCH_ENTRIES_PER_READ,
-                        req_max_bytes,
-                    )
-                    .await?;
-                if ext_info.state == ExtentState::Mutable && !is_active_primary {
-                    cache.write().invalidate_extent(ext_info.extent_id);
+        // A fresh Seek can still name the sealed predecessor until the SM applies
+        // its rollover. Never expose that replica's local watermark as a Kafka HWM.
+        let mut delays = [1, 2, 4, 8, 16, 32, 64].into_iter();
+        loop {
+            let info = match self
+                .cluster_client
+                .seek_extent(stream_id, Offset(cursor))
+                .await
+            {
+                Ok(info) => info,
+                Err(StorageError::InvalidOffset { .. }) => {
+                    let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
+                    let trim = self.force_refresh_trim_offset(stream_id).await?;
+                    cache.write().high_watermark = hwm;
+                    if !is_first_hop || (cursor == hwm && cursor >= trim) {
+                        return Ok((
+                            Vec::new(),
+                            true,
+                            cache.read().leader_epoch.max(1),
+                            Offset(hwm),
+                            true,
+                        ));
+                    }
+                    // A missing successor is not a retention event. Share the stale
+                    // predecessor's retry budget even if the two responses alternate.
+                    if (trim..hwm).contains(&cursor) {
+                        let Some(delay) = delays.next() else {
+                            return crate::errors::FetchMetadataTimeoutSnafu {
+                                stream_id,
+                                offset: cursor,
+                            }
+                            .fail();
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay)).await;
+                        continue;
+                    }
+                    return OffsetOutOfRangeSnafu {
+                        offset: cursor as i64,
+                        low: trim as i64,
+                        high: hwm as i64,
+                    }
+                    .fail();
                 }
-                let live_active = ext_info.state == ExtentState::Mutable && is_active_primary;
-                Ok((recs, live_active, ext_info.epoch.0 as i32, hwm, tail))
+                Err(e) => return Err(e.into()),
+            };
+            let mutable = info.state == ExtentState::Mutable;
+            let result = self
+                .cluster_client
+                .read_extent_bounded(
+                    stream_id,
+                    &info,
+                    Offset(cursor),
+                    MAX_FETCH_ENTRIES_PER_READ,
+                    req_max_bytes,
+                )
+                .await;
+            let (recs, hwm, tail, active) = match result {
+                Err(e @ StorageError::ExtentImmutable { .. }) if mutable => {
+                    cache.write().invalidate_extent(info.extent_id);
+                    let Some(delay) = delays.next() else {
+                        return Err(e.into());
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    continue;
+                }
+                other => other?,
+            };
+            let epoch = info.epoch.0 as i32;
+            if mutable && !active {
+                cache.write().invalidate_extent(info.extent_id);
+            } else {
+                cache.write().record_extent(info);
             }
-            Err(StorageError::InvalidOffset { .. }) => {
-                let hwm = self.cluster_client.query_primary_offset(stream_id).await?.0;
-                let trim = self.force_refresh_trim_offset(stream_id).await?;
-                cache.write().high_watermark = hwm;
-                if cursor == hwm && cursor >= trim {
-                    return Ok((
-                        Vec::new(),
-                        true,
-                        cache.read().leader_epoch.max(1),
-                        Offset(hwm),
-                        true,
-                    ));
-                }
-                if !is_first_hop {
-                    return Ok((
-                        Vec::new(),
-                        true,
-                        cache.read().leader_epoch.max(1),
-                        Offset(hwm),
-                        true,
-                    ));
-                }
-                OffsetOutOfRangeSnafu {
-                    offset: cursor as i64,
-                    low: trim as i64,
-                    high: hwm as i64,
-                }
-                .fail()
-            }
-            Err(e) => Err(e.into()),
+            return Ok((recs, mutable && active, epoch, hwm, tail));
         }
     }
 

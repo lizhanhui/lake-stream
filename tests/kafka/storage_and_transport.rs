@@ -970,3 +970,170 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
     }
     sm.stop().await;
 }
+
+/// A fresh Seek can still return the just-sealed predecessor. Exercise the actual
+/// broker read path, including trim discovery, the cache and the Kafka batch header.
+#[tokio::test]
+async fn fetch_rollover_reseeks_until_successor_or_bounded_error() {
+    use broker_core::{errors::BrokerError, storage::PartitionLogManager};
+    use common::errors::StorageError;
+    use common::types::{
+        Epoch, ExtentId, ExtentInfo, ExtentState, Offset, ROLE_PRIMARY, ReplicaDetail, StreamId,
+        TimestampType,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::codec::FrameCodec;
+    use rpc::frame::{Frame, VariableHeader};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::Framed;
+
+    let sm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = en.local_addr().unwrap().to_string();
+    let client = client::ClusterClient::new(vec![sm.local_addr().unwrap().to_string()]);
+    let log = PartitionLogManager::new(Arc::new(client), Default::default());
+    let sid = StreamId(3);
+    let manager = tokio::spawn(async move {
+        let mut io = Framed::new(sm.accept().await.unwrap().0, FrameCodec);
+        let mut seeks = 0;
+        while let Some(Ok(req)) = io.next().await {
+            let request_id = req.request_id();
+            let resp = match req.variable_header {
+                VariableHeader::SeekTimestamp { timestamp_ms, .. } => {
+                    VariableHeader::SeekTimestampResp {
+                        request_id,
+                        stream_id: sid,
+                        timestamp_ms,
+                        trim_offset: 0,
+                        exact_match: None,
+                        extents: vec![],
+                    }
+                }
+                VariableHeader::DescribeStream { .. } => VariableHeader::DescribeStreamResp {
+                    request_id,
+                    stream_id: sid,
+                    extents: vec![],
+                },
+                VariableHeader::QueryOffset { .. } => VariableHeader::QueryOffsetResp {
+                    request_id,
+                    stream_id: sid,
+                    offset: Offset(64),
+                },
+                VariableHeader::Seek { offset, .. } => {
+                    seeks += 1;
+                    // A metadata gap can follow a stale predecessor before the successor appears.
+                    if seeks == 3 || offset.0 != 63 && offset.0 != 64 {
+                        io.send(Frame::seek_resp_error(
+                            request_id,
+                            sid,
+                            offset,
+                            common::types::ErrorCode::InvalidOffset,
+                            "no covering extent",
+                        ))
+                        .await
+                        .unwrap();
+                        continue;
+                    }
+                    let id = if seeks <= 2 { 1 } else { 2 };
+                    VariableHeader::SeekResp {
+                        request_id,
+                        stream_id: sid,
+                        offset,
+                        extents: vec![ExtentInfo {
+                            extent_id: id,
+                            start_offset: if id == 1 { 0 } else { 63 },
+                            end_offset: 0,
+                            epoch: Epoch(2),
+                            state: ExtentState::Mutable,
+                            replicas: vec![ReplicaDetail {
+                                node_addr: addr.clone(),
+                                role: ROLE_PRIMARY,
+                                is_alive: true,
+                            }],
+                            s3_key: None,
+                            first_timestamp_ms: 0,
+                            max_timestamp_ms: 0,
+                        }],
+                    }
+                }
+                other => panic!("unexpected metadata request: {other:?}"),
+            };
+            io.send(Frame::new(resp, None)).await.unwrap();
+        }
+    });
+    let node = tokio::spawn(async move {
+        let mut io = Framed::new(en.accept().await.unwrap().0, FrameCodec);
+        while let Some(Ok(req)) = io.next().await {
+            let VariableHeader::Read {
+                extent_id, offset, ..
+            } = req.variable_header
+            else {
+                panic!("expected read")
+            };
+            let live = extent_id == ExtentId(2) && offset == Offset(63);
+            let payload = live.then(|| {
+                let batch = encode_batch(&[(1000, "k", "successor")], Compression::None);
+                let mut bytes = BytesMut::new();
+                bytes.put_u32(batch.len() as u32);
+                bytes.put_u64(1000);
+                bytes.put_u32(1);
+                bytes.extend_from_slice(&batch);
+                bytes.freeze()
+            });
+            io.send(Frame::new(
+                VariableHeader::ReadResp {
+                    request_id: req.request_id(),
+                    stream_id: sid,
+                    base_offset: offset,
+                    entry_count: u32::from(live),
+                    high_watermark: Offset(if live { 64 } else { 99 }),
+                    extent_sealed: !live,
+                    is_active_primary: live,
+                },
+                payload,
+            ))
+            .await
+            .unwrap();
+        }
+    });
+    let fetch = |offset| log.fetch_partition(sid, TimestampType::CreateTime, offset, 4096);
+    let result = fetch(63).await.unwrap();
+    assert_eq!(result.high_watermark, 64);
+    assert_eq!(
+        i64::from_be_bytes(result.records[..8].try_into().unwrap()),
+        63
+    );
+    let err = tokio::time::timeout(Duration::from_secs(2), fetch(64))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        BrokerError::Storage {
+            source: StorageError::ExtentImmutable {
+                extent_id: ExtentId(2),
+                ..
+            },
+            ..
+        }
+    ));
+    let gap = tokio::time::timeout(Duration::from_secs(2), fetch(62))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        gap,
+        BrokerError::FetchMetadataTimeout { offset: 62, .. }
+    ));
+    assert!(matches!(
+        fetch(65).await,
+        Err(BrokerError::OffsetOutOfRange {
+            offset: 65,
+            high: 64,
+            ..
+        })
+    ));
+    manager.abort();
+    node.abort();
+}

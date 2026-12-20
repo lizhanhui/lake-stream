@@ -61,6 +61,7 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::InvalidRecordBatch { .. } => CORRUPT_MESSAGE,
         BrokerError::RecordListTooLarge { .. } => RECORD_LIST_TOO_LARGE,
         BrokerError::OffsetOutOfRange { .. } => OFFSET_OUT_OF_RANGE,
+        BrokerError::FetchMetadataTimeout { .. } => REQUEST_TIMED_OUT,
         BrokerError::NotCoordinator { .. } => NOT_COORDINATOR,
         BrokerError::CoordinatorLoadInProgress { .. } => 14,
         BrokerError::GroupError { code, .. } => *code,
