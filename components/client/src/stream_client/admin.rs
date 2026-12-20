@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::Bytes;
 use common::errors::{InternalSnafu, InvalidFrameSnafu, StorageError};
 use common::types::{
@@ -159,7 +161,7 @@ impl StreamClient {
         &self,
         stream_id: StreamId,
         count: u32,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
         let req = Frame::new(
             VariableHeader::DescribeStream {
@@ -363,7 +365,7 @@ impl StreamClient {
 
     /// Minimum RPC timeout budgeted for `RepairStream` (`0x42`), matching
     /// StreamManager's 30s leader-forwarding floor in `router.rs`.
-    pub const MIN_REPAIR_STREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+    pub const MIN_REPAIR_STREAM_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Inspect (`dry_run = true`) or force-seal (`accept_data_loss = true`) one
     /// stream or all stuck streams (`all_stuck = true`) that lost both Primary
@@ -396,7 +398,7 @@ impl StreamClient {
         all_stuck: bool,
         dry_run: bool,
         accept_data_loss: bool,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<Vec<RepairStreamItem>, StorageError> {
         let req = Frame::new(
             VariableHeader::RepairStream {
@@ -464,11 +466,11 @@ impl StreamClient {
     pub async fn wait_node_drained(
         &self,
         target: &str,
-        timeout: std::time::Duration,
-        poll_interval: std::time::Duration,
+        timeout: Duration,
+        poll_interval: Duration,
     ) -> Result<NodeDetail, StorageError> {
         let deadline = std::time::Instant::now() + timeout;
-        let step = poll_interval.max(std::time::Duration::from_millis(20));
+        let step = poll_interval.max(Duration::from_millis(20));
         loop {
             let mut nodes = self.describe_node(Some(target)).await?;
             let node = nodes.pop().ok_or_else(|| {
@@ -623,10 +625,10 @@ impl StreamClient {
     pub async fn wait_stream_ready_with_timeout(
         &self,
         stream_id: StreamId,
-        timeout: std::time::Duration,
+        timeout: Duration,
     ) -> Result<(ExtentId, Epoch, String), StorageError> {
         let deadline = std::time::Instant::now() + timeout;
-        let mut delay = std::time::Duration::from_millis(2);
+        let mut delay = Duration::from_millis(2);
         loop {
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -682,7 +684,7 @@ impl StreamClient {
             }
             let sleep_for = delay.min(deadline - now);
             tokio::time::sleep(sleep_for).await;
-            delay = (delay * 2).min(std::time::Duration::from_millis(50));
+            delay = (delay * 2).min(Duration::from_millis(50));
         }
     }
 
