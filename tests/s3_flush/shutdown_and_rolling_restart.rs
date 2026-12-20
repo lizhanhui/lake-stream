@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -40,7 +40,10 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
     let (sm, sm_addr, mut en_map, _store) =
         setup_cluster_with_s3(1, &bucket, &namespace, path_style).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "test-graceful-shutdown-s3-drain",
@@ -58,13 +61,19 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
         .await
         .expect("create_stream");
     let (_eid, epoch, primary_addr) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait_stream_ready");
 
     // Append enough records to trigger multiple autonomous extent seals back-to-back,
     // then seal via SM and IMMEDIATELY call `primary_en.stop().await` without waiting.
-    let en_client = StreamClient::connect(&primary_addr).await.unwrap();
+    let en_client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let payload = Bytes::from(vec![b'x'; 256]);
     for _ in 0..20 {
         en_client
@@ -79,7 +88,10 @@ async fn graceful_shutdown_drains_sealed_s3_flushes_before_exit() {
 
     // Immediately after `stop()` returns, every sealed extent must ALREADY be
     // Flushed in SM metadata and readable from S3 (no secondary exists to DR-flush).
-    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let flushed_extents: Vec<_> = extents
         .iter()
         .filter(|e| e.state == ExtentState::Flushed)
@@ -191,7 +203,10 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     sleep(Duration::from_millis(600)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // 1. Create RF=1 S3 stream while ONLY en1 is alive -> guaranteed on en1!
     let s_rf1 = cluster
@@ -204,7 +219,10 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
         )
         .await
         .unwrap();
-    let (_, _, pri_rf1) = cluster.wait_stream_ready(s_rf1).await.unwrap();
+    let (_, _, pri_rf1) = cluster
+        .wait_stream_ready(s_rf1, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(pri_rf1, en1_addr);
 
     // Append 15 records into s_rf1's Active extent WITHOUT calling sm.seal()!
@@ -271,7 +289,10 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             )
             .await
             .unwrap();
-        let (_, _, pri) = cluster.wait_stream_ready(dummy_sid).await.unwrap();
+        let (_, _, pri) = cluster
+            .wait_stream_ready(dummy_sid, cluster.request_timeout())
+            .await
+            .unwrap();
         if pri == en1_addr {
             en1_primaries += 1;
         } else if pri == en2_addr {
@@ -295,7 +316,10 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
             )
             .await
             .unwrap();
-        let (_, _, pri) = cluster.wait_stream_ready(sid).await.unwrap();
+        let (_, _, pri) = cluster
+            .wait_stream_ready(sid, cluster.request_timeout())
+            .await
+            .unwrap();
         info!(
             "[test] s_rf2 attempt={attempt} primary={pri} (en1={en1_addr}, dummies={dummy}, counts=({en1_primaries},{en2_primaries},{en3_primaries}))"
         );
@@ -355,7 +379,10 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     // extent was sealed, uploaded to S3, and marked Flushed in MySQL!
     stop_handle.await.unwrap();
 
-    let rf1_exts = sm_client.describe_stream(s_rf1, 0).await.unwrap();
+    let rf1_exts = sm_client
+        .describe_stream(s_rf1, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let flushed_ext = rf1_exts
         .iter()
         .find(|e| e.state == ExtentState::Flushed)
@@ -389,7 +416,11 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     }
 
     let _ = s3.delete_object(s3_key_rf1).await;
-    for e in sm_client.describe_stream(s_rf2, 0).await.unwrap() {
+    for e in sm_client
+        .describe_stream(s_rf2, 0, sm_client.request_timeout())
+        .await
+        .unwrap()
+    {
         if let Some(ref k) = e.s3_key {
             let _ = s3.delete_object(k).await;
         }
@@ -478,7 +509,10 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     sleep(Duration::from_millis(700)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     let stream_id = cluster
         .create_stream(
@@ -509,7 +543,10 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
 
     // Verify `/readyz` blocks (503) if an S3 Sealed extent has only 1 surviving copy:
     // check directly via `?exclude_node=` against a replica hosting the active RF=2 extent!
-    let initial_exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let initial_exts = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let active_primary_addr = initial_exts[0]
         .replicas
         .iter()
@@ -571,7 +608,10 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     }
 
     // Verify 100% of sealed extents reached Flushed and 0 acknowledged records were lost!
-    let final_exts = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let final_exts = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let sealed_unflushed: Vec<_> = final_exts
         .iter()
         .filter(|e| e.state == ExtentState::Immutable && e.end_offset > e.start_offset)

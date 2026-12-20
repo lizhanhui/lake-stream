@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -70,7 +70,10 @@ async fn clamped_reads_and_retried_phase2_commit() {
         )
         .await
         .unwrap();
-    let (e1, _, primary_addr) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (e1, _, primary_addr) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
 
     // Write 10 records "old-0".."old-9" onto old Primary (EN1 or EN2).
     for i in 0..10u64 {
@@ -111,29 +114,38 @@ async fn clamped_reads_and_retried_phase2_commit() {
     // Register E2 directly on `other_addr` (epoch 2 is already atomically Ready,
     // simulating an SM that succeeded in RegisterExtent + Ready but crashed BEFORE
     // delivering Phase 2 Commit to `primary_addr`).
-    let other_client = StreamClient::connect(&other_addr).await.unwrap();
+    let other_client = StreamClient::connect(
+        &other_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let reg_resp = other_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::RegisterExtent {
-                request_id: 99,
-                extent_id: e2,
-                role: 0,
-                start_offset: Offset(4),
-                config: common::types::StreamConfig {
-                    stream_id,
-                    replication_factor: 1,
-                    epoch: Epoch(2),
-                    storage_class: StorageClass::Memory,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    policy: ExtentPolicy::default(),
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::RegisterExtent {
+                    request_id: 99,
+                    extent_id: e2,
+                    role: 0,
+                    start_offset: Offset(4),
+                    config: common::types::StreamConfig {
+                        stream_id,
+                        replication_factor: 1,
+                        epoch: Epoch(2),
+                        storage_class: StorageClass::Memory,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        policy: ExtentPolicy::default(),
+                    },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
                 },
-                replica_addrs: Vec::new(),
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-                producer_state: None,
-            },
-            None,
-        ))
+                None,
+            ),
+            other_client.request_timeout(),
+        )
         .await
         .unwrap();
     assert!(!reg_resp.is_error_response());
@@ -141,18 +153,27 @@ async fn clamped_reads_and_retried_phase2_commit() {
     // Confirm old Primary STILL holds discarded records 4..10 in memory before Phase 2 Commit!
     // Also send a late SealExtentNodePrepare so old Primary seals E1 locally at 10
     // (the exact ISSUE5-001 state before Phase 2 Commit arrives and lowers it to 4).
-    let old_primary_client = StreamClient::connect(&primary_addr).await.unwrap();
+    let old_primary_client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let _ = old_primary_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::SealExtentNodePrepare {
-                request_id: 98,
-                stream_id,
-                epoch: Epoch(1),
-                extent_id_from: e1,
-                start_offset: 0,
-            },
-            None,
-        ))
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::SealExtentNodePrepare {
+                    request_id: 98,
+                    stream_id,
+                    epoch: Epoch(1),
+                    extent_id_from: e1,
+                    start_offset: 0,
+                },
+                None,
+            ),
+            old_primary_client.request_timeout(),
+        )
         .await
         .unwrap();
     let pre_commit_tail = old_primary_client
@@ -420,29 +441,35 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
         .await
         .unwrap();
 
-    let s1_client = StreamClient::connect(&s1_addr).await.unwrap();
+    let s1_client =
+        StreamClient::connect(&s1_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let _ = s1_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::RegisterExtent {
-                request_id: 3001,
-                extent_id: e_rf2,
-                role: 1,
-                start_offset: Offset(0),
-                config: common::types::StreamConfig {
-                    stream_id: s_rf2,
-                    replication_factor: 2,
-                    epoch: Epoch(0),
-                    storage_class: StorageClass::Memory,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    policy: ExtentPolicy::default(),
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::RegisterExtent {
+                    request_id: 3001,
+                    extent_id: e_rf2,
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: common::types::StreamConfig {
+                        stream_id: s_rf2,
+                        replication_factor: 2,
+                        epoch: Epoch(0),
+                        storage_class: StorageClass::Memory,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        policy: ExtentPolicy::default(),
+                    },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
                 },
-                replica_addrs: Vec::new(),
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-                producer_state: None,
-            },
-            None,
-        ))
+                None,
+            ),
+            s1_client.request_timeout(),
+        )
         .await
         .unwrap();
     // Replicate only 0..3 to S1 (first unquarantined lagging, then quarantined).
@@ -516,7 +543,10 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     );
 
     // Seal s_rf2 -> E1 becomes Sealed [0, 8); hedged read(0, 8) must still return all 8!
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let _ = sm_client.seal(s_rf2, Epoch(0)).await.unwrap();
     let rf2_sealed = hedged_cluster.read(s_rf2, Offset(0), 8).await.unwrap();
     assert_eq!(rf2_sealed.len(), 8);
@@ -541,30 +571,36 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
         .await
         .unwrap();
 
-    let s2_client = StreamClient::connect(&s2_addr).await.unwrap();
+    let s2_client =
+        StreamClient::connect(&s2_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     for (role, c) in [(1u8, &s1_client), (2u8, &s2_client)] {
         let resp = c
-            .send_frame(rpc::frame::Frame::new(
-                rpc::frame::VariableHeader::RegisterExtent {
-                    request_id: 3100 + role as u32,
-                    extent_id: e_rf3,
-                    role,
-                    start_offset: Offset(0),
-                    config: common::types::StreamConfig {
-                        stream_id: s_rf3,
-                        replication_factor: 3,
-                        epoch: Epoch(0),
-                        storage_class: StorageClass::Memory,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
-                        policy: ExtentPolicy::default(),
+            .send_frame(
+                rpc::frame::Frame::new(
+                    rpc::frame::VariableHeader::RegisterExtent {
+                        request_id: 3100 + role as u32,
+                        extent_id: e_rf3,
+                        role,
+                        start_offset: Offset(0),
+                        config: common::types::StreamConfig {
+                            stream_id: s_rf3,
+                            replication_factor: 3,
+                            epoch: Epoch(0),
+                            storage_class: StorageClass::Memory,
+                            timestamp_type: common::types::TimestampType::LogAppendTime,
+                            policy: ExtentPolicy::default(),
+                        },
+                        replica_addrs: Vec::new(),
+                        timestamp_floor_ms: 0,
+                        trim_offset: 0,
+                        producer_state: None,
                     },
-                    replica_addrs: Vec::new(),
-                    timestamp_floor_ms: 0,
-                    trim_offset: 0,
-                    producer_state: None,
-                },
-                None,
-            ))
+                    None,
+                ),
+                c.request_timeout(),
+            )
             .await
             .unwrap();
         assert!(!resp.is_error_response());

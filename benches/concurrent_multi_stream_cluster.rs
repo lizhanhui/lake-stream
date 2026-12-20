@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::DEFAULT_CACHE_EXTENTS;
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentPolicy, StorageClass, StreamId};
@@ -204,8 +204,11 @@ async fn discover_primary_epoch(
     sm_addr: &str,
     stream_id: StreamId,
 ) -> Result<(Epoch, String), StorageError> {
-    let sm = StreamClient::connect(sm_addr).await?;
-    let extents = sm.describe_stream(stream_id, 1).await?;
+    let sm =
+        StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await?;
+    let extents = sm
+        .describe_stream(stream_id, 1, sm.request_timeout())
+        .await?;
     let primary = sm.cached_primary(stream_id).await.ok_or_else(|| {
         InternalSnafu {
             message: format!("no primary for stream {}", stream_id.0),
@@ -221,7 +224,8 @@ async fn seal_and_discover(
     stream_id: StreamId,
     expected_epoch: Epoch,
 ) -> Result<(Epoch, String), StorageError> {
-    let sm = StreamClient::connect(sm_addr).await?;
+    let sm =
+        StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await?;
     match sm.seal(stream_id, expected_epoch).await {
         Ok((new_epoch, primary)) => Ok((new_epoch, primary)),
         Err(StorageError::EpochStale { .. }) => discover_primary_epoch(sm_addr, stream_id).await,
@@ -252,9 +256,10 @@ async fn async_main() {
     let prefix = stream_prefix();
     let filter = primary_filter();
 
-    let sm_client = StreamClient::connect(&sm_addr)
-        .await
-        .expect("connect to StreamManager");
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .expect("connect to StreamManager");
 
     let policy = ExtentPolicy {
         min_capacity: MIN_EXTENT_CAPACITY,
@@ -281,7 +286,7 @@ async fn async_main() {
             .await
             .expect("primary address cached after open");
         let extents = sm_client
-            .describe_stream(stream_id, 1)
+            .describe_stream(stream_id, 1, sm_client.request_timeout())
             .await
             .expect("describe_stream");
         let epoch = extents.first().map(|e| e.epoch).unwrap_or(Epoch(0));
@@ -466,23 +471,26 @@ async fn writer_task(
         if Instant::now() >= deadline {
             break;
         }
-        let client = match StreamClient::connect(&primary).await {
-            Ok(c) => Arc::new(c),
-            Err(e) => {
-                counters.record_error();
-                warn!(
-                    "stream {} writer {}: connect {} failed: {}",
-                    stream_id.0, writer_id, primary, e
-                );
-                if let Ok((new_ep, new_p)) = discover_primary_epoch(&sm_addr, stream_id).await {
-                    epoch = new_ep;
-                    primary = new_p;
+        let client =
+            match StreamClient::connect(&primary, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                .await
+            {
+                Ok(c) => Arc::new(c),
+                Err(e) => {
+                    counters.record_error();
+                    warn!(
+                        "stream {} writer {}: connect {} failed: {}",
+                        stream_id.0, writer_id, primary, e
+                    );
+                    if let Ok((new_ep, new_p)) = discover_primary_epoch(&sm_addr, stream_id).await {
+                        epoch = new_ep;
+                        primary = new_p;
+                    }
+                    sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(2));
+                    continue;
                 }
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(2));
-                continue;
-            }
-        };
+            };
         backoff = Duration::from_millis(100);
 
         let mut in_flight = FuturesUnordered::new();

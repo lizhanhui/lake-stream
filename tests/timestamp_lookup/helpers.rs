@@ -66,7 +66,10 @@ pub(crate) async fn wait_for_flushed_count(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     while tokio::time::Instant::now() < deadline {
-        if let Ok(extents) = sm_client.describe_stream(stream_id, 0).await {
+        if let Ok(extents) = sm_client
+            .describe_stream(stream_id, 0, sm_client.request_timeout())
+            .await
+        {
             let count = extents
                 .iter()
                 .filter(|e| e.state == ExtentState::Flushed && e.s3_key.is_some())

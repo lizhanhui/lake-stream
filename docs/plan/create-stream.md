@@ -89,11 +89,11 @@ stateDiagram-v2
 
 - **`StreamClient`** ([components/client/src/stream_client/data.rs](../../components/client/src/stream_client/data.rs), [components/client/src/stream_client/admin.rs](../../components/client/src/stream_client/admin.rs)):
   - Change `create_stream` and `create_stream_with_timestamp_type` to return `Result<StreamId, StorageError>`.
-  - Add `wait_stream_ready(&self, stream_id: StreamId) -> Result<(ExtentId, Epoch, String), StorageError>` (and `wait_stream_ready_with_timeout`) polling `describe_stream(stream_id, 1)` with capped backoff (`2ms -> 50ms`) while `Ok(extents)` is empty, failing immediately on `UnknownStream`.
+  - Add `wait_stream_ready(&self, stream_id: StreamId, timeout: Duration) -> Result<(ExtentId, Epoch, String), StorageError>` polling `describe_stream(stream_id, 1, remaining)` with capped backoff (`2ms -> 50ms`) while `Ok(extents)` is empty, failing immediately on `UnknownStream`.
   - Update `StreamClient::open` to handle `StreamAlreadyExists` races and `Pending` streams via `wait_stream_ready`.
 - **`ClusterClient`** ([components/client/src/cluster/mod.rs](../../components/client/src/cluster/mod.rs), [components/client/src/cluster/admin.rs](../../components/client/src/cluster/admin.rs), [components/client/src/cluster/read.rs](../../components/client/src/cluster/read.rs)):
   - Change `create_stream` and `create_stream_with_timestamp_type` to return `Result<StreamId, StorageError>` immediately without blocking on readiness.
-  - Add `wait_stream_ready` / `wait_stream_ready_with_timeout`.
+  - Add `wait_stream_ready(stream_id, timeout)`.
   - Split route resolution into `try_refresh_route` (single non-blocking `DescribeStream`, used by `query_primary_offset` before falling back to `sm.query_offset`) and `refresh_route_wait_ready` (polls up to `request_timeout` while `DescribeStream` returns `Ok(empty)`, failing immediately on `UnknownStream`, used by `append*`, `open`, and cold `InvalidOffset` retry on uncached streams in `read_single_extent`).
   - Update `ClusterClient::describe_stream_by_name` to return `Ok(stream_id)` immediately (caching the route opportunistically if `extents` is already ready).
 - **Broker Core**:

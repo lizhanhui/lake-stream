@@ -33,8 +33,7 @@ impl ClusterClient {
     /// delivery (a response lost after commit on the Primary can produce a duplicate
     /// entry upon retry). Callers requiring **exactly-once** idempotent deduplication
     /// across retries and failovers should supply monotonic per-producer
-    /// [`common::types::EntrySequence`] metadata via [`Self::append_batch_entries_ordered`]
-    /// or [`crate::StreamClient::append_with_sequence`].
+    /// [`common::types::EntrySequence`] metadata via [`Self::append_entries`].
     ///
     /// Timestamp behavior is governed by the stream's [`common::types::TimestampType`]:
     /// - [`common::types::TimestampType::LogAppendTime`]: Primary stamps monotonic server time (ignoring `timestamp_ms`).
@@ -291,21 +290,11 @@ impl ClusterClient {
         }))
     }
 
-    /// Append a batch of variable-stride entries to `stream_id` in a single `AppendBatch` RPC.
-    pub async fn append_entries(
-        &self,
-        stream_id: StreamId,
-        entries: &[AppendEntryInput],
-    ) -> Result<AppendBatchResult, StorageError> {
-        self.append_entries_with_gate(stream_id, entries, None)
-            .await
-    }
-
     /// Append a batch of variable-stride entries to `stream_id`, notifying `on_enqueued`
     /// immediately after the first attempt's `AppendBatch` frame enters `StreamClient`'s FIFO
     /// TCP writer channel (so pipelined Kafka `ProduceRequest`s preserve strict arrival order
     /// without waiting for quorum ACKs).
-    pub async fn append_entries_with_gate(
+    pub async fn append_entries(
         &self,
         stream_id: StreamId,
         entries: &[AppendEntryInput],
@@ -337,7 +326,7 @@ impl ClusterClient {
             };
 
             match en
-                .append_entries_with_gate(stream_id, route.epoch, entries, on_enqueued.take())
+                .append_entries(stream_id, route.epoch, entries, on_enqueued.take())
                 .await
             {
                 Ok(res) => return Ok(res),

@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{ExtentId, ExtentPolicy, Offset, StorageClass};
 use log::info;
@@ -99,9 +99,13 @@ async fn main() {
     info!("    Registration complete");
 
     // ── 5. Create stream with replication_factor=2 ──
-    let stream_manager_client = StreamClient::connect(&stream_manager_addr.to_string())
-        .await
-        .expect("failed to connect to StreamManager");
+    let stream_manager_client = StreamClient::connect(
+        &stream_manager_addr.to_string(),
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("failed to connect to StreamManager");
 
     let stream_id = stream_manager_client
         .create_stream(
@@ -120,7 +124,7 @@ async fn main() {
         .await
         .expect("failed to create stream");
     let (extent_id, initial_epoch, primary_addr) = stream_manager_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, stream_manager_client.request_timeout())
         .await
         .expect("stream failed to become ready");
 
@@ -130,9 +134,13 @@ async fn main() {
     );
 
     // ── 6. Append records to the primary ExtentNode ──
-    let extent_node_client = StreamClient::connect(&primary_addr)
-        .await
-        .expect("failed to connect to primary ExtentNode");
+    let extent_node_client = StreamClient::connect(
+        &primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("failed to connect to primary ExtentNode");
 
     let messages: Vec<String> = (0..5).map(|i| format!("Hello, Lake Stream #{i}")).collect();
 
@@ -179,7 +187,7 @@ async fn main() {
 
     // Discover the new extent_id from describe_stream.
     let post_seal_extents = stream_manager_client
-        .describe_stream(stream_id, 1)
+        .describe_stream(stream_id, 1, stream_manager_client.request_timeout())
         .await
         .expect("describe_stream after seal");
     let new_extent_id = ExtentId(post_seal_extents[0].extent_id);
@@ -191,9 +199,13 @@ async fn main() {
     info!("    New epoch={new_epoch}, extent_id={new_extent_id:?}, primary={new_primary_addr}");
 
     // ── 10. Append more records to the new extent ──
-    let extent_node_client_2 = StreamClient::connect(&new_primary_addr)
-        .await
-        .expect("failed to connect to ExtentNode for new extent");
+    let extent_node_client_2 = StreamClient::connect(
+        &new_primary_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("failed to connect to ExtentNode for new extent");
 
     let new_messages: Vec<String> = (0..3).map(|i| format!("After seal #{i}")).collect();
 

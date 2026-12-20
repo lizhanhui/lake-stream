@@ -9,7 +9,7 @@ impl ClusterClient {
     pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
         let attempts = self.sm_retry_attempts();
         for attempt in 0..attempts {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             match sm.delete_stream(stream_id).await {
                 Ok(()) => {
                     self.routes.lock().await.remove(&stream_id);
@@ -34,7 +34,7 @@ impl ClusterClient {
     pub async fn describe_stream_by_name(&self, name: &str) -> Result<StreamId, StorageError> {
         let attempts = self.sm_retry_attempts();
         for attempt in 0..attempts {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             match sm.describe_stream_by_name(name, 1).await {
                 Ok((stream_id, extents)) => {
                     if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
@@ -74,7 +74,7 @@ impl ClusterClient {
         let deadline = std::time::Instant::now() + self.request_timeout;
         let attempts = self.sm_retry_attempts();
         for attempt in 0..attempts {
-            let sm = self.get_sm_client_with_deadline(Some(deadline)).await?;
+            let sm = self.get_sm_client(Some(deadline)).await?;
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return Err(common::errors::NetworkSnafu {
@@ -82,10 +82,7 @@ impl ClusterClient {
                 }
                 .build());
             }
-            match sm
-                .describe_stream_with_timeout(stream_id, count, remaining)
-                .await
-            {
+            match sm.describe_stream(stream_id, count, remaining).await {
                 Ok(extents) => {
                     if let Some(latest) = extents.first()
                         && latest.state == ExtentState::Mutable
@@ -123,7 +120,7 @@ impl ClusterClient {
         offset: Offset,
     ) -> Result<ExtentInfo, StorageError> {
         for attempt in 0..2 {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             match sm.seek(stream_id, offset).await {
                 Ok(info) => return Ok(info),
                 Err(StorageError::Network { .. }) if attempt == 0 => {
@@ -141,7 +138,7 @@ impl ClusterClient {
     /// Query the stream's earliest retained logical offset (`trim_offset`) via StreamManager.
     pub async fn stream_trim_offset(&self, stream_id: StreamId) -> Result<u64, StorageError> {
         for attempt in 0..2 {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             match sm.seek_timestamp(stream_id, 0).await {
                 Ok(res) => return Ok(res.trim_offset),
                 Err(StorageError::Network { .. }) if attempt == 0 => {
@@ -167,7 +164,7 @@ impl ClusterClient {
                 None => match self.try_refresh_route(stream_id).await {
                     Ok(Some(r)) => r.primary_addr,
                     Ok(None) | Err(_) => {
-                        let sm = self.get_sm_client().await?;
+                        let sm = self.get_sm_client(None).await?;
                         return sm.query_offset(stream_id).await;
                     }
                 },
@@ -199,14 +196,14 @@ impl ClusterClient {
                 self.routes.lock().await.remove(&stream_id);
             }
         }
-        let sm = self.get_sm_client().await?;
+        let sm = self.get_sm_client(None).await?;
         sm.query_offset(stream_id).await
     }
 
     /// Probe StreamManager liveness (used by broker `/readyz` checks).
     pub async fn ping_sm(&self) -> Result<(), StorageError> {
         for attempt in 0..2 {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             match sm.describe_node(None).await {
                 Ok(_) => return Ok(()),
                 Err(StorageError::Network { .. }) if attempt == 0 => {
@@ -323,7 +320,7 @@ impl ClusterClient {
         let mut last_err: Option<StorageError> = None;
 
         for _ in 0..MAX_ATTEMPTS {
-            let sm = self.get_sm_client().await?;
+            let sm = self.get_sm_client(None).await?;
             let seek_res = match sm.seek_timestamp(stream_id, timestamp_ms).await {
                 Ok(r) => r,
                 Err(e) if matches!(e, StorageError::Network { .. }) => {

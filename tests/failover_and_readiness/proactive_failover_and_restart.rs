@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -53,7 +53,10 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     sleep(Duration::from_millis(700)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // ── Part A: Transient failover failure retries on later ticks without new node transition ──
     let stream_a = cluster
@@ -66,7 +69,10 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         )
         .await
         .unwrap();
-    let (_, ep_a, primary_a) = cluster.wait_stream_ready(stream_a).await.unwrap();
+    let (_, ep_a, primary_a) = cluster
+        .wait_stream_ready(stream_a, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep_a, Epoch(1));
     cluster
         .append(stream_a, Bytes::from_static(b"a-0"))
@@ -115,7 +121,10 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let mut recovered = false;
     while tokio::time::Instant::now() < retry_deadline {
         if meta.get_stream_epoch(stream_a).await.unwrap().0 >= 2 {
-            let exts = sm_client.describe_stream(stream_a, 0).await.unwrap();
+            let exts = sm_client
+                .describe_stream(stream_a, 0, sm_client.request_timeout())
+                .await
+                .unwrap();
             if exts
                 .iter()
                 .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Mutable)
@@ -152,7 +161,10 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
         )
         .await
         .unwrap();
-    let (_, _, primary_b) = cluster.wait_stream_ready(stream_b).await.unwrap();
+    let (_, _, primary_b) = cluster
+        .wait_stream_ready(stream_b, cluster.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(stream_b, Bytes::from_static(b"b-0"))
         .await
@@ -181,7 +193,10 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
     let mut disc_recovered = false;
     while tokio::time::Instant::now() < disc_deadline {
         if meta.get_stream_epoch(stream_b).await.unwrap().0 >= 2 {
-            let exts = sm_client.describe_stream(stream_b, 0).await.unwrap();
+            let exts = sm_client
+                .describe_stream(stream_b, 0, sm_client.request_timeout())
+                .await
+                .unwrap();
             if exts
                 .iter()
                 .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Mutable)
@@ -257,7 +272,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     sleep(Duration::from_millis(600)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // ── Part 1: RF=2 Memory stream + autonomous rollover + in-place Primary restart + client seal ──
     let small_policy = ExtentPolicy {
@@ -277,7 +295,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         )
         .await
         .unwrap();
-    let (_, _, primary_mem) = cluster.wait_stream_ready(s_mem).await.unwrap();
+    let (_, _, primary_mem) = cluster
+        .wait_stream_ready(s_mem, cluster.request_timeout())
+        .await
+        .unwrap();
 
     // Append 12 x 256B records -> forces autonomous rollovers across 3+ extents ahead of metadata.
     let n_mem = 12u64;
@@ -369,7 +390,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         )
         .await
         .unwrap();
-    let (_, _, primary_hb) = cluster.wait_stream_ready(s_hb).await.unwrap();
+    let (_, _, primary_hb) = cluster
+        .wait_stream_ready(s_hb, cluster.request_timeout())
+        .await
+        .unwrap();
     let n_hb = 5u64;
     for i in 0..n_hb {
         let r = cluster
@@ -395,7 +419,10 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     let mut hb_recovered = false;
     while tokio::time::Instant::now() < hb_deadline {
         if meta.get_stream_epoch(s_hb).await.unwrap().0 >= 2 {
-            let exts = sm_client.describe_stream(s_hb, 0).await.unwrap();
+            let exts = sm_client
+                .describe_stream(s_hb, 0, sm_client.request_timeout())
+                .await
+                .unwrap();
             if exts
                 .iter()
                 .any(|e| e.epoch.0 >= 2 && e.state == ExtentState::Mutable)
@@ -462,29 +489,38 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
         .unwrap();
     // Under Pillar 2 (eager replica registration), Secondary holds live RAM state
     // established via RegisterExtent(role=1) when the epoch became active.
-    let live_sec_client = StreamClient::connect(&live_en_addr).await.unwrap();
+    let live_sec_client = StreamClient::connect(
+        &live_en_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let bh_reg = live_sec_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::RegisterExtent {
-                request_id: 99,
-                extent_id: e_bh,
-                role: 1,
-                start_offset: Offset(0),
-                config: common::types::StreamConfig {
-                    stream_id: s_bh,
-                    replication_factor: 2,
-                    epoch: Epoch(0),
-                    storage_class: StorageClass::Memory,
-                    timestamp_type: common::types::TimestampType::LogAppendTime,
-                    policy: ExtentPolicy::default(),
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::RegisterExtent {
+                    request_id: 99,
+                    extent_id: e_bh,
+                    role: 1,
+                    start_offset: Offset(0),
+                    config: common::types::StreamConfig {
+                        stream_id: s_bh,
+                        replication_factor: 2,
+                        epoch: Epoch(0),
+                        storage_class: StorageClass::Memory,
+                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        policy: ExtentPolicy::default(),
+                    },
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
                 },
-                replica_addrs: Vec::new(),
-                timestamp_floor_ms: 0,
-                trim_offset: 0,
-                producer_state: None,
-            },
-            None,
-        ))
+                None,
+            ),
+            live_sec_client.request_timeout(),
+        )
         .await
         .unwrap();
     assert!(!bh_reg.is_error_response());

@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use client::StreamClient;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentPolicy, StorageClass, StreamId};
@@ -224,9 +224,13 @@ async fn main() {
     info!("[setup] Registration complete");
 
     // -- 5. Create N streams --------------------------------------------------
-    let sm_client = StreamClient::connect(&stream_manager_addr)
-        .await
-        .expect("connect to StreamManager");
+    let sm_client = StreamClient::connect(
+        &stream_manager_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .expect("connect to StreamManager");
 
     struct StreamInfo {
         stream_id: StreamId,
@@ -258,7 +262,7 @@ async fn main() {
             .unwrap_or_else(|| panic!("no cached primary for stream {i}"));
 
         let extents = sm_client
-            .describe_stream(stream_id, 1)
+            .describe_stream(stream_id, 1, sm_client.request_timeout())
             .await
             .unwrap_or_else(|e| panic!("describe_stream {i}: {e}"));
         let epoch = extents.first().map(|e| e.epoch).unwrap_or(Epoch(0));
@@ -487,7 +491,13 @@ async fn writer_task(
         }
 
         // Connect to primary. On failure, rediscover via SM.
-        let en_client = match StreamClient::connect(&primary_addr).await {
+        let en_client = match StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await
+        {
             Ok(c) => Arc::new(c),
             Err(e) => {
                 warn!("writer {writer_id}: connect to {primary_addr} failed: {e}");
@@ -629,8 +639,15 @@ async fn try_reconnect(
     stream_manager_addr: &str,
     stream_id: StreamId,
 ) -> Result<(Arc<StreamClient>, String, Epoch), StorageError> {
-    let sm_client = StreamClient::connect(stream_manager_addr).await?;
-    let extents = sm_client.describe_stream(stream_id, 1).await?;
+    let sm_client = StreamClient::connect(
+        stream_manager_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await?;
+    let extents = sm_client
+        .describe_stream(stream_id, 1, sm_client.request_timeout())
+        .await?;
     let primary_addr = sm_client.cached_primary(stream_id).await.ok_or_else(|| {
         InternalSnafu {
             message: format!("stream {} missing primary after describe_stream", stream_id),
@@ -641,7 +658,14 @@ async fn try_reconnect(
         .first()
         .map(|e| Epoch(e.epoch.0))
         .unwrap_or(Epoch(0));
-    let en_client = Arc::new(StreamClient::connect(&primary_addr).await?);
+    let en_client = Arc::new(
+        StreamClient::connect(
+            &primary_addr,
+            DEFAULT_CONNECT_TIMEOUT,
+            DEFAULT_REQUEST_TIMEOUT,
+        )
+        .await?,
+    );
     Ok((en_client, primary_addr, epoch))
 }
 
@@ -650,14 +674,26 @@ async fn try_reconnect_with_seal(
     stream_id: StreamId,
     epoch: Epoch,
 ) -> Result<(Arc<StreamClient>, String, Epoch), StorageError> {
-    let sm_client = StreamClient::connect(stream_manager_addr).await?;
+    let sm_client = StreamClient::connect(
+        stream_manager_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await?;
     match sm_client.seal(stream_id, epoch).await {
         Ok((new_epoch, primary_addr)) => {
             info!(
                 "sealed stream {} epoch {} -> new epoch {}, new primary {}",
                 stream_id, epoch, new_epoch, primary_addr
             );
-            let en_client = Arc::new(StreamClient::connect(&primary_addr).await?);
+            let en_client = Arc::new(
+                StreamClient::connect(
+                    &primary_addr,
+                    DEFAULT_CONNECT_TIMEOUT,
+                    DEFAULT_REQUEST_TIMEOUT,
+                )
+                .await?,
+            );
             Ok((en_client, primary_addr, new_epoch))
         }
         Err(e) => {

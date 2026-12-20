@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{
     Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampLookupResult,
@@ -92,7 +92,10 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     // Small capacity (64 KiB) with cache=1 so autonomous rollover + S3 flush + eviction happen fast.
     let stream_id = cluster
@@ -204,15 +207,19 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     // 2d. Direct stateless StreamClient::lookup_timestamp with max_offset = 0 on a miss
     //     must return header.end_offset (140), NOT Offset(0) (`MINOR-3`).
     let s3_ext = sm_client
-        .describe_stream(stream_id, 0)
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
         .await
         .unwrap()
         .into_iter()
         .find(|e| e.state == ExtentState::Flushed && e.s3_key.is_some())
         .expect("flushed extent with s3_key");
-    let direct_en2 = StreamClient::connect(&en2.addr().to_string())
-        .await
-        .unwrap();
+    let direct_en2 = StreamClient::connect(
+        &en2.addr().to_string(),
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let direct_miss = direct_en2
         .lookup_timestamp(
             stream_id,
@@ -233,7 +240,11 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     );
 
     // Cleanup uploaded S3 objects.
-    for ext in sm_client.describe_stream(stream_id, 0).await.unwrap() {
+    for ext in sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap()
+    {
         if let Some(ref key) = ext.s3_key {
             let _ = s3.delete_object(key).await;
         }
@@ -300,7 +311,10 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     sleep(Duration::from_millis(500)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     let stream_id = cluster
         .create_stream(
@@ -357,7 +371,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
 
     // Collect S3 key before trimming so we can clean up after the test.
     let s3_keys: Vec<String> = sm_client
-        .describe_stream(stream_id, 0)
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
         .await
         .unwrap()
         .into_iter()
@@ -415,7 +429,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
         "epoch 2 extent must flush to S3"
     );
     let s3_keys2: Vec<String> = sm_client
-        .describe_stream(stream_id, 0)
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
         .await
         .unwrap()
         .into_iter()

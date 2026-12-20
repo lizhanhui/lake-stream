@@ -226,23 +226,11 @@ impl PartitionLogManager {
         self.notifiers.pin().remove(&stream_id);
     }
 
-    /// Append one or more validated `RecordBatch v2` frames to `stream_id` (quorum-durable).
-    #[fastrace::trace(name = "broker.append_record_batches")]
-    pub async fn append_record_batches(
-        &self,
-        stream_id: StreamId,
-        timestamp_type: TimestampType,
-        batches: Vec<ValidatedRecordBatch>,
-    ) -> Result<AppendPartitionResult, BrokerError> {
-        self.append_record_batches_with_gate(stream_id, timestamp_type, batches, None)
-            .await
-    }
-
     /// Append one or more validated `RecordBatch v2` frames to `stream_id`, notifying
     /// `on_enqueued` immediately after the `AppendBatch` frame enters `StreamClient`'s FIFO
     /// writer channel so pipelined Kafka `ProduceRequest`s preserve TCP arrival order.
-    #[fastrace::trace(name = "broker.append_record_batches_with_gate")]
-    pub async fn append_record_batches_with_gate(
+    #[fastrace::trace(name = "broker.append_record_batches")]
+    pub async fn append_record_batches(
         &self,
         stream_id: StreamId,
         timestamp_type: TimestampType,
@@ -268,7 +256,7 @@ impl PartitionLogManager {
 
         let res = self
             .cluster_client
-            .append_entries_with_gate(stream_id, &entries, on_enqueued)
+            .append_entries(stream_id, &entries, on_enqueued)
             .await?;
         let base_offset = res.base_offset.0;
         let next_offset = base_offset.saturating_add(res.offset_span as u64);

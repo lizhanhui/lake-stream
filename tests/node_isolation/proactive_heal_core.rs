@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId};
 use extent_node::ExtentNode;
@@ -66,7 +66,10 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
         ("heal3-en-3".to_string(), en3.addr().to_string(), en3),
     ];
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -80,7 +83,10 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
         )
         .await
         .unwrap();
-    let (eid1, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid1, ep1, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
 
     // Seed initial writes replicated to all 3 replicas.
@@ -112,7 +118,10 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
     // and bump the stream to Epoch(2) with all 3 replicas live.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     let healed_ext = loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
             && ext.state == ExtentState::Mutable
@@ -137,7 +146,10 @@ async fn proactive_heal_clears_quarantined_secondary_on_n3_rf3_and_prevents_drai
             .unwrap();
         last_offset = res.offset;
     }
-    let s2_client = StreamClient::connect(&s2_addr).await.unwrap();
+    let s2_client =
+        StreamClient::connect(&s2_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let s2_read_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         if let Ok(recs) = s2_client
@@ -237,7 +249,10 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
         ("heal0-en-3".to_string(), en3.addr().to_string(), en3),
     ];
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 3, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -251,7 +266,10 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
         )
         .await
         .unwrap();
-    let (_, ep1, primary_addr) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, primary_addr) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("init-0")).await.unwrap();
 
@@ -280,7 +298,10 @@ async fn proactive_heal_preserves_model1_zero_bump_when_secondary_stopped_on_n3_
     assert_eq!(resp_epoch, Epoch(1));
     assert_eq!(action, common::types::HealReplicaAction::SkippedNoSpare);
 
-    let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(
         exts[0].epoch,
         Epoch(1),
@@ -321,7 +342,10 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
         ens.push((format!("heal4-en-{i}"), en.addr().to_string(), en));
     }
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     wait_nodes_registered(&sm_client, 4, Duration::from_secs(5)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
@@ -335,11 +359,17 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
         )
         .await
         .unwrap();
-    let (eid1, ep1, _) = cluster.wait_stream_ready(sid).await.unwrap();
+    let (eid1, ep1, _) = cluster
+        .wait_stream_ready(sid, cluster.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(ep1, Epoch(1));
     cluster.append(sid, Bytes::from("n4-0")).await.unwrap();
 
-    let exts_before = sm_client.describe_stream(sid, 1).await.unwrap();
+    let exts_before = sm_client
+        .describe_stream(sid, 1, sm_client.request_timeout())
+        .await
+        .unwrap();
     let replica_addrs: Vec<String> = exts_before[0]
         .replicas
         .iter()
@@ -370,7 +400,10 @@ async fn proactive_heal_replaces_stalled_secondary_on_n4_rf3() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     loop {
-        let exts = sm_client.describe_stream(sid, 1).await.unwrap();
+        let exts = sm_client
+            .describe_stream(sid, 1, sm_client.request_timeout())
+            .await
+            .unwrap();
         if let Some(ext) = exts.first()
             && ext.epoch.0 >= 2
             && ext.state == ExtentState::Mutable
@@ -552,7 +585,10 @@ async fn heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
         );
     }
 
-    let pri_client = StreamClient::connect(&pri_addr).await.unwrap();
+    let pri_client =
+        StreamClient::connect(&pri_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     pri_client
         .append(StreamId(77), Epoch(1), Bytes::from_static(b"h2-stale"))
         .await

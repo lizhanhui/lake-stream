@@ -5,7 +5,7 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{
     Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampLookupResult,
@@ -54,7 +54,10 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
     .await;
     sleep(Duration::from_millis(300)).await;
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let cluster = ClusterClient::new(vec![sm_addr.clone()]);
 
     // Create a CreateTime S3 stream (cache=1 so Flushed extents evict from Primary RAM
@@ -76,8 +79,14 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
         )
         .await
         .unwrap();
-    let (_, ep1, en_addr) = cluster.wait_stream_ready(stream_id).await.unwrap();
-    let en_client = StreamClient::connect(&en_addr).await.unwrap();
+    let (_, ep1, en_addr) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
+    let en_client =
+        StreamClient::connect(&en_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     assert_eq!(
         meta.get_stream(stream_id)
             .await
@@ -115,15 +124,18 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
     .await
     .unwrap();
     let _ = en_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::ForwardFlushed {
-                request_id: 901,
-                stream_id,
-                extent_id: common::types::ExtentId(1),
-                epoch: ep1,
-            },
-            None,
-        ))
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::ForwardFlushed {
+                    request_id: 901,
+                    stream_id,
+                    extent_id: common::types::ExtentId(1),
+                    epoch: ep1,
+                },
+                None,
+            ),
+            en_client.request_timeout(),
+        )
         .await
         .unwrap();
 
@@ -166,15 +178,18 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
     .await
     .unwrap();
     let _ = en_client
-        .send_frame(rpc::frame::Frame::new(
-            rpc::frame::VariableHeader::ForwardFlushed {
-                request_id: 902,
-                stream_id,
-                extent_id: common::types::ExtentId(2),
-                epoch: ep2,
-            },
-            None,
-        ))
+        .send_frame(
+            rpc::frame::Frame::new(
+                rpc::frame::VariableHeader::ForwardFlushed {
+                    request_id: 902,
+                    stream_id,
+                    extent_id: common::types::ExtentId(2),
+                    epoch: ep2,
+                },
+                None,
+            ),
+            en_client.request_timeout(),
+        )
         .await
         .unwrap();
 
@@ -286,7 +301,10 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
         )
         .await
         .unwrap();
-    let (_, epoch, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (_, epoch, _) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
 
     // Run `seek_timestamp_with_hook` for target_ts = 3500:
     //  - Query 1 (trim_offset) & Query 2 (Sealed/Flushed) execute while Extent 1 is Active
@@ -389,7 +407,10 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
         )
         .await
         .unwrap();
-    let (_, ep1, _) = cluster.wait_stream_ready(stream_id).await.unwrap();
+    let (_, ep1, _) = cluster
+        .wait_stream_ready(stream_id, cluster.request_timeout())
+        .await
+        .unwrap();
 
     // Record Extent 1 [0..10) Sealed with CreateTime=5000 -> Extent 2 [10..?) Active,
     // then seal Extent 2 [10..20) as SealedOnly (new_extent_id=0) with CreateTime=0!
@@ -426,7 +447,10 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
 
     // Seal Epoch 1 -> Epoch 2: hits `can_reopen_from_metadata` because Memory stream has
     // no Active extent (Extent 2 is SealedOnly). Extent 2's max_timestamp MUST stay 0!
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let _ = sm_client.seal(stream_id, ep1).await.unwrap();
 
     let ext2 = meta

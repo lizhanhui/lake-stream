@@ -106,11 +106,11 @@ flowchart LR
   - Add `NodeDetail::is_drain_complete()` (`state == Draining && active_primary_count == 0 && drain_safe`) shared by `lsctl` and `StreamClient::wait_node_drained`.
   - Add `NodeDetail::has_blocking_active_extents()` (`state == Draining && (active_primary_count > 0 || (active_secondary_count > 0 && !drain_safe))`) used by `ExtentNode::stop()` Step 1 so `RF=1` / `N=2, RF=2` `SIGTERM` does not stall waiting on its own Step 6 S3 upload or unrelated cluster-wide degraded streams.
 - **`StreamClient`** ([components/client/src/stream_client/admin.rs](../../components/client/src/stream_client/admin.rs)):
-  - Change `isolate_node(&self, target)` and `isolate_node_with_mode(&self, target, mode)` to return `Result<NodeDetail, StorageError>`.
+  - Change `isolate_node(&self, target, mode)` to return `Result<NodeDetail, StorageError>`.
   - Add `wait_node_drained(&self, node_id: &str, timeout: Duration, poll_interval: Duration) -> Result<NodeDetail, StorageError>` watching `describe_node(Some(node_id))` until `node.is_drain_complete()` (or aborting immediately if `Dead`/`Alive`).
 - **`lsctl`** ([src/bin/lsctl.rs](../../src/bin/lsctl.rs)):
   - Remove `print_isolate_result` and `IsolateWaitJson`'s `IsolateNodeResult` dependency; render `NodeDetail` (including `Drain Mode: Planned | Panic | -`) consistently across `lsctl describe node`, `lsctl isolate`, and `lsctl unisolate`.
-  - In `Commands::Isolate --wait`: remove the imperative re-issue loop (`active_client.isolate_node_with_mode(...)`) so `--wait` is strictly a read-only `DescribeNode` status watcher checking `NodeDetail::is_drain_complete()`.
+  - In `Commands::Isolate --wait`: remove the imperative re-issue loop (`active_client.isolate_node(...)`) so `--wait` is strictly a read-only `DescribeNode` status watcher checking `NodeDetail::is_drain_complete()`.
 - **`ExtentNode::stop()` & `StreamManagerClient`** ([components/extent-node/src/stream_manager_client.rs](../../components/extent-node/src/stream_manager_client.rs), [components/extent-node/src/lib.rs](../../components/extent-node/src/lib.rs)):
   - Change `isolate_self(&self, timeout)` to send `IsolateNode { target: node_id, mode: IsolateMode::Panic }` once and return `Option<NodeDetail>`.
   - Add `describe_self(&self, timeout) -> Result<Option<NodeDetail>, StorageError>` on `StreamManagerClient` (distinguishing `Ok(None)` on `UnknownNode` from `Err` on transient timeout/transport errors).

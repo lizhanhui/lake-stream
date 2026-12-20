@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -54,13 +54,19 @@ async fn cold_read_succeeds_after_all_original_replicas_replaced() {
             .expect("append");
     }
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     sm_client.seal(stream_id, Epoch(1)).await.expect("seal");
 
     let flushed = wait_for_flushed(&sm_client, stream_id, Duration::from_secs(30)).await;
     assert!(flushed, "extent should be flushed within 30s");
 
-    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let flushed_ext = extents
         .iter()
         .find(|e| e.state == ExtentState::Flushed)
@@ -162,7 +168,7 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
         .await
         .expect("create_stream");
     let (_eid, _epoch, primary_addr) = cluster
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, cluster.request_timeout())
         .await
         .expect("wait_stream_ready");
 
@@ -173,13 +179,19 @@ async fn cold_read_succeeds_after_same_address_en_restart() {
             .expect("append");
     }
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     sm_client.seal(stream_id, Epoch(1)).await.expect("seal");
 
     let flushed = wait_for_flushed(&sm_client, stream_id, Duration::from_secs(30)).await;
     assert!(flushed, "extent should be flushed within 30s");
 
-    let extents = sm_client.describe_stream(stream_id, 0).await.unwrap();
+    let extents = sm_client
+        .describe_stream(stream_id, 0, sm_client.request_timeout())
+        .await
+        .unwrap();
     let persisted_key = extents
         .iter()
         .find(|e| e.state == ExtentState::Flushed)
@@ -303,7 +315,10 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
     sleep(Duration::from_millis(800)).await;
 
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
 
     let mut created_keys: Vec<String> = Vec::new();
 
@@ -330,7 +345,10 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
         )
         .await
         .unwrap();
-    let (_, _, pri_rf2) = cluster.wait_stream_ready(s_rf2).await.unwrap();
+    let (_, _, pri_rf2) = cluster
+        .wait_stream_ready(s_rf2, cluster.request_timeout())
+        .await
+        .unwrap();
 
     for sid in [s_resume, s_rf2] {
         for i in 0..20u64 {
@@ -348,7 +366,10 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
     for sid in [s_resume, s_rf2] {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
-            let exts = sm_client.describe_stream(sid, 0).await.unwrap();
+            let exts = sm_client
+                .describe_stream(sid, 0, sm_client.request_timeout())
+                .await
+                .unwrap();
             let has_flushed_e1 = exts
                 .iter()
                 .any(|e| e.state == ExtentState::Flushed && e.end_offset == 20);
@@ -434,7 +455,10 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
         )
         .await
         .unwrap();
-    let (_, _, pri_rf3) = cluster.wait_stream_ready(s_rf3).await.unwrap();
+    let (_, _, pri_rf3) = cluster
+        .wait_stream_ready(s_rf3, cluster.request_timeout())
+        .await
+        .unwrap();
     for i in 0..20u64 {
         let r = cluster
             .append(s_rf3, Bytes::from(format!("idle-{}-msg-{i}", s_rf3.0)))
@@ -444,7 +468,10 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
     }
     let rf3_flush_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        let exts = sm_client.describe_stream(s_rf3, 0).await.unwrap();
+        let exts = sm_client
+            .describe_stream(s_rf3, 0, sm_client.request_timeout())
+            .await
+            .unwrap();
         let has_flushed_e1 = exts
             .iter()
             .any(|e| e.state == ExtentState::Flushed && e.end_offset == 20);

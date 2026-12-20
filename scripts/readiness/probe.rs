@@ -1,6 +1,8 @@
 //! Native RPC adapter for the Python readiness suite. One JSON request per invocation.
 use bytes::Bytes;
-use client::{AppendEntryInput, ClusterClient, StreamClient};
+use client::{
+    AppendEntryInput, ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient,
+};
 use common::config::ExtentNodeConfig;
 use common::types::{
     EntrySequence, Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId,
@@ -20,7 +22,10 @@ fn payload(sid: StreamId, n: u64, size: usize) -> Bytes {
 }
 
 async fn metadata(sm: &StreamClient, sid: StreamId) -> Value {
-    let mut exts = sm.describe_stream(sid, 10000).await.unwrap();
+    let mut exts = sm
+        .describe_stream(sid, 10000, sm.request_timeout())
+        .await
+        .unwrap();
     exts.sort_by_key(|e| e.extent_id);
     Value::Array(
         exts.iter()
@@ -41,7 +46,10 @@ async fn cold(sm: &StreamClient, sid: StreamId, size: usize) -> Value {
     .unwrap();
     let store = S3Client::new(&cfg).await.unwrap();
     let reader = S3ReadCache::default();
-    let mut exts = sm.describe_stream(sid, 10000).await.unwrap();
+    let mut exts = sm
+        .describe_stream(sid, 10000, sm.request_timeout())
+        .await
+        .unwrap();
     exts.sort_by_key(|e| e.extent_id);
     let mut cursor = 0;
     for e in exts {
@@ -83,7 +91,9 @@ async fn invoke(req: &Value) -> Value {
     let size = req["size"].as_u64().unwrap_or(4096) as usize;
     let start = req["start"].as_u64().unwrap_or(0);
     let op = req["op"].as_str().unwrap();
-    let sm = StreamClient::connect(addr).await.unwrap();
+    let sm = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     match op {
         "create" => {
             let cap = req["capacity"].as_u64().unwrap_or(262144) as u32;
@@ -102,11 +112,17 @@ async fn invoke(req: &Value) -> Value {
                 )
                 .await
                 .unwrap();
-            let (_, ep, primary) = sm.wait_stream_ready(id).await.unwrap();
+            let (_, ep, primary) = sm
+                .wait_stream_ready(id, sm.request_timeout())
+                .await
+                .unwrap();
             json!({"sid":id.0,"ep":ep.0,"primary":primary})
         }
         "route" => {
-            let (_, ep, primary) = sm.wait_stream_ready(sid).await.unwrap();
+            let (_, ep, primary) = sm
+                .wait_stream_ready(sid, sm.request_timeout())
+                .await
+                .unwrap();
             json!({"ep":ep.0,"primary":primary})
         }
         "describe" => metadata(&sm, sid).await,
@@ -119,7 +135,11 @@ async fn invoke(req: &Value) -> Value {
         "race" => {
             let mut clients = Vec::new();
             for _ in 0..12 {
-                clients.push(StreamClient::connect(addr).await.unwrap());
+                clients.push(
+                    StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                        .await
+                        .unwrap(),
+                );
             }
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
             let mut tasks = tokio::task::JoinSet::new();
@@ -137,9 +157,13 @@ async fn invoke(req: &Value) -> Value {
             json!({"epochs":replies})
         }
         "write" => {
-            let node = StreamClient::connect(req["primary"].as_str().unwrap())
-                .await
-                .unwrap();
+            let node = StreamClient::connect(
+                req["primary"].as_str().unwrap(),
+                DEFAULT_CONNECT_TIMEOUT,
+                DEFAULT_REQUEST_TIMEOUT,
+            )
+            .await
+            .unwrap();
             let mut ids = Vec::new();
             for n in start..start + req["count"].as_u64().unwrap() {
                 match node.append(sid, epoch, payload(sid, n, size)).await {
@@ -208,7 +232,7 @@ async fn traffic(req: &Value) -> Value {
                         base_sequence: n as i32,
                     }),
                 }];
-                let Ok(ack) = client.append_entries(sid, &batch).await else {
+                let Ok(ack) = client.append_entries(sid, &batch, None).await else {
                     errors += 1;
                     sleep(Duration::from_millis(40)).await;
                     continue;
@@ -225,8 +249,8 @@ async fn traffic(req: &Value) -> Value {
                 if retry && (n.is_multiple_of(10) || dir.join("retry").exists()) {
                     // Re-submit the same sequence while its first retry may still be in flight.
                     let (a, b) = tokio::join!(
-                        client.append_entries(sid, &batch),
-                        client.append_entries(sid, &batch),
+                        client.append_entries(sid, &batch, None),
+                        client.append_entries(sid, &batch, None),
                     );
                     for r in [a, b] {
                         match r {

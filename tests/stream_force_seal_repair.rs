@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
 use common::types::{
     ExtentPolicy, ExtentState, Offset, RepairOutcome, StorageClass, StreamId, TimestampType,
@@ -96,7 +96,9 @@ fn make_en_config(
 }
 
 async fn wait_nodes_alive(sm_addr: &str, expected: usize) {
-    let sm = StreamClient::connect(sm_addr).await.unwrap();
+    let sm = StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     for _ in 0..50 {
         if let Ok(nodes) = sm.describe_node(None).await {
             let alive = nodes
@@ -113,7 +115,9 @@ async fn wait_nodes_alive(sm_addr: &str, expected: usize) {
 }
 
 async fn wait_nodes_dead(sm_addr: &str, expected_dead: usize) {
-    let sm = StreamClient::connect(sm_addr).await.unwrap();
+    let sm = StreamClient::connect(sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     for _ in 0..60 {
         if let Ok(nodes) = sm.describe_node(None).await {
             let dead = nodes
@@ -131,7 +135,7 @@ async fn wait_nodes_dead(sm_addr: &str, expected_dead: usize) {
 
 async fn wait_extent_flushed(sm: &StreamClient, sid: StreamId, extent_id: u32, min_end: u64) {
     for _ in 0..100 {
-        if let Ok(exts) = sm.describe_stream(sid, 10).await
+        if let Ok(exts) = sm.describe_stream(sid, 10, sm.request_timeout()).await
             && exts.iter().any(|e| {
                 e.extent_id == extent_id
                     && e.state == ExtentState::Flushed
@@ -142,7 +146,10 @@ async fn wait_extent_flushed(sm: &StreamClient, sid: StreamId, extent_id: u32, m
         }
         sleep(Duration::from_millis(100)).await;
     }
-    let exts = sm.describe_stream(sid, 10).await.unwrap_or_default();
+    let exts = sm
+        .describe_stream(sid, 10, sm.request_timeout())
+        .await
+        .unwrap_or_default();
     panic!(
         "timed out waiting for stream {sid} extent {extent_id} Flushed >= {min_end}; extents={exts:?}"
     );
@@ -150,7 +157,7 @@ async fn wait_extent_flushed(sm: &StreamClient, sid: StreamId, extent_id: u32, m
 
 async fn wait_replicas_stale(sm: &StreamClient, sid: StreamId) {
     for _ in 0..60 {
-        if let Ok(exts) = sm.describe_stream(sid, 1).await
+        if let Ok(exts) = sm.describe_stream(sid, 1, sm.request_timeout()).await
             && let Some(ext) = exts.first()
             && ext.replicas.iter().all(|r| !r.is_alive)
         {
@@ -158,7 +165,10 @@ async fn wait_replicas_stale(sm: &StreamClient, sid: StreamId) {
         }
         sleep(Duration::from_millis(100)).await;
     }
-    let exts = sm.describe_stream(sid, 1).await.unwrap_or_default();
+    let exts = sm
+        .describe_stream(sid, 1, sm.request_timeout())
+        .await
+        .unwrap_or_default();
     panic!("timed out waiting for stream {sid} old replicas to become stale; extents={exts:?}");
 }
 
@@ -188,7 +198,9 @@ async fn auto_all_unknown_stream_recovers_memory_and_s3_preserving_flushed_floor
     }
     wait_nodes_alive(&sm_addr, 2).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     // 1) RF=2 S3 stream with an already-Flushed Epoch 1 extent [0, 10) and an
@@ -204,7 +216,10 @@ async fn auto_all_unknown_stream_recovers_memory_and_s3_preserving_flushed_floor
         )
         .await
         .unwrap();
-    let (_, ep_s3_1, _) = sm.wait_stream_ready(sid_s3).await.unwrap();
+    let (_, ep_s3_1, _) = sm
+        .wait_stream_ready(sid_s3, sm.request_timeout())
+        .await
+        .unwrap();
     for i in 0..10u64 {
         cluster
             .append(sid_s3, Bytes::from(format!("durable-{i}")))
@@ -234,7 +249,10 @@ async fn auto_all_unknown_stream_recovers_memory_and_s3_preserving_flushed_floor
         )
         .await
         .unwrap();
-    let (_, ep_mem1, _) = sm.wait_stream_ready(sid_mem1).await.unwrap();
+    let (_, ep_mem1, _) = sm
+        .wait_stream_ready(sid_mem1, sm.request_timeout())
+        .await
+        .unwrap();
     for i in 0..5u64 {
         cluster
             .append(sid_mem1, Bytes::from(format!("mem1-{i}")))
@@ -334,7 +352,9 @@ async fn journals3_and_unreachable_replicas_stay_fail_closed_until_manual_repair
     let en1 = ExtentNode::start(cfg1.clone()).await;
     wait_nodes_alive(&sm_addr, 2).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     // JournalS3 RF=2 stream (Primary on journal-enabled en-0).
@@ -348,7 +368,10 @@ async fn journals3_and_unreachable_replicas_stay_fail_closed_until_manual_repair
         )
         .await
         .unwrap();
-    let (_, ep_js3, _) = sm.wait_stream_ready(sid_js3).await.unwrap();
+    let (_, ep_js3, _) = sm
+        .wait_stream_ready(sid_js3, sm.request_timeout())
+        .await
+        .unwrap();
     for i in 0..6u64 {
         cluster
             .append(sid_js3, Bytes::from(format!("js3-{i}")))
@@ -375,7 +398,16 @@ async fn journals3_and_unreachable_replicas_stay_fail_closed_until_manual_repair
     );
 
     // Wire-level guard: repair_stream without accept_data_loss (and dry_run=false) MUST be rejected.
-    let guard_err = sm.repair_stream(sid_js3, None, false, false, false).await;
+    let guard_err = sm
+        .repair_stream(
+            sid_js3,
+            None,
+            false,
+            false,
+            false,
+            sm.default_repair_timeout(),
+        )
+        .await;
     assert!(
         guard_err.is_err(),
         "repair_stream must reject dry_run=false && accept_data_loss=false"
@@ -383,7 +415,14 @@ async fn journals3_and_unreachable_replicas_stay_fail_closed_until_manual_repair
 
     // Dry-run inspects without mutating epoch.
     let dry = sm
-        .repair_stream(sid_js3, None, false, true, false)
+        .repair_stream(
+            sid_js3,
+            None,
+            false,
+            true,
+            false,
+            sm.default_repair_timeout(),
+        )
         .await
         .unwrap();
     assert_eq!(dry.len(), 1);
@@ -394,7 +433,14 @@ async fn journals3_and_unreachable_replicas_stay_fail_closed_until_manual_repair
 
     // Explicit manual repair with accept_data_loss recovers JournalS3 cleanly.
     let repaired = sm
-        .repair_stream(sid_js3, None, false, false, true)
+        .repair_stream(
+            sid_js3,
+            None,
+            false,
+            false,
+            true,
+            sm.default_repair_timeout(),
+        )
         .await
         .unwrap();
     assert_eq!(repaired.len(), 1);
@@ -449,7 +495,9 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
     }
     wait_nodes_alive(&sm_addr, 4).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     let sid_stuck = sm
@@ -462,7 +510,10 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
         )
         .await
         .unwrap();
-    let (_, ep1, _) = sm.wait_stream_ready(sid_stuck).await.unwrap();
+    let (_, ep1, _) = sm
+        .wait_stream_ready(sid_stuck, sm.request_timeout())
+        .await
+        .unwrap();
     for i in 0..8u64 {
         cluster
             .append(sid_stuck, Bytes::from(format!("s3-flushed-{i}")))
@@ -483,7 +534,10 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
 
     // Identify the exact 2 replicas hosting Epoch 2 of `stuck-s3` and SIGKILL BOTH
     // without restarting them (2 other ExtentNodes remain running!).
-    let exts = sm.describe_stream(sid_stuck, 1).await.unwrap();
+    let exts = sm
+        .describe_stream(sid_stuck, 1, sm.request_timeout())
+        .await
+        .unwrap();
     let dead_addrs: Vec<String> = exts[0]
         .replicas
         .iter()
@@ -511,7 +565,10 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
         )
         .await
         .unwrap();
-    let (_, ep_healthy, _) = sm.wait_stream_ready(sid_healthy).await.unwrap();
+    let (_, ep_healthy, _) = sm
+        .wait_stream_ready(sid_healthy, sm.request_timeout())
+        .await
+        .unwrap();
     cluster
         .append(sid_healthy, Bytes::from("ok-0"))
         .await
@@ -599,7 +656,10 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
     assert!(!dead_addrs.contains(&new_primary.to_string()));
 
     // Verify healthy stream was untouched (same epoch).
-    let healthy_exts = sm.describe_stream(sid_healthy, 1).await.unwrap();
+    let healthy_exts = sm
+        .describe_stream(sid_healthy, 1, sm.request_timeout())
+        .await
+        .unwrap();
     assert_eq!(healthy_exts[0].epoch, ep_healthy);
 
     // Verify `stuck-s3` accepts new writes at offset 8 and cold-reads [0, 8) + hot-reads [8, 9)!
@@ -648,7 +708,9 @@ async fn repair_stream_rf3_one_surviving_secondary_recovers_and_flushes_to_s3() 
     }
     wait_nodes_alive(&sm_addr, 5).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     let sid = sm
@@ -661,7 +723,10 @@ async fn repair_stream_rf3_one_surviving_secondary_recovers_and_flushes_to_s3() 
         )
         .await
         .unwrap();
-    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, _) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     const N: u64 = 15;
     for i in 0..N {
@@ -673,7 +738,10 @@ async fn repair_stream_rf3_one_surviving_secondary_recovers_and_flushes_to_s3() 
     }
 
     // Kill Primary + 1 Secondary, leaving exactly 1 Secondary alive (< fallback_seal_quorum(3) = 2).
-    let exts = sm.describe_stream(sid, 1).await.unwrap();
+    let exts = sm
+        .describe_stream(sid, 1, sm.request_timeout())
+        .await
+        .unwrap();
     let primary_addr = exts[0]
         .replicas
         .iter()
@@ -706,7 +774,7 @@ async fn repair_stream_rf3_one_surviving_secondary_recovers_and_flushes_to_s3() 
 
     // Manual repair recovers from the 1 surviving Secondary and DR-flushes to S3!
     let res = sm
-        .repair_stream(sid, None, false, false, true)
+        .repair_stream(sid, None, false, false, true, sm.default_repair_timeout())
         .await
         .unwrap();
     assert_eq!(res.len(), 1);
@@ -771,7 +839,9 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
     }
     wait_nodes_alive(&sm_addr, 2).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     let sid = sm
@@ -784,7 +854,10 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
         )
         .await
         .unwrap();
-    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, _) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
 
     // Append 5 records in Epoch 1, then seal so Extent 1 [0, 5) flushes to S3.
     for i in 0..5u64 {
@@ -860,7 +933,10 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
     // Verify dangling unflushed Immutable Extent 2 and Mutable Extent 3 were cleanly
     // pruned/collapsed to floor offset 5 (NO Immutable extents left!), and the new
     // Mutable Extent 4 starts cleanly at offset 5.
-    let exts = sm.describe_stream(sid, 10).await.unwrap();
+    let exts = sm
+        .describe_stream(sid, 10, sm.request_timeout())
+        .await
+        .unwrap();
     assert!(
         !exts.iter().any(|e| e.state == ExtentState::Immutable),
         "no dangling unflushed Immutable extents should remain after floor recovery: {exts:?}"
@@ -931,7 +1007,9 @@ async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pr
     }
     wait_nodes_alive(&sm_addr, 4).await;
 
-    let sm = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let cluster = ClusterClient::connect(&sm_addr).await.unwrap();
 
     let sid = sm
@@ -944,7 +1022,10 @@ async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pr
         )
         .await
         .unwrap();
-    let (_, ep1, _) = sm.wait_stream_ready(sid).await.unwrap();
+    let (_, ep1, _) = sm
+        .wait_stream_ready(sid, sm.request_timeout())
+        .await
+        .unwrap();
     for i in 0..4u64 {
         cluster
             .append(sid, Bytes::from(format!("live-{i}")))
@@ -955,7 +1036,7 @@ async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pr
     // 1) Running non-dry-run repair on a genuinely healthy stream MUST return
     //    HealthySkipped without bumping epoch or incrementing manual data-loss metrics!
     let skipped = sm
-        .repair_stream(sid, None, false, false, true)
+        .repair_stream(sid, None, false, false, true, sm.default_repair_timeout())
         .await
         .unwrap();
     assert_eq!(skipped.len(), 1);
@@ -975,7 +1056,10 @@ async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pr
     // 2) SIGKILL BOTH replicas WITHOUT waiting for heartbeat expiry (DB still
     //    shows all 4 nodes `Alive`!). The non-fencing QueryOffset probe must
     //    detect the dead Primary and proceed with ForceRepair onto the 2 live nodes.
-    let exts = sm.describe_stream(sid, 1).await.unwrap();
+    let exts = sm
+        .describe_stream(sid, 1, sm.request_timeout())
+        .await
+        .unwrap();
     let dead_addrs: Vec<String> = exts[0]
         .replicas
         .iter()
@@ -1002,7 +1086,7 @@ async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pr
     );
 
     let repaired = sm
-        .repair_stream(sid, None, false, false, true)
+        .repair_stream(sid, None, false, false, true, sm.default_repair_timeout())
         .await
         .unwrap();
     assert_eq!(repaired.len(), 1);

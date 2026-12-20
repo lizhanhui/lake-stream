@@ -3,11 +3,19 @@ mod stream_client;
 #[cfg(test)]
 mod tests;
 
+use std::time::Duration;
+
 use bytes::Bytes;
+use common::config::{DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_SM_REQUEST_TIMEOUT_MS};
 use common::types::{EntrySequence, Epoch, ExtentId, ExtentInfo, Offset, TimestampLookupResult};
 
 pub use cluster::ClusterClient;
 pub use stream_client::StreamClient;
+
+/// Default TCP connection budget for storage endpoints.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
+/// Default per-request budget for storage RPCs.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(DEFAULT_SM_REQUEST_TIMEOUT_MS);
 
 /// Result of a successful single-entry append: base logical offset, offset span,
 /// stored timestamp (`LogAppendTime` or `CreateTime`), plus extent/epoch diagnostics.

@@ -140,7 +140,9 @@ pub(crate) async fn wait_for_flushed(
 ) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if let Ok(extents) = sm_client.describe_stream(stream_id, 0).await
+        if let Ok(extents) = sm_client
+            .describe_stream(stream_id, 0, sm_client.request_timeout())
+            .await
             && extents.iter().any(|e| e.state == ExtentState::Flushed)
         {
             return true;

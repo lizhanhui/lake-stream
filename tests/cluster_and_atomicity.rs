@@ -10,7 +10,7 @@ mod support;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -42,7 +42,10 @@ async fn cluster_client_and_sm_atomicity() {
         .await
         .expect("register dead node");
 
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let pending_sid = sm_client
         .create_stream(
             "atomic-create-test",
@@ -62,7 +65,7 @@ async fn cluster_client_and_sm_atomicity() {
     );
     assert!(
         sm_client
-            .describe_stream(pending_sid, 1)
+            .describe_stream(pending_sid, 1, sm_client.request_timeout())
             .await
             .unwrap()
             .is_empty(),
@@ -84,7 +87,7 @@ async fn cluster_client_and_sm_atomicity() {
 
     // Pending stream reconciles automatically once healthy ENs connect.
     let (_pending_eid, _pending_ep, _pending_pri) = sm_client
-        .wait_stream_ready_with_timeout(pending_sid, Duration::from_secs(5))
+        .wait_stream_ready(pending_sid, Duration::from_secs(5))
         .await
         .expect("pending stream must reconcile to Ready once healthy ENs join");
 
@@ -103,7 +106,7 @@ async fn cluster_client_and_sm_atomicity() {
         .await
         .expect("ClusterClient create_stream should succeed");
     let (extent_id, epoch, _primary) = cluster
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, cluster.request_timeout())
         .await
         .expect("stream must become ready");
     assert_eq!(epoch, Epoch(1));
@@ -125,8 +128,12 @@ async fn cluster_client_and_sm_atomicity() {
     assert_eq!(read_back[4].payload.as_ref(), b"payload-4");
 
     // ── 3. Concurrent epoch seals fence cleanly (no double bump) ──
-    let c1 = StreamClient::connect(&sm_addr).await.unwrap();
-    let c2 = StreamClient::connect(&sm_addr).await.unwrap();
+    let c1 = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    let c2 = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
     let (r1, r2) = tokio::join!(c1.seal(stream_id, Epoch(1)), c2.seal(stream_id, Epoch(1)));
     let (ep1, _) = r1.expect("first concurrent seal should succeed");
     let (ep2, _) = r2.expect("second concurrent seal should observe advanced epoch");
@@ -308,7 +315,10 @@ async fn topology_aware_connect_and_replica_spreading() {
         .collect();
 
     // Create an RF=3 stream: replicas MUST span all 3 distinct AZs (az-1, az-2, az-3).
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "topology-spread-rf3",
@@ -320,7 +330,7 @@ async fn topology_aware_connect_and_replica_spreading() {
         .await
         .expect("create RF=3 stream");
     let (_, ep, _) = sm_client
-        .wait_stream_ready(stream_id)
+        .wait_stream_ready(stream_id, sm_client.request_timeout())
         .await
         .expect("wait RF=3 stream ready");
 
@@ -373,7 +383,10 @@ async fn cluster_client_cold_route_append_does_not_deadlock() {
     tokio::time::sleep(Duration::from_millis(700)).await;
 
     // Create stream via SM directly so a fresh ClusterClient has NO cached route.
-    let sm_client = StreamClient::connect(&sm_addr).await.unwrap();
+    let sm_client =
+        StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
     let stream_id = sm_client
         .create_stream(
             "cold-route-stream",

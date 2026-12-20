@@ -21,7 +21,7 @@ use std::net::TcpListener as StdTcpListener;
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, StreamClient};
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
 use common::types::{ExtentId, ExtentPolicy, Offset, StorageClass};
 use extent_node::ExtentNode;
@@ -256,12 +256,18 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
     assert_eq!(records[19].payload, Bytes::from("raft-msg-19"));
 
     // Verify IsolateNode & UnisolateNode via Follower SM.
-    let follower_client = StreamClient::connect(&follower_a_addr).await.unwrap();
+    let follower_client = StreamClient::connect(
+        &follower_a_addr,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_REQUEST_TIMEOUT,
+    )
+    .await
+    .unwrap();
     let described = follower_client.describe_node(None).await.unwrap();
     assert_eq!(described.len(), 3);
     let target_node = described[0].node_id.clone();
     let iso = follower_client
-        .isolate_node(&target_node)
+        .isolate_node(&target_node, common::types::IsolateMode::Planned)
         .await
         .expect("IsolateNode via Follower SM");
     assert_eq!(iso.node_id, target_node);
@@ -418,7 +424,10 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         )
         .await
         .unwrap();
-    let _ = cluster.wait_stream_ready(post_snap_sid).await.unwrap();
+    let _ = cluster
+        .wait_stream_ready(post_snap_sid, cluster.request_timeout())
+        .await
+        .unwrap();
 
     info!("Restarting stopped Raft SM node {stopped_node_id} for snapshot catch-up...");
     let restarted_cfg = make_raft_sm_config(
