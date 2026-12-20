@@ -119,8 +119,8 @@ jobs:
           $(printf '${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s ' *)
 
     - name: Inspect published image
-      run: |
-        docker buildx imagetools inspect \
-          "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
       env:
         DOCKER_METADATA_OUTPUT_JSON: ${{ steps.meta.outputs.json }}
+      run: |
+        docker buildx imagetools inspect \
+          "$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
