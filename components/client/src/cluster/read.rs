@@ -97,13 +97,15 @@ impl ClusterClient {
         max_entries: u32,
         max_bytes: u32,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
-        let mut last_err = None;
         let mut waited_for_ready = false;
-        for attempt in 0..2 {
+        let mut retried_io = false;
+        let mut rollover_delays = [1, 2, 4, 8, 16, 32, 64].into_iter();
+        loop {
             let sm = self.get_sm_client().await?;
             let extent_info = match sm.seek(stream_id, offset).await {
                 Ok(info) => info,
-                Err(StorageError::Network { .. }) if attempt == 0 => {
+                Err(StorageError::Network { .. }) if !retried_io => {
+                    retried_io = true;
                     self.invalidate_sm_client().await;
                     continue;
                 }
@@ -125,7 +127,8 @@ impl ClusterClient {
                             sm.seek(stream_id, offset).await?
                         }
                         Err(unknown @ StorageError::UnknownStream { .. }) => return Err(unknown),
-                        Err(StorageError::Network { .. }) if attempt == 0 => {
+                        Err(StorageError::Network { .. }) if !retried_io => {
+                            retried_io = true;
                             self.invalidate_sm_client().await;
                             continue;
                         }
@@ -145,28 +148,32 @@ impl ClusterClient {
                 )
                 .await
             {
-                Ok((msgs, _hwm, stop, _is_active_primary)) => return Ok((msgs, stop)),
-                Err(e)
-                    if attempt == 0
-                        && matches!(
-                            e,
-                            StorageError::Network { .. } | StorageError::Internal { .. }
-                        ) =>
+                // Autonomous rollover can commit a successor before SM applies the seal.
+                // An empty predecessor below the stream HWM is not EOF. Re-seek through
+                // SM rather than guessing a successor and bypassing epoch/trim checks.
+                Ok((msgs, hwm, _, _))
+                    if msgs.is_empty()
+                        && offset.0 < hwm.0
+                        && extent_info.state == ExtentState::Mutable =>
                 {
-                    last_err = Some(e);
+                    let Some(delay) = rollover_delays.next() else {
+                        return Err(ExtentImmutableSnafu {
+                            extent_id: ExtentId(extent_info.extent_id),
+                        }
+                        .build());
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                Ok((msgs, _, stop, _)) => return Ok((msgs, stop)),
+                Err(StorageError::Network { .. } | StorageError::Internal { .. })
+                    if !retried_io =>
+                {
+                    retried_io = true;
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(e) => return Err(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            InternalSnafu {
-                message: format!(
-                    "read_single_extent failed for stream {stream_id} offset {offset}"
-                ),
-            }
-            .build()
-        }))
     }
 
     /// Read directly from a cached `ExtentInfo` without contacting StreamManager/MySQL.

@@ -463,3 +463,89 @@ async fn repair_stream_applies_minimum_30s_timeout_floor() {
 
     server.abort();
 }
+
+#[tokio::test]
+async fn read_reseeks_when_rollover_metadata_lags_committed_tail() {
+    use common::types::{ExtentInfo, ExtentState, Offset, ROLE_PRIMARY, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::codec::FrameCodec;
+    use rpc::frame::VariableHeader;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::Framed;
+
+    let sm = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = en.local_addr().unwrap().to_string();
+    let client = crate::ClusterClient::new(vec![sm.local_addr().unwrap().to_string()]);
+    let sid = StreamId(7);
+    let manager = tokio::spawn(async move {
+        let mut io = Framed::new(sm.accept().await.unwrap().0, FrameCodec);
+        for id in [1, 1, 2, 2] {
+            let req = io.next().await.unwrap().unwrap();
+            let VariableHeader::Seek { offset, .. } = req.variable_header else {
+                panic!("expected seek");
+            };
+            let info = ExtentInfo {
+                extent_id: id,
+                start_offset: if id == 1 { 0 } else { 63 },
+                end_offset: 0,
+                epoch: Epoch(1),
+                state: ExtentState::Mutable,
+                replicas: vec![ReplicaDetail {
+                    node_addr: addr.clone(),
+                    role: ROLE_PRIMARY,
+                    is_alive: true,
+                }],
+                s3_key: None,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+            };
+            io.send(Frame::new(
+                VariableHeader::SeekResp {
+                    request_id: req.request_id(),
+                    stream_id: sid,
+                    offset,
+                    extents: vec![info],
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        }
+    });
+    let node = tokio::spawn(async move {
+        let mut io = Framed::new(en.accept().await.unwrap().0, FrameCodec);
+        for (id, at) in [(1, 63), (1, 63), (2, 63), (2, 64)] {
+            let req = io.next().await.unwrap().unwrap();
+            let VariableHeader::Read {
+                extent_id, offset, ..
+            } = req.variable_header
+            else {
+                panic!("expected read");
+            };
+            assert_eq!((extent_id, offset), (ExtentId(id), Offset(at)));
+            let hit = id == 2 && at == 63;
+            let payload = hit.then(|| Bytes::from_static(b"\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\x01x"));
+            io.send(Frame::new(
+                VariableHeader::ReadResp {
+                    request_id: req.request_id(),
+                    stream_id: sid,
+                    base_offset: offset,
+                    entry_count: u32::from(hit),
+                    high_watermark: Offset(64),
+                    extent_sealed: id == 1,
+                    is_active_primary: id == 2,
+                },
+                payload,
+            ))
+            .await
+            .unwrap();
+        }
+    });
+    let rows = client.read(sid, Offset(63), 1).await.unwrap();
+    assert_eq!(rows.len(), 1, "sealed predecessor is not EOF");
+    assert_eq!(rows[0].payload.as_ref(), b"x");
+    assert!(client.read(sid, Offset(64), 1).await.unwrap().is_empty());
+    manager.await.unwrap();
+    node.await.unwrap();
+}

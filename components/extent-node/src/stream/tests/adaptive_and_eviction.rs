@@ -567,3 +567,74 @@ fn s3_backpressure_sealed_only_auto_resumes_when_flush_completes() {
     assert_eq!(eid, ExtentId(2));
     assert_eq!(res.offset, Offset(2));
 }
+
+#[test]
+fn budget_pressure_reclaims_flushed_prefix_before_cache_limit() {
+    let budget = Arc::new(ArenaBudget::new(2 * 4096));
+    let stream = Stream::with_budget(StreamId(99), Arc::clone(&budget));
+    stream.set_max_extents(4);
+    stream.set_storage_class(StorageClass::JournalS3);
+    stream.set_capacity_bounds(4096, 4096, 1);
+    stream.register_extent_simple(ExtentId(0), Offset(0), 4096, Epoch(1));
+    for id in 0..8 {
+        stream
+            .append(ExtentId(id), Bytes::from_static(b"record"))
+            .unwrap();
+        let next = stream
+            .seal_and_create_next(SealReason::ExtentFull)
+            .into_rolled_over()
+            .expect("flushed history must yield to the next writer");
+        assert_eq!(next.new_extent_id, ExtentId(id + 1));
+        if id > 0 {
+            let meta = stream.evicted_extent_meta(ExtentId(id - 1)).unwrap();
+            assert_eq!(
+                (meta.start_offset, meta.end_offset),
+                ((id - 1) as u64, id as u64)
+            );
+        }
+        assert_eq!(budget.reserved_bytes(), 8192);
+        stream.with_extent(ExtentId(id), |e| e.mark_flushed());
+    }
+}
+
+#[test]
+fn budget_pressure_preserves_unflushed_prefix_and_pinned_readers() {
+    let budget = Arc::new(ArenaBudget::new(8192));
+    let stream = Stream::with_budget(StreamId(100), Arc::clone(&budget));
+    stream.set_max_extents(4);
+    stream.set_storage_class(StorageClass::JournalS3);
+    stream.set_capacity_bounds(4096, 4096, 1);
+    stream.register_extent_simple(ExtentId(0), Offset(0), 4096, Epoch(1));
+    stream
+        .append(ExtentId(0), Bytes::from_static(b"keep"))
+        .unwrap();
+    stream
+        .seal_and_create_next(SealReason::ExtentFull)
+        .into_rolled_over()
+        .unwrap();
+    stream
+        .append(ExtentId(1), Bytes::from_static(b"next"))
+        .unwrap();
+    assert!(matches!(
+        stream.seal_and_create_next(SealReason::ExtentFull),
+        SealOutcome::SealedOnly { .. }
+    ));
+    let pinned = stream.view_full();
+    assert_eq!(pinned.extents.len(), 2);
+    assert_eq!(
+        stream.mark_extent_flushed(ExtentId(0), Some(Epoch(1))),
+        Some(true)
+    );
+    assert!(stream.try_create_deferred_successor().is_none());
+    assert_eq!(budget.reserved_bytes(), 8192);
+    assert!(pinned.extents[0].committed_data().ends_with(b"keep"));
+    drop(pinned);
+    assert_eq!(
+        stream
+            .try_create_deferred_successor()
+            .unwrap()
+            .new_extent_id,
+        ExtentId(2)
+    );
+    assert_eq!(budget.reserved_bytes(), 8192);
+}
