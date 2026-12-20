@@ -15,9 +15,10 @@ if [ -z "${IMAGE_TAG}" ] || [ "${IMAGE_TAG}" = "latest" ]; then
   exit 1
 fi
 
-docker build \
+docker buildx build \
+  --platform linux/amd64,linux/arm64 \
   -f deploy/Dockerfile \
   --build-arg BUILD_BENCHMARK=true \
   -t "${IMAGE_REPOSITORY}:${IMAGE_TAG}" \
+  --push \
   .
-docker push "${IMAGE_REPOSITORY}:${IMAGE_TAG}"
