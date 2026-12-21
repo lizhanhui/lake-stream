@@ -68,8 +68,19 @@ pub(crate) struct QueuedFrame {
 }
 
 impl QueuedFrame {
+    /// Extract the inner `Frame` and its accounted byte size without locking
+    /// `Usage`; caller must release the dequeued frame count once per batch
+    /// and transfer byte-release responsibility to a guard.
+    fn take_for_batch(mut self) -> (Frame, usize) {
+        let bytes = self.bytes;
+        self.bytes = 0;
+        let frame = self.frame.take().expect("QueuedFrame already taken");
+        (frame, bytes)
+    }
+
     /// Extract the inner `Frame` and its accounted byte size, transferring
     /// byte-release responsibility to the caller (e.g. a batch RAII guard).
+    #[cfg(test)]
     fn take_with_bytes(mut self) -> (Frame, usize) {
         let bytes = self.bytes;
         self.usage.lock().release(1, 0);
@@ -181,6 +192,11 @@ impl DownstreamSender {
     #[cfg(test)]
     pub(crate) fn queued_bytes(&self) -> usize {
         self.usage.lock().bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn denials(&self) -> u64 {
+        self.usage.lock().denials
     }
 }
 
@@ -471,16 +487,17 @@ async fn downstream_writer_task(
 
             pending_frames.clear();
             let mut batch_guard = BatchBytesGuard::new(&usage);
-            let (first_frame, first_bytes) = first.take_with_bytes();
-            pending_frames.push(first_frame);
+            let (first_frame, first_bytes) = first.take_for_batch();
             batch_guard.add(first_bytes);
+            pending_frames.push(first_frame);
             while pending_frames.len() < MAX_WRITEV_BATCH
                 && let Ok(item) = rx.try_recv()
             {
-                let (frame, bytes) = item.take_with_bytes();
-                pending_frames.push(frame);
+                let (frame, bytes) = item.take_for_batch();
                 batch_guard.add(bytes);
+                pending_frames.push(frame);
             }
+            usage.lock().release(pending_frames.len(), 0);
 
             let write_res =
                 write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await;

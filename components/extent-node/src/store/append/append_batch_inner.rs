@@ -6,6 +6,7 @@ use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
+use super::AppendOutcome;
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
@@ -845,8 +846,9 @@ impl ExtentNodeStore {
 
                     let mut just_sealed = true;
                     let mut retry_full_at: Option<usize> = None;
+                    let mut denied = false;
                     for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
-                        let (resp, retry_full) = self.do_append_and_respond(
+                        let (resp, outcome) = self.do_append_and_respond(
                             &stream,
                             state,
                             ff.request_id,
@@ -862,31 +864,51 @@ impl ExtentNodeStore {
                         if let Some(frame) = resp {
                             responses.push(frame);
                         }
-                        if retry_full {
-                            if just_sealed && offset == 0 {
-                                let err = Frame::append_ack_error(
-                                    ff.request_id,
-                                    stream_id,
-                                    epoch,
-                                    ExtentId(0),
-                                    ErrorCode::PayloadTooLarge,
-                                    "payload exceeds extent capacity after seal and retry",
-                                );
-                                if let Some(tx) = response_tx {
-                                    let _ = tx.try_send(err);
-                                } else {
-                                    responses.push(err);
+                        match outcome {
+                            AppendOutcome::DownstreamDenied => {
+                                // The unaccepted suffix must not overtake its denied head.
+                                for pending in &failed_frames[cursor + offset + 1..] {
+                                    let err =
+                                        Self::admission_error(&stream, pending.request_id, epoch);
+                                    if let Some(tx) = response_tx {
+                                        let _ = tx.try_send(err);
+                                    } else {
+                                        responses.push(err);
+                                    }
                                 }
-                                cursor += 1;
-                                just_sealed = false;
-                                continue;
+                                denied = true;
+                                break;
                             }
-                            retry_full_at = Some(cursor + offset);
-                            break;
+                            AppendOutcome::ExtentFull => {
+                                if just_sealed && offset == 0 {
+                                    let err = Frame::append_ack_error(
+                                        ff.request_id,
+                                        stream_id,
+                                        epoch,
+                                        ExtentId(0),
+                                        ErrorCode::PayloadTooLarge,
+                                        "payload exceeds extent capacity after seal and retry",
+                                    );
+                                    if let Some(tx) = response_tx {
+                                        let _ = tx.try_send(err);
+                                    } else {
+                                        responses.push(err);
+                                    }
+                                    cursor += 1;
+                                    just_sealed = false;
+                                    continue;
+                                }
+                                retry_full_at = Some(cursor + offset);
+                                break;
+                            }
+                            AppendOutcome::Completed => {}
                         }
                         just_sealed = false;
                     }
 
+                    if denied {
+                        break;
+                    }
                     if let Some(idx) = retry_full_at {
                         cursor = idx;
                     } else {

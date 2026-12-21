@@ -4,9 +4,9 @@
 
 **Decision:** absorb short bursts in the existing downstream queue. When a shard remains at or above its soft backlog threshold `k` for `t`, refuse new data until the shard drains. When the next operation cannot fit, refuse it immediately, even during the grace period. Reserve space on every current target **before** appending the data locally.
 
-**Status:** implemented in `2185617` on `feat/flow-control`. This document describes that revision. The incident numbers are from the earlier benchmark campaign. Local regression tests cover the admission mechanism; the distributed RF=3 rerun, fault experiments and throughput gates in sections 10–11 are still outstanding.
+**Status:** implemented on `feat/flow-control`. This document describes the current implementation. The incident numbers are from the earlier benchmark campaign. Local regression tests cover the admission mechanism; the distributed RF=3 rerun, fault experiments and throughput gates in sections 10–11 are still outstanding.
 
-| Quick reference | Behavior at `2185617` |
+| Quick reference | Current behavior |
 | --- | --- |
 | Scope | One `(secondary address, connection shard)` on the primary Extent Node (EN). Streams sharing a shard share its pressure. |
 | Soft threshold `k` | At least 8 MiB charged **or** at least 1,024 occupied frame slots. |
@@ -58,7 +58,7 @@ producer ─► primary EN ──┤                                           �
              └─ live Fetch responses share host egress                  └─► client ACK
 ```
 
-Before `2185617`, `send_frame_to_all()` attempted nonblocking sends independently after local work. Suppose A accepted the frame for range `[100,110)` and B's queue was full. If B later received `[110,120)`, it could not infer the missing records. Correctly rejecting that gap could quarantine B for the epoch. A subsequent `ForwardInitExtent` did not repair it. Healing or another seal trigger could then change the route while idempotent producer requests were in flight.
+Before this change, `send_frame_to_all()` attempted nonblocking sends independently after local work. Suppose A accepted the frame for range `[100,110)` and B's queue was full. If B later received `[110,120)`, it could not infer the missing records. Correctly rejecting that gap could quarantine B for the epoch. A subsequent `ForwardInitExtent` did not repair it. Healing or another seal trigger could then change the route while idempotent producer requests were in flight.
 
 The new decision happens earlier: if either target cannot reserve the work, neither receives the new data and the denied append does not consume its offsets. This eliminates a specific **capacity failure**. It does not make socket delivery transactional or prove why every epoch changed. Capture the first missing range, affected peer and actual seal initiator before attributing later client errors to one cause.
 
@@ -270,7 +270,7 @@ Example: each target channel has two slots. The old checksum occupies one. The n
 
 Take a fresh 100-byte extent with its init marker set and a 100-byte minimum successor. Suppose the two remaining entries have payloads of 40 and 60 bytes. Each needs 16 additional bytes in the extent, so the first consumes 56 bytes and the second cannot fit the remaining 44. The split path emits separate forwards: initial init, first data, checksum, successor init, second data. Reserve five slots and `3 × 64 + 64 + 64 = 320` charged bytes **per target**, not 100 bytes of application data or 132 bytes of framed arena occupancy.
 
-The planner uses current free space and simulates later extents at `max(min_extent_capacity, framed_entry_length)`. It charges one control if the current extent needs init and two more per predicted rollover. Larger successors can leave unused tickets; those are refunded. At `2185617` the **estimate** determines whether the split fits, not the final observed extent sizes. A conservative estimate that exceeds a target's maximum slots or bytes returns `PayloadTooLarge` before processing the new split suffix. Retry with smaller batches. A representable split that cannot fit **right now** is instead a transient admission failure.
+The planner uses current free space and simulates later extents at `max(min_extent_capacity, framed_entry_length)`. It charges one control if the current extent needs init and two more per predicted rollover. Larger successors can leave unused tickets; those are refunded. In this implementation the **estimate** determines whether the split fits, not the final observed extent sizes. A conservative estimate that exceeds a target's maximum slots or bytes returns `PayloadTooLarge` before processing the new split suffix. Retry with smaller batches. A representable split that cannot fit **right now** is instead a transient admission failure.
 
 ### 6.4 Autonomous rollover versus terminal seal
 
@@ -387,13 +387,13 @@ Ordinary scrapes will miss millisecond-scale events. For reproduction, record lo
 | --- | --- | --- |
 | `df0fe39` | Initial design exploration | Broader proposals and alternatives. Not an inventory of shipped features. |
 | `2542596` | Scope reduced to `t`, `k`, bounded admission and existing recovery | Defines the simple behavior to preserve. |
-| `2185617` | EN implementation, instrumentation and regression coverage | Baseline for this reference. Compare against its parent for the pre-admission behavior. |
+| `c524c90` + follow-up fixes | EN implementation, instrumentation and regression coverage | Baseline for this reference. Compare against `2542596` for the pre-admission behavior. |
 
 Start at [admission](../../components/extent-node/src/downstream/admission.rs) for the policy, [downstream transport](../../components/extent-node/src/downstream.rs) for physical lifetimes, [stream forwarding](../../components/extent-node/src/stream/io.rs) and [extent flags](../../components/extent-node/src/extent.rs) for initialization, and [replica information](../../components/extent-node/src/store/types.rs) for the ACK requirement. See [secondary forwarding](../../components/extent-node/src/store/forward.rs) for gap/CRC validation and [store orchestration](../../components/extent-node/src/store/mod.rs) for stalled-peer discovery and metrics. Section 6 links each production append path.
 
 ### 9.2 What the tests establish
 
-At implementation time 420 library tests passed across seven crates, including 245 in `extent-node`. Formatting and strict workspace Clippy also passed. These are local results for `2185617`, not distributed throughput, outage or QoS measurements.
+Local library tests pass across the core crates (`common`, `rpc`, `client`, `extent-node`, `stream-manager`, `broker-core`, `protocol-kafka`), alongside `cargo fmt --all -- --check` and strict workspace Clippy. These are local unit/regression results, not distributed throughput, outage or QoS measurements.
 
 | Regression test | Contract checked |
 | --- | --- |
@@ -402,6 +402,8 @@ At implementation time 420 library tests passed across seven crates, including 2
 | `fanout_rolls_back_all_slots_and_bytes_and_preserves_writer_charge` | A failed later reservation refunds the earlier target. Unused balances, writer-held bytes and a closed receiver are exercised. |
 | `concurrent_admission_cannot_overbook_the_last_slot` | Eight contenders hold their outcomes until all have attempted admission; exactly one wins the last slot. |
 | `rf3_downstream_denial_preserves_offsets_sequences_and_init` | Full second target, no first-target publish, retry at offset zero, grouped refusal, rollover, init ordering, and closed-writer recovery error. |
+| `sealed_epoch_does_not_return_downstream_busy_or_increment_denials` | Fenced epochs return `Skipped` (not `DownstreamBusy`) and never inflate denials even when a downstream channel is full. |
+| `post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head` | Post-rollover retry loops and multi-job drain runs refuse the remaining suffix on denial so smaller later entries cannot overtake a denied head. |
 | `exact_budget_active_plus_standby_rollover_and_recycle_register` | Do not pin the eviction victim with the reservation view under an exact arena budget. |
 | `detect_stalled_secondaries_distinguishes_progress_idle_rf2_and_quarantine` | Existing stall detection behavior; not a full partition-failure test with the new gate. |
 | `journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks` | Existing split and journal completion behavior. Does not replace RF=3 split-pressure tests. |
@@ -434,7 +436,7 @@ These scenarios are **required follow-up**, not assertions that a named test alr
 
 Use disposable topics and the same topology, placement, client retry policy and duration as the incident. Record the build, host type, NIC contract, producer/consumer client placement, broker route, stream-to-shard mapping, resolved minimum and maximum extent sizes, `cache_extents`, replication factor, batch/linger, pipeline depth, producer count, compression, record bytes, idempotence, ACK mode, delivery timeout and consumer start position. A split delivery, topic recreation or primary migration changes the comparison; report it.
 
-The gate is compiled into `2185617`. There is no `fixed`, `adaptive` or `off` configuration switch. Compare separate builds of `2542596` and `2185617` or equivalent source revisions. Alternate order and repeat each key case at least three times. Keep the physical 32 MiB / 4,096 limits unchanged for the main comparison. Run at least 300 seconds per case with repeated extent replacements. Preserve the startup trace, steady-state intervals and shutdown logs separately. A benchmark summary without the first seven seconds can miss the decisive event.
+The gate is compiled into `feat/flow-control`. There is no `fixed`, `adaptive` or `off` configuration switch. Compare separate builds of `2542596` and the merged revision. Alternate order and repeat each key case at least three times. Keep the physical 32 MiB / 4,096 limits unchanged for the main comparison. Run at least 300 seconds per case with repeated extent replacements. Preserve the startup trace, steady-state intervals and shutdown logs separately. A benchmark summary without the first seven seconds can miss the decisive event.
 
 ### 10.2 Main rate sweep
 

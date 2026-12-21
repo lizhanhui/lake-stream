@@ -23,6 +23,17 @@ use crate::stream::{
     OwnedLeaderGuard, SealOutcome, SealReason, Stream, StreamWriterState, jittered_threshold,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AppendOutcome {
+    /// Request handled (accepted, queued for ACK, or returned an immediate error).
+    Completed,
+    /// Active extent had insufficient room; caller should roll over and retry.
+    ExtentFull,
+    /// Downstream admission denied before local mutation; subsequent entries in
+    /// the same ordered turn must not overtake this request.
+    DownstreamDenied,
+}
+
 impl ExtentNodeStore {
     fn admission_failure(stream: &Stream) -> (ErrorCode, &'static str) {
         // A TCP reconnect retains its channel. A dead writer does not: retrying
@@ -225,7 +236,7 @@ impl ExtentNodeStore {
                     let request_id = frame.request_id();
                     let (own_result, extent_full, retry_payload) = if batch_entry_count > 0 {
                         let payload = frame.payload.unwrap_or_default();
-                        let (res, full) = leader.with_state_mut(|state| {
+                        let (res, outcome) = leader.with_state_mut(|state| {
                             self.do_append_raw_batch_and_respond_with_replica(
                                 stream,
                                 state,
@@ -240,9 +251,10 @@ impl ExtentNodeStore {
                                 received_at,
                             )
                         });
+                        let full = outcome == AppendOutcome::ExtentFull;
                         (res, full, if full { payload } else { Bytes::new() })
                     } else {
-                        let (res, full) = leader.with_state_mut(|state| {
+                        let (res, outcome) = leader.with_state_mut(|state| {
                             self.do_append_and_respond_with_replica(
                                 stream,
                                 state,
@@ -258,6 +270,7 @@ impl ExtentNodeStore {
                                 received_at,
                             )
                         });
+                        let full = outcome == AppendOutcome::ExtentFull;
                         (
                             res,
                             full,
@@ -416,7 +429,7 @@ impl ExtentNodeStore {
 
             let mut extra_seals: SmallVec<[SealOutcome; 2]> = SmallVec::new();
             let retry_result = leader.with_state_mut(|state| {
-                let (mut res, retry_full) = if batch_entry_count > 0 {
+                let (mut res, retry_outcome) = if batch_entry_count > 0 {
                     self.do_append_raw_batch_and_respond(
                         &stream,
                         state,
@@ -444,7 +457,7 @@ impl ExtentNodeStore {
                         received_at,
                     )
                 };
-                if retry_full {
+                if retry_outcome == AppendOutcome::ExtentFull {
                     if batch_entry_count > 1 {
                         res = self.append_split_raw_batch(
                             &stream,
@@ -510,7 +523,7 @@ impl ExtentNodeStore {
     /// Perform a single append via the stream's active extent under exclusive
     /// single-writer ownership.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn do_append_and_respond(
+    pub(super) fn do_append_and_respond(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
@@ -523,7 +536,7 @@ impl ExtentNodeStore {
         payload: Bytes,
         response_tx: Option<Sender<Frame>>,
         received_at: Option<Instant>,
-    ) -> (Option<Frame>, bool) {
+    ) -> (Option<Frame>, AppendOutcome) {
         let view = stream.view();
         if view.is_epoch_sealed(epoch) {
             let extent_id = view
@@ -540,9 +553,9 @@ impl ExtentNodeStore {
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         }
         let Some(replica) = view.primary_replica_at(epoch).cloned() else {
             let err = Frame::append_ack_error(
@@ -555,9 +568,9 @@ impl ExtentNodeStore {
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         };
         drop(view);
         self.do_append_and_respond_with_replica(
@@ -579,7 +592,7 @@ impl ExtentNodeStore {
     /// Inner fast-path append when caller owns the stream's `in_flight` pipeline
     /// and has validated `replica` for `(stream_id, epoch)`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn do_append_and_respond_with_replica(
+    pub(super) fn do_append_and_respond_with_replica(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
@@ -593,7 +606,7 @@ impl ExtentNodeStore {
         payload: Option<&Bytes>,
         response_tx: Option<&Sender<Frame>>,
         received_at: Option<Instant>,
-    ) -> (Option<Frame>, bool) {
+    ) -> (Option<Frame>, AppendOutcome) {
         if offset_span == 0 {
             let err = Frame::append_ack_error(
                 request_id,
@@ -605,9 +618,9 @@ impl ExtentNodeStore {
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         }
 
         let mut view = stream.view_full();
@@ -639,9 +652,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return (None, false);
+                        return (None, AppendOutcome::Completed);
                     }
-                    return (Some(err), false);
+                    return (Some(err), AppendOutcome::Completed);
                 }
                 SequenceCheck::Duplicate(meta) => {
                     self.metrics.record_idempotent_duplicate();
@@ -677,9 +690,9 @@ impl ExtentNodeStore {
                         }
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(ack);
-                            return (None, false);
+                            return (None, AppendOutcome::Completed);
                         }
-                        return (Some(ack), false);
+                        return (Some(ack), AppendOutcome::Completed);
                     }
                     if let Some(resp_tx) = response_tx {
                         let aq = stream.init_ack_queue(
@@ -714,7 +727,7 @@ impl ExtentNodeStore {
                         });
                         aq.try_drain_quorum();
                     }
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
                 SequenceCheck::NonIdempotent
                 | SequenceCheck::AcceptNew
@@ -743,9 +756,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return (None, false);
+                        return (None, AppendOutcome::Completed);
                     }
-                    return (Some(err), false);
+                    return (Some(err), AppendOutcome::Completed);
                 }
             }
         } else {
@@ -765,9 +778,9 @@ impl ExtentNodeStore {
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         }
         // The writer owns the target set through publication. Keep its snapshot
         // alive if a deferred successor replaces the active extent below.
@@ -778,9 +791,9 @@ impl ExtentNodeStore {
                 let err = Self::admission_error(stream, request_id, epoch);
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::DownstreamDenied);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::DownstreamDenied);
             }
         };
         let timestamp_ms = match ts_type {
@@ -815,9 +828,9 @@ impl ExtentNodeStore {
                             );
                             if let Some(tx) = response_tx {
                                 let _ = tx.try_send(err);
-                                return (None, false);
+                                return (None, AppendOutcome::Completed);
                             }
-                            return (Some(err), false);
+                            return (Some(err), AppendOutcome::Completed);
                         }
                     }
                 } else {
@@ -827,13 +840,13 @@ impl ExtentNodeStore {
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return (None, false);
+                        return (None, AppendOutcome::Completed);
                     }
-                    return (Some(err), false);
+                    return (Some(err), AppendOutcome::Completed);
                 }
             }
             Err(StorageError::ExtentFull { .. }) => {
-                return (None, true);
+                return (None, AppendOutcome::ExtentFull);
             }
             Err(e) => {
                 let err = Frame::append_ack_error(
@@ -846,9 +859,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::Completed);
             }
         };
 
@@ -905,9 +918,9 @@ impl ExtentNodeStore {
                     Frame::append_ack_error(request_id, stream_id, epoch, extent_id, code, &msg);
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::Completed);
             }
         }
 
@@ -946,9 +959,9 @@ impl ExtentNodeStore {
             }
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(ack);
-                (None, false)
+                (None, AppendOutcome::Completed)
             } else {
-                (Some(ack), false)
+                (Some(ack), AppendOutcome::Completed)
             }
         } else {
             if let Some(resp_tx) = response_tx {
@@ -1004,7 +1017,7 @@ impl ExtentNodeStore {
                 stream.forward_reserved(&view, extent_id, Some(epoch), forward_frame, &mut permits);
             }
 
-            (None, false)
+            (None, AppendOutcome::Completed)
         }
     }
 }
