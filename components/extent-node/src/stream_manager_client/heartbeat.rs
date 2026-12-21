@@ -91,7 +91,13 @@ impl StreamManagerClient {
                     node_id: session.registration.node_id.clone(),
                     metrics,
                 },
-                None,
+                Some(
+                    rpc::arena::ArenaReport {
+                        limit: store.arena_budget.max_bytes(),
+                        windows: store.arena_budget.minimum_windows(),
+                    }
+                    .encode(),
+                ),
             );
 
             match session
@@ -99,7 +105,15 @@ impl StreamManagerClient {
                 .await
             {
                 Ok((_, resp, _))
-                    if matches!(resp.variable_header, VariableHeader::HeartbeatAck { .. }) => {}
+                    if matches!(resp.variable_header, VariableHeader::HeartbeatAck { .. }) =>
+                {
+                    store.arena_budget.update_peer_growth(
+                        resp.payload
+                            .as_deref()
+                            .and_then(rpc::arena::decode_hints)
+                            .unwrap_or_default(),
+                    );
+                }
                 Ok((client, resp, addr)) => {
                     warn!(
                         "unexpected heartbeat response from StreamManager {addr}: {:?} ({}); failing over session",

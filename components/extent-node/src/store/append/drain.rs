@@ -435,6 +435,7 @@ impl ExtentNodeStore {
                     just_sealed = false;
                     continue;
                 }
+                state.require_append(batch[index].entry_count, batch[index].payload.len());
                 let seal_outcome =
                     self.seal_and_create_on_stream(stream, state, SealReason::ExtentFull);
                 match seal_outcome {

@@ -754,6 +754,7 @@ impl ExtentNodeStore {
 
             leader.with_state_mut(|state| {
                 while cursor < failed_frames.len() {
+                    state.require_entry(failed_frames[cursor].payload.len());
                     let outcome =
                         self.seal_and_create_on_stream(&stream, state, SealReason::ExtentFull);
                     match outcome {

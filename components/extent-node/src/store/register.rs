@@ -341,6 +341,34 @@ impl ExtentNodeStore {
         };
         drop(prev_view);
 
+        // Registration runs under the stream owner. Hold a provisional charge until
+        // allocation succeeds; failed registrations must not leak admission capacity.
+        // SM resolves the public zero default. A legacy/direct registration with
+        // zero slots has no explicit window; retain its hard-reservation behavior.
+        let window = if storage_class == StorageClass::Memory && policy.cache != 0 {
+            let bytes = u64::from(policy.cache) * u64::from(policy.min_capacity);
+            match &state.memory_window {
+                Some(existing) if existing.bytes != bytes => {
+                    return err_frame(
+                        ErrorCode::InvalidRequest,
+                        "Memory window changed during registration",
+                    );
+                }
+                Some(_) => None,
+                None => match self.arena_budget.admit(bytes) {
+                    Some(window) => Some(window),
+                    None => {
+                        return err_frame(
+                            ErrorCode::ResourceExhausted,
+                            "Memory retention floor exceeds extent node admission budget",
+                        );
+                    }
+                },
+            }
+        } else {
+            None
+        };
+
         self.clear_older_forward_quarantine(stream_id, epoch);
 
         stream.apply_policy_with_state(
@@ -426,6 +454,9 @@ impl ExtentNodeStore {
             }
         }
 
+        if window.is_some() || storage_class != StorageClass::Memory {
+            state.memory_window = window;
+        }
         if let Some(ticket) = init
             && let Err((code, msg)) = ticket.submit(stream)
         {

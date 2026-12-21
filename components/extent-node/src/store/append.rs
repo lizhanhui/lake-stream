@@ -352,6 +352,7 @@ impl ExtentNodeStore {
             let mut leader = leader_opt?;
             let stream = std::sync::Arc::clone(leader.stream());
             let seal_outcome = leader.with_state_mut(|state| {
+                state.require_append(batch_entry_count, payload.len());
                 self.seal_and_create_on_stream(&stream, state, SealReason::ExtentFull)
             });
 

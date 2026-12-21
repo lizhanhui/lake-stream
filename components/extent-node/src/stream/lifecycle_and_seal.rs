@@ -437,6 +437,7 @@ impl Stream {
             };
 
             state.deferred_successor = None;
+            state.rollover_floor = 0;
             {
                 let hist = Arc::make_mut(&mut state.evicted);
                 hist.latest_evicted_end_offset = hist.latest_evicted_end_offset.max(start_offset.0);
@@ -826,7 +827,9 @@ impl Stream {
         to_drop.extend(evicted);
         let new_capacity = state.extents.last().map(|e| e.capacity()).unwrap_or(0);
         let predicted_cap = match reason {
-            SealReason::ExtentFull => state.predicted_growth_capacity(),
+            SealReason::ExtentFull => {
+                state.memory_target(&self.arena_budget, state.predicted_growth_capacity())
+            }
             SealReason::IdleShrink | SealReason::TimeBasedFlush | SealReason::JournalReclaim => {
                 state.next_extent_capacity
             }

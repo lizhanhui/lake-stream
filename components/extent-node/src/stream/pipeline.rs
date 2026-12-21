@@ -36,6 +36,8 @@ use crate::store::{ForwardJob, ReplicaInfo, StreamJob, StreamOps};
 /// may obtain `&mut StreamWriterState`, and references are strictly scoped to
 /// synchronous closures so they can never cross `.await` points.
 pub(crate) struct StreamWriterState {
+    pub(crate) memory_window: Option<crate::extent::MemoryWindow>,
+    pub(super) rollover_floor: u32,
     /// Exclusive `!Sync` writer handles for live extents (matching `extents`).
     pub(super) writers: Vec<ExtentWriter>,
     /// Pool of recycled or pre-allocated standby extent writers ready for reuse.
@@ -66,6 +68,8 @@ pub(crate) struct StreamWriterState {
 impl StreamWriterState {
     pub(super) fn new() -> Self {
         Self {
+            memory_window: None,
+            rollover_floor: 0,
             writers: Vec::new(),
             extent_pool: VecDeque::new(),
             producer_state: ProducerStateTable::new(),
