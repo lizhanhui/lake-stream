@@ -113,6 +113,8 @@ pub struct AppendBatchExtentResult {
 /// an unused [`ArenaReservation`]) releases the reservation automatically.
 pub struct ArenaBudget {
     reserved_bytes: AtomicU64,
+    minimum_windows: AtomicU64,
+    peer_growth: arc_swap::ArcSwap<std::collections::HashMap<String, u32>>,
     max_bytes: AtomicU64,
     suppress_spares: AtomicBool,
     reclaim_requested: AtomicBool,
@@ -124,12 +126,60 @@ impl ArenaBudget {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             reserved_bytes: AtomicU64::new(0),
+            minimum_windows: AtomicU64::new(0),
+            peer_growth: Default::default(),
             max_bytes: AtomicU64::new(max_bytes),
             suppress_spares: AtomicBool::new(false),
             reclaim_requested: AtomicBool::new(false),
             demand_denials: AtomicU64::new(0),
             standby_denials: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn minimum_windows(&self) -> u64 {
+        self.minimum_windows.load(Ordering::Acquire)
+    }
+
+    /// Planning only. Real bytes are charged separately, when a writer is allocated.
+    pub(crate) fn admit(self: &Arc<Self>, bytes: u64) -> Option<MemoryWindow> {
+        let max = self.max_bytes();
+        let mut used = self.minimum_windows();
+        loop {
+            let total = used.checked_add(bytes)?;
+            if max != 0 && total > max {
+                return None;
+            }
+            match self.minimum_windows.compare_exchange_weak(
+                used,
+                total,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => used = actual,
+            }
+        }
+        Some(MemoryWindow {
+            budget: Arc::clone(self),
+            bytes,
+        })
+    }
+
+    pub(crate) fn update_peer_growth(&self, hints: std::collections::HashMap<String, u32>) {
+        self.peer_growth.store(Arc::new(hints));
+    }
+
+    pub(crate) fn growth_limit(&self, peers: &[String]) -> u32 {
+        let local = rpc::arena::ArenaReport {
+            limit: self.max_bytes(),
+            windows: self.minimum_windows(),
+        };
+        let hints = self.peer_growth.load();
+        peers
+            .iter()
+            .filter_map(|addr| hints.get(addr))
+            .copied()
+            .fold(local.multiplier(), u32::min)
     }
 
     pub fn set_max_bytes(&self, max_bytes: u64) {
@@ -205,6 +255,20 @@ impl ArenaBudget {
                 Err(actual) => cur = actual,
             }
         }
+    }
+}
+
+/// Owned by the registered writer state, not by individual extents or epochs.
+pub(crate) struct MemoryWindow {
+    budget: Arc<ArenaBudget>,
+    pub(crate) bytes: u64,
+}
+
+impl Drop for MemoryWindow {
+    fn drop(&mut self) {
+        self.budget
+            .minimum_windows
+            .fetch_sub(self.bytes, Ordering::AcqRel);
     }
 }
 

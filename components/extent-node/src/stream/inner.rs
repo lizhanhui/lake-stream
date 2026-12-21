@@ -92,6 +92,18 @@ impl StreamWriterState {
     ) -> Option<(ExtentWriter, Vec<ExtentWriter>)> {
         let mut stale = stream.drain_standby_into_pool(self);
 
+        // A density-limited stream may never reach its configured ceiling.
+        // Reuse its victim directly without enabling speculative preallocation.
+        if self.memory_window.is_some()
+            && let Some(pos) = evicted_candidates
+                .iter_mut()
+                .position(|e| e.capacity() == target_capacity && e.can_recycle())
+        {
+            let mut recycled = evicted_candidates.swap_remove(pos);
+            recycled.reset(id, start_offset, epoch);
+            return Some((recycled, stale));
+        }
+
         if let Some(pos) = self
             .extent_pool
             .iter_mut()
@@ -172,6 +184,49 @@ impl StreamWriterState {
         }
     }
 
+    /// Ordinary entries are unframed. A raw batch already contains headers;
+    /// only multi-entry batches can split across multiple successors.
+    pub(crate) fn require_append(&mut self, entries: u32, bytes: usize) {
+        match entries {
+            0 => self.require_entry(bytes),
+            1 => self.require_entry(bytes.saturating_sub(crate::extent::ENTRY_HEADER_SIZE)),
+            _ => self.rollover_floor = 0,
+        }
+    }
+
+    /// Carry the offending entry's framed size across a deferred rollover.
+    pub(crate) fn require_entry(&mut self, payload: usize) {
+        self.rollover_floor =
+            u32::try_from(payload.saturating_add(crate::extent::ENTRY_HEADER_SIZE))
+                .unwrap_or(u32::MAX)
+                .min(self.max_extent_capacity);
+    }
+
+    pub(super) fn memory_target(&self, budget: &ArenaBudget, requested: u32) -> u32 {
+        if self.memory_window.is_none() {
+            return requested;
+        }
+        let peers = self
+            .replica
+            .as_ref()
+            .map_or(&[][..], |r| r.replica_addrs.as_slice());
+        let min = self.min_extent_capacity;
+        let floor = min.max(self.rollover_floor);
+        if budget.at_pressure(95) {
+            return floor;
+        }
+        let fair = min.saturating_mul(budget.growth_limit(peers));
+        if fair >= requested {
+            return requested.max(floor);
+        }
+        let mut tier = min;
+        let factor = u32::from(self.growth_factor).max(2);
+        while tier <= fair / factor {
+            tier *= factor;
+        }
+        tier.max(floor)
+    }
+
     pub(super) fn try_create_next_extent(
         &mut self,
         stream: &Stream,
@@ -185,25 +240,37 @@ impl StreamWriterState {
 
         let end_offset = self.max_end_offset();
         let new_id = self.next_extent_id;
-        let target_capacity = self.next_extent_capacity;
+        if pre_reservation.is_none() {
+            self.next_extent_capacity = self.memory_target(budget, self.next_extent_capacity);
+        }
+        let mut pre_reservation = pre_reservation;
 
         // Evict oldest flushed extent into `extent_pool` first and publish
         // `StreamView` so the old view releases its `Extent` clone before
         // `take_or_alloc_extent` checks `can_recycle()`.
         let mut to_drop = self.pre_evict_before_push(stream);
-        let Some((writer, stale)) = self.take_or_alloc_extent(
-            stream,
-            new_id,
-            end_offset,
-            target_capacity,
-            epoch,
-            budget,
-            &mut to_drop,
-            pre_reservation,
-        ) else {
-            drop_extents_off_hot_path(to_drop);
-            return None;
+        let (writer, stale) = loop {
+            let cap = self.next_extent_capacity;
+            if let Some(pair) = self.take_or_alloc_extent(
+                stream,
+                new_id,
+                end_offset,
+                cap,
+                epoch,
+                budget,
+                &mut to_drop,
+                pre_reservation.take(),
+            ) {
+                break pair;
+            }
+            let floor = self.min_extent_capacity.max(self.rollover_floor);
+            if self.memory_window.is_none() || cap <= floor {
+                drop_extents_off_hot_path(to_drop);
+                return None;
+            }
+            self.next_extent_capacity = (cap / 2).max(floor);
         };
+        self.rollover_floor = 0;
         self.next_extent_id = ExtentId(new_id.0 + 1);
         to_drop.extend(stale);
         self.extents.push(writer.reader());

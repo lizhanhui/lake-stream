@@ -406,6 +406,7 @@ impl ExtentNodeStore {
                         break;
                     }
                     Err(StorageError::ExtentFull { .. }) if !retried_after_seal => {
+                        state.require_entry(rec.len());
                         let outcome =
                             self.seal_and_create_on_stream(stream, state, SealReason::ExtentFull);
                         match outcome {

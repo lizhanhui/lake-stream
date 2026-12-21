@@ -611,6 +611,7 @@ impl ExtentNodeStore {
                 let _ = reply.send(());
             }
             StreamOps::Delete { reply } => {
+                state.memory_window = None;
                 stream.mark_deleted();
                 stream.deactivate_ack_queue();
                 let drained = stream.take_all_extents_with_state(state);

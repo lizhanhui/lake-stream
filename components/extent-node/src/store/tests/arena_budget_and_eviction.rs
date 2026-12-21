@@ -687,3 +687,121 @@ async fn incomplete_sealed_and_quarantined_active_secondary_reads_error() {
     assert!(!at_sealed_end.is_error_response());
     assert_eq!(at_sealed_end.count(), 0);
 }
+
+async fn register_memory(store: &ExtentNodeStore, id: u32, role: u8) -> Frame {
+    let mut config = test_config(id, 2);
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 256;
+    config.policy.max_capacity = 2048;
+    store
+        .handle_register_extent(Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: id,
+                extent_id: ExtentId(1),
+                role,
+                start_offset: Offset(0),
+                config,
+                replica_addrs: vec!["peer".into()],
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+                producer_state: None,
+            },
+            None,
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn memory_admission_charges_primary_and_secondary_once() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(3071);
+    for (id, role) in [(1, 0), (1, 0), (2, 1)] {
+        assert!(!register_memory(&store, id, role).await.is_error_response());
+    }
+    assert_eq!(store.arena_budget.minimum_windows(), 2048);
+    assert_eq!(
+        register_memory(&store, 3, 0).await.error_code(),
+        ErrorCode::ResourceExhausted as u16
+    );
+    assert_eq!(store.arena_budget.minimum_windows(), 2048);
+    for i in 0..10 {
+        let n = store
+            .seal_and_create(StreamId(1), SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap();
+        assert_eq!(n.new_extent_capacity, 256);
+        let stream = store.streams.pin().get(&StreamId(1)).unwrap().clone();
+        assert_eq!(stream.view().extents.len(), (i + 2).min(4));
+        assert!(store.allocated_arena_bytes() <= store.arena_budget.max_bytes());
+    }
+}
+
+#[tokio::test]
+async fn memory_growth_respects_peer_and_falls_back_on_demand_pressure() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(8192);
+    assert!(!register_memory(&store, 1, 0).await.is_error_response());
+    store
+        .arena_budget
+        .update_peer_growth([("peer".into(), 1)].into());
+    let roll = || {
+        store
+            .seal_and_create(StreamId(1), SealReason::ExtentFull)
+            .into_rolled_over()
+            .unwrap()
+            .new_extent_capacity
+    };
+    assert_eq!(roll(), 256);
+    store.arena_budget.update_peer_growth(Default::default());
+    assert_eq!(roll(), 512);
+    let pin = store.arena_budget.try_reserve(6550).unwrap();
+    assert_eq!(roll(), 512);
+    drop(pin);
+    assert_eq!(roll(), 1024);
+}
+
+#[tokio::test]
+async fn memory_cross_stream_reclamation_preserves_active_arenas() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(4096);
+    for id in 1..=2 {
+        assert!(!register_memory(&store, id, 0).await.is_error_response());
+        let stream = store.streams.pin().get(&StreamId(id)).unwrap().clone();
+        stream.push_test_pool_writer(crate::extent::ExtentWriter::with_capacity_and_budget(
+            ExtentId(0),
+            Offset(0),
+            256,
+            Epoch(0),
+            store.arena_budget.try_reserve(256),
+        ));
+    }
+    let pin = store.arena_budget.try_reserve(2600).unwrap();
+    store.reclaim_spares().await;
+    drop(pin);
+    for id in 1..=2 {
+        let stream = store.streams.pin().get(&StreamId(id)).unwrap().clone();
+        assert_eq!(stream.resource_stats().arena_pool_bytes, 0);
+        assert_eq!(stream.mutable_extent_id(), Some(ExtentId(1)));
+    }
+}
+
+#[tokio::test]
+async fn memory_deferred_retry_preserves_single_raw_entry_size() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(2048);
+    assert!(!register_memory(&store, 1, 0).await.is_error_response());
+    let stream = store.streams.pin().get(&StreamId(1)).unwrap().clone();
+    let pin = store.arena_budget.try_reserve(1500).unwrap();
+    let mut leader = stream.try_acquire_leader(1).ok().unwrap();
+    leader.with_state_mut(|state| state.require_append(1, 400));
+    let _ = leader.finish();
+    assert!(matches!(
+        store.seal_and_create(StreamId(1), SealReason::ExtentFull),
+        crate::stream::SealOutcome::SealedOnly { .. }
+    ));
+    drop(pin);
+    let successor = stream.try_create_deferred_successor().unwrap();
+    assert_eq!(successor.new_extent_capacity, 400);
+    assert_eq!(successor.new_extent_id, ExtentId(2));
+    assert!(!stream.has_deferred_successor());
+}
