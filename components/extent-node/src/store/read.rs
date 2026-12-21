@@ -121,6 +121,20 @@ impl ExtentNodeStore {
                             clamped_max,
                             effective_max_bytes,
                         )
+                    } else if snap.view.storage_class == common::types::StorageClass::Memory
+                        && explicit_s3_key.is_none()
+                        && snap.view.extents.first().is_some_and(|oldest| {
+                            extent_id.0 < oldest.id.0 && offset.0 < oldest.start_offset.0
+                        })
+                    {
+                        // This replica cannot serve the prefix. Other replicas and
+                        // the committed StreamManager floor remain authoritative.
+                        return Frame::error_from_request(
+                            &frame,
+                            ErrorCode::InvalidOffset,
+                            "offset precedes the local Memory window",
+                            extent_id,
+                        );
                     } else {
                         Err(common::errors::InternalSnafu {
                             message: format!(

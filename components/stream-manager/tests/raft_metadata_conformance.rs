@@ -764,3 +764,103 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
 
     sm.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_window_counts_real_extents_and_fences_old_epochs() {
+    let (sm, _dir) = start_single_raft_sm().await;
+    let store = sm.metadata_store().clone();
+    store
+        .register_node_with_incarnation("en-1", "10.0.0.1:9801", 5000, "az-1", "pg-1", 1)
+        .await
+        .unwrap();
+    let replicas = vec![("10.0.0.1:9801".to_string(), 0u8)];
+    for class in [
+        StorageClass::Memory,
+        StorageClass::S3,
+        StorageClass::JournalS3,
+    ] {
+        let (sid, _, _) = store
+            .create_stream_with_initial_extent(
+                &format!("window-{class:?}"),
+                1,
+                class,
+                TimestampType::CreateTime,
+                ExtentPolicy {
+                    cache: 2,
+                    ..Default::default()
+                },
+                0,
+                &replicas,
+                Epoch(1),
+                stream_manager::metadata::InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        for (id, from, to, next) in [(1, 0, 10, 2), (2, 10, 25, 3), (1, 0, 10, 2)] {
+            assert!(
+                store
+                    .record_extent_sealed(
+                        sid,
+                        Epoch(1),
+                        ExtentId(id),
+                        from,
+                        to,
+                        1,
+                        2,
+                        ExtentId(next),
+                        None
+                    )
+                    .await
+                    .unwrap()
+            );
+        }
+        let floor = store.get_stream(sid).await.unwrap().unwrap().trim_offset;
+        if class != StorageClass::Memory {
+            assert_eq!(floor, 0);
+            continue;
+        }
+        assert_eq!(floor, 10);
+        assert!(store.seek_extent(sid, 9).await.unwrap().is_none());
+        assert_eq!(
+            store.seek_extent(sid, 10).await.unwrap().unwrap().extent_id,
+            2
+        );
+        let (_, allocated) = store
+            .bump_epoch_and_seal_allocate(
+                sid,
+                Epoch(1),
+                ExtentId(3),
+                40,
+                3,
+                4,
+                &replicas,
+                &[],
+                &ProducerStateUpdate::Preserve,
+                stream_manager::metadata::InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        assert!(allocated.is_some());
+        assert!(
+            !store
+                .record_extent_sealed(
+                    sid,
+                    Epoch(1),
+                    ExtentId(8),
+                    100,
+                    110,
+                    5,
+                    6,
+                    ExtentId(9),
+                    None
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_stream(sid).await.unwrap().unwrap().trim_offset,
+            25
+        );
+    }
+    sm.stop().await;
+}

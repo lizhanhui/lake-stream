@@ -6,6 +6,43 @@ use sqlx::{Acquire, Row};
 use super::MySqlMetadataBackend;
 
 impl MySqlMetadataBackend {
+    /// The active extent occupies one cache slot. Count actual rows (IDs may
+    /// skip on epoch changes) while the caller holds the stream's epoch lock.
+    /// A late seal cannot move the retained prefix backwards. Keep history for
+    /// recovery and let metadata GC reclaim it independently.
+    pub(super) async fn advance_memory_trim_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
+        stream_id: StreamId,
+        row: &sqlx::mysql::MySqlRow,
+    ) -> Result<u64, StorageError> {
+        let trim = row.get::<u64, _>("trim_offset");
+        let cache = row.get::<u16, _>("cache_extents");
+        if row.get::<u8, _>("storage_class") != common::types::StorageClass::Memory.as_u8()
+            || cache == 0
+        {
+            return Ok(trim);
+        }
+        let start = sqlx::query_scalar::<_, i64>(
+            "SELECT start_offset FROM extent WHERE stream_id = ? ORDER BY extent_id DESC LIMIT 1 OFFSET ?",
+        )
+        .bind(stream_id.0)
+        .bind(u32::from(cache - 1))
+        .fetch_optional(&mut **tx)
+        .await.context(DatabaseSnafu { message: "find oldest retained Memory extent" })?
+        .unwrap_or(0).max(0) as u64;
+        if start > trim {
+            sqlx::query("UPDATE stream SET trim_offset = ? WHERE stream_id = ?")
+                .bind(start)
+                .bind(stream_id.0)
+                .execute(&mut **tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "advance Memory trim offset",
+                })?;
+        }
+        Ok(trim.max(start))
+    }
+
     /// Record an extent sealed notification from a Primary EN (autonomous extent creation).
     ///
     /// Handles out-of-order notifications gracefully:
@@ -47,7 +84,7 @@ impl MySqlMetadataBackend {
         })?;
 
         // Validate epoch matches current stream epoch.
-        let row = sqlx::query("SELECT epoch FROM stream WHERE stream_id = ? FOR UPDATE")
+        let row = sqlx::query("SELECT epoch, trim_offset, storage_class, cache_extents FROM stream WHERE stream_id = ? FOR UPDATE")
             .bind(stream_id.0)
             .fetch_optional(&mut *tx)
             .await
@@ -55,17 +92,14 @@ impl MySqlMetadataBackend {
                 message: "lock stream",
             })?;
 
-        if let Some(row) = row {
-            let current_epoch = Epoch(row.get::<i32, _>("epoch") as u32);
-            if epoch != current_epoch {
-                // Stale notification from an old epoch — skip and inform EN.
-                tx.commit()
-                    .await
-                    .context(DatabaseSnafu { message: "commit" })?;
-                return Ok(false);
-            }
-        } else {
+        let Some(row) = row else {
             return common::errors::UnknownStreamSnafu { stream_id }.fail();
+        };
+        if epoch != Epoch(row.get::<i32, _>("epoch") as u32) {
+            tx.commit()
+                .await
+                .context(DatabaseSnafu { message: "commit" })?;
+            return Ok(false);
         }
 
         let (eff_min_ts, eff_max_ts) = if end_offset > start_offset {
@@ -135,6 +169,8 @@ impl MySqlMetadataBackend {
             })?;
         }
 
+        Self::advance_memory_trim_tx(&mut tx, stream_id, &row).await?;
+
         if let Some(blob) = producer_state
             && !blob.is_empty()
         {
@@ -183,7 +219,7 @@ impl MySqlMetadataBackend {
         })?;
 
         let stream_row =
-            sqlx::query("SELECT epoch, trim_offset FROM stream WHERE stream_id = ? FOR UPDATE")
+            sqlx::query("SELECT epoch, trim_offset, storage_class, cache_extents FROM stream WHERE stream_id = ? FOR UPDATE")
                 .bind(stream_id.0)
                 .fetch_optional(&mut *tx)
                 .await
@@ -216,6 +252,7 @@ impl MySqlMetadataBackend {
             )
             .await?;
 
+        Self::advance_memory_trim_tx(&mut tx, stream_id, &stream_row).await?;
         if let common::producer_state::ProducerStateUpdate::Replace(opt_blob) = producer_state {
             let truncated = match opt_blob.as_deref() {
                 Some(blob) if !blob.is_empty() => {

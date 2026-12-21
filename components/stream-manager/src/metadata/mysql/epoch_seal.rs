@@ -166,7 +166,7 @@ impl MySqlMetadataBackend {
 
         // Step 1: Lock the stream row and fence on the observed epoch.
         let stream_row = sqlx::query(
-            "SELECT epoch, trim_offset, producer_state FROM stream WHERE stream_id = ? FOR UPDATE",
+            "SELECT epoch, trim_offset, storage_class, cache_extents, producer_state FROM stream WHERE stream_id = ? FOR UPDATE",
         )
         .bind(stream_id.0)
         .fetch_optional(&mut *tx)
@@ -355,6 +355,8 @@ impl MySqlMetadataBackend {
         .context(DatabaseSnafu {
             message: "insert successor extent",
         })?;
+
+        let trim_offset = Self::advance_memory_trim_tx(&mut tx, stream_id, &stream_row).await?;
 
         // Step 6: Insert stream_replica rows for (stream_id, new_epoch), snapshotting
         // each node's current process incarnation_id for in-place restart detection.

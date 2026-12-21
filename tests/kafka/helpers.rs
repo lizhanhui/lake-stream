@@ -30,7 +30,7 @@ pub(crate) struct TestCluster {
 }
 
 impl TestCluster {
-    pub(crate) async fn start(num_brokers: usize) -> Self {
+    pub(crate) async fn start(num_brokers: usize, cache_extents: u16) -> Self {
         support::init_logging("warn");
         let sm_cfg = StreamManagerConfig {
             bind_ip: "127.0.0.1".into(),
@@ -77,6 +77,7 @@ impl TestCluster {
                 heartbeat_interval_ms: 500,
                 broker_ttl_ms: 3_000,
                 default_replication_factor: 2,
+                default_cache_extents: cache_extents,
                 default_storage_class: StorageClass::Memory.as_u8(), // StorageClass::Memory for fast hermetic tests
                 group_initial_rebalance_delay_ms: 30,
                 ..Default::default()
