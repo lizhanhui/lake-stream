@@ -418,7 +418,11 @@ impl ExtentNodeStore {
                     )
                     .await;
                 if let Some(outcome) = outcome
-                    && !matches!(outcome, crate::stream::SealOutcome::Skipped)
+                    && !matches!(
+                        outcome,
+                        crate::stream::SealOutcome::Skipped
+                            | crate::stream::SealOutcome::DownstreamBusy
+                    )
                 {
                     self.dispatch_seal_outcome(stream_id, &outcome);
                 }

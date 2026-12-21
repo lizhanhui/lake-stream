@@ -6,6 +6,7 @@ use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
+use super::AppendOutcome;
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
@@ -29,7 +30,7 @@ impl ExtentNodeStore {
         raw_payload: Bytes,
         response_tx: Option<Sender<Frame>>,
         received_at: Option<Instant>,
-    ) -> (Option<Frame>, bool) {
+    ) -> (Option<Frame>, AppendOutcome) {
         let view = stream.view();
         if view.is_epoch_sealed(epoch) {
             let extent_id = view
@@ -46,9 +47,9 @@ impl ExtentNodeStore {
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         }
         let Some(replica) = view.primary_replica_at(epoch).cloned() else {
             let err = Frame::append_ack_error(
@@ -61,9 +62,9 @@ impl ExtentNodeStore {
             );
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         };
         drop(view);
         self.do_append_raw_batch_and_respond_with_replica(
@@ -97,7 +98,7 @@ impl ExtentNodeStore {
         raw_payload: Bytes,
         response_tx: Option<Sender<Frame>>,
         received_at: Option<Instant>,
-    ) -> (Option<Frame>, bool) {
+    ) -> (Option<Frame>, AppendOutcome) {
         if entry_count == 0 {
             let err = Frame::append_ack_error(
                 request_id,
@@ -109,9 +110,9 @@ impl ExtentNodeStore {
             );
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         }
         if !sequences.is_empty() && sequences.len() != entry_count as usize {
             let err = Frame::append_ack_error(
@@ -127,9 +128,9 @@ impl ExtentNodeStore {
             );
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(err);
-                return (None, false);
+                return (None, AppendOutcome::Completed);
             }
-            return (Some(err), false);
+            return (Some(err), AppendOutcome::Completed);
         }
 
         let mut view = stream.view_full();
@@ -151,9 +152,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(ref tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::Completed);
             }
         };
 
@@ -210,9 +211,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(ref tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return (None, false);
+                        return (None, AppendOutcome::Completed);
                     }
-                    return (Some(err), false);
+                    return (Some(err), AppendOutcome::Completed);
                 }
                 Ok(BatchSequencePlan::AllDuplicate {
                     first_base_offset,
@@ -253,9 +254,9 @@ impl ExtentNodeStore {
                         }
                         if let Some(ref tx) = response_tx {
                             let _ = tx.try_send(ack);
-                            return (None, false);
+                            return (None, AppendOutcome::Completed);
                         }
-                        return (Some(ack), false);
+                        return (Some(ack), AppendOutcome::Completed);
                     }
                     if let Some(ref resp_tx) = response_tx {
                         let aq = stream.init_ack_queue(
@@ -290,7 +291,7 @@ impl ExtentNodeStore {
                         });
                         aq.try_drain_quorum();
                     }
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
                 Ok(BatchSequencePlan::PrefixDuplicate {
                     skip_count,
@@ -314,9 +315,9 @@ impl ExtentNodeStore {
                         );
                         if let Some(ref tx) = response_tx {
                             let _ = tx.try_send(err);
-                            return (None, false);
+                            return (None, AppendOutcome::Completed);
                         }
-                        return (Some(err), false);
+                        return (Some(err), AppendOutcome::Completed);
                     }
                     self.metrics.record_idempotent_duplicate();
                     let split_byte = byte_offsets[skip_count];
@@ -353,9 +354,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(ref tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return (None, false);
+                        return (None, AppendOutcome::Completed);
                     }
-                    return (Some(err), false);
+                    return (Some(err), AppendOutcome::Completed);
                 }
             }
         } else {
@@ -371,9 +372,9 @@ impl ExtentNodeStore {
                 let err = Self::admission_error(stream, request_id, epoch);
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::DownstreamDenied);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::DownstreamDenied);
             }
         };
         let log_append_ts = match ts_type {
@@ -411,7 +412,7 @@ impl ExtentNodeStore {
 
         let (extent_id, batch_result, arena_slice) = match try_write(state) {
             Ok(v) => v,
-            Err(StorageError::ExtentFull { .. }) => return (None, true),
+            Err(StorageError::ExtentFull { .. }) => return (None, AppendOutcome::ExtentFull),
             Err(StorageError::ExtentImmutable { extent_id, .. }) => {
                 if view.deferred_successor.is_some()
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
@@ -427,9 +428,9 @@ impl ExtentNodeStore {
                             );
                             if let Some(ref tx) = response_tx {
                                 let _ = tx.try_send(err);
-                                return (None, false);
+                                return (None, AppendOutcome::Completed);
                             }
-                            return (Some(err), false);
+                            return (Some(err), AppendOutcome::Completed);
                         }
                     }
                 } else {
@@ -439,9 +440,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(ref tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return (None, false);
+                        return (None, AppendOutcome::Completed);
                     }
-                    return (Some(err), false);
+                    return (Some(err), AppendOutcome::Completed);
                 }
             }
             Err(e) => {
@@ -455,9 +456,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(ref tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::Completed);
             }
         };
 
@@ -504,9 +505,9 @@ impl ExtentNodeStore {
                     Frame::append_ack_error(request_id, stream_id, epoch, extent_id, code, &msg);
                 if let Some(ref tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return (None, false);
+                    return (None, AppendOutcome::Completed);
                 }
-                return (Some(err), false);
+                return (Some(err), AppendOutcome::Completed);
             }
         }
 
@@ -570,9 +571,9 @@ impl ExtentNodeStore {
             }
             if let Some(ref tx) = response_tx {
                 let _ = tx.try_send(ack);
-                (None, false)
+                (None, AppendOutcome::Completed)
             } else {
-                (Some(ack), false)
+                (Some(ack), AppendOutcome::Completed)
             }
         } else {
             if let Some(ref resp_tx) = response_tx {
@@ -632,7 +633,7 @@ impl ExtentNodeStore {
                 stream.forward_reserved(&view, extent_id, Some(epoch), forward_batch, &mut permits);
             }
 
-            (None, false)
+            (None, AppendOutcome::Completed)
         }
     }
 }

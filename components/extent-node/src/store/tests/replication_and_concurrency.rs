@@ -996,6 +996,34 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
     assert!(!reg.is_error_response());
 
     let (fwd_tx, mut fwd_rx) = crate::downstream::DownstreamSender::test_channel(64);
+    let collector = tokio::spawn(async move {
+        let mut frames = Vec::new();
+        while let Some(qf) = fwd_rx.recv().await {
+            frames.push(qf.into_frame());
+        }
+        let mut forward_batches = Vec::new();
+        for frame in frames {
+            if let VariableHeader::ForwardBatch {
+                start_offset,
+                entry_count,
+                offset_span,
+                ..
+            } = &frame.variable_header
+            {
+                let mut enc = bytes::BytesMut::new();
+                frame
+                    .try_encode(&mut enc)
+                    .expect("coalesced ForwardBatch must fit within MAX_FRAME_BODY_LEN");
+                assert!(
+                    enc.len() <= 8 * 1024 * 1024,
+                    "coalesced ForwardBatch should stay bounded (got {}B)",
+                    enc.len()
+                );
+                forward_batches.push((*start_offset, *entry_count, *offset_span));
+            }
+        }
+        forward_batches
+    });
     let job_payload = Bytes::from(vec![0xABu8; 3 * 1024 * 1024]); // 3 MiB each -> 5 jobs = 15 MiB > 8 MiB cap
     {
         let guard = store.streams.pin();
@@ -1025,30 +1053,14 @@ async fn drain_follower_jobs_caps_coalesced_forward_batch_wire_size() {
     let seals = store.drain_follower_jobs(stream_id).await;
     assert!(seals.is_empty());
 
-    let mut forward_batches = Vec::new();
-    while let Ok(qf) = fwd_rx.try_recv() {
-        let Some(ref frame) = qf.frame else {
-            continue;
-        };
-        if let VariableHeader::ForwardBatch {
-            start_offset,
-            entry_count,
-            offset_span,
-            ..
-        } = &frame.variable_header
-        {
-            let mut enc = bytes::BytesMut::new();
-            frame
-                .try_encode(&mut enc)
-                .expect("coalesced ForwardBatch must fit within MAX_FRAME_BODY_LEN");
-            assert!(
-                enc.len() <= 8 * 1024 * 1024,
-                "coalesced ForwardBatch should stay bounded (got {}B)",
-                enc.len()
-            );
-            forward_batches.push((*start_offset, *entry_count, *offset_span));
-        }
+    {
+        let guard = store.streams.pin();
+        guard
+            .get(&stream_id)
+            .unwrap()
+            .set_downstream_txs(Vec::new());
     }
+    let forward_batches = collector.await.expect("collector task");
 
     assert_eq!(
         forward_batches,
@@ -2161,4 +2173,200 @@ async fn rf3_downstream_denial_preserves_offsets_sequences_and_init() {
     assert_eq!(err.error_code(), ErrorCode::SealRequired as u16);
     assert_eq!(stream.max_offset(), Offset(2));
     assert!(a.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn sealed_epoch_does_not_return_downstream_busy_or_increment_denials() {
+    use crate::downstream::DownstreamSender;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(904);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 2);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 4096;
+    config.policy.max_capacity = 4096;
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    let (tx, _rx) = DownstreamSender::test_channel(1);
+    stream.set_downstream_txs(vec![tx.clone()]);
+    tx.try_send(Frame::system_tick(sid, epoch)).unwrap();
+    assert_eq!(tx.denials(), 0);
+
+    // Fence the epoch while the downstream channel is completely full.
+    stream.mark_epoch_sealed(epoch);
+    assert!(matches!(
+        store.seal_and_create(sid, SealReason::ExtentFull),
+        crate::stream::SealOutcome::Skipped
+    ));
+    assert_eq!(tx.denials(), 0);
+}
+
+#[tokio::test]
+async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(905);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 2);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 128;
+    config.policy.max_capacity = 128;
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    // 16-slot channel with 304B byte budget:
+    // After committing f0 (80B payload -> 80B charged, 96B framed in 128B extent 1),
+    // rollover sends ForwardChecksum (64B) so 144B are queued (160B free).
+    // On extent 2 (needs init = 64B), ff0 (100B payload -> 164B total > 160B free)
+    // is denied, while ff1 (16B payload -> 128B total <= 160B free) would fit
+    // if the post-rollover retry loop failed to stop on ff0's denial.
+    let (tx, mut rx) = DownstreamSender::channel(16, 304);
+    stream.set_downstream_txs(vec![tx.clone()]);
+
+    let make_append = |request_id, seq, payload: &'static [u8]| {
+        Frame::new(
+            VariableHeader::Append {
+                request_id,
+                stream_id: sid,
+                epoch,
+                offset_span: 1,
+                timestamp_ms: 0,
+                sequence: EntrySequence {
+                    producer_id: 77,
+                    producer_epoch: 0,
+                    base_sequence: seq,
+                },
+            },
+            Some(Bytes::from_static(payload)),
+        )
+    };
+    let f0 = make_append(10, 0, &[b'a'; 80]);
+    assert!(store.handle_frame(f0, None).await.is_none());
+    let f1 = make_append(11, 1, &[b'b'; 100]);
+    let f2 = make_append(12, 2, &[b'c'; 16]);
+    let responses = store.handle_append_batch_inner(&[f1, f2], None).await;
+    assert_eq!(responses.len(), 2);
+    assert_eq!(responses[0].request_id(), 11);
+    assert_eq!(
+        responses[0].error_code(),
+        ErrorCode::ResourceExhausted as u16
+    );
+    assert_eq!(responses[1].request_id(), 12);
+    assert_eq!(
+        responses[1].error_code(),
+        ErrorCode::ResourceExhausted as u16
+    );
+    assert_eq!(stream.max_offset(), Offset(1));
+
+    // Drain rx so we can test multi-job AppendBatch drain ordering cleanly.
+    while rx.try_recv().is_ok() {}
+    // Seed 144B in the channel (160B free out of 304B).
+    // Extent 2 still needs init (64B).
+    // job0: AppendBatch with 116B raw payload (116 + 64 = 180B > 160B free) -> denied.
+    // job1: AppendBatch with 20B raw payload (64 + 64 = 128B <= 160B free) -> must also be denied.
+    tx.try_send(Frame::new(
+        VariableHeader::ForwardChecksum {
+            stream_id: sid,
+            extent_id: ExtentId(99),
+            epoch,
+            checksum: 0,
+            committed_bytes: 144,
+        },
+        Some(Bytes::from_static(&[0u8; 144])),
+    ))
+    .unwrap();
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::channel(8);
+    stream.in_flight().store(2, Ordering::Release);
+    stream
+        .job_tx()
+        .send(crate::store::StreamJob::Append(crate::store::AppendJob {
+            request_id: 20,
+            stream_id: sid,
+            epoch,
+            entry_count: 1,
+            offset_span: 0,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+            sequences: vec![EntrySequence {
+                producer_id: 77,
+                producer_epoch: 0,
+                base_sequence: 1,
+            }],
+            payload: pack_test_batch_entries(&[(&[b'x'; 100], 0, 1)]),
+            response_tx: Some(resp_tx.clone()),
+            received_at: None,
+        }))
+        .unwrap();
+    stream
+        .job_tx()
+        .send(crate::store::StreamJob::Append(crate::store::AppendJob {
+            request_id: 21,
+            stream_id: sid,
+            epoch,
+            entry_count: 1,
+            offset_span: 0,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+            sequences: vec![EntrySequence {
+                producer_id: 77,
+                producer_epoch: 0,
+                base_sequence: 2,
+            }],
+            payload: pack_test_batch_entries(&[(b"tiny", 0, 1)]),
+            response_tx: Some(resp_tx),
+            received_at: None,
+        }))
+        .unwrap();
+
+    let seals = store.drain_follower_jobs(sid).await;
+    assert!(seals.is_empty());
+    let r0 = resp_rx.try_recv().expect("job0 response");
+    let r1 = resp_rx.try_recv().expect("job1 response");
+    assert_eq!(r0.request_id(), 20);
+    assert_eq!(r0.error_code(), ErrorCode::ResourceExhausted as u16);
+    assert_eq!(r1.request_id(), 21);
+    assert_eq!(r1.error_code(), ErrorCode::ResourceExhausted as u16);
+    assert_eq!(stream.max_offset(), Offset(1));
 }

@@ -281,7 +281,7 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
     );
     counter_u64!(
         "en_downstream_dropped_frames_total",
-        "Replication frames dropped because DownstreamPool channel frame or byte budget was full.",
+        "Dropped downstream replication frames (e.g. failed terminal checksum fan-out).",
         s.downstream_dropped_frames_total
     );
     counter_u64!(

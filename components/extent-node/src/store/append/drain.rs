@@ -9,6 +9,7 @@ use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
+use super::AppendOutcome;
 use crate::ack_queue::PendingAck;
 use crate::extent::ENTRY_HEADER_SIZE;
 use crate::metrics::EnLatencyPhase;
@@ -17,6 +18,12 @@ use crate::store::{AppendJob, ExtentNodeStore, ReplicaInfo, StreamJob, StreamOps
 use crate::stream::{
     OwnedLeaderGuard, SealOutcome, SealReason, Stream, StreamView, StreamWriterState,
 };
+
+enum DrainRunOutcome {
+    Completed,
+    ExtentFull(usize),
+    DownstreamDenied,
+}
 
 impl ExtentNodeStore {
     /// Submit a high-priority per-stream control/housekeeping operation through
@@ -244,36 +251,51 @@ impl ExtentNodeStore {
                     }
                     if let Some(replica) = view.primary_replica_at(run_epoch).cloned() {
                         drop(view);
-                        let full_offset = self.drain_single_append_run(
+                        match self.drain_single_append_run(
                             stream,
                             state,
                             &replica,
                             stream_id,
                             run_epoch,
                             &batch[idx..run_end],
-                        );
-                        if let Some(rel_full) = full_offset {
-                            let abs_full = idx + rel_full;
-                            if just_sealed && abs_full == cursor {
-                                let ff = &batch[abs_full];
-                                let err = Frame::append_ack_error(
-                                    ff.request_id,
-                                    ff.stream_id,
-                                    ff.epoch,
-                                    ExtentId(0),
-                                    ErrorCode::PayloadTooLarge,
-                                    "payload exceeds extent capacity after seal and retry",
-                                );
-                                if let Some(ref tx) = ff.response_tx {
-                                    let _ = tx.try_send(err);
+                        ) {
+                            DrainRunOutcome::ExtentFull(rel_full) => {
+                                let abs_full = idx + rel_full;
+                                if just_sealed && abs_full == cursor {
+                                    let ff = &batch[abs_full];
+                                    let err = Frame::append_ack_error(
+                                        ff.request_id,
+                                        ff.stream_id,
+                                        ff.epoch,
+                                        ExtentId(0),
+                                        ErrorCode::PayloadTooLarge,
+                                        "payload exceeds extent capacity after seal and retry",
+                                    );
+                                    if let Some(ref tx) = ff.response_tx {
+                                        let _ = tx.try_send(err);
+                                    }
+                                    cursor = abs_full + 1;
+                                    idx = cursor;
+                                    just_sealed = false;
+                                    continue;
                                 }
-                                cursor = abs_full + 1;
-                                idx = cursor;
-                                just_sealed = false;
-                                continue;
+                                extent_full_at = Some(abs_full);
+                                break;
                             }
-                            extent_full_at = Some(abs_full);
-                            break;
+                            DrainRunOutcome::DownstreamDenied => {
+                                // The unaccepted suffix must not overtake its denied head.
+                                for pending in &batch[run_end..] {
+                                    if let Some(ref tx) = pending.response_tx {
+                                        let _ = tx.try_send(Self::admission_error(
+                                            stream,
+                                            pending.request_id,
+                                            pending.epoch,
+                                        ));
+                                    }
+                                }
+                                return;
+                            }
+                            DrainRunOutcome::Completed => {}
                         }
                         idx = run_end;
                         just_sealed = false;
@@ -354,7 +376,7 @@ impl ExtentNodeStore {
                 };
                 drop(view);
 
-                let (_, extent_full) = if job.entry_count > 0 {
+                let (_, outcome) = if job.entry_count > 0 {
                     self.do_append_raw_batch_and_respond_with_replica(
                         stream,
                         state,
@@ -384,30 +406,46 @@ impl ExtentNodeStore {
                         job.received_at,
                     )
                 };
-                if extent_full {
-                    if just_sealed && idx == cursor {
-                        if job.entry_count > 1 {
-                            extent_full_at = Some(idx);
-                            break;
+                match outcome {
+                    AppendOutcome::DownstreamDenied => {
+                        // The unaccepted suffix must not overtake its denied head.
+                        for pending in &batch[idx + 1..] {
+                            if let Some(ref tx) = pending.response_tx {
+                                let _ = tx.try_send(Self::admission_error(
+                                    stream,
+                                    pending.request_id,
+                                    pending.epoch,
+                                ));
+                            }
                         }
-                        let err = Frame::append_ack_error(
-                            job.request_id,
-                            job.stream_id,
-                            job.epoch,
-                            ExtentId(0),
-                            ErrorCode::PayloadTooLarge,
-                            "payload exceeds extent capacity after seal and retry",
-                        );
-                        if let Some(ref tx) = job.response_tx {
-                            let _ = tx.try_send(err);
-                        }
-                        cursor = idx + 1;
-                        idx = cursor;
-                        just_sealed = false;
-                        continue;
+                        return;
                     }
-                    extent_full_at = Some(idx);
-                    break;
+                    AppendOutcome::ExtentFull => {
+                        if just_sealed && idx == cursor {
+                            if job.entry_count > 1 {
+                                extent_full_at = Some(idx);
+                                break;
+                            }
+                            let err = Frame::append_ack_error(
+                                job.request_id,
+                                job.stream_id,
+                                job.epoch,
+                                ExtentId(0),
+                                ErrorCode::PayloadTooLarge,
+                                "payload exceeds extent capacity after seal and retry",
+                            );
+                            if let Some(ref tx) = job.response_tx {
+                                let _ = tx.try_send(err);
+                            }
+                            cursor = idx + 1;
+                            idx = cursor;
+                            just_sealed = false;
+                            continue;
+                        }
+                        extent_full_at = Some(idx);
+                        break;
+                    }
+                    AppendOutcome::Completed => {}
                 }
                 idx += 1;
                 just_sealed = false;
@@ -510,7 +548,7 @@ impl ExtentNodeStore {
         stream_id: StreamId,
         epoch: Epoch,
         jobs: &[AppendJob],
-    ) -> Option<usize> {
+    ) -> DrainRunOutcome {
         let mut view: Arc<StreamView> = stream.view_full();
         if view.deferred_successor.is_some()
             && self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
@@ -556,6 +594,7 @@ impl ExtentNodeStore {
         let mut committed: SmallVec<[CommittedJob; 32]> = SmallVec::with_capacity(jobs.len());
         let mut deferred_events: SmallVec<[DeferredJobEvent; 4]> = SmallVec::new();
         let mut full_at: Option<usize> = None;
+        let mut denied = false;
         let mut batch_total_span = 0u32;
         let mut batch_arena_slice: Option<Bytes> = None;
         let mut reservation = None;
@@ -576,7 +615,7 @@ impl ExtentNodeStore {
                     let _ = tx.try_send(err);
                 }
             }
-            return None;
+            return DrainRunOutcome::Completed;
         };
 
         let mut deferred = state.active_writer_mut().unwrap().begin_deferred_batch();
@@ -662,6 +701,7 @@ impl ExtentNodeStore {
                         frame: Box::new(Self::admission_error(stream, pending.request_id, epoch)),
                     });
                 }
+                denied = true;
                 break;
             }
             let job_journal_res = if uses_journal {
@@ -1030,6 +1070,12 @@ impl ExtentNodeStore {
             }
         }
 
-        full_at
+        if denied {
+            DrainRunOutcome::DownstreamDenied
+        } else if let Some(idx) = full_at {
+            DrainRunOutcome::ExtentFull(idx)
+        } else {
+            DrainRunOutcome::Completed
+        }
     }
 }

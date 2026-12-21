@@ -13,25 +13,50 @@ use crate::stream::{
 impl ExtentNodeStore {
     /// Seal the active extent and create a new one under exclusive single-writer
     /// ownership of `stream`.
+    fn seal_reason_due(&self, stream: &Stream, reason: SealReason) -> bool {
+        match reason {
+            SealReason::IdleShrink => {
+                let shrink_threshold = jittered_threshold(stream.id, self.idle_shrink_threshold);
+                stream.should_idle_shrink(shrink_threshold)
+            }
+            SealReason::TimeBasedFlush => {
+                let flush_threshold = jittered_threshold(stream.id, self.flush_interval);
+                stream.should_time_based_flush(flush_threshold)
+            }
+            SealReason::ExtentFull | SealReason::JournalReclaim => true,
+        }
+    }
+
     pub(crate) fn seal_and_create_on_stream(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
         reason: SealReason,
     ) -> SealOutcome {
-        // Reserve checksum (and possibly init) before sealing. A split
-        // request already owns all of its control slots.
+        // Reserve checksum (and possibly init) before sealing. Check epoch,
+        // role, active extent state, and tick thresholds first so fenced or
+        // skipped seals never mask `EpochSealed` or inflate denial counters.
         let (targets, frames) = {
             let view = stream.view();
+            let epoch = view.epoch;
+            if view.is_epoch_sealed(epoch) || view.primary_replica_at(epoch).is_none() {
+                return SealOutcome::Skipped;
+            }
             let Some(active) = view.extents.last() else {
                 return SealOutcome::Skipped;
             };
+            if active.state() != common::types::ExtentState::Mutable {
+                return SealOutcome::Skipped;
+            }
             // A view pins retired arenas. Only keep the senders across rollover.
             (
                 view.downstream_txs.clone(),
                 1 + usize::from(active.needs_init_forward()),
             )
         };
+        if !self.seal_reason_due(stream, reason) {
+            return SealOutcome::Skipped;
+        }
         let Ok(mut permits) = crate::downstream::Fanout::reserve(
             &targets,
             frames,
@@ -58,20 +83,8 @@ impl ExtentNodeStore {
                 return SealOutcome::Skipped;
             }
         }
-        match reason {
-            SealReason::IdleShrink => {
-                let shrink_threshold = jittered_threshold(stream_id, self.idle_shrink_threshold);
-                if !stream.should_idle_shrink(shrink_threshold) {
-                    return SealOutcome::Skipped;
-                }
-            }
-            SealReason::TimeBasedFlush => {
-                let flush_threshold = jittered_threshold(stream_id, self.flush_interval);
-                if !stream.should_time_based_flush(flush_threshold) {
-                    return SealOutcome::Skipped;
-                }
-            }
-            SealReason::ExtentFull | SealReason::JournalReclaim => {}
+        if !self.seal_reason_due(stream, reason) {
+            return SealOutcome::Skipped;
         }
 
         let init = {
