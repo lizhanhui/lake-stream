@@ -367,11 +367,9 @@ impl ClusterClient {
         let deadline = Instant::now() + timeout;
         let mut delay = Duration::from_millis(2);
         let timeout_err = || {
-            InternalSnafu {
-                message: format!(
-                    "timed out waiting for stream {stream_id} to become ready after {}ms",
-                    timeout.as_millis()
-                ),
+            common::errors::StreamReadyTimeoutSnafu {
+                stream_id,
+                timeout_ms: timeout.as_millis(),
             }
             .build()
         };

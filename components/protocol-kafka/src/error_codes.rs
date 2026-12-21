@@ -84,6 +84,7 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
             | StorageError::UnknownOpcode { .. } => INVALID_REQUEST,
             StorageError::Network { .. }
             | StorageError::Io { .. }
+            | StorageError::StreamReadyTimeout { .. }
             | StorageError::ReplicationTimeout { .. }
             | StorageError::ResourceExhausted { .. } => REQUEST_TIMED_OUT,
             _ => UNKNOWN_SERVER_ERROR,
@@ -104,6 +105,27 @@ mod tests {
     };
 
     use common::types::{Epoch, ExtentId, StreamId};
+
+    #[test]
+    fn readiness_deadline_but_not_internal_errors_is_retriable() {
+        let timeout = common::errors::StreamReadyTimeoutSnafu {
+            stream_id: StreamId(17),
+            timeout_ms: 2000_u128,
+        }
+        .build();
+        let internal = common::errors::InternalSnafu {
+            message: timeout.to_string(),
+        }
+        .build();
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(timeout)),
+            REQUEST_TIMED_OUT
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&BrokerError::from(internal)),
+            UNKNOWN_SERVER_ERROR
+        );
+    }
 
     #[test]
     fn maps_transient_storage_errors_to_retriable_kafka_codes() {
