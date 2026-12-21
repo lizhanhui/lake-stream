@@ -1,5 +1,11 @@
 # Performance qualification — S3 and JournalS3
 
+## Live Kafka benchmark validation
+
+Rebuild `kafka_cluster` together with the profiling harness. In `BENCH_MODE=both`, the driver samples each partition once a second, independently of the reporting interval. A partition with acknowledged records outstanding and no deliveries for 10 seconds fails the run, even if other partitions are progressing or it later recovers. Idle, caught-up partitions are allowed. The `LIVE CHECK` line reports stalled partitions, offset discontinuities, skipped offsets and peak sampled per-partition lag (acknowledged minus delivered records). An offset reset that skips records is a failed live measurement, not a throughput improvement. Both role summaries must report nonzero deliveries and zero errors. The harness rejects live reports missing validation; single-role runs need only their requested role.
+
+`Memory` intentionally drops overflow. Its retention window includes the active extent. After rollover is committed, `ListOffsets(EARLIEST)` reports the oldest retained offset and older Fetch requests return `OFFSET_OUT_OF_RANGE`. Use a dedicated topic and size the cache for expected lag, or use durable storage when the consumer must replay older records.
+
 ## Kafka Fetch rollover smoke · 2026-12-20 UTC+8
 
 **Both final 120-second RF=3 checks passed.** Four brokers, 100 partitions, JournalS3 and Shanghai COS. Across the eight broker logs there were no `Fetch failed` or `Produce failed` entries. Both drivers reported zero producer errors, consumer errors and reconnects. The harness verified journal use in each run.
