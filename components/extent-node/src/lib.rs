@@ -323,6 +323,22 @@ impl ExtentNode {
             &metric_labels,
         );
 
+        // Keep cross-stream reclamation independent of ACK deadlines and idle TTLs.
+        if store.arena_budget.max_bytes() != 0 {
+            let reclaim_store = Arc::clone(&store);
+            let mut shutdown = shutdown_tx.subscribe();
+            task_handles.push(tokio::spawn(async move {
+                let mut timer = interval(Duration::from_millis(500));
+                timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = shutdown.recv() => break,
+                        _ = timer.tick() => reclaim_store.reclaim_spares().await,
+                    }
+                }
+            }));
+        }
+
         // Spawn idle-shrink task: injects system tick appends for idle streams.
         // Tick frames flow through the normal handle_append path, participating
         // in leader election and using the same seal-and-create machinery.

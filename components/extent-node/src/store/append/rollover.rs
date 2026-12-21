@@ -628,6 +628,10 @@ impl ExtentNodeStore {
                 let res = self.resume_deferred_successor_inner(stream, state);
                 let _ = reply.send(res);
             }
+            StreamOps::ReleaseSpares { reply } => {
+                stream.release_spares(state);
+                let _ = reply.send(());
+            }
             StreamOps::EvictExpiredFlushed { ttl, reply } => {
                 let count = stream.evict_expired_flushed_extents_with_state(state, ttl);
                 let _ = reply.send(count);

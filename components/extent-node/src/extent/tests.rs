@@ -968,3 +968,19 @@ fn replicate_raw_batch_is_atomic_on_reject_and_matches_multi_span_index() {
     );
     assert_eq!(replica.try_verify_checksum(), Some(true));
 }
+
+#[test]
+fn standby_respects_projected_headroom_and_hysteresis() {
+    let budget = std::sync::Arc::new(super::ArenaBudget::new(100));
+    let demand = budget.try_reserve(65).unwrap();
+    let spare = budget.try_reserve_standby(10).unwrap();
+    assert!(budget.try_reserve_standby(1).is_none());
+    drop(spare);
+    assert!(budget.try_reserve_standby(1).is_none());
+    let required = budget.try_reserve(35).unwrap();
+    assert!(budget.try_reserve(1).is_none());
+    drop((demand, required));
+    assert!(budget.take_reclaim_request());
+    assert!(budget.try_reserve_standby(70).is_some());
+    assert_eq!(budget.reserved_bytes(), 0);
+}

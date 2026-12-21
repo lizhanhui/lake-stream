@@ -201,6 +201,24 @@ pub fn init_otlp_metrics(
         |s| s.process_rss_bytes
     );
     obs_u64_gauge!(
+        "en_memory_arena_reserved_bytes",
+        "Capacity charged to the atomic arena budget including pins and pending allocations.",
+        "By",
+        |s| s.arena_reserved_bytes
+    );
+    obs_u64_gauge!(
+        "en_memory_arena_demand_denials",
+        "Demand reservation attempts denied by the arena budget.",
+        "{attempt}",
+        |s| s.arena_demand_denials
+    );
+    obs_u64_gauge!(
+        "en_memory_arena_standby_denials",
+        "Speculative reservation attempts suppressed for headroom.",
+        "{attempt}",
+        |s| s.arena_standby_denials
+    );
+    obs_u64_gauge!(
         "en_memory_budget_bytes",
         "Configured arena memory budget",
         "By",

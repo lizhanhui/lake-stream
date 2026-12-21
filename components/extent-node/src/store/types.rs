@@ -236,6 +236,9 @@ pub(crate) enum StreamOps {
     ResumeDeferredSuccessor {
         reply: oneshot::Sender<Option<SealNotification>>,
     },
+    ReleaseSpares {
+        reply: oneshot::Sender<()>,
+    },
     EvictExpiredFlushed {
         ttl: Duration,
         reply: oneshot::Sender<usize>,
