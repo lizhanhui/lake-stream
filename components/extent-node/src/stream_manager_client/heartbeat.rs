@@ -90,38 +90,36 @@ impl StreamManagerClient {
                     request_id: session.alloc_request_id(),
                     node_id: session.registration.node_id.clone(),
                     metrics,
-                },
-                Some(
-                    rpc::arena::ArenaReport {
+                    arena: common::types::ArenaReport {
                         limit: store.arena_budget.max_bytes(),
                         windows: store.arena_budget.minimum_windows(),
-                    }
-                    .encode(),
-                ),
+                    },
+                },
+                None,
             );
 
             match session
                 .send_request_with_timeout(hb_frame, rpc_request_timeout, true)
                 .await
             {
-                Ok((_, resp, _))
-                    if matches!(resp.variable_header, VariableHeader::HeartbeatAck { .. }) =>
-                {
-                    store.arena_budget.update_peer_growth(
-                        resp.payload
-                            .as_deref()
-                            .and_then(rpc::arena::decode_hints)
-                            .unwrap_or_default(),
-                    );
-                }
-                Ok((client, resp, addr)) => {
-                    warn!(
-                        "unexpected heartbeat response from StreamManager {addr}: {:?} ({}); failing over session",
-                        resp.variable_header,
-                        resp.error_message()
-                    );
-                    session.invalidate(&client).await;
-                }
+                Ok((client, resp, addr)) => match resp.variable_header {
+                    VariableHeader::HeartbeatAck { arena_hints, .. } => {
+                        store.arena_budget.update_peer_growth(
+                            arena_hints
+                                .into_iter()
+                                .map(|hint| (hint.addr, hint.multiplier))
+                                .collect(),
+                        );
+                    }
+                    _ => {
+                        warn!(
+                            "unexpected heartbeat response from StreamManager {addr}: {:?} ({}); failing over session",
+                            resp.variable_header,
+                            resp.error_message()
+                        );
+                        session.invalidate(&client).await;
+                    }
+                },
                 Err(e) => {
                     warn!("StreamManager heartbeat failed: {e}");
                 }

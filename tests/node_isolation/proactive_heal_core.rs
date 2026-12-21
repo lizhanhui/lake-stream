@@ -472,9 +472,13 @@ async fn heal_sweeper_fences_stale_epoch_and_backs_off_on_skipped_no_spare() {
                         VariableHeader::Connect { request_id, .. } => {
                             Frame::new(VariableHeader::ConnectAck { request_id }, None)
                         }
-                        VariableHeader::Heartbeat { request_id, .. } => {
-                            Frame::new(VariableHeader::HeartbeatAck { request_id }, None)
-                        }
+                        VariableHeader::Heartbeat { request_id, .. } => Frame::new(
+                            VariableHeader::HeartbeatAck {
+                                request_id,
+                                arena_hints: Vec::new(),
+                            },
+                            None,
+                        ),
                         VariableHeader::Disconnect { request_id, .. } => {
                             Frame::new(VariableHeader::DisconnectAck { request_id }, None)
                         }

@@ -514,6 +514,8 @@ impl Stream {
         state.enable_extent_pool = false;
         state.downstream_txs.clear();
         state.deferred_successor = None;
+        state.rollover_floor = 0;
+        state.memory_window = None;
         let extents: Vec<crate::extent::Extent> = state.extents.drain(..).collect();
         let writers = std::mem::take(&mut state.writers);
         let mut pool = std::mem::take(&mut state.extent_pool);

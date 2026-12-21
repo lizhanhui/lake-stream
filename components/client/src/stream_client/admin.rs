@@ -58,6 +58,7 @@ impl StreamClient {
                 request_id: self.alloc_request_id(),
                 node_id: node_id.to_string(),
                 metrics: *metrics,
+                arena: common::types::ArenaReport::default(),
             },
             None,
         );

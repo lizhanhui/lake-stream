@@ -170,7 +170,7 @@ impl ArenaBudget {
     }
 
     pub(crate) fn growth_limit(&self, peers: &[String]) -> u32 {
-        let local = rpc::arena::ArenaReport {
+        let local = common::types::ArenaReport {
             limit: self.max_bytes(),
             windows: self.minimum_windows(),
         };
@@ -220,6 +220,7 @@ impl ArenaBudget {
         loop {
             let max = self.max_bytes();
             let next = cur.checked_add(bytes)?;
+            let mut resumed_spares = false;
             if standby && max != 0 {
                 // Check the projected total on every CAS retry. Concurrent warmups
                 // must not consume the headroom reserved for demand allocations.
@@ -231,9 +232,7 @@ impl ArenaBudget {
                     self.standby_denials.fetch_add(1, Ordering::Relaxed);
                     return None;
                 }
-                if paused {
-                    self.suppress_spares.store(false, Ordering::Release);
-                }
+                resumed_spares = paused;
             }
             if max > 0 && next > max {
                 self.demand_denials.fetch_add(1, Ordering::Relaxed);
@@ -247,6 +246,9 @@ impl ArenaBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
+                    if resumed_spares {
+                        self.suppress_spares.store(false, Ordering::Release);
+                    }
                     return Some(ArenaReservation {
                         budget: Arc::clone(self),
                         bytes,

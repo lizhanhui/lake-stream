@@ -463,6 +463,40 @@ pub struct NodeMetrics {
     pub bytes_written_per_sec: u64,
 }
 
+/// Volatile Memory-class arena capacity advice carried in `Heartbeat` metadata.
+/// Not persisted in Raft or MySQL `NodeMetrics`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArenaReport {
+    /// Configured per-node `max_memory_bytes` (`0` = unlimited).
+    pub limit: u64,
+    /// Sum of minimum retained windows across hosted Memory replicas on this node.
+    pub windows: u64,
+}
+
+impl ArenaReport {
+    pub fn remaining(self) -> u64 {
+        if self.limit == 0 {
+            u64::MAX
+        } else {
+            self.limit.saturating_sub(self.windows)
+        }
+    }
+
+    pub fn multiplier(self) -> u32 {
+        if self.limit == 0 || self.windows == 0 {
+            return u32::MAX;
+        }
+        ((self.limit - self.limit.div_ceil(4)) / self.windows).clamp(1, u64::from(u32::MAX)) as u32
+    }
+}
+
+/// Per-replica growth multiplier returned in `HeartbeatAck` metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaHint {
+    pub addr: String,
+    pub multiplier: u32,
+}
+
 /// Detailed status of an ExtentNode returned by `DescribeNode` / `UnisolateNode`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct NodeDetail {
@@ -864,5 +898,33 @@ impl ErrorCode {
             17 => Some(ErrorCode::StreamAlreadyExists),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_report_replica_density_tiers_and_remaining() {
+        for (count, min, tier) in [
+            (25, 8, 64),
+            (50, 8, 32),
+            (125, 8, 16),
+            (250, 8, 8),
+            (500, 4, 4),
+        ] {
+            let report = ArenaReport {
+                limit: 12 * 1024,
+                windows: count * 4 * min,
+            };
+            assert_eq!(report.remaining(), report.limit - report.windows);
+            assert_eq!(
+                (min as u32 * report.multiplier()).min(64).ilog2(),
+                (tier as u32).ilog2()
+            );
+        }
+        assert_eq!(ArenaReport::default().remaining(), u64::MAX);
+        assert_eq!(ArenaReport::default().multiplier(), u32::MAX);
     }
 }

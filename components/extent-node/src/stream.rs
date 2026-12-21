@@ -692,6 +692,9 @@ impl Stream {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        if self.prealloc_in_flight.load(Ordering::Acquire) {
+            return;
+        }
         // A fixed-size, explicitly pooled stream may warm its next admitted
         // retention slot before pressure sets in. This is not an extra slot.
         let within_window = {

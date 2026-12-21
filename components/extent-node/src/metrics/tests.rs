@@ -93,6 +93,8 @@ async fn collect_and_serve_prometheus_metrics_endpoint() {
     assert!(resp.contains(
         "en_memory_arena_active_bytes{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\"} 4096"
     ));
+    assert!(resp.contains("# TYPE en_memory_arena_demand_denials_total counter"));
+    assert!(resp.contains("# TYPE en_memory_arena_standby_denials_total counter"));
     assert!(resp.contains(
         "en_streams_total{node_id=\"en-test-1\",az=\"az-1\",pg=\"pg-1\",role=\"primary\"} 1"
     ));

@@ -805,3 +805,28 @@ async fn memory_deferred_retry_preserves_single_raw_entry_size() {
     assert_eq!(successor.new_extent_id, ExtentId(2));
     assert!(!stream.has_deferred_successor());
 }
+
+#[tokio::test]
+async fn memory_delete_releases_window_inline_even_with_external_stream_ref() {
+    let mut store = ExtentNodeStore::new();
+    store.set_max_memory_bytes(2048);
+    assert!(!register_memory(&store, 1, 0).await.is_error_response());
+    assert_eq!(store.arena_budget.minimum_windows(), 1024);
+
+    // Simulate a concurrent reader / reclamation task holding an Arc<Stream>.
+    let held_ref = store.streams.pin().get(&StreamId(1)).unwrap().clone();
+    let resp = store
+        .handle_delete_stream(Frame::new(
+            VariableHeader::DeleteStream {
+                request_id: 99,
+                stream_id: StreamId(1),
+                s3_keys: Vec::new(),
+            },
+            None,
+        ))
+        .await;
+    assert!(!resp.is_error_response());
+    // Must release immediately on the inline delete path, before `held_ref` drops.
+    assert_eq!(store.arena_budget.minimum_windows(), 0);
+    drop(held_ref);
+}

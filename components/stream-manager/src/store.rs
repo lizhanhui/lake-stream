@@ -1,5 +1,5 @@
 type ArenaReports =
-    std::collections::HashMap<String, (std::time::Instant, rpc::arena::ArenaReport)>;
+    std::collections::HashMap<String, (std::time::Instant, common::types::ArenaReport)>;
 
 mod epoch_reconciler;
 mod extent_updates_and_flush;
