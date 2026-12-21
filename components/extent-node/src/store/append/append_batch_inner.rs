@@ -180,10 +180,7 @@ impl ExtentNodeStore {
                 let max_cap = view.max_extent_capacity;
                 let ts_type = view.timestamp_type;
                 let trim_offset = view.trim_offset;
-                let log_append_ts = match ts_type {
-                    TimestampType::LogAppendTime => stream.next_timestamp_ms(),
-                    TimestampType::CreateTime => 0,
-                };
+                let mut log_append_ts = None;
                 let any_seq_enabled = frames.iter().any(|f| {
                     matches!(
                         f.variable_header,
@@ -209,6 +206,7 @@ impl ExtentNodeStore {
                 let mut deferred_non_success: SmallVec<[DeferredNonSuccess; 4]> = SmallVec::new();
                 let mut batch_arena_slice: Option<Bytes> = None;
                 let mut batch_total_span = 0u32;
+                let mut reservation = None;
                 let mut batch_journal_res: Option<journal::JournalReservation<'_>> = None;
                 let mut journal_submit_failed = false;
 
@@ -221,7 +219,7 @@ impl ExtentNodeStore {
                     };
                     let mut deferred = state.active_writer_mut().unwrap().begin_deferred_batch();
 
-                    for frame in frames {
+                    for (frame_idx, frame) in frames.iter().enumerate() {
                         let request_id = frame.request_id();
                         let (offset_span, req_ts, sequence) = match frame.variable_header {
                             VariableHeader::Append {
@@ -318,6 +316,30 @@ impl ExtentNodeStore {
                             continue;
                         }
 
+                        // One ForwardBatch per writer turn. Only charge once a new
+                        // entry survives validation; unused upper-bound bytes are refunded.
+                        if view.has_secondaries()
+                            && reservation
+                                .get_or_insert_with(|| {
+                                    let bytes: usize = frames[frame_idx..]
+                                        .iter()
+                                        .map(|f| {
+                                            f.payload.as_ref().map_or(0, Bytes::len)
+                                                + crate::extent::ENTRY_HEADER_SIZE
+                                        })
+                                        .sum();
+                                    view.reserve_forward(bytes)
+                                })
+                                .is_err()
+                        {
+                            // The unaccepted suffix must not overtake its denied head.
+                            for pending in &frames[frame_idx..] {
+                                deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
+                                    Self::admission_error(stream, pending.request_id(), epoch),
+                                )));
+                            }
+                            break;
+                        }
                         let frame_journal_res = if uses_journal {
                             let raw_len = crate::extent::ENTRY_HEADER_SIZE + payload_len;
                             let seq_cnt = usize::from(sequence.is_enabled());
@@ -345,7 +367,9 @@ impl ExtentNodeStore {
                         };
 
                         let effective_ts = match ts_type {
-                            TimestampType::LogAppendTime => log_append_ts,
+                            TimestampType::LogAppendTime => {
+                                *log_append_ts.get_or_insert_with(|| stream.next_timestamp_ms())
+                            }
                             TimestampType::CreateTime => req_ts,
                         };
 
@@ -697,11 +721,16 @@ impl ExtentNodeStore {
                                 },
                                 batch_arena_slice,
                             );
-                            stream.send_forward_batch_with_init_view(
+                            let mut permits = reservation
+                                .take()
+                                .expect("new entries have a reservation")
+                                .expect("denied entries cannot be published");
+                            stream.forward_reserved(
                                 &view,
                                 batch_extent_id,
-                                epoch,
-                                std::iter::once(forward_batch),
+                                Some(epoch),
+                                forward_batch,
+                                &mut permits,
                             );
                         }
                     }
@@ -783,15 +812,18 @@ impl ExtentNodeStore {
                             }
                             break;
                         }
-                        SealOutcome::Skipped => {
-                            let (err_code, err_msg) = if stream.is_epoch_sealed(epoch) {
-                                (ErrorCode::EpochSealed, "epoch is sealed")
-                            } else {
-                                (
-                                    ErrorCode::EpochSealed,
-                                    "extent full: eviction blocked, seal required",
-                                )
-                            };
+                        SealOutcome::Skipped | SealOutcome::DownstreamBusy => {
+                            let (err_code, err_msg) =
+                                if matches!(outcome, SealOutcome::DownstreamBusy) {
+                                    Self::admission_failure(&stream)
+                                } else if stream.is_epoch_sealed(epoch) {
+                                    (ErrorCode::EpochSealed, "epoch is sealed")
+                                } else {
+                                    (
+                                        ErrorCode::EpochSealed,
+                                        "extent full: eviction blocked, seal required",
+                                    )
+                                };
                             for ff in &failed_frames[cursor..] {
                                 let err = Frame::append_ack_error(
                                     ff.request_id,

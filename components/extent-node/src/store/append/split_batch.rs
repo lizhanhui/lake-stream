@@ -109,10 +109,7 @@ impl ExtentNodeStore {
 
         let view = stream.view_full();
         let ts_type = view.timestamp_type;
-        let log_append_ts = match ts_type {
-            TimestampType::LogAppendTime => stream.next_timestamp_ms(),
-            TimestampType::CreateTime => 0,
-        };
+        let mut log_append_ts = None;
         let trim_offset = view.trim_offset;
 
         let has_idempotent_seqs = entries.iter().any(|(_, _, _, s)| s.is_enabled());
@@ -264,6 +261,58 @@ impl ExtentNodeStore {
             }
         }
 
+        // No partial credit failure after a prefix has been accepted. Simulate
+        // packing at the minimum successor capacity: larger tiers can only
+        // reduce the number of checksum/init pairs required.
+        let targets = view.downstream_txs.clone();
+        let mut permits = crate::downstream::Fanout::default();
+        if !targets.is_empty() {
+            let active = view.extents.last().expect("split retry has a fresh extent");
+            let mut free =
+                (active.capacity() as usize).saturating_sub(active.bytes_written() as usize);
+            let mut controls = usize::from(active.needs_init_forward());
+            let mut bytes = 0;
+            for (payload, ..) in &entries[skip_count..] {
+                let framed = crate::extent::ENTRY_HEADER_SIZE + payload.len();
+                if framed > free {
+                    controls += 2;
+                    free = (view.min_extent_capacity as usize).max(framed);
+                }
+                free -= framed;
+                bytes += crate::downstream::charge(payload.len());
+            }
+            let frames = entries.len() - skip_count + controls;
+            let total = bytes + controls * crate::downstream::charge(0);
+            // Retrying cannot make an intrinsically oversized split fit. Only
+            // one indivisible frame (+ init) qualifies for the idle exception.
+            if targets.iter().any(|tx| !tx.can_fit_split(frames, total)) {
+                let err = Frame::append_ack_error(
+                    request_id,
+                    stream_id,
+                    epoch,
+                    ExtentId(0),
+                    ErrorCode::PayloadTooLarge,
+                    "split batch exceeds downstream shard capacity; reduce batch size",
+                );
+                if let Some(tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return None;
+                }
+                return Some(err);
+            }
+            match crate::downstream::Fanout::reserve(&targets, frames, total, false) {
+                Ok(reserved) => permits = reserved,
+                Err(_) => {
+                    let err = Self::admission_error(stream, request_id, epoch);
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return None;
+                    }
+                    return Some(err);
+                }
+            }
+        }
+        drop(view);
         let mut last_offset = Offset(0);
         let mut last_extent_id = ExtentId(0);
 
@@ -315,7 +364,9 @@ impl ExtentNodeStore {
                 };
 
                 let effective_ts = match ts_type {
-                    TimestampType::LogAppendTime => log_append_ts,
+                    TimestampType::LogAppendTime => {
+                        *log_append_ts.get_or_insert_with(|| stream.next_timestamp_ms())
+                    }
                     TimestampType::CreateTime => req_ts,
                 };
                 match stream.try_append_active_with_state(state, rec.as_ref(), span, effective_ts) {
@@ -396,7 +447,7 @@ impl ExtentNodeStore {
                                 },
                                 Some(rec.clone()),
                             );
-                            self.send_forward_with_init(stream, fwd);
+                            stream.forward_reserved(&cur_view, eid, Some(epoch), fwd, &mut permits);
                         }
                         if base_offset.is_none() {
                             base_offset = Some(res.offset);
@@ -407,8 +458,12 @@ impl ExtentNodeStore {
                     }
                     Err(StorageError::ExtentFull { .. }) if !retried_after_seal => {
                         state.require_entry(rec.len());
-                        let outcome =
-                            self.seal_and_create_on_stream(stream, state, SealReason::ExtentFull);
+                        let outcome = self.seal_with_permits(
+                            stream,
+                            state,
+                            SealReason::ExtentFull,
+                            &mut permits,
+                        );
                         match outcome {
                             SealOutcome::RolledOver(_) => {
                                 extra_seals.push(outcome);
@@ -432,6 +487,9 @@ impl ExtentNodeStore {
                                     return None;
                                 }
                                 return Some(err);
+                            }
+                            SealOutcome::DownstreamBusy => {
+                                unreachable!("split holds checksum permits")
                             }
                             SealOutcome::Skipped => {
                                 let err = Frame::append_ack_error(

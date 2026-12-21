@@ -571,6 +571,11 @@ impl ExtentWriter {
 }
 
 impl Extent {
+    /// Admission must not consume the one-shot marker on a failed reservation.
+    pub(crate) fn needs_init_forward(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_INIT_FORWARD != 0
+    }
+
     /// Atomically check and clear the `FLAG_INIT_FORWARD` bit.
     /// Returns `true` if the flag was set (i.e., caller should prepend ForwardInitExtent).
     pub fn take_init_forward(&self) -> bool {

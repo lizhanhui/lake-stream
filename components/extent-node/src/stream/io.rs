@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use bytes::Bytes;
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentId, Offset, StreamRecord};
@@ -8,7 +6,7 @@ use rpc::frame::Frame;
 
 use super::pipeline::StreamWriterState;
 use super::{PrimaryTimestampLookup, ReplicateBatchResult, Stream, StreamView};
-use crate::downstream::{DownstreamSendError, DownstreamSender};
+use crate::downstream::{DownstreamSendError, Fanout, charge};
 use crate::extent::{AppendResult, ExtentWriter};
 
 /// Outcome of a single-entry Secondary replication applied under single-writer ownership.
@@ -363,98 +361,18 @@ impl Stream {
         ))
     }
 
-    fn log_downstream_full(&self, label: &str) {
-        const DROP_LOG_INTERVAL_MS: u64 = 1_000;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let prev_ms = self.last_drop_log_ms.load(Ordering::Relaxed);
-        if now_ms.saturating_sub(prev_ms) >= DROP_LOG_INTERVAL_MS
-            && self
-                .last_drop_log_ms
-                .compare_exchange(prev_ms, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            let suppressed = self.suppressed_drop_logs.swap(0, Ordering::Relaxed);
-            if suppressed > 0 {
-                log::error!(
-                    "downstream channel full for stream={}, dropping {label} ({suppressed} similar drops suppressed; secondary will quarantine until epoch seal)",
-                    self.id,
-                );
-            } else {
-                log::error!(
-                    "downstream channel full for stream={}, dropping {label} (secondary will quarantine until epoch seal)",
-                    self.id,
-                );
-            }
-        } else {
-            self.suppressed_drop_logs.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn send_frame_to_all(&self, txs: &[DownstreamSender], frame: Frame, label: &str) {
-        let n = txs.len();
-        if n == 0 {
-            return;
-        }
-        for tx in &txs[..n - 1] {
-            if let Err(DownstreamSendError::Full) = tx.try_send(frame.clone()) {
-                self.log_downstream_full(label);
-            }
-        }
-        if let Err(DownstreamSendError::Full) = txs[n - 1].try_send(frame) {
-            self.log_downstream_full(label);
-        }
-    }
-
-    /// Push a single replication event using an already-loaded [`StreamView`].
-    #[inline]
-    pub(crate) fn send_forward_with_init_view(
+    pub(crate) fn forward_reserved(
         &self,
         view: &StreamView,
         extent_id: ExtentId,
         epoch: Option<Epoch>,
-        event: Frame,
+        frame: Frame,
+        permits: &mut Fanout<'_>,
     ) {
-        if view.downstream_txs.is_empty() {
-            return;
-        }
         if let Some(init) = self.build_init_forward_from_view(view, extent_id, epoch) {
-            self.send_frame_to_all(&view.downstream_txs, init, "ForwardInitExtent");
+            permits.send(init);
         }
-        self.send_frame_to_all(&view.downstream_txs, event, "forward frame");
-    }
-
-    /// Push a single replication event by loading [`StreamView`] (lock-free).
-    pub(crate) fn send_forward_with_init(
-        &self,
-        extent_id: ExtentId,
-        epoch: Option<Epoch>,
-        event: Frame,
-    ) {
-        let view = self.view.load();
-        self.send_forward_with_init_view(&view, extent_id, epoch, event);
-    }
-
-    /// Push a batch of replication frames using an already-loaded [`StreamView`].
-    #[inline]
-    pub(crate) fn send_forward_batch_with_init_view(
-        &self,
-        view: &StreamView,
-        extent_id: ExtentId,
-        epoch: Epoch,
-        frames: impl IntoIterator<Item = Frame>,
-    ) {
-        if view.downstream_txs.is_empty() {
-            return;
-        }
-        if let Some(init) = self.build_init_forward_from_view(view, extent_id, Some(epoch)) {
-            self.send_frame_to_all(&view.downstream_txs, init, "ForwardInitExtent");
-        }
-        for frame in frames {
-            self.send_frame_to_all(&view.downstream_txs, frame, "forward frame");
-        }
+        permits.send(frame);
     }
 
     // ── Lock-free read & timestamp lookup paths (zero RwLock) ──────────
@@ -649,5 +567,25 @@ impl Stream {
             .into_iter()
             .map(|r| r.payload)
             .collect())
+    }
+}
+
+impl StreamView {
+    /// The current owner may also resume a deferred successor before publishing.
+    pub(crate) fn reserve_forward(&self, len: usize) -> Result<Fanout<'_>, DownstreamSendError> {
+        let init = self.deferred_successor.is_some()
+            || self.extents.last().is_some_and(|e| e.needs_init_forward());
+        let controls = usize::from(init);
+        Fanout::reserve(
+            &self.downstream_txs,
+            1 + controls,
+            charge(len) + controls * charge(0),
+            false,
+        )
+    }
+
+    pub(crate) fn reserve_checksum(&self, id: ExtentId) -> Result<Fanout<'_>, DownstreamSendError> {
+        let frames = 1 + usize::from(self.find_extent(id).is_some_and(|e| e.needs_init_forward()));
+        Fanout::reserve(&self.downstream_txs, frames, frames * charge(0), true)
     }
 }

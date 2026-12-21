@@ -2019,3 +2019,146 @@ async fn concurrent_system_tick_append_and_seal_preserves_in_flight_exclusion() 
     assert_eq!(final_max, sealed_end);
     assert_eq!(final_in_flight, 0);
 }
+
+#[tokio::test]
+async fn rf3_downstream_denial_preserves_offsets_sequences_and_init() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(903);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 3);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 4096;
+    config.policy.max_capacity = 4096;
+    let registration = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into(), "peer-b".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(registration, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    let (fast, mut a) = DownstreamSender::test_channel(2);
+    let (slow, mut b) = DownstreamSender::test_channel(2);
+    stream.set_downstream_txs(vec![fast.clone(), slow.clone()]);
+    let filler = Frame::system_tick(sid, epoch);
+    slow.try_send(filler.clone()).unwrap();
+    slow.try_send(filler).unwrap();
+    let single = |sequence| {
+        Frame::new(
+            VariableHeader::Append {
+                request_id: 2,
+                stream_id: sid,
+                epoch,
+                offset_span: 1,
+                timestamp_ms: 0,
+                sequence: EntrySequence {
+                    producer_id: 88,
+                    producer_epoch: 0,
+                    base_sequence: sequence,
+                },
+            },
+            Some(Bytes::from_static(b"value")),
+        )
+    };
+    let raw = Frame::new(
+        VariableHeader::AppendBatch {
+            request_id: 3,
+            stream_id: sid,
+            epoch,
+            entry_count: 1,
+            sequences: vec![],
+        },
+        Some(pack_test_batch_entries(&[(b"raw", 0, 1)])),
+    );
+    for request in [single(0), raw.clone()] {
+        let err = store.handle_frame(request, None).await.unwrap();
+        assert_eq!(err.error_code(), ErrorCode::ResourceExhausted as u16);
+    }
+    let responses = store
+        .handle_append_batch_inner(&[single(0), single(1)], None)
+        .await;
+    assert_eq!(responses.len(), 2);
+    assert!(
+        responses
+            .iter()
+            .all(|response| response.error_code() == ErrorCode::ResourceExhausted as u16)
+    );
+    assert_eq!(stream.last_timestamp_ms(), 0);
+    assert!(matches!(
+        store.seal_and_create(sid, SealReason::ExtentFull),
+        crate::stream::SealOutcome::DownstreamBusy
+    ));
+    assert_eq!(stream.max_offset(), Offset(0));
+    assert!(a.try_recv().is_err());
+    assert_eq!(fast.queued_bytes(), 0);
+    drop(b.try_recv().unwrap());
+    drop(b.try_recv().unwrap());
+    assert!(store.handle_frame(single(0), None).await.is_none());
+    assert_eq!(stream.max_offset(), Offset(1));
+    for rx in [&mut a, &mut b] {
+        assert!(matches!(
+            rx.try_recv().unwrap().into_frame().variable_header,
+            VariableHeader::Forward {
+                offset: Offset(0),
+                ..
+            }
+        ));
+    }
+    assert!(
+        store
+            .seal_and_create(sid, SealReason::ExtentFull)
+            .into_rolled_over()
+            .is_some()
+    );
+    // One queued checksum leaves only one free slot: init + data must fail together.
+    let err = store.handle_frame(raw.clone(), None).await.unwrap();
+    assert_eq!(err.error_code(), ErrorCode::ResourceExhausted as u16);
+    assert_eq!(stream.max_offset(), Offset(1));
+    for rx in [&mut a, &mut b] {
+        assert!(matches!(
+            rx.try_recv().unwrap().into_frame().variable_header,
+            VariableHeader::ForwardChecksum { .. }
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+    assert!(store.handle_frame(raw, None).await.is_none());
+    for rx in [&mut a, &mut b] {
+        assert!(matches!(
+            rx.try_recv().unwrap().into_frame().variable_header,
+            VariableHeader::ForwardInitExtent {
+                extent_id: ExtentId(2),
+                ..
+            }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap().into_frame().variable_header,
+            VariableHeader::ForwardBatch {
+                start_offset: Offset(1),
+                ..
+            }
+        ));
+    }
+    assert_eq!(stream.max_offset(), Offset(2));
+    drop(b);
+    let err = store.handle_frame(single(1), None).await.unwrap();
+    assert_eq!(err.error_code(), ErrorCode::SealRequired as u16);
+    assert_eq!(stream.max_offset(), Offset(2));
+    assert!(a.try_recv().is_err());
+}

@@ -260,6 +260,26 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         s.idempotent_duplicates_total
     );
     counter_u64!(
+        "en_downstream_denials_total",
+        "Forward reservations denied before publication (not dropped frames).",
+        s.downstream_denials_total
+    );
+    gauge_u64!(
+        "en_downstream_throttled_shards",
+        "Shards currently withholding new append admissions.",
+        s.downstream_throttled_shards
+    );
+    gauge_u64!(
+        "en_downstream_max_shard_frames",
+        "Largest simultaneous frame occupancy of a downstream shard.",
+        s.downstream_max_shard_frames
+    );
+    gauge_u64!(
+        "en_downstream_max_shard_bytes",
+        "Largest charged bytes on one downstream shard, including writev.",
+        s.downstream_max_shard_bytes
+    );
+    counter_u64!(
         "en_downstream_dropped_frames_total",
         "Replication frames dropped because DownstreamPool channel frame or byte budget was full.",
         s.downstream_dropped_frames_total

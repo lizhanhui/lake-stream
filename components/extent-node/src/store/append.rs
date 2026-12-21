@@ -24,6 +24,24 @@ use crate::stream::{
 };
 
 impl ExtentNodeStore {
+    fn admission_failure(stream: &Stream) -> (ErrorCode, &'static str) {
+        // A TCP reconnect retains its channel. A dead writer does not: retrying
+        // the same cached sender cannot recover until registration replaces it.
+        if stream.view().downstream_txs.iter().any(|tx| tx.is_closed()) {
+            (ErrorCode::SealRequired, "downstream writer closed")
+        } else {
+            (
+                ErrorCode::ResourceExhausted,
+                "downstream replication backpressure",
+            )
+        }
+    }
+
+    fn admission_error(stream: &Stream, request_id: u32, epoch: Epoch) -> Frame {
+        let (code, message) = Self::admission_failure(stream);
+        Frame::append_ack_error(request_id, stream.id, epoch, ExtentId(0), code, message)
+    }
+
     /// Handle Append — pipelined group commit with stream-level leader election.
     pub(crate) async fn handle_append(
         &self,
@@ -373,6 +391,8 @@ impl ExtentNodeStore {
                 let (err_code, err_msg) = if matches!(seal_outcome, SealOutcome::SealedOnly { .. })
                 {
                     self.sealed_only_append_error()
+                } else if matches!(seal_outcome, SealOutcome::DownstreamBusy) {
+                    Self::admission_failure(&stream)
                 } else {
                     (
                         ErrorCode::EpochSealed,
@@ -749,6 +769,20 @@ impl ExtentNodeStore {
             }
             return (Some(err), false);
         }
+        // The writer owns the target set through publication. Keep its snapshot
+        // alive if a deferred successor replaces the active extent below.
+        let admission_view = &view.clone();
+        let mut permits = match admission_view.reserve_forward(payload_len) {
+            Ok(p) => p,
+            Err(_) => {
+                let err = Self::admission_error(stream, request_id, epoch);
+                if let Some(tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return (None, false);
+                }
+                return (Some(err), false);
+            }
+        };
         let timestamp_ms = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => req_timestamp_ms,
@@ -967,7 +1001,7 @@ impl ExtentNodeStore {
                     },
                     Some(payload.cloned().unwrap_or_default()),
                 );
-                stream.send_forward_with_init_view(&view, extent_id, Some(epoch), forward_frame);
+                stream.forward_reserved(&view, extent_id, Some(epoch), forward_frame, &mut permits);
             }
 
             (None, false)

@@ -421,10 +421,6 @@ pub struct Stream {
     /// Shared node-level atomic arena capacity budget.
     arena_budget: Arc<ArenaBudget>,
 
-    /// Rate-limiter state for `downstream channel full` drop logs (at most 1/sec per stream).
-    last_drop_log_ms: AtomicU64,
-    suppressed_drop_logs: AtomicU64,
-
     /// Epoch reconstructed from the local `JournalS3` ring-buffer on ExtentNode
     /// startup (`0` = none). Compared against the requested seal epoch so a live
     /// successor epoch `E + 1` on the same node never leaks `recovered_from_journal`.
@@ -480,8 +476,6 @@ impl Stream {
             max_extent_capacity: AtomicU32::new(DEFAULT_MAX_EXTENT_CAPACITY),
             has_producers: AtomicBool::new(false),
             arena_budget,
-            last_drop_log_ms: AtomicU64::new(0),
-            suppressed_drop_logs: AtomicU64::new(0),
             recovered_journal_epoch: AtomicU32::new(0),
             recovery_store: OnceLock::new(),
         }
@@ -805,6 +799,8 @@ pub enum SealOutcome {
         max_timestamp_ms: u64,
         epoch: Epoch,
     },
+    /// No mutation: a mandatory replication control could not be reserved.
+    DownstreamBusy,
     /// No seal occurred (not primary, already sealed, tick not due, or tick seal
     /// deferred while S3 backpressure / memory budget blocks allocation).
     Skipped,

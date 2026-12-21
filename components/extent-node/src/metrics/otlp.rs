@@ -399,6 +399,30 @@ pub fn init_otlp_metrics(
         |s| s.idempotent_duplicates_total
     );
     obs_u64_counter!(
+        "en_downstream_denials_total",
+        "Forward reservations denied before publication (not dropped frames).",
+        "1",
+        |s| s.downstream_denials_total
+    );
+    obs_u64_gauge!(
+        "en_downstream_throttled_shards",
+        "Shards currently withholding new append admissions.",
+        "1",
+        |s| s.downstream_throttled_shards
+    );
+    obs_u64_gauge!(
+        "en_downstream_max_shard_frames",
+        "Largest simultaneous frame occupancy of a downstream shard.",
+        "1",
+        |s| s.downstream_max_shard_frames
+    );
+    obs_u64_gauge!(
+        "en_downstream_max_shard_bytes",
+        "Largest charged bytes on one downstream shard, including writev.",
+        "By",
+        |s| s.downstream_max_shard_bytes
+    );
+    obs_u64_counter!(
         "en_downstream_dropped_frames_total",
         "Dropped downstream replication frames",
         "1",
