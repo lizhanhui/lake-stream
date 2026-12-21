@@ -56,6 +56,7 @@ class ClusterProfile:
     broker_storage_class: int = 1  # 0 = Memory, 1 = S3, 2 = JournalS3
     broker_num_partitions: int = 1
     broker_cache_extents: int = 4
+    broker_min_extent_capacity: int = 0
     broker_max_extent_capacity: int = 67_108_864
     apply_cpu_pin: bool = False
     raft_heartbeat_interval_ms: int = 150
@@ -321,6 +322,7 @@ def render_lake_broker_toml(
         f"default_replication_factor = {profile.broker_default_rf}",
         f"default_storage_class = {profile.broker_storage_class}",
         f"default_cache_extents = {profile.broker_cache_extents}",
+        f"default_min_extent_capacity = {profile.broker_min_extent_capacity}",
         f"default_max_extent_capacity = {profile.broker_max_extent_capacity}",
     ]
     return "\n".join(lines) + "\n"

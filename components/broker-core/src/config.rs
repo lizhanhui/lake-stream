@@ -179,6 +179,8 @@ pub struct BrokerConfig {
     /// `0` leaves Stream Manager's default (`4`). Memory streams only need `2`
     /// (the sealed extent plus the open successor); extra slots are retained history.
     pub default_cache_extents: u16,
+    /// Initial and minimum Kafka partition arena size. Zero uses the SM default (8 MiB).
+    pub default_min_extent_capacity: u32,
     /// Maximum extent capacity in bytes for Kafka partition streams.
     /// `0` leaves Stream Manager's default (256 MiB).
     pub default_max_extent_capacity: u32,
@@ -277,6 +279,7 @@ impl Default for BrokerConfig {
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,
             atg_max_extent_capacity: DEFAULT_ATG_MAX_EXTENT_CAPACITY,
             default_cache_extents: 0,
+            default_min_extent_capacity: 0,
             default_max_extent_capacity: 0,
             otlp_endpoint: None,
             stats_level: common::config::DEFAULT_STATS_LEVEL.to_string(),
@@ -380,6 +383,7 @@ impl BrokerConfig {
     pub fn partition_extent_policy(&self) -> ExtentPolicy {
         ExtentPolicy {
             cache: self.default_cache_extents,
+            min_capacity: self.default_min_extent_capacity,
             max_capacity: self.default_max_extent_capacity,
             ..ExtentPolicy::default()
         }
@@ -428,6 +432,10 @@ impl fmt::Debug for BrokerConfig {
             .field("mqtt_wss_port", &self.mqtt_wss_port)
             .field("atg_generalize_thresholds", &self.atg_generalize_thresholds)
             .field("default_cache_extents", &self.default_cache_extents)
+            .field(
+                "default_min_extent_capacity",
+                &self.default_min_extent_capacity,
+            )
             .field(
                 "default_max_extent_capacity",
                 &self.default_max_extent_capacity,
