@@ -1,3 +1,6 @@
+type ArenaReports =
+    std::collections::HashMap<String, (std::time::Instant, rpc::arena::ArenaReport)>;
+
 mod epoch_reconciler;
 mod extent_updates_and_flush;
 mod heal_replica;
@@ -427,6 +430,8 @@ pub struct StreamManagerStore {
     /// Leader-local `node_id -> addr` cache updated on `Connect` so `Heartbeat`
     /// can clear suspect entries in O(1) without querying metadata.
     node_addrs: Arc<parking_lot::Mutex<HashMap<String, String>>>,
+    /// Soft placement advice by replica address. Never persisted across leaders.
+    arena_reports: Arc<parking_lot::Mutex<ArenaReports>>,
     /// Immediate wake-up signal for [`crate::controller::run_controller`]
     /// (fired when an ExtentNode connects, disconnects, is isolated, or is unisolated).
     controller_wake: Arc<tokio::sync::Notify>,
@@ -474,6 +479,7 @@ impl StreamManagerStore {
             stale_flush_tracker: Arc::new(std::sync::Mutex::new(HashMap::new())),
             suspects,
             node_addrs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
+            arena_reports: Default::default(),
             controller_wake: Arc::new(tokio::sync::Notify::new()),
             transition_wake: Arc::new(tokio::sync::Notify::new()),
             sweep_guard: Arc::new(tokio::sync::Mutex::new(())),

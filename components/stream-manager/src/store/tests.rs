@@ -957,6 +957,60 @@ mod stream_gate_regressions {
         backend.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn memory_admission_limits_a_whole_placement_wave() {
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (addr, hits, task) = spawn_mock_en(0).await;
+        meta.register_node("en-1", &addr, 5000, "az-1", "pg-1")
+            .await
+            .unwrap();
+        let store = StreamManagerStore::new(meta.clone());
+        let policy = ExtentPolicy {
+            min_capacity: 256,
+            max_capacity: 2048,
+            cache: 4,
+            ..Default::default()
+        };
+        for name in ["first", "second"] {
+            meta.create_stream(
+                name,
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                policy,
+            )
+            .await
+            .unwrap();
+        }
+        let report = rpc::arena::ArenaReport {
+            limit: 2047,
+            windows: 0,
+        };
+        store
+            .arena_reports
+            .lock()
+            .insert(addr.clone(), (Instant::now(), report));
+        store.reconcile_sweep(16).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        store.arena_reports.lock().insert(
+            addr.clone(),
+            (
+                Instant::now(),
+                rpc::arena::ArenaReport {
+                    windows: 1024,
+                    ..report
+                },
+            ),
+        );
+        store.reconcile_sweep(16).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        store.arena_reports.lock().remove(&addr);
+        store.reconcile_sweep(16).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        task.abort();
+        backend.shutdown().await;
+    }
+
     /// Under `StreamPermit`, a pre-planned `Epoch(0)` placement whose planned
     /// replica became `Suspect` after the wave snapshot must be discarded in
     /// favor of a fresh `Allocator::pick_nodes` selection on healthy peers.
