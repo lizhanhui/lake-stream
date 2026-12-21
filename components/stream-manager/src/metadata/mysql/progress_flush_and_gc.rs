@@ -326,7 +326,7 @@ impl MySqlMetadataBackend {
 
         // Fence against concurrent epoch bumps (`CARBON-001`): never insert
         // reported extents for a superseded epoch after `stream.epoch` advanced.
-        let stream_row = sqlx::query("SELECT epoch FROM stream WHERE stream_id = ? FOR UPDATE")
+        let stream_row = sqlx::query("SELECT epoch, trim_offset, storage_class, cache_extents FROM stream WHERE stream_id = ? FOR UPDATE")
             .bind(stream_id.0)
             .fetch_optional(&mut *tx)
             .await
@@ -401,6 +401,7 @@ impl MySqlMetadataBackend {
             .context(DatabaseSnafu { message: "update stream_sequence" })?;
         }
 
+        Self::advance_memory_trim_tx(&mut tx, stream_id, &stream_row).await?;
         tx.commit()
             .await
             .context(DatabaseSnafu { message: "commit" })?;

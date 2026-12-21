@@ -39,6 +39,8 @@ pub(super) struct ApplyCtx<'a> {
     batch: &'a mut WriteBatch,
     counters: CountersRecord,
     inventory: ClusterInventorySnapshot,
+    // Memory extent changes in this command are not yet visible to RocksDB iterators.
+    memory_starts: BTreeMap<(u32, u32), Option<u64>>,
     now_ms: u64,
 }
 
@@ -65,6 +67,7 @@ impl<'a> ApplyCtx<'a> {
             batch,
             counters,
             inventory,
+            memory_starts: BTreeMap::new(),
             now_ms: effective_now_ms,
         };
         ctx.counters.last_stamped_ms = effective_now_ms;
@@ -151,12 +154,61 @@ impl<'a> ApplyCtx<'a> {
         Ok(out)
     }
 
+    /// Count actual rows, not extent IDs: epoch changes can leave gaps. Merge
+    /// this command's writes with only the newest retained rows from the DB.
+    fn advance_memory_trim(&self, stream: &mut StreamRecord) -> Result<bool, String> {
+        if stream.storage_class != StorageClass::Memory || stream.cache_extents == 0 {
+            return Ok(false);
+        }
+        let sid = stream.stream_id;
+        let slots = usize::from(stream.cache_extents);
+        let mut starts = BTreeMap::new();
+        for (&(_, eid), &start) in self.memory_starts.range((sid.0, 0)..=(sid.0, u32::MAX)) {
+            if let Some(start) = start {
+                starts.insert(eid, start);
+            }
+        }
+        let last = extent_key(sid, ExtentId(u32::MAX));
+        let iter = self.db.iterator_cf(
+            cf(self.db, CF_EXTENTS),
+            IteratorMode::From(&last, Direction::Reverse),
+        );
+        let mut remaining = slots;
+        for item in iter {
+            let (key, value) = item.map_err(|e| format!("read Memory window: {e}"))?;
+            if !key.starts_with(&extent_stream_prefix(sid)) {
+                break;
+            }
+            let ext = ExtentRecord::decode(&value).map_err(|e| e.to_string())?;
+            if !self.memory_starts.contains_key(&(sid.0, ext.extent_id.0)) {
+                starts.insert(ext.extent_id.0, ext.start_offset);
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if let Some(&start) = starts.values().rev().nth(slots - 1)
+            && start > stream.trim_offset
+        {
+            stream.trim_offset = start;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn put_extent(
         &mut self,
         old_opt: Option<&ExtentRecord>,
         new_ext: &ExtentRecord,
         storage_class: StorageClass,
     ) {
+        if storage_class == StorageClass::Memory {
+            self.memory_starts.insert(
+                (new_ext.stream_id.0, new_ext.extent_id.0),
+                Some(new_ext.start_offset),
+            );
+        }
         if let Some(old) = old_opt {
             self.adjust_extent_inv(old.state, -1);
             if matches!(old.state, ExtentState::Mutable | ExtentState::Immutable)
@@ -204,6 +256,10 @@ impl<'a> ApplyCtx<'a> {
     }
 
     fn delete_extent(&mut self, old: &ExtentRecord, storage_class: StorageClass) {
+        if storage_class == StorageClass::Memory {
+            self.memory_starts
+                .insert((old.stream_id.0, old.extent_id.0), None);
+        }
         self.batch.delete_cf(
             cf(self.db, CF_EXTENTS),
             extent_key(old.stream_id, old.extent_id),
@@ -1640,7 +1696,6 @@ fn apply_bump_epoch_and_seal_allocate(
     stream.next_extent_id = stream.next_extent_id.max(max_reconciled_eid) + 1;
     stream.updated_at_ms = ctx.now_ms;
     let new_extent_id = ExtentId(stream.next_extent_id);
-    ctx.put_stream(&stream, false);
 
     let successor = ExtentRecord {
         stream_id: sid,
@@ -1657,6 +1712,8 @@ fn apply_bump_epoch_and_seal_allocate(
         flushed_at_ms: None,
     };
     ctx.put_extent(None, &successor, stream.storage_class);
+    ctx.advance_memory_trim(&mut stream)?;
+    ctx.put_stream(&stream, false);
     ctx.put_replicas(sid, new_epoch, &nodes, true)?;
 
     if let Some(old) = old_advance {
@@ -1759,6 +1816,7 @@ fn apply_seal_epoch_only(
     ) {
         return Ok(RaftResponse::ErrInternal(msg));
     }
+    ctx.advance_memory_trim(&mut stream)?;
     stream.updated_at_ms = ctx.now_ms;
     ctx.put_stream(&stream, false);
 
@@ -1881,7 +1939,7 @@ fn apply_record_extent_sealed(
         stream_dirty = true;
     }
 
-    if stream_dirty {
+    if ctx.advance_memory_trim(&mut stream)? || stream_dirty {
         stream.updated_at_ms = ctx.now_ms;
         ctx.put_stream(&stream, false);
     }
@@ -2068,8 +2126,9 @@ fn apply_reconcile_extents(
         ctx.put_extent(orig.as_ref(), &updated, stream.storage_class);
     }
 
-    if max_extent_id > 0 && max_extent_id + 1 > stream.next_extent_id {
-        stream.next_extent_id = max_extent_id + 1;
+    let advanced = max_extent_id > 0 && max_extent_id + 1 > stream.next_extent_id;
+    if ctx.advance_memory_trim(&mut stream)? || advanced {
+        stream.next_extent_id = stream.next_extent_id.max(max_extent_id + 1);
         stream.updated_at_ms = ctx.now_ms;
         ctx.put_stream(&stream, false);
     }

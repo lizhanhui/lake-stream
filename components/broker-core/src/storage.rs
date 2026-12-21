@@ -590,6 +590,20 @@ impl PartitionLogManager {
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     continue;
                 }
+                Err(StorageError::InvalidOffset { .. }) if info.s3_key.is_none() => {
+                    // Memory eviction may precede the quorum seal notification.
+                    // Re-seek so only a committed floor can trigger a Kafka reset.
+                    cache.write().invalidate_extent(info.extent_id);
+                    let Some(delay) = delays.next() else {
+                        return crate::errors::FetchMetadataTimeoutSnafu {
+                            stream_id,
+                            offset: cursor,
+                        }
+                        .fail();
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    continue;
+                }
                 other => other?,
             };
             let epoch = info.epoch.0 as i32;
@@ -654,7 +668,7 @@ impl PartitionLogManager {
             }
             match res {
                 Ok(trim) => {
-                    state.trim_offset = trim;
+                    state.trim_offset = state.trim_offset.max(trim);
                     state.trim_state = TrimCacheState::Fresh(now);
                 }
                 Err(_) => {
@@ -670,11 +684,11 @@ impl PartitionLogManager {
         let cache = self.get_or_init_cache(stream_id);
         {
             let mut state = cache.write();
-            state.trim_offset = trim;
+            state.trim_offset = state.trim_offset.max(trim);
             state.trim_state = TrimCacheState::Fresh(Instant::now());
             state.trim_generation = state.trim_generation.wrapping_add(1);
+            Ok(state.trim_offset)
         }
-        Ok(trim)
     }
 
     /// Read raw LakeStream [`common::types::StreamRecord`] entries starting at `from_offset`

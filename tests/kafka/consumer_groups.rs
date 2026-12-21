@@ -46,7 +46,7 @@ use crate::support;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
-    let mut cluster = TestCluster::start(2).await;
+    let mut cluster = TestCluster::start(2, 0).await;
     let addr0 = cluster.broker_addr(0);
 
     let mut admin_cli = RawKafkaClient::connect(&addr0).await;

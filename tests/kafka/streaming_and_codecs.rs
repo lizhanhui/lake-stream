@@ -29,7 +29,7 @@ use crate::helpers::{RawKafkaClient, TestCluster, encode_batch};
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn test_confluent_kafka_e2e_admin_produce_consume_all_codecs() {
-    let cluster = TestCluster::start(2).await;
+    let cluster = TestCluster::start(2, 0).await;
     let bootstrap = cluster.bootstrap_servers();
 
     // 1. AdminClient: CreateTopics, ListTopics, DescribeTopics, DeleteTopics + immediate recreate.
@@ -224,7 +224,7 @@ async fn test_confluent_kafka_e2e_admin_produce_consume_all_codecs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
-    let cluster = TestCluster::start(1).await;
+    let cluster = TestCluster::start(1, 0).await;
     let addr = cluster.broker_addr(0);
     let mut client = RawKafkaClient::connect(&addr).await;
 

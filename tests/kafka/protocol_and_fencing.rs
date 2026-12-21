@@ -41,7 +41,7 @@ use crate::support;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn test_fencing_readiness_kip74_metrics_and_idempotence_opt_out() {
-    let cluster = TestCluster::start(1).await;
+    let cluster = TestCluster::start(1, 0).await;
     let addr = cluster.broker_addr(0);
     let broker_ctx = cluster.brokers[0].as_ref().unwrap().context().clone();
 

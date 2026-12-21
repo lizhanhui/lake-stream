@@ -357,14 +357,18 @@ async fn execute_fetch_pass(
                             code
                         );
                         has_error = true;
+                        let (low, high) = match e {
+                            BrokerError::OffsetOutOfRange { low, high, .. } => (low, high),
+                            _ => (-1, -1),
+                        };
                         let mut pd = PartitionData::default()
                             .with_partition_index(item.partition_index)
                             .with_error_code(code)
-                            .with_high_watermark(-1)
-                            .with_last_stable_offset(-1)
+                            .with_high_watermark(high)
+                            .with_last_stable_offset(high)
                             .with_records(None);
                         if api_version >= 5 {
-                            pd = pd.with_log_start_offset(-1);
+                            pd = pd.with_log_start_offset(low);
                         }
                         results_by_slot[slot] = Some(pd);
                     }

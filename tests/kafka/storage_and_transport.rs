@@ -1154,3 +1154,128 @@ async fn fetch_rollover_reseeks_until_successor_or_bounded_error() {
     manager.abort();
     node.abort();
 }
+
+/// A stale broker cache must not turn dropped Memory data into a retry loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn memory_rollover_exposes_retained_start_to_fetch_and_list_offsets() {
+    let cluster = crate::helpers::TestCluster::start(2, 1).await;
+    let mut writer = RawKafkaClient::connect(&cluster.broker_addr(0)).await;
+    let mut reader = RawKafkaClient::connect(&cluster.broker_addr(1)).await;
+    let name = TopicName(StrBytes::from_static_str("memory-window"));
+    let created: CreateTopicsResponse = writer
+        .call(
+            ApiKey::CreateTopics,
+            7,
+            &CreateTopicsRequest::default().with_topics(vec![
+                CreatableTopic::default()
+                    .with_name(name.clone())
+                    .with_num_partitions(1)
+                    .with_replication_factor(2),
+            ]),
+        )
+        .await;
+    assert_eq!(created.topics[0].error_code, 0);
+    let fetch = |offset| {
+        FetchRequest::default()
+            .with_max_wait_ms(0)
+            .with_min_bytes(0)
+            .with_max_bytes(1024 * 1024)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(name.clone())
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(offset)
+                            .with_partition_max_bytes(1024 * 1024),
+                    ]),
+            ])
+    };
+    let payload = "x".repeat(512 * 1024);
+    // Fifteen batches fit in the initial 8 MiB extent; the sixteenth rolls over.
+    for i in 0..16 {
+        let batch = encode_batch(&[(1000 + i, "k", &payload)], Compression::None);
+        let response: ProduceResponse = writer
+            .call(
+                ApiKey::Produce,
+                9,
+                &ProduceRequest::default()
+                    .with_acks(-1)
+                    .with_timeout_ms(5000)
+                    .with_topic_data(vec![
+                        TopicProduceData::default()
+                            .with_name(name.clone())
+                            .with_partition_data(vec![
+                                PartitionProduceData::default()
+                                    .with_index(0)
+                                    .with_records(Some(batch)),
+                            ]),
+                    ]),
+            )
+            .await;
+        assert_eq!(response.responses[0].partition_responses[0].error_code, 0);
+        if i == 0 {
+            let warm: FetchResponse = reader.call(ApiKey::Fetch, 12, &fetch(0)).await;
+            assert_eq!(warm.responses[0].partitions[0].error_code, 0);
+        }
+    }
+    let sid = cluster.brokers[0]
+        .as_ref()
+        .unwrap()
+        .context()
+        .catalog
+        .get_topic("memory-window")
+        .await
+        .unwrap()
+        .unwrap()
+        .stream_id_for_partition(0)
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cluster
+            .sm
+            .metadata_store()
+            .get_stream(sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .trim_offset
+            == 0
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rollover must publish the Memory floor");
+    let expired: FetchResponse = reader.call(ApiKey::Fetch, 12, &fetch(0)).await;
+    let pd = &expired.responses[0].partitions[0];
+    assert_eq!(
+        (pd.error_code, pd.log_start_offset, pd.high_watermark),
+        (1, 15, 16)
+    );
+    let earliest: ListOffsetsResponse = reader
+        .call(
+            ApiKey::ListOffsets,
+            6,
+            &ListOffsetsRequest::default().with_topics(vec![
+                ListOffsetsTopic::default()
+                    .with_name(name.clone())
+                    .with_partitions(vec![
+                        ListOffsetsPartition::default()
+                            .with_partition_index(0)
+                            .with_timestamp(-2),
+                    ]),
+            ]),
+        )
+        .await;
+    let start = &earliest.topics[0].partitions[0];
+    assert_eq!((start.error_code, start.offset), (0, 15));
+    let retained: FetchResponse = reader.call(ApiKey::Fetch, 12, &fetch(start.offset)).await;
+    let pd = &retained.responses[0].partitions[0];
+    assert_eq!(
+        (pd.error_code, pd.log_start_offset, pd.high_watermark),
+        (0, 15, 16)
+    );
+    assert!(!pd.records.as_ref().unwrap().is_empty());
+    cluster.stop().await;
+}
