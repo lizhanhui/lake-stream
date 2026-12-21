@@ -1,3 +1,4 @@
+pub mod arena;
 pub mod codec;
 pub mod frame;
 pub mod vectored;
