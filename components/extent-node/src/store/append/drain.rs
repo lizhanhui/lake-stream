@@ -25,6 +25,18 @@ enum DrainRunOutcome {
     DownstreamDenied,
 }
 
+fn deny_suffix(stream: &Stream, jobs: &[AppendJob]) {
+    for job in jobs {
+        if let Some(tx) = &job.response_tx {
+            let _ = tx.try_send(ExtentNodeStore::admission_error(
+                stream,
+                job.request_id,
+                job.epoch,
+            ));
+        }
+    }
+}
+
 impl ExtentNodeStore {
     /// Submit a high-priority per-stream control/housekeeping operation through
     /// `stream`'s single-writer `in_flight` pipeline.
@@ -284,15 +296,7 @@ impl ExtentNodeStore {
                             }
                             DrainRunOutcome::DownstreamDenied => {
                                 // The unaccepted suffix must not overtake its denied head.
-                                for pending in &batch[run_end..] {
-                                    if let Some(ref tx) = pending.response_tx {
-                                        let _ = tx.try_send(Self::admission_error(
-                                            stream,
-                                            pending.request_id,
-                                            pending.epoch,
-                                        ));
-                                    }
-                                }
+                                deny_suffix(stream, &batch[run_end..]);
                                 return;
                             }
                             DrainRunOutcome::Completed => {}
@@ -409,15 +413,7 @@ impl ExtentNodeStore {
                 match outcome {
                     AppendOutcome::DownstreamDenied => {
                         // The unaccepted suffix must not overtake its denied head.
-                        for pending in &batch[idx + 1..] {
-                            if let Some(ref tx) = pending.response_tx {
-                                let _ = tx.try_send(Self::admission_error(
-                                    stream,
-                                    pending.request_id,
-                                    pending.epoch,
-                                ));
-                            }
-                        }
+                        deny_suffix(stream, &batch[idx + 1..]);
                         return;
                     }
                     AppendOutcome::ExtentFull => {
@@ -455,7 +451,7 @@ impl ExtentNodeStore {
                 if just_sealed && index == cursor && batch[index].entry_count > 1 {
                     let job = &batch[index];
                     let mut extra: SmallVec<[SealOutcome; 2]> = SmallVec::new();
-                    let _ = self.append_split_raw_batch(
+                    let (_, outcome) = self.append_split_raw_batch(
                         stream,
                         state,
                         job.request_id,
@@ -469,6 +465,10 @@ impl ExtentNodeStore {
                         job.received_at,
                     );
                     notifications.extend(extra);
+                    if outcome == AppendOutcome::DownstreamDenied {
+                        deny_suffix(stream, &batch[index + 1..]);
+                        return;
+                    }
                     cursor = index + 1;
                     just_sealed = false;
                     continue;
@@ -503,15 +503,7 @@ impl ExtentNodeStore {
                         break;
                     }
                     SealOutcome::DownstreamBusy => {
-                        for job in &batch[index..] {
-                            if let Some(tx) = &job.response_tx {
-                                let _ = tx.try_send(Self::admission_error(
-                                    stream,
-                                    job.request_id,
-                                    job.epoch,
-                                ));
-                            }
-                        }
+                        deny_suffix(stream, &batch[index..]);
                         break;
                     }
                     SealOutcome::Skipped => {

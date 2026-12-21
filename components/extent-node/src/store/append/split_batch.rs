@@ -6,6 +6,7 @@ use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
+use super::AppendOutcome;
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
@@ -31,7 +32,7 @@ impl ExtentNodeStore {
         response_tx: Option<&Sender<Frame>>,
         extra_seals: &mut SmallVec<[SealOutcome; 2]>,
         received_at: Option<Instant>,
-    ) -> Option<Frame> {
+    ) -> (Option<Frame>, AppendOutcome) {
         let mut entries: SmallVec<[(Bytes, u64, u32, EntrySequence); 32]> =
             SmallVec::with_capacity(entry_count as usize);
         let mut pos = 0usize;
@@ -48,9 +49,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return None;
+                    return (None, AppendOutcome::Completed);
                 }
-                return Some(err);
+                return (Some(err), AppendOutcome::Completed);
             }
             let (len, ts, span) = crate::extent::decode_entry_header(&raw_payload[pos..]);
             if span == 0 {
@@ -64,9 +65,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return None;
+                    return (None, AppendOutcome::Completed);
                 }
-                return Some(err);
+                return (Some(err), AppendOutcome::Completed);
             }
             total_offset_span = match total_offset_span.checked_add(span) {
                 Some(v) => v,
@@ -81,9 +82,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return None;
+                        return (None, AppendOutcome::Completed);
                     }
-                    return Some(err);
+                    return (Some(err), AppendOutcome::Completed);
                 }
             };
             pos += crate::extent::ENTRY_HEADER_SIZE;
@@ -98,9 +99,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return None;
+                    return (None, AppendOutcome::Completed);
                 }
-                return Some(err);
+                return (Some(err), AppendOutcome::Completed);
             }
             let seq = sequences.get(idx).copied().unwrap_or(EntrySequence::NONE);
             entries.push((raw_payload.slice(pos..pos + len), ts, span, seq));
@@ -143,9 +144,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return None;
+                        return (None, AppendOutcome::Completed);
                     }
-                    return Some(err);
+                    return (Some(err), AppendOutcome::Completed);
                 }
                 Ok(BatchSequencePlan::AllDuplicate {
                     first_base_offset,
@@ -185,9 +186,9 @@ impl ExtentNodeStore {
                         }
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(ack);
-                            return None;
+                            return (None, AppendOutcome::Completed);
                         }
-                        return Some(ack);
+                        return (Some(ack), AppendOutcome::Completed);
                     }
                     if let Some(resp_tx) = response_tx
                         && let Some(replica) = replica
@@ -224,7 +225,7 @@ impl ExtentNodeStore {
                         });
                         aq.try_drain_quorum();
                     }
-                    return None;
+                    return (None, AppendOutcome::Completed);
                 }
                 Ok(BatchSequencePlan::PrefixDuplicate {
                     skip_count: sc,
@@ -248,9 +249,9 @@ impl ExtentNodeStore {
                         );
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(err);
-                            return None;
+                            return (None, AppendOutcome::Completed);
                         }
-                        return Some(err);
+                        return (Some(err), AppendOutcome::Completed);
                     }
                     self.metrics.record_idempotent_duplicate();
                     skip_count = sc;
@@ -296,9 +297,9 @@ impl ExtentNodeStore {
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return None;
+                    return (None, AppendOutcome::Completed);
                 }
-                return Some(err);
+                return (Some(err), AppendOutcome::Completed);
             }
             match crate::downstream::Fanout::reserve(&targets, frames, total, false) {
                 Ok(reserved) => permits = reserved,
@@ -306,9 +307,9 @@ impl ExtentNodeStore {
                     let err = Self::admission_error(stream, request_id, epoch);
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return None;
+                        return (None, AppendOutcome::DownstreamDenied);
                     }
-                    return Some(err);
+                    return (Some(err), AppendOutcome::DownstreamDenied);
                 }
             }
         }
@@ -331,9 +332,9 @@ impl ExtentNodeStore {
                     );
                     if let Some(tx) = response_tx {
                         let _ = tx.try_send(err);
-                        return None;
+                        return (None, AppendOutcome::Completed);
                     }
-                    return Some(err);
+                    return (Some(err), AppendOutcome::Completed);
                 };
 
                 let entry_journal_res = if cur_view.storage_class.uses_journal() {
@@ -354,9 +355,9 @@ impl ExtentNodeStore {
                             );
                             if let Some(tx) = response_tx {
                                 let _ = tx.try_send(err);
-                                return None;
+                                return (None, AppendOutcome::Completed);
                             }
-                            return Some(err);
+                            return (Some(err), AppendOutcome::Completed);
                         }
                     }
                 } else {
@@ -412,9 +413,9 @@ impl ExtentNodeStore {
                                 );
                                 if let Some(tx) = response_tx {
                                     let _ = tx.try_send(err);
-                                    return None;
+                                    return (None, AppendOutcome::Completed);
                                 }
-                                return Some(err);
+                                return (Some(err), AppendOutcome::Completed);
                             }
                         }
                         if ts_type == TimestampType::CreateTime {
@@ -484,9 +485,9 @@ impl ExtentNodeStore {
                                 );
                                 if let Some(tx) = response_tx {
                                     let _ = tx.try_send(err);
-                                    return None;
+                                    return (None, AppendOutcome::Completed);
                                 }
-                                return Some(err);
+                                return (Some(err), AppendOutcome::Completed);
                             }
                             SealOutcome::DownstreamBusy => {
                                 unreachable!("split holds checksum permits")
@@ -502,9 +503,9 @@ impl ExtentNodeStore {
                                 );
                                 if let Some(tx) = response_tx {
                                     let _ = tx.try_send(err);
-                                    return None;
+                                    return (None, AppendOutcome::Completed);
                                 }
-                                return Some(err);
+                                return (Some(err), AppendOutcome::Completed);
                             }
                         }
                     }
@@ -527,9 +528,9 @@ impl ExtentNodeStore {
                         );
                         if let Some(tx) = response_tx {
                             let _ = tx.try_send(err);
-                            return None;
+                            return (None, AppendOutcome::Completed);
                         }
-                        return Some(err);
+                        return (Some(err), AppendOutcome::Completed);
                     }
                 }
             }
@@ -548,9 +549,9 @@ impl ExtentNodeStore {
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
-                return None;
+                return (None, AppendOutcome::Completed);
             }
-            return Some(err);
+            return (Some(err), AppendOutcome::Completed);
         };
         let uses_journal = cur_view.storage_class.uses_journal();
         let needs_ack_queue = !replica.is_standalone() || uses_journal;
@@ -577,9 +578,9 @@ impl ExtentNodeStore {
             }
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(ack);
-                None
+                (None, AppendOutcome::Completed)
             } else {
-                Some(ack)
+                (Some(ack), AppendOutcome::Completed)
             }
         } else {
             if let Some(resp_tx) = response_tx {
@@ -615,7 +616,7 @@ impl ExtentNodeStore {
                 });
                 aq.try_drain_quorum();
             }
-            None
+            (None, AppendOutcome::Completed)
         }
     }
 }

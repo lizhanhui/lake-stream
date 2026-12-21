@@ -68,27 +68,6 @@ pub(crate) struct QueuedFrame {
 }
 
 impl QueuedFrame {
-    /// Extract the inner `Frame` and its accounted byte size without locking
-    /// `Usage`; caller must release the dequeued frame count once per batch
-    /// and transfer byte-release responsibility to a guard.
-    fn take_for_batch(mut self) -> (Frame, usize) {
-        let bytes = self.bytes;
-        self.bytes = 0;
-        let frame = self.frame.take().expect("QueuedFrame already taken");
-        (frame, bytes)
-    }
-
-    /// Extract the inner `Frame` and its accounted byte size, transferring
-    /// byte-release responsibility to the caller (e.g. a batch RAII guard).
-    #[cfg(test)]
-    fn take_with_bytes(mut self) -> (Frame, usize) {
-        let bytes = self.bytes;
-        self.usage.lock().release(1, 0);
-        self.bytes = 0;
-        let frame = self.frame.take().expect("QueuedFrame already taken");
-        (frame, bytes)
-    }
-
     #[cfg(test)]
     pub(crate) fn into_frame(mut self) -> Frame {
         self.frame.take().expect("QueuedFrame already taken")
@@ -103,27 +82,45 @@ impl Drop for QueuedFrame {
     }
 }
 
-/// RAII guard that releases a batch's accounted bytes once `write_frames_vectored`
-/// finishes, errors, or is cancelled.
-struct BatchBytesGuard<'a> {
+/// Own both charges during synchronous collection. Settle frames in one
+/// operation before socket I/O; keep bytes charged through completion or cancellation.
+struct WriteBatchGuard<'a> {
     usage: &'a Mutex<Usage>,
+    frames: usize,
     bytes: usize,
 }
 
-impl<'a> BatchBytesGuard<'a> {
+impl<'a> WriteBatchGuard<'a> {
     fn new(usage: &'a Mutex<Usage>) -> Self {
-        Self { usage, bytes: 0 }
+        Self {
+            usage,
+            frames: 0,
+            bytes: 0,
+        }
     }
 
-    fn add(&mut self, bytes: usize) {
-        self.bytes += bytes;
+    fn take(&mut self, mut item: QueuedFrame) -> Frame {
+        debug_assert!(std::ptr::eq(self.usage, item.usage.as_ref()));
+        let frame = item.frame.take().expect("QueuedFrame already taken");
+        self.bytes += item.bytes;
+        self.frames += 1;
+        item.bytes = 0;
+        frame
+    }
+
+    fn release_frames(&mut self) {
+        if self.frames != 0 {
+            self.usage.lock().release(self.frames, 0);
+            self.frames = 0;
+        }
     }
 }
 
-impl Drop for BatchBytesGuard<'_> {
+impl Drop for WriteBatchGuard<'_> {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.usage.lock().release(0, self.bytes);
+        if self.bytes != 0 {
+            // Also covers early exit during collection, before release_frames().
+            self.usage.lock().release(self.frames, self.bytes);
         }
     }
 }
@@ -486,18 +483,14 @@ async fn downstream_writer_task(
             };
 
             pending_frames.clear();
-            let mut batch_guard = BatchBytesGuard::new(&usage);
-            let (first_frame, first_bytes) = first.take_for_batch();
-            batch_guard.add(first_bytes);
-            pending_frames.push(first_frame);
+            let mut batch_guard = WriteBatchGuard::new(&usage);
+            pending_frames.push(batch_guard.take(first));
             while pending_frames.len() < MAX_WRITEV_BATCH
                 && let Ok(item) = rx.try_recv()
             {
-                let (frame, bytes) = item.take_for_batch();
-                batch_guard.add(bytes);
-                pending_frames.push(frame);
+                pending_frames.push(batch_guard.take(item));
             }
-            usage.lock().release(pending_frames.len(), 0);
+            batch_guard.release_frames();
 
             let write_res =
                 write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await;
@@ -814,10 +807,66 @@ mod tests {
         assert_eq!(tx.try_send(make_frame()), Err(DownstreamSendError::Full));
         assert_eq!(tx.queued_bytes(), 1024);
 
-        let (frame, bytes) = rx.try_recv().unwrap().take_with_bytes();
-        assert_eq!(bytes, 512);
+        let mut guard = WriteBatchGuard::new(&tx.usage);
+        let frame = guard.take(rx.try_recv().unwrap());
+        guard.release_frames();
+        assert_eq!(guard.bytes, 512);
         assert_eq!(frame.payload.as_ref().unwrap().len(), 512);
-        // Caller owns `bytes` until released.
         assert_eq!(tx.queued_bytes(), 1024);
+        drop(guard);
+        assert_eq!(tx.queued_bytes(), 512);
+        drop(rx);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn downstream_writer_early_exit_refunds_only_extracted_work() {
+        let (tx, mut rx) = DownstreamSender::test_channel(4);
+        for _ in 0..4 {
+            tx.try_send(Frame::system_tick(StreamId(1), Epoch(1)))
+                .unwrap();
+        }
+        let mut guard = WriteBatchGuard::new(&tx.usage);
+        for _ in 0..3 {
+            guard.take(rx.try_recv().unwrap());
+        }
+        drop(guard);
+        assert_eq!(tx.usage.lock().frames, 1);
+        assert_eq!(tx.queued_bytes(), MIN_QUEUED_FRAME_BYTES);
+        assert_eq!(tx.tx.capacity(), 3);
+        drop(rx);
+        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn downstream_cancelled_write_releases_bytes_not_reused_slots() {
+        let (tx, mut rx) = DownstreamSender::channel(
+            MAX_WRITEV_BATCH,
+            (MAX_WRITEV_BATCH + 1) * MIN_QUEUED_FRAME_BYTES,
+        );
+        let tick = || Frame::system_tick(StreamId(1), Epoch(1));
+        for _ in 0..MAX_WRITEV_BATCH {
+            tx.try_send(tick()).unwrap();
+        }
+        let mut write = Box::pin(async {
+            let mut guard = WriteBatchGuard::new(&tx.usage);
+            for _ in 0..MAX_WRITEV_BATCH {
+                guard.take(rx.try_recv().unwrap());
+            }
+            guard.release_frames();
+            std::future::pending::<()>().await;
+        });
+        assert!(futures_util::poll!(&mut write).is_pending());
+        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.tx.capacity(), MAX_WRITEV_BATCH);
+        tx.try_send(tick()).unwrap();
+        assert_eq!(tx.try_send(tick()), Err(DownstreamSendError::Full));
+        drop(write);
+        assert_eq!(tx.usage.lock().frames, 1);
+        assert_eq!(tx.queued_bytes(), MIN_QUEUED_FRAME_BYTES);
+        drop(rx);
+        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.queued_bytes(), 0);
     }
 }

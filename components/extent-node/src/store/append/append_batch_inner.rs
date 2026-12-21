@@ -844,7 +844,6 @@ impl ExtentNodeStore {
                         }
                     }
 
-                    let mut just_sealed = true;
                     let mut retry_full_at: Option<usize> = None;
                     let mut denied = false;
                     for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
@@ -880,7 +879,7 @@ impl ExtentNodeStore {
                                 break;
                             }
                             AppendOutcome::ExtentFull => {
-                                if just_sealed && offset == 0 {
+                                if offset == 0 {
                                     let err = Frame::append_ack_error(
                                         ff.request_id,
                                         stream_id,
@@ -894,8 +893,7 @@ impl ExtentNodeStore {
                                     } else {
                                         responses.push(err);
                                     }
-                                    cursor += 1;
-                                    just_sealed = false;
+                                    // Keep the slice base fixed: offset advances on continue.
                                     continue;
                                 }
                                 retry_full_at = Some(cursor + offset);
@@ -903,7 +901,6 @@ impl ExtentNodeStore {
                             }
                             AppendOutcome::Completed => {}
                         }
-                        just_sealed = false;
                     }
 
                     if denied {
