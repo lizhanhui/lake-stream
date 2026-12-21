@@ -83,7 +83,72 @@ fn prev_epoch_of(row: &EpochTransitionRow) -> Option<Epoch> {
     }
 }
 
+type Admission = std::collections::HashMap<String, u64>;
+
+fn window_cost(row: &StreamRow) -> u64 {
+    if row.storage_class != common::types::StorageClass::Memory {
+        return 0;
+    }
+    u64::from(row.min_extent_capacity) * u64::from(row.cache_extents)
+}
+
+fn excluded_nodes(remaining: &Admission, cost: u64) -> Vec<String> {
+    remaining
+        .iter()
+        .filter(|(_, bytes)| **bytes < cost)
+        .map(|(addr, _)| addr.clone())
+        .collect()
+}
+
 impl StreamManagerStore {
+    fn pick_initial_nodes(
+        &self,
+        snapshot: &mut crate::metadata::AllocationSnapshot,
+        remaining: &mut Admission,
+        row: &StreamRow,
+    ) -> Result<Vec<crate::metadata::NodeRow>, StorageError> {
+        let rf = usize::from(row.replication_factor);
+        let cost = window_cost(row);
+        let excluded = excluded_nodes(remaining, cost);
+        // Allocator exclusions alone are best-effort in degraded clusters.
+        // Require enough eligible nodes before it can fall back to all alive ENs.
+        if !excluded.is_empty()
+            && snapshot
+                .alive_nodes
+                .iter()
+                .filter(|n| !excluded.contains(&n.addr))
+                .count()
+                < rf
+        {
+            return Err(common::errors::ResourceExhaustedSnafu {
+                message: "insufficient replica capacity for Memory retention window",
+            }
+            .build());
+        }
+        let nodes = self.allocator.pick_from_snapshot_for_storage_class(
+            snapshot,
+            rf,
+            rf,
+            &excluded,
+            row.storage_class,
+        )?;
+        for node in &nodes {
+            if let Some(bytes) = remaining.get_mut(&node.addr) {
+                *bytes = bytes.saturating_sub(cost);
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn admission_snapshot(&self) -> Admission {
+        self.arena_reports
+            .lock()
+            .iter()
+            .filter(|(_, (at, _))| at.elapsed() < std::time::Duration::from_secs(30))
+            .map(|(addr, (_, report))| (addr.clone(), report.remaining()))
+            .collect()
+    }
+
     /// Register all replicas for a `Pending` transition, loading stream/replica/extent
     /// metadata when the caller did not supply in-memory `RegInputs`.
     async fn register_transition_replicas(
@@ -190,26 +255,24 @@ impl StreamManagerStore {
                         }
                         .build());
                     };
-                    let rf = stream_row.replication_factor as usize;
-                    let nodes = match self
-                        .allocator
-                        .pick_nodes_for_storage_class(rf, rf, stream_row.storage_class)
-                        .await
-                    {
-                        Ok(n) => n,
-                        Err(e) => {
-                            let _ = self
-                                .store
-                                .record_activation_failure(
-                                    row,
-                                    &e.to_string(),
-                                    "placement_failed",
-                                    actor,
-                                )
-                                .await;
-                            return Ok(DriveOutcome::Failed { err: e });
-                        }
-                    };
+                    let mut snapshot = self.store.get_allocation_snapshot().await?;
+                    let mut admission = self.admission_snapshot();
+                    let nodes =
+                        match self.pick_initial_nodes(&mut snapshot, &mut admission, &stream_row) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let _ = self
+                                    .store
+                                    .record_activation_failure(
+                                        row,
+                                        &e.to_string(),
+                                        "placement_failed",
+                                        actor,
+                                    )
+                                    .await;
+                                return Ok(DriveOutcome::Failed { err: e });
+                            }
+                        };
                     let replicas: Vec<(String, u8)> = nodes
                         .iter()
                         .enumerate()
@@ -750,32 +813,48 @@ impl StreamManagerStore {
                     }))
                     .await;
 
+                    let mut admission = self.admission_snapshot();
                     for (idx, stream_res) in epoch0_indices.into_iter().zip(stream_rows) {
                         match stream_res {
                             Ok(Some(stream_row)) => {
-                                let rf = stream_row.replication_factor as usize;
-                                if let Ok(nodes) =
-                                    self.allocator.pick_from_snapshot_for_storage_class(
-                                        &mut snapshot,
-                                        rf,
-                                        rf,
-                                        &[],
-                                        stream_row.storage_class,
-                                    )
-                                {
-                                    let replicas = nodes
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(|(role, n)| (n.addr, role as u8))
-                                        .collect();
-                                    if let Some(SweepItem::Activation { preplanned, .. }) =
-                                        items[idx].as_mut()
-                                    {
-                                        *preplanned = Some(PreplannedInitialPlacement {
-                                            stream_row,
-                                            replicas,
-                                        });
+                                match self.pick_initial_nodes(
+                                    &mut snapshot,
+                                    &mut admission,
+                                    &stream_row,
+                                ) {
+                                    Ok(nodes) => {
+                                        let replicas = nodes
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(role, n)| (n.addr, role as u8))
+                                            .collect();
+                                        if let Some(SweepItem::Activation { preplanned, .. }) =
+                                            items[idx].as_mut()
+                                        {
+                                            *preplanned = Some(PreplannedInitialPlacement {
+                                                stream_row,
+                                                replicas,
+                                            });
+                                        }
                                     }
+                                    Err(e @ StorageError::ResourceExhausted { .. }) => {
+                                        // Preserve wave charges and rotate an unplaceable row out of the oldest page.
+                                        if let Some(SweepItem::Activation { row, .. }) =
+                                            items[idx].as_ref()
+                                        {
+                                            let _ = self
+                                                .store
+                                                .record_activation_failure(
+                                                    row,
+                                                    &e.to_string(),
+                                                    "placement_failed",
+                                                    "reconcile_sweep",
+                                                )
+                                                .await;
+                                        }
+                                        items[idx] = None;
+                                    }
+                                    Err(_) => {} // Use the normal sequential placement error path.
                                 }
                             }
                             Ok(None) => {

@@ -72,6 +72,7 @@ impl StreamManagerStore {
                 self.node_addrs
                     .lock()
                     .insert(node_id.to_string(), addr.to_string());
+                self.arena_reports.lock().remove(addr);
                 self.clear_addr_suspect(addr);
                 self.controller_wake.notify_one();
                 self.transition_wake.notify_one();
@@ -116,7 +117,12 @@ impl StreamManagerStore {
             .await
         {
             Ok(()) => {
-                if self.suspects.has_entries() {
+                let report = frame
+                    .payload
+                    .as_deref()
+                    .and_then(rpc::arena::ArenaReport::decode);
+                let mut hints = None;
+                if self.suspects.has_entries() || report.is_some() {
                     let cached_addr = self.node_addrs.lock().get(node_id).cloned();
                     let addr = match cached_addr {
                         Some(a) => Some(a),
@@ -135,9 +141,20 @@ impl StreamManagerStore {
                     };
                     if let Some(addr) = addr {
                         self.clear_addr_suspect(&addr);
+                        if let Some(report) = report {
+                            let mut reports = self.arena_reports.lock();
+                            reports.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
+                            reports.insert(addr, (std::time::Instant::now(), report));
+                            hints = Some(rpc::arena::encode_hints(
+                                reports
+                                    .iter()
+                                    .filter(|(_, (_, r))| r.limit != 0 && r.windows != 0)
+                                    .map(|(addr, (_, r))| (addr.as_str(), r.multiplier())),
+                            ));
+                        }
                     }
                 }
-                Frame::new(VariableHeader::HeartbeatAck { request_id }, None)
+                Frame::new(VariableHeader::HeartbeatAck { request_id }, hints)
             }
             Err(e) => {
                 error!("update_heartbeat failed: {e}");
