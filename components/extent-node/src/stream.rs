@@ -670,6 +670,19 @@ impl Stream {
         self.has_producers.load(Ordering::Acquire)
     }
 
+    pub(crate) fn has_spares(&self) -> bool {
+        self.pool_extents.load(Ordering::Relaxed) != 0
+            || self.standby.count.load(Ordering::Relaxed) != 0
+    }
+
+    /// Only unlinked writers: never modify the published retention window.
+    pub(crate) fn release_spares(&self, state: &mut StreamWriterState) {
+        let mut dropped: Vec<_> = state.extent_pool.drain(..).collect();
+        self.standby.drain(|spare| dropped.push(spare));
+        self.sync_pool_stats(state);
+        drop_extents_off_hot_path(dropped);
+    }
+
     /// Spawn a background blocking task to pre-allocate one standby arena of
     /// `target_capacity` bytes and deliver it via the lock-free `StandbyInbox`.
     pub(crate) fn maybe_prealloc_standby(&self, target_capacity: u32) {
@@ -679,7 +692,23 @@ impl Stream {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let Some(reservation) = self.arena_budget.try_reserve(target_capacity as u64) else {
+        // A fixed-size, explicitly pooled stream may warm its next admitted
+        // retention slot before pressure sets in. This is not an extra slot.
+        let within_window = {
+            let view = self.view.load();
+            view.storage_class == StorageClass::Memory
+                && view.enable_extent_pool
+                && view.min_extent_capacity == view.max_extent_capacity
+                && view.extents.len() < view.max_extents
+                && !self.arena_budget.at_pressure(75)
+        };
+        let reservation = if within_window {
+            self.arena_budget.try_reserve(u64::from(target_capacity))
+        } else {
+            self.arena_budget
+                .try_reserve_standby(u64::from(target_capacity))
+        };
+        let Some(reservation) = reservation else {
             return;
         };
         if self

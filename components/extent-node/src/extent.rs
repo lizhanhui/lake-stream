@@ -114,6 +114,10 @@ pub struct AppendBatchExtentResult {
 pub struct ArenaBudget {
     reserved_bytes: AtomicU64,
     max_bytes: AtomicU64,
+    suppress_spares: AtomicBool,
+    reclaim_requested: AtomicBool,
+    pub(crate) demand_denials: AtomicU64,
+    pub(crate) standby_denials: AtomicU64,
 }
 
 impl ArenaBudget {
@@ -121,6 +125,10 @@ impl ArenaBudget {
         Self {
             reserved_bytes: AtomicU64::new(0),
             max_bytes: AtomicU64::new(max_bytes),
+            suppress_spares: AtomicBool::new(false),
+            reclaim_requested: AtomicBool::new(false),
+            demand_denials: AtomicU64::new(0),
+            standby_denials: AtomicU64::new(0),
         }
     }
 
@@ -141,11 +149,45 @@ impl ArenaBudget {
     /// When `max_bytes == 0` (unlimited), always succeeds while still tracking
     /// `reserved_bytes` accurately. Returns `None` if `reserved + bytes > max_bytes`.
     pub fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<ArenaReservation> {
+        self.reserve(bytes, false)
+    }
+
+    pub(crate) fn try_reserve_standby(self: &Arc<Self>, bytes: u64) -> Option<ArenaReservation> {
+        self.reserve(bytes, true)
+    }
+
+    pub(crate) fn at_pressure(&self, percent: u64) -> bool {
+        let max = self.max_bytes();
+        max != 0 && u128::from(self.reserved_bytes()) * 100 >= u128::from(max) * u128::from(percent)
+    }
+
+    pub(crate) fn take_reclaim_request(&self) -> bool {
+        self.reclaim_requested.swap(false, Ordering::AcqRel) || self.at_pressure(85)
+    }
+
+    fn reserve(self: &Arc<Self>, bytes: u64, standby: bool) -> Option<ArenaReservation> {
         let mut cur = self.reserved_bytes.load(Ordering::Acquire);
         loop {
-            let max = self.max_bytes.load(Ordering::Acquire);
-            let next = cur.saturating_add(bytes);
+            let max = self.max_bytes();
+            let next = cur.checked_add(bytes)?;
+            if standby && max != 0 {
+                // Check the projected total on every CAS retry. Concurrent warmups
+                // must not consume the headroom reserved for demand allocations.
+                let paused = self.suppress_spares.load(Ordering::Acquire);
+                if next > max - max.div_ceil(4)
+                    || (paused && u128::from(cur) * 100 >= u128::from(max) * 65)
+                {
+                    self.suppress_spares.store(true, Ordering::Release);
+                    self.standby_denials.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                if paused {
+                    self.suppress_spares.store(false, Ordering::Release);
+                }
+            }
             if max > 0 && next > max {
+                self.demand_denials.fetch_add(1, Ordering::Relaxed);
+                self.reclaim_requested.store(true, Ordering::Release);
                 return None;
             }
             match self.reserved_bytes.compare_exchange_weak(

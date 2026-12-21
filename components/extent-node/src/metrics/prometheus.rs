@@ -73,6 +73,21 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         s.process_rss_bytes
     );
     gauge_u64!(
+        "en_memory_arena_reserved_bytes",
+        "Capacity charged to the atomic arena budget including pins and pending allocations.",
+        s.arena_reserved_bytes
+    );
+    gauge_u64!(
+        "en_memory_arena_demand_denials",
+        "Demand reservation attempts denied by the arena budget.",
+        s.arena_demand_denials
+    );
+    gauge_u64!(
+        "en_memory_arena_standby_denials",
+        "Speculative reservation attempts suppressed for headroom.",
+        s.arena_standby_denials
+    );
+    gauge_u64!(
         "en_memory_budget_bytes",
         "Configured ExtentNode arena memory budget in bytes (0 = unlimited).",
         s.memory_budget_bytes

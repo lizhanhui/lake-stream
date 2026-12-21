@@ -120,6 +120,10 @@ pub struct ResourceMetricsSnapshot {
 
     // ── ExtentNode Arena & Buffer Memory ──
     pub memory_budget_bytes: u64,
+    pub arena_reserved_bytes: u64,
+    pub arena_demand_denials: u64,
+    pub arena_standby_denials: u64,
+
     pub memory_budget_remaining_bytes: u64,
     pub arena_active_bytes: u64,
     pub arena_pool_bytes: u64,

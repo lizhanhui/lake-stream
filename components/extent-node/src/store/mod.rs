@@ -1312,12 +1312,13 @@ impl ExtentNodeStore {
             }
         }
 
-        if self.max_memory_bytes > 0 {
-            let total_arena = snap
-                .arena_active_bytes
-                .saturating_add(snap.arena_pool_bytes);
-            snap.memory_budget_remaining_bytes = self.max_memory_bytes.saturating_sub(total_arena);
-        }
+        // Includes in-flight warmups and buffers that outlive the published view.
+        snap.arena_reserved_bytes = self.arena_budget.reserved_bytes();
+        snap.memory_budget_remaining_bytes = self
+            .max_memory_bytes
+            .saturating_sub(snap.arena_reserved_bytes);
+        snap.arena_demand_denials = self.arena_budget.demand_denials.load(Ordering::Relaxed);
+        snap.arena_standby_denials = self.arena_budget.standby_denials.load(Ordering::Relaxed);
 
         // Downstream replication pool stats
         if let Some(pool) = self.downstream.get() {
@@ -1488,6 +1489,28 @@ impl ExtentNodeStore {
                 .unwrap_or(0);
         }
         total
+    }
+
+    /// Run outside append ownership. Never hold a map guard across an await.
+    pub(crate) async fn reclaim_spares(&self) {
+        if !self.arena_budget.take_reclaim_request() {
+            return;
+        }
+        let streams: Vec<_> = self
+            .streams
+            .pin()
+            .iter()
+            .filter(|(_, stream)| stream.has_spares())
+            .map(|(_, stream)| Arc::clone(stream))
+            .collect();
+        for stream in streams {
+            self.submit_stream_op_inline(
+                &stream,
+                |state| stream.release_spares(state),
+                |reply| StreamOps::ReleaseSpares { reply },
+            )
+            .await;
+        }
     }
 
     /// Lightweight iterator over (StreamId, Epoch) for all active streams.
