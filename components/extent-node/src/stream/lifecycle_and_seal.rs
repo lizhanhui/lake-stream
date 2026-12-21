@@ -953,6 +953,7 @@ impl Stream {
 
     pub(crate) fn clear_deferred_successor_with_state(&self, state: &mut StreamWriterState) {
         if state.deferred_successor.take().is_some() {
+            state.rollover_floor = 0;
             self.publish_view(state);
         }
     }
@@ -982,6 +983,7 @@ impl Stream {
                 || state.extents.last().map(|e| e.id) != Some(deferred.sealed_extent_id)
             {
                 state.deferred_successor = None;
+                state.rollover_floor = 0;
                 drop(view);
                 self.publish_view(state);
                 return None;

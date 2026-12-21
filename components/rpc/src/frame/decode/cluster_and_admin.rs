@@ -69,16 +69,39 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
         }
         fb::Message::Heartbeat => {
             let m = meta.message_as_heartbeat().ok_or_else(missing)?;
+            let arena = m
+                .arena()
+                .map(|a| common::types::ArenaReport {
+                    limit: a.limit(),
+                    windows: a.windows(),
+                })
+                .unwrap_or_default();
             VariableHeader::Heartbeat {
                 request_id: m.request_id(),
                 node_id: m.node_id().unwrap_or_default().to_string(),
                 metrics: from_fb_node_metrics(m.metrics()),
+                arena,
             }
         }
         fb::Message::HeartbeatAck => {
             let m = meta.message_as_heartbeat_ack().ok_or_else(missing)?;
+            let arena_hints = m
+                .arena_hints()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|h| {
+                            Some(common::types::ArenaHint {
+                                addr: h.addr()?.to_owned(),
+                                multiplier: h.multiplier().max(1),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             VariableHeader::HeartbeatAck {
                 request_id: m.request_id(),
+                arena_hints,
             }
         }
         fb::Message::HeartbeatError => {

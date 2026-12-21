@@ -77,14 +77,14 @@ pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels)
         "Capacity charged to the atomic arena budget including pins and pending allocations.",
         s.arena_reserved_bytes
     );
-    gauge_u64!(
-        "en_memory_arena_demand_denials",
-        "Demand reservation attempts denied by the arena budget.",
+    counter_u64!(
+        "en_memory_arena_demand_denials_total",
+        "Monotonic count of demand reservation attempts denied by the arena budget.",
         s.arena_demand_denials
     );
-    gauge_u64!(
-        "en_memory_arena_standby_denials",
-        "Speculative reservation attempts suppressed for headroom.",
+    counter_u64!(
+        "en_memory_arena_standby_denials_total",
+        "Monotonic count of speculative reservation attempts suppressed for headroom.",
         s.arena_standby_denials
     );
     gauge_u64!(

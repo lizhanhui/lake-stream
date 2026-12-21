@@ -119,11 +119,16 @@ fn heartbeat_frame_with_metrics() {
         active_extent_count: 42,
         bytes_written_per_sec: 50_000_000,
     };
+    let arena = common::types::ArenaReport {
+        limit: 12 * 1024 * 1024 * 1024,
+        windows: 4 * 1024 * 1024 * 1024,
+    };
     let frame = Frame::new(
         VariableHeader::Heartbeat {
             request_id: 7,
             node_id: "extent-node-1".to_string(),
             metrics,
+            arena,
         },
         None,
     );
@@ -139,10 +144,12 @@ fn heartbeat_frame_with_metrics() {
         VariableHeader::Heartbeat {
             node_id,
             metrics: decoded_metrics,
+            arena: decoded_arena,
             ..
         } => {
             assert_eq!(node_id, "extent-node-1");
             assert_eq!(*decoded_metrics, metrics);
+            assert_eq!(*decoded_arena, arena);
         }
         other => panic!("expected Heartbeat, got {other:?}"),
     }

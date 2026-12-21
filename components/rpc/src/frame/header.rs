@@ -1,8 +1,9 @@
 use bytes::Bytes;
 use common::types::{
-    EntrySequence, Epoch, EpochTransitionInfo, ErrorCode, ExtentId, ExtentInfo, ExtentPolicy,
-    ExtentProgressEntry, ExtentSummary, HealReplicaAction, IsolateMode, NodeDetail, NodeMetrics,
-    Offset, Opcode, RepairStreamItem, StorageClass, StreamConfig, StreamId, TimestampType,
+    ArenaHint, ArenaReport, EntrySequence, Epoch, EpochTransitionInfo, ErrorCode, ExtentId,
+    ExtentInfo, ExtentPolicy, ExtentProgressEntry, ExtentSummary, HealReplicaAction, IsolateMode,
+    NodeDetail, NodeMetrics, Offset, Opcode, RepairStreamItem, StorageClass, StreamConfig,
+    StreamId, TimestampType,
 };
 
 /// Fixed header fields present in every frame on the wire.
@@ -276,9 +277,11 @@ pub enum VariableHeader {
         request_id: u32,
         node_id: String,
         metrics: NodeMetrics,
+        arena: ArenaReport,
     },
     HeartbeatAck {
         request_id: u32,
+        arena_hints: Vec<ArenaHint>,
     },
     HeartbeatError {
         request_id: u32,

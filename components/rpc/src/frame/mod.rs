@@ -162,7 +162,7 @@ impl Frame {
             | VariableHeader::DisconnectAck { request_id }
             | VariableHeader::DisconnectAckError { request_id, .. }
             | VariableHeader::Heartbeat { request_id, .. }
-            | VariableHeader::HeartbeatAck { request_id }
+            | VariableHeader::HeartbeatAck { request_id, .. }
             | VariableHeader::HeartbeatError { request_id, .. }
             | VariableHeader::RegisterExtent { request_id, .. }
             | VariableHeader::RegisterExtentAck { request_id, .. }

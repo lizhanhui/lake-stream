@@ -721,7 +721,10 @@ mod tests {
                     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 }
                 Some(Frame::new(
-                    VariableHeader::HeartbeatAck { request_id: req_id },
+                    VariableHeader::HeartbeatAck {
+                        request_id: req_id,
+                        arena_hints: Vec::new(),
+                    },
                     None,
                 ))
             }
@@ -750,6 +753,7 @@ mod tests {
                         request_id: req_id,
                         node_id: "en-1".to_string(),
                         metrics: common::types::NodeMetrics::default(),
+                        arena: common::types::ArenaReport::default(),
                     },
                     None,
                 ))

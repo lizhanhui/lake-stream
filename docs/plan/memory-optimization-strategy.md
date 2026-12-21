@@ -120,8 +120,8 @@ Use `ArenaBudget::reserved_bytes()` for `en_memory_arena_reserved_bytes` and sub
 | `en_memory_arena_written_bytes` | Framed occupancy. A gap from active capacity can indicate partially filled arenas. |
 | `en_memory_arena_pool_bytes` | Visible spare pool and standby capacity. Reclaiming this does not advance trim. |
 | Reserved minus active minus pool | Estimate of pending allocations and references outside the visible snapshots. Samples are not atomic; transient discrepancies are not proof of a leak. |
-| `en_memory_arena_demand_denials` | Cumulative denied reservation attempts. Local cleanup or smaller retry can still succeed. |
-| `en_memory_arena_standby_denials` | Cumulative suppressed speculative attempts. An increase with stable demand is expected near the watermark. |
+| `en_memory_arena_demand_denials_total` | Cumulative denied reservation attempts (counter). Local cleanup or smaller retry can still succeed. |
+| `en_memory_arena_standby_denials_total` | Cumulative suppressed speculative attempts (counter). An increase with stable demand is expected near the watermark. |
 
 Correlate these with role counts, actual successor capacities from rollover logs, `SealedOnly` and resume timestamps, `RegisterExtent` failures, quarantine, replication timeouts, broker codes and final client deliveries. Use interval deltas for cumulative counts. Capture per-EN maxima rather than cluster averages. Capacity histograms, explicit recycle-hit counters and per-path latency histograms are useful further instrumentation, not assumed to be present.
 
@@ -154,7 +154,7 @@ The existing pre-eviction path can publish a shorter local view before successor
 
 **EN admission.** Acquire a provisional minimum-window charge before registration mutates the stream. Reject `W + m × N > B` on a bounded node. Retain the charge only after registration succeeds. A duplicate registration or epoch change must not charge a second time. Release on deletion or owner destruction. An explicit change in window cost on an already hosted replica is not an online policy update. SM resolves public zero defaults; legacy direct registrations with no explicit slot count retain hard byte checks only.
 
-**Feedback.** EN sends an optional FlatBuffers `ArenaReport` in the heartbeat payload. SM keeps the hard limit and minimum windows by replica address, separate from persisted host metrics. `HeartbeatAck` returns address-keyed growth multipliers; the primary reads an immutable snapshot. SM expires reports after 30 s and invalidates the address on reconnect. No report means unknown, not full. A lost feedback path can leave a primary using the last snapshot until a successful refresh. The local hard limit remains authoritative.
+**Feedback.** EN sends `ArenaReport` directly in FlatBuffers `Heartbeat` metadata (`arena` field). SM keeps the hard limit and minimum windows by replica address, separate from persisted host metrics. `HeartbeatAck` returns address-keyed `ArenaHint` growth multipliers in metadata (`arena_hints` field); the primary reads an immutable snapshot. SM expires reports after 30 s and invalidates the address on reconnect or disconnect. No report means unknown, not full. A lost feedback path can leave a primary using the last snapshot until a successful refresh. The local hard limit remains authoritative.
 
 **Initial placement.** Filter candidates that cannot cover the minimum window. Require enough eligible hosts for the requested RF before invoking the allocator, whose ordinary exclusions are best-effort. Keep existing fault-domain and primary balancing among eligible nodes. Debit every selected host in the planning wave, not just the primary. If a placement cannot fit, leave it pending rather than allocating a knowingly impossible replica set. This is advisory across concurrent waves and leader changes, not a distributed reservation. EN admission also applies to later registrations. This change does not migrate live streams or guarantee a spare host for repair.
 
@@ -168,12 +168,12 @@ The existing pre-eviction path can publish a shorter local view before successor
 | `components/extent-node/src/stream/{inner,lifecycle_and_seal,pipeline}.rs` | Single-writer sizing, safe reuse, deferred retry and replica capacity handling. |
 | `components/extent-node/src/store/{register,append}.rs` and `store/append/` | Registration lifetime and frame-size requirements on direct, queued, batched and split paths. |
 | `components/extent-node/src/{lib,stream}.rs` and `store/mod.rs` | Independent reclamation timer, owner dispatch and reservation-based telemetry. |
-| `components/rpc/flatbuffers/protocol.fbs`, `components/rpc/src/arena.rs` | Optional report and hint payloads. No new message opcode. |
+| `components/common/src/types.rs`, `components/rpc/flatbuffers/protocol.fbs`, `components/rpc/src/frame/` | Typed `ArenaReport` and `ArenaHint` metadata directly on `Heartbeat` / `HeartbeatAck`. No new message opcode or binary payload side channel. |
 | `components/extent-node/src/stream_manager_client/heartbeat.rs` and `components/stream-manager/src/store/{node_and_stream_handlers,epoch_reconciler}.rs` | Exchange peer hints and enforce initial placement constraints across a wave. |
 | `components/broker-core/src/config.rs`, `scripts/test_harness/cluster.py` | Configure the minimum for newly provisioned Kafka partition streams. |
 | `components/common/src/errors.rs`, `components/client/src/{cluster/mod,stream_client/admin}.rs`, `components/protocol-kafka/src/error_codes.rs` | Classify and propagate readiness expiry without text matching. |
 
-The new feedback is optional. An older sender supplies no capacity hint; a missing or undecodable payload must not crash heartbeat processing. Check mixed versions before rollout. Both MySQL and Raft retain their existing stream policy and trim representation. A rolling deployment may temporarily combine different primary sizing policies. A new secondary cannot force an older primary to choose a smaller extent.
+Both MySQL and Raft retain their existing stream policy and trim representation. All non-user control-plane advice stays in typed FlatBuffers `Heartbeat` / `HeartbeatAck` metadata rather than binary `Frame::payload`. A rolling deployment may temporarily combine different primary sizing policies. A new secondary cannot force an older primary to choose a smaller extent.
 
 ## 6. Configuration and operational tradeoffs
 
@@ -196,7 +196,7 @@ At an ingest rate `q` bytes/s and steady capacity `C`, a four-slot stream contai
 - Exercise speculative reservation races, hysteresis and hard denial without losing budget on drop. Verify exact-budget fixed-size recycling through an epoch change.
 - Register primary and secondary replicas, repeat registration, exceed the hard floor by one byte, and roll through several retention windows. Confirm no double charge and no extra Memory eviction.
 - Constrain a primary with a busier peer, remove the constraint and verify regrowth. Pin memory, fail a large reservation, then check smaller fallback and deferred recovery with a framed entry larger than the fair tier.
-- Reclaim spares on idle owners without removing active writers. Verify malformed or absent hint payloads, report round trips, and same-wave SM admission against a real single-node Raft store.
+- Reclaim spares on idle owners without removing active writers. Verify `Heartbeat`/`HeartbeatAck` arena metadata round trips, inline delete release with held stream references, and same-wave SM admission against a real single-node Raft store.
 - Distinguish typed readiness expiry from an internal failure with the same text. Run formatting, strict workspace Clippy, the affected Rust library suites and the Python harness suite.
 
 ### Distributed experiment (not yet run)

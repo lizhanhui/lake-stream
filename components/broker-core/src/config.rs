@@ -378,8 +378,8 @@ impl BrokerConfig {
 
     /// Extent policy for Kafka partition streams.
     ///
-    /// Zero `cache` or `max_capacity` is left for Stream Manager to fill with its
-    /// defaults (`4` extents, 256 MiB).
+    /// Zero `cache`, `min_capacity`, or `max_capacity` is left for Stream Manager
+    /// to fill with its defaults (`4` extents, 8 MiB, 256 MiB).
     pub fn partition_extent_policy(&self) -> ExtentPolicy {
         ExtentPolicy {
             cache: self.default_cache_extents,

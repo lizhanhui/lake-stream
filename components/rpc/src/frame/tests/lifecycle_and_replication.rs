@@ -485,7 +485,10 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
     let mut fbb = flatbuffers::FlatBufferBuilder::new();
     let hb = crate::fb::lake_stream::rpc::HeartbeatAck::create(
         &mut fbb,
-        &crate::fb::lake_stream::rpc::HeartbeatAckArgs { request_id: 7 },
+        &crate::fb::lake_stream::rpc::HeartbeatAckArgs {
+            request_id: 7,
+            arena_hints: None,
+        },
     );
     let meta = crate::fb::lake_stream::rpc::FrameMetadata::create(
         &mut fbb,
@@ -511,7 +514,23 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
 
 #[test]
 fn heartbeat_ack_uses_response_flag_and_no_payload() {
-    let frame = Frame::new(VariableHeader::HeartbeatAck { request_id: 55 }, None);
+    let hints = vec![
+        common::types::ArenaHint {
+            addr: "10.0.0.1:9800".into(),
+            multiplier: 4,
+        },
+        common::types::ArenaHint {
+            addr: "10.0.0.2:9800".into(),
+            multiplier: 2,
+        },
+    ];
+    let frame = Frame::new(
+        VariableHeader::HeartbeatAck {
+            request_id: 55,
+            arena_hints: hints.clone(),
+        },
+        None,
+    );
     assert_eq!(frame.flags(), FLAG_RESPONSE);
 
     let mut buf = BytesMut::new();
@@ -520,10 +539,13 @@ fn heartbeat_ack_uses_response_flag_and_no_payload() {
 
     let decoded = Frame::decode(&mut buf).unwrap().unwrap();
     assert_eq!(decoded.flags(), FLAG_RESPONSE);
-    assert!(matches!(
+    assert_eq!(
         decoded.variable_header,
-        VariableHeader::HeartbeatAck { request_id: 55 }
-    ));
+        VariableHeader::HeartbeatAck {
+            request_id: 55,
+            arena_hints: hints,
+        }
+    );
     assert!(decoded.payload.is_none());
 }
 

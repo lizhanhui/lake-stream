@@ -120,7 +120,10 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
                     Some(Frame::new(VariableHeader::ConnectAck { request_id }, None))
                 }
                 VariableHeader::Heartbeat { request_id, .. } => Some(Frame::new(
-                    VariableHeader::HeartbeatAck { request_id },
+                    VariableHeader::HeartbeatAck {
+                        request_id,
+                        arena_hints: Vec::new(),
+                    },
                     None,
                 )),
                 VariableHeader::Disconnect { request_id, .. } => Some(Frame::new(
@@ -394,7 +397,10 @@ async fn stream_manager_session_fails_over_on_internal_error_and_honors_isolate_
                 VariableHeader::Heartbeat { request_id, .. } => {
                     self.hb_seen.fetch_add(1, Ordering::Relaxed);
                     Some(Frame::new(
-                        VariableHeader::HeartbeatAck { request_id },
+                        VariableHeader::HeartbeatAck {
+                            request_id,
+                            arena_hints: Vec::new(),
+                        },
                         None,
                     ))
                 }
@@ -556,7 +562,10 @@ async fn stream_manager_session_connect_honors_slow_forwarded_handshake() {
                 VariableHeader::Heartbeat { request_id, .. } => {
                     self.hb_seen.fetch_add(1, Ordering::Relaxed);
                     Some(Frame::new(
-                        VariableHeader::HeartbeatAck { request_id },
+                        VariableHeader::HeartbeatAck {
+                            request_id,
+                            arena_hints: Vec::new(),
+                        },
                         None,
                     ))
                 }

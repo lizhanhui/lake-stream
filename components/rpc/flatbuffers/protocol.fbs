@@ -476,20 +476,28 @@ table DisconnectAckError {
     error_code: ErrorCode = InternalError;
 }
 
-// Optional binary payloads of Heartbeat and HeartbeatAck respectively.
-// Volatile sizing advice: not part of persisted NodeMetrics.
-table ArenaReport { limit: uint64; windows: uint64; }
-table ArenaHint { addr: string; multiplier: uint32; }
-table ArenaHints { items: [ArenaHint]; }
+// Volatile arena sizing advice carried directly in Heartbeat / HeartbeatAck
+// metadata (not part of persisted NodeMetrics).
+table ArenaReport {
+    limit: uint64 = 0;
+    windows: uint64 = 0;
+}
+
+table ArenaHint {
+    addr: string;
+    multiplier: uint32 = 1;
+}
 
 table Heartbeat {
     request_id: uint32;
     node_id: string;
     metrics: NodeMetrics;
+    arena: ArenaReport;
 }
 
 table HeartbeatAck {
     request_id: uint32;
+    arena_hints: [ArenaHint];
 }
 
 table HeartbeatError {

@@ -116,9 +116,17 @@ pub(super) fn encode<'a>(
             request_id,
             node_id,
             metrics,
+            arena,
         } => {
             let node_id_off = fbb.create_string(node_id);
             let metrics_off = build_fb_node_metrics(fbb, metrics);
+            let arena_off = fb::ArenaReport::create(
+                fbb,
+                &fb::ArenaReportArgs {
+                    limit: arena.limit,
+                    windows: arena.windows,
+                },
+            );
             (
                 fb::Message::Heartbeat,
                 fb::Heartbeat::create(
@@ -127,21 +135,46 @@ pub(super) fn encode<'a>(
                         request_id: *request_id,
                         node_id: Some(node_id_off),
                         metrics: Some(metrics_off),
+                        arena: Some(arena_off),
                     },
                 )
                 .as_union_value(),
             )
         }
-        VariableHeader::HeartbeatAck { request_id } => (
-            fb::Message::HeartbeatAck,
-            fb::HeartbeatAck::create(
-                fbb,
-                &fb::HeartbeatAckArgs {
-                    request_id: *request_id,
-                },
+        VariableHeader::HeartbeatAck {
+            request_id,
+            arena_hints,
+        } => {
+            let hints_off = if arena_hints.is_empty() {
+                None
+            } else {
+                let items: Vec<_> = arena_hints
+                    .iter()
+                    .map(|hint| {
+                        let addr_off = fbb.create_string(&hint.addr);
+                        fb::ArenaHint::create(
+                            fbb,
+                            &fb::ArenaHintArgs {
+                                addr: Some(addr_off),
+                                multiplier: hint.multiplier,
+                            },
+                        )
+                    })
+                    .collect();
+                Some(fbb.create_vector(&items))
+            };
+            (
+                fb::Message::HeartbeatAck,
+                fb::HeartbeatAck::create(
+                    fbb,
+                    &fb::HeartbeatAckArgs {
+                        request_id: *request_id,
+                        arena_hints: hints_off,
+                    },
+                )
+                .as_union_value(),
             )
-            .as_union_value(),
-        ),
+        }
         VariableHeader::HeartbeatError {
             request_id,
             error_code,

@@ -95,12 +95,13 @@ impl StreamManagerStore {
 
     /// ExtentNode Heartbeat: update heartbeat timestamp and cache runtime metrics.
     pub(super) async fn handle_heartbeat(&self, frame: Frame) -> Frame {
-        let (request_id, node_id, metrics) = match &frame.variable_header {
+        let (request_id, node_id, metrics, arena) = match &frame.variable_header {
             VariableHeader::Heartbeat {
                 request_id,
                 node_id,
                 metrics,
-            } if !node_id.is_empty() => (*request_id, node_id.as_str(), metrics),
+                arena,
+            } if !node_id.is_empty() => (*request_id, node_id.as_str(), metrics, *arena),
             _ => {
                 return Frame::error_from_request(
                     &frame,
@@ -117,44 +118,44 @@ impl StreamManagerStore {
             .await
         {
             Ok(()) => {
-                let report = frame
-                    .payload
-                    .as_deref()
-                    .and_then(rpc::arena::ArenaReport::decode);
-                let mut hints = None;
-                if self.suspects.has_entries() || report.is_some() {
-                    let cached_addr = self.node_addrs.lock().get(node_id).cloned();
-                    let addr = match cached_addr {
-                        Some(a) => Some(a),
-                        None => self
-                            .store
-                            .resolve_node(node_id)
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|n| {
-                                self.node_addrs
-                                    .lock()
-                                    .insert(node_id.to_string(), n.addr.clone());
-                                n.addr
-                            }),
-                    };
-                    if let Some(addr) = addr {
-                        self.clear_addr_suspect(&addr);
-                        if let Some(report) = report {
-                            let mut reports = self.arena_reports.lock();
-                            reports.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
-                            reports.insert(addr, (std::time::Instant::now(), report));
-                            hints = Some(rpc::arena::encode_hints(
-                                reports
-                                    .iter()
-                                    .filter(|(_, (_, r))| r.limit != 0 && r.windows != 0)
-                                    .map(|(addr, (_, r))| (addr.as_str(), r.multiplier())),
-                            ));
-                        }
-                    }
+                let cached_addr = self.node_addrs.lock().get(node_id).cloned();
+                let addr = match cached_addr {
+                    Some(a) => Some(a),
+                    None => self
+                        .store
+                        .resolve_node(node_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|n| {
+                            self.node_addrs
+                                .lock()
+                                .insert(node_id.to_string(), n.addr.clone());
+                            n.addr
+                        }),
+                };
+                let mut arena_hints = Vec::new();
+                if let Some(addr) = addr {
+                    self.clear_addr_suspect(&addr);
+                    let mut reports = self.arena_reports.lock();
+                    reports.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(30));
+                    reports.insert(addr, (std::time::Instant::now(), arena));
+                    arena_hints = reports
+                        .iter()
+                        .filter(|(_, (_, r))| r.limit != 0 && r.windows != 0)
+                        .map(|(addr, (_, r))| common::types::ArenaHint {
+                            addr: addr.clone(),
+                            multiplier: r.multiplier(),
+                        })
+                        .collect();
                 }
-                Frame::new(VariableHeader::HeartbeatAck { request_id }, hints)
+                Frame::new(
+                    VariableHeader::HeartbeatAck {
+                        request_id,
+                        arena_hints,
+                    },
+                    None,
+                )
             }
             Err(e) => {
                 error!("update_heartbeat failed: {e}");
@@ -187,6 +188,9 @@ impl StreamManagerStore {
 
         match self.store.mark_node_dead(node_id).await {
             Ok(()) => {
+                if let Some(addr) = self.node_addrs.lock().remove(node_id) {
+                    self.arena_reports.lock().remove(&addr);
+                }
                 self.controller_wake.notify_one();
                 info!("ExtentNode disconnected: node_id={node_id}");
                 Frame::new(VariableHeader::DisconnectAck { request_id }, None)

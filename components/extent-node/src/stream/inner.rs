@@ -203,7 +203,7 @@ impl StreamWriterState {
     }
 
     pub(super) fn memory_target(&self, budget: &ArenaBudget, requested: u32) -> u32 {
-        if self.memory_window.is_none() {
+        if self.memory_window.is_none() || self.min_extent_capacity == 0 {
             return requested;
         }
         let peers = self

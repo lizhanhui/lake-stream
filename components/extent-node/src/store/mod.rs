@@ -1576,6 +1576,7 @@ impl RequestHandler for ExtentNodeStore {
             Opcode::Heartbeat => Some(Frame::new(
                 VariableHeader::HeartbeatAck {
                     request_id: frame.request_id(),
+                    arena_hints: Vec::new(),
                 },
                 None,
             )),

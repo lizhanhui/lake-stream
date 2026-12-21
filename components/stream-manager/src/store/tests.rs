@@ -982,7 +982,7 @@ mod stream_gate_regressions {
             .await
             .unwrap();
         }
-        let report = rpc::arena::ArenaReport {
+        let report = common::types::ArenaReport {
             limit: 2047,
             windows: 0,
         };
@@ -996,7 +996,7 @@ mod stream_gate_regressions {
             addr.clone(),
             (
                 Instant::now(),
-                rpc::arena::ArenaReport {
+                common::types::ArenaReport {
                     windows: 1024,
                     ..report
                 },
