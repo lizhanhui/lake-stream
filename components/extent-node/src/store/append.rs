@@ -459,7 +459,7 @@ impl ExtentNodeStore {
                 };
                 if retry_outcome == AppendOutcome::ExtentFull {
                     if batch_entry_count > 1 {
-                        res = self.append_split_raw_batch(
+                        (res, _) = self.append_split_raw_batch(
                             &stream,
                             state,
                             request_id,
@@ -623,7 +623,7 @@ impl ExtentNodeStore {
             return (Some(err), AppendOutcome::Completed);
         }
 
-        let mut view = stream.view_full();
+        let view = stream.view();
         let ts_type = view.timestamp_type;
         let trim_offset = view.trim_offset;
         let now_ms = if sequence.is_enabled() {
@@ -782,20 +782,25 @@ impl ExtentNodeStore {
             }
             return (Some(err), AppendOutcome::Completed);
         }
-        // The writer owns the target set through publication. Keep its snapshot
-        // alive if a deferred successor replaces the active extent below.
-        let admission_view = &view.clone();
-        let mut permits = match admission_view.reserve_forward(payload_len) {
-            Ok(p) => p,
-            Err(_) => {
-                let err = Self::admission_error(stream, request_id, epoch);
-                if let Some(tx) = response_tx {
-                    let _ = tx.try_send(err);
-                    return (None, AppendOutcome::DownstreamDenied);
+        // The writer owns this target set for the whole turn. A resumed
+        // successor changes publication metadata, not the reserved channels.
+        let mut permits = if view.has_secondaries() {
+            match view.reserve_forward(payload_len) {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    let err = Self::admission_error(stream, request_id, epoch);
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        return (None, AppendOutcome::DownstreamDenied);
+                    }
+                    return (Some(err), AppendOutcome::DownstreamDenied);
                 }
-                return (Some(err), AppendOutcome::DownstreamDenied);
             }
+        } else {
+            None
         };
+        let resumed_view;
+        let mut view = &*view;
         let timestamp_ms = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => req_timestamp_ms,
@@ -812,7 +817,8 @@ impl ExtentNodeStore {
                 if view.deferred_successor.is_some()
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
                 {
-                    view = stream.view_full();
+                    resumed_view = stream.view_full();
+                    view = &resumed_view;
                     match stream.try_append_active_with_state(
                         state,
                         payload_slice,
@@ -822,7 +828,7 @@ impl ExtentNodeStore {
                         Ok(r) => r,
                         Err(_) => {
                             let (err_code, err_msg) =
-                                self.classify_immutable_append_error_view(&view);
+                                self.classify_immutable_append_error_view(view);
                             let err = Frame::append_ack_error(
                                 request_id, stream_id, epoch, extent_id, err_code, err_msg,
                             );
@@ -834,7 +840,7 @@ impl ExtentNodeStore {
                         }
                     }
                 } else {
-                    let (err_code, err_msg) = self.classify_immutable_append_error_view(&view);
+                    let (err_code, err_msg) = self.classify_immutable_append_error_view(view);
                     let err = Frame::append_ack_error(
                         request_id, stream_id, epoch, extent_id, err_code, err_msg,
                     );
@@ -1000,7 +1006,7 @@ impl ExtentNodeStore {
                 }
             }
 
-            if view.has_secondaries() {
+            if let Some(permits) = &mut permits {
                 let forward_frame = Frame::new(
                     VariableHeader::Forward {
                         stream_id,
@@ -1014,7 +1020,7 @@ impl ExtentNodeStore {
                     },
                     Some(payload.cloned().unwrap_or_default()),
                 );
-                stream.forward_reserved(&view, extent_id, Some(epoch), forward_frame, &mut permits);
+                stream.forward_reserved(view, extent_id, Some(epoch), forward_frame, permits);
             }
 
             (None, AppendOutcome::Completed)

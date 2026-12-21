@@ -401,10 +401,13 @@ async fn rf2_primary_read_and_query_offset_hide_unquorumed_appends_until_waterma
         "RF=2 append must defer ACK until quorum"
     );
 
-    // Local arena wrote it, so max_offset() == 3, but quorum_committed_offset == 0.
+    // No pool is installed: bypassing an empty reservation must not bypass RF=2 quorum.
+    assert!(resp_rx.try_recv().is_err());
     {
         let guard = store.streams.pin();
         let stream = guard.get(&stream_id).unwrap();
+        assert!(!stream.view().has_secondaries());
+        assert!(stream.ack_queue().unwrap().has_pending_acks(epoch));
         assert_eq!(stream.max_offset(), Offset(3));
         assert_eq!(stream.quorum_committed_offset(epoch, false), Offset(0));
     }

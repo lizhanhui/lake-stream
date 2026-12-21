@@ -2370,3 +2370,94 @@ async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() 
     assert_eq!(r1.error_code(), ErrorCode::ResourceExhausted as u16);
     assert_eq!(stream.max_offset(), Offset(1));
 }
+
+#[tokio::test]
+async fn split_downstream_denial_stops_later_follower_jobs() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(906);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 2);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 128;
+    config.policy.max_capacity = 128;
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 0,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    // The old checksum leaves four slots. Two 80-byte framed entries need
+    // init/data/checksum/init/data, but the smaller follower would fit.
+    let (tx, mut rx) = DownstreamSender::test_channel(5);
+    stream.set_downstream_txs(vec![tx.clone()]);
+    let seed = Frame::new(
+        VariableHeader::Append {
+            request_id: 1,
+            stream_id: sid,
+            epoch,
+            offset_span: 1,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(b"seed")),
+    );
+    assert!(store.handle_frame(seed, None).await.is_none());
+    drop(rx.try_recv().unwrap());
+    let (resp_tx, mut resp_rx) = mpsc::channel(4);
+    stream.in_flight().store(2, Ordering::Release);
+    for (request_id, entry_count, payload) in [
+        (
+            2,
+            2,
+            pack_test_batch_entries(&[(&[1; 64], 0, 1), (&[2; 64], 0, 1)]),
+        ),
+        (3, 1, pack_test_batch_entries(&[(b"tiny", 0, 1)])),
+    ] {
+        stream
+            .job_tx()
+            .send(StreamJob::Append(AppendJob {
+                request_id,
+                stream_id: sid,
+                epoch,
+                entry_count,
+                offset_span: 0,
+                timestamp_ms: 0,
+                sequence: EntrySequence::NONE,
+                sequences: vec![],
+                payload,
+                response_tx: Some(resp_tx.clone()),
+                received_at: None,
+            }))
+            .unwrap();
+    }
+    let seals = store.drain_follower_jobs(sid).await;
+    assert_eq!(seals.len(), 1);
+    assert_eq!(tx.denials(), 1);
+    assert_eq!(stream.max_offset(), Offset(1));
+    for id in [2, 3] {
+        let response = resp_rx.try_recv().unwrap();
+        assert_eq!(response.request_id(), id);
+        assert_eq!(response.error_code(), ErrorCode::ResourceExhausted as u16);
+    }
+    assert_eq!(stream.in_flight().load(Ordering::Acquire), 0);
+    assert_eq!(rx.len(), 1);
+}

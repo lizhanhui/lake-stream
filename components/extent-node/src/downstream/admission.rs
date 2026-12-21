@@ -182,6 +182,31 @@ mod tests {
     }
 
     #[test]
+    fn writer_batch_release_observes_both_pressure_boundaries() {
+        let (tx, mut rx) = DownstreamSender::test_channel(BACKLOG_FRAMES);
+        for _ in 0..BACKLOG_FRAMES {
+            tx.try_send(Frame::system_tick(StreamId(1), Epoch(1)))
+                .unwrap();
+        }
+        // The first release after grace expires latches pressure even though
+        // the batch takes occupancy below the high mark. Only 512 reopens it.
+        tx.usage.lock().high_since = Some(Instant::now() - JITTER_GRACE);
+        for (batch, remaining) in [(256, 768), (255, 513), (1, 512)] {
+            let mut writer = super::super::WriteBatchGuard::new(&tx.usage);
+            for _ in 0..batch {
+                writer.take(rx.try_recv().unwrap());
+            }
+            writer.release_frames();
+            assert_eq!(tx.usage.lock().frames, remaining);
+            assert_eq!(tx.queued_bytes(), (remaining + batch) * charge(0));
+            assert_eq!(tx.reserve(1, charge(0), false).is_ok(), remaining == 512);
+        }
+        drop(rx);
+        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
     fn sustained_pressure_blocks_data_not_controls_and_refunds_on_drain() {
         let (tx, _rx) = DownstreamSender::test_channel(4096);
         let first = tx.reserve(1, BACKLOG_BYTES, false).unwrap();
@@ -213,9 +238,9 @@ mod tests {
         reservation.send(Frame::system_tick(StreamId(1), Epoch(1)));
         drop(reservation);
         assert_eq!(peers[0].queued_bytes(), 64);
-        let (_, bytes) = rx.try_recv().unwrap().take_with_bytes();
-        let mut writer = super::super::BatchBytesGuard::new(&peers[0].usage);
-        writer.add(bytes);
+        let mut writer = super::super::WriteBatchGuard::new(&peers[0].usage);
+        writer.take(rx.try_recv().unwrap());
+        writer.release_frames();
         assert_eq!(peers[0].tx.capacity(), 2);
         assert!(peers[0].reserve(1, 128, false).is_err());
         drop(writer);
