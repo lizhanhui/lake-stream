@@ -464,6 +464,18 @@ impl ExtentNodeStore {
                         }
                         break;
                     }
+                    SealOutcome::DownstreamBusy => {
+                        for job in &batch[index..] {
+                            if let Some(tx) = &job.response_tx {
+                                let _ = tx.try_send(Self::admission_error(
+                                    stream,
+                                    job.request_id,
+                                    job.epoch,
+                                ));
+                            }
+                        }
+                        break;
+                    }
                     SealOutcome::Skipped => {
                         for job in &batch[index..] {
                             let err = Frame::append_ack_error(
@@ -508,10 +520,7 @@ impl ExtentNodeStore {
         let max_cap = view.max_extent_capacity;
         let ts_type = view.timestamp_type;
         let trim_offset = view.trim_offset;
-        let log_append_ts = match ts_type {
-            TimestampType::LogAppendTime => stream.next_timestamp_ms(),
-            TimestampType::CreateTime => 0,
-        };
+        let mut log_append_ts = None;
         let any_seq_enabled = jobs.iter().any(|j| j.sequence.is_enabled());
         let now_ms = if any_seq_enabled { unix_now_ms() } else { 0 };
         let is_standalone = replica.is_standalone();
@@ -549,6 +558,7 @@ impl ExtentNodeStore {
         let mut full_at: Option<usize> = None;
         let mut batch_total_span = 0u32;
         let mut batch_arena_slice: Option<Bytes> = None;
+        let mut reservation = None;
         let mut batch_journal_res: Option<journal::JournalReservation<'_>> = None;
 
         let Some(eid) = state.active_writer_mut().map(|w| w.id) else {
@@ -631,6 +641,29 @@ impl ExtentNodeStore {
                 continue;
             }
 
+            // One ForwardBatch per writer turn. Only charge once a new
+            // entry survives validation; unused upper-bound bytes are refunded.
+            if view.has_secondaries()
+                && reservation
+                    .get_or_insert_with(|| {
+                        let bytes: usize = jobs
+                            .iter()
+                            .skip(job_idx)
+                            .map(|j| j.payload.len() + ENTRY_HEADER_SIZE)
+                            .sum();
+                        view.reserve_forward(bytes)
+                    })
+                    .is_err()
+            {
+                // The unaccepted suffix must not overtake its denied head.
+                for (idx, pending) in jobs.iter().enumerate().skip(job_idx) {
+                    deferred_events.push(DeferredJobEvent::Error {
+                        job_idx: idx,
+                        frame: Box::new(Self::admission_error(stream, pending.request_id, epoch)),
+                    });
+                }
+                break;
+            }
             let job_journal_res = if uses_journal {
                 let raw_len = ENTRY_HEADER_SIZE + payload_len;
                 let seq_cnt = usize::from(job.sequence.is_enabled());
@@ -658,7 +691,9 @@ impl ExtentNodeStore {
             };
 
             let effective_ts = match ts_type {
-                TimestampType::LogAppendTime => log_append_ts,
+                TimestampType::LogAppendTime => {
+                    *log_append_ts.get_or_insert_with(|| stream.next_timestamp_ms())
+                }
                 TimestampType::CreateTime => job.timestamp_ms,
             };
 
@@ -980,11 +1015,16 @@ impl ExtentNodeStore {
                         },
                         batch_arena_slice,
                     );
-                    stream.send_forward_batch_with_init_view(
+                    let mut permits = reservation
+                        .take()
+                        .expect("new entries have a reservation")
+                        .expect("denied entries cannot be published");
+                    stream.forward_reserved(
                         &view,
                         batch_extent_id,
-                        epoch,
-                        std::iter::once(forward_batch),
+                        Some(epoch),
+                        forward_batch,
+                        &mut permits,
                     );
                 }
             }

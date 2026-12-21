@@ -19,6 +19,37 @@ impl ExtentNodeStore {
         state: &mut StreamWriterState,
         reason: SealReason,
     ) -> SealOutcome {
+        // Reserve checksum (and possibly init) before sealing. A split
+        // request already owns all of its control slots.
+        let (targets, frames) = {
+            let view = stream.view();
+            let Some(active) = view.extents.last() else {
+                return SealOutcome::Skipped;
+            };
+            // A view pins retired arenas. Only keep the senders across rollover.
+            (
+                view.downstream_txs.clone(),
+                1 + usize::from(active.needs_init_forward()),
+            )
+        };
+        let Ok(mut permits) = crate::downstream::Fanout::reserve(
+            &targets,
+            frames,
+            frames * crate::downstream::charge(0),
+            true,
+        ) else {
+            return SealOutcome::DownstreamBusy;
+        };
+        self.seal_with_permits(stream, state, reason, &mut permits)
+    }
+
+    pub(super) fn seal_with_permits(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        reason: SealReason,
+        permits: &mut crate::downstream::Fanout<'_>,
+    ) -> SealOutcome {
         let stream_id = stream.id;
         {
             let view = stream.view();
@@ -98,7 +129,12 @@ impl ExtentNodeStore {
                     warn!("journal rollover failed for stream {stream_id}: {msg}");
                     return SealOutcome::Skipped;
                 }
-                self.send_forward_checksum_on_stream(stream, stream_id, n.sealed_extent_id);
+                self.send_forward_checksum_on_stream(
+                    stream,
+                    stream_id,
+                    n.sealed_extent_id,
+                    permits,
+                );
                 info!(
                     "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
                     stream_id,
@@ -133,13 +169,13 @@ impl ExtentNodeStore {
                     });
                 }
                 drop(view);
-                self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id);
+                self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id, permits);
                 warn!(
                     "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
                     stream_id, sealed_extent_id, end_offset, reason, seal_us,
                 );
             }
-            SealOutcome::Skipped => {}
+            SealOutcome::Skipped | SealOutcome::DownstreamBusy => {}
         }
         outcome
     }
@@ -329,7 +365,7 @@ impl ExtentNodeStore {
                     new_extent_capacity: 0,
                 });
             }
-            SealOutcome::Skipped => {}
+            SealOutcome::Skipped | SealOutcome::DownstreamBusy => {}
         }
     }
 
@@ -485,7 +521,25 @@ impl ExtentNodeStore {
         let Some(stream) = guard.get(&stream_id) else {
             return;
         };
-        self.send_forward_checksum_on_stream(stream, stream_id, sealed_extent_id);
+        let view = stream.view();
+        match view.reserve_checksum(sealed_extent_id) {
+            Ok(mut permits) => self.send_forward_checksum_on_stream(
+                stream,
+                stream_id,
+                sealed_extent_id,
+                &mut permits,
+            ),
+            Err(error) => {
+                // Terminal seals must fence the old epoch even on a failed link.
+                // Unlike autonomous rollover there will be no subsequent data.
+                for tx in &view.downstream_txs {
+                    tx.record_control_drop();
+                }
+                warn!(
+                    "terminal checksum unavailable: stream={stream_id} extent={sealed_extent_id} reason={error:?}"
+                );
+            }
+        }
     }
 
     pub(crate) fn send_forward_checksum_on_stream(
@@ -493,6 +547,7 @@ impl ExtentNodeStore {
         stream: &Stream,
         stream_id: StreamId,
         sealed_extent_id: ExtentId,
+        permits: &mut crate::downstream::Fanout<'_>,
     ) {
         let view = stream.view();
         if !view.has_secondaries() {
@@ -521,7 +576,7 @@ impl ExtentNodeStore {
             },
             None,
         );
-        stream.send_forward_with_init_view(&view, sealed_extent_id, None, frame);
+        stream.forward_reserved(&view, sealed_extent_id, None, frame, permits);
     }
 
     /// Execute one [`StreamOps`] with exclusive single-writer ownership of `stream`.

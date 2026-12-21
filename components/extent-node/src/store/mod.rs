@@ -1326,6 +1326,10 @@ impl ExtentNodeStore {
             snap.downstream_active_shards = ds.active_shards as u64;
             snap.downstream_queued_bytes = ds.queued_bytes;
             snap.downstream_budget_bytes = ds.max_bytes;
+            snap.downstream_denials_total = ds.denials;
+            snap.downstream_throttled_shards = ds.throttled_shards;
+            snap.downstream_max_shard_frames = ds.max_shard_frames;
+            snap.downstream_max_shard_bytes = ds.max_shard_bytes;
             snap.downstream_dropped_frames_total = ds.dropped_frames;
         }
 

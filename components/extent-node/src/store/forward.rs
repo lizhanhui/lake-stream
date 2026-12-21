@@ -1,5 +1,5 @@
 use common::config::{DEFAULT_MAX_EXTENT_CAPACITY, MIN_EXTENT_CAPACITY_FLOOR};
-use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
+use common::types::{EntrySequence, Epoch, ErrorCode, Offset, StreamId, TimestampType};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
@@ -13,19 +13,6 @@ use crate::stream::{
 };
 
 impl ExtentNodeStore {
-    fn init_forward_target(frame: &Frame) -> Option<(ExtentId, Option<Epoch>)> {
-        match &frame.variable_header {
-            VariableHeader::Forward {
-                extent_id, epoch, ..
-            }
-            | VariableHeader::ForwardBatch {
-                extent_id, epoch, ..
-            } => Some((*extent_id, Some(*epoch))),
-            VariableHeader::ForwardChecksum { extent_id, .. } => Some((*extent_id, None)),
-            _ => None,
-        }
-    }
-
     fn record_secondary_forward(
         &self,
         stream_id: StreamId,
@@ -41,17 +28,6 @@ impl ExtentNodeStore {
             );
         }
     }
-
-    /// Send the one-shot init before the first replication event for an extent (lock-free).
-    pub(crate) fn send_forward_with_init(&self, stream: &Stream, event: Frame) {
-        if let Some((extent_id, epoch)) = Self::init_forward_target(&event) {
-            stream.send_forward_with_init(extent_id, epoch, event);
-        } else {
-            stream.send_forward(event);
-        }
-    }
-
-    // ── Secondary Forward* async entrypoints (single-writer `in_flight`) ──
 
     /// Handle `ForwardInitExtent` through `stream`'s single-writer `in_flight` pipeline.
     ///

@@ -362,6 +362,20 @@ impl ExtentNodeStore {
             None
         };
 
+        // The writer owns the target set through publication. Keep its snapshot
+        // alive if a deferred successor replaces the active extent below.
+        let admission_view = &view.clone();
+        let mut permits = match admission_view.reserve_forward(eff_payload.len()) {
+            Ok(p) => p,
+            Err(_) => {
+                let err = Self::admission_error(stream, request_id, epoch);
+                if let Some(tx) = response_tx {
+                    let _ = tx.try_send(err);
+                    return (None, false);
+                }
+                return (Some(err), false);
+            }
+        };
         let log_append_ts = match ts_type {
             TimestampType::LogAppendTime => stream.next_timestamp_ms(),
             TimestampType::CreateTime => 0,
@@ -615,12 +629,7 @@ impl ExtentNodeStore {
                     },
                     arena_slice,
                 );
-                stream.send_forward_batch_with_init_view(
-                    &view,
-                    extent_id,
-                    epoch,
-                    std::iter::once(forward_batch),
-                );
+                stream.forward_reserved(&view, extent_id, Some(epoch), forward_batch, &mut permits);
             }
 
             (None, false)

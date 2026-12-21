@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use common::types::{Epoch, ExtentId, ExtentState, Offset};
-use rpc::frame::Frame;
 
 use super::pipeline::StreamWriterState;
 use super::{
@@ -306,12 +305,6 @@ impl Stream {
             return extent.committed_offset();
         }
         0
-    }
-
-    /// Push a frame to all secondary channels. Fire-and-forget.
-    pub(crate) fn send_forward(&self, frame: Frame) {
-        let view = self.view.load();
-        self.send_frame_to_all(&view.downstream_txs, frame, "forward frame");
     }
 
     /// Whether this stream's active extent should be idle-shrunk.

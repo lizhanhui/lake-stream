@@ -587,7 +587,6 @@ fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
     // `stream.storage_class()` inside `stream.with_extent(...)`, deadlocking
     // whenever a concurrent writer (e.g. standby pre-allocation or eviction)
     // parked on `stream.inner.write()` between the outer and inner reads.
-    let store = Arc::new(ExtentNodeStore::new());
     let stream = Arc::new(Stream::new(StreamId(77)));
     stream.set_max_extents(4);
     let (tx, mut rx) = crate::downstream::DownstreamSender::test_channel(1024);
@@ -616,7 +615,9 @@ fn send_forward_with_init_does_not_deadlock_with_concurrent_writer() {
             },
             None,
         );
-        store.send_forward_with_init(&stream, fwd);
+        let view = stream.view();
+        let mut permits = view.reserve_checksum(ExtentId(i)).unwrap();
+        stream.forward_reserved(&view, ExtentId(i), None, fwd, &mut permits);
     }
     stop.store(true, Ordering::Relaxed);
     writer.join().unwrap();

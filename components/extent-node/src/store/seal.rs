@@ -288,7 +288,7 @@ impl ExtentNodeStore {
                     "sealed extent {} for stream {}, start_offset={start_offset}, end_offset={end_offset}",
                     sealed_extent_id, stream_id
                 );
-                self.send_forward_checksum_on_stream(stream, stream_id, sealed_extent_id);
+                self.send_forward_checksum(stream_id, sealed_extent_id);
 
                 let predecessors = self.collect_seal_predecessors_on_stream(
                     stream,
