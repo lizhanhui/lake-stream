@@ -476,6 +476,12 @@ table DisconnectAckError {
     error_code: ErrorCode = InternalError;
 }
 
+// Optional binary payloads of Heartbeat and HeartbeatAck respectively.
+// Volatile sizing advice: not part of persisted NodeMetrics.
+table ArenaReport { limit: uint64; windows: uint64; }
+table ArenaHint { addr: string; multiplier: uint32; }
+table ArenaHints { items: [ArenaHint]; }
+
 table Heartbeat {
     request_id: uint32;
     node_id: string;
