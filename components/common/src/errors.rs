@@ -122,6 +122,16 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
+    #[snafu(display(
+        "timed out waiting for stream {stream_id} to become ready after {timeout_ms}ms"
+    ))]
+    StreamReadyTimeout {
+        stream_id: StreamId,
+        timeout_ms: u128,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
     #[snafu(display("invalid request: {message}"))]
     InvalidRequest {
         message: String,
@@ -262,7 +272,9 @@ impl StorageError {
             | StorageError::UnknownOpcode { .. }
             | StorageError::InvalidRequest { .. } => ErrorCode::InvalidRequest,
             StorageError::PayloadTooLarge { .. } => ErrorCode::PayloadTooLarge,
-            StorageError::ResourceExhausted { .. } => ErrorCode::ResourceExhausted,
+            StorageError::StreamReadyTimeout { .. } | StorageError::ResourceExhausted { .. } => {
+                ErrorCode::ResourceExhausted
+            }
             StorageError::NodeShuttingDown { .. } => ErrorCode::NodeShuttingDown,
             StorageError::UnknownNode { .. } => ErrorCode::UnknownNode,
             StorageError::SealRequired { .. } => ErrorCode::SealRequired,

@@ -588,30 +588,25 @@ impl StreamClient {
         stream_id: StreamId,
         timeout: Duration,
     ) -> Result<(ExtentId, Epoch, String), StorageError> {
+        let timeout_err = || {
+            common::errors::StreamReadyTimeoutSnafu {
+                stream_id,
+                timeout_ms: timeout.as_millis(),
+            }
+            .build()
+        };
         let deadline = std::time::Instant::now() + timeout;
         let mut delay = Duration::from_millis(2);
         loop {
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(InternalSnafu {
-                    message: format!(
-                        "timed out waiting for stream {stream_id} to become ready after {}ms",
-                        timeout.as_millis()
-                    ),
-                }
-                .build());
+                return Err(timeout_err());
             }
             let remaining = deadline - now;
             let extents = match self.describe_stream(stream_id, 1, remaining).await {
                 Ok(e) => e,
                 Err(StorageError::Network { .. }) if std::time::Instant::now() >= deadline => {
-                    return Err(InternalSnafu {
-                        message: format!(
-                            "timed out waiting for stream {stream_id} to become ready after {}ms",
-                            timeout.as_millis()
-                        ),
-                    }
-                    .build());
+                    return Err(timeout_err());
                 }
                 Err(e) => return Err(e),
             };
@@ -632,13 +627,7 @@ impl StreamClient {
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(InternalSnafu {
-                    message: format!(
-                        "timed out waiting for stream {stream_id} to become ready after {}ms",
-                        timeout.as_millis()
-                    ),
-                }
-                .build());
+                return Err(timeout_err());
             }
             let sleep_for = delay.min(deadline - now);
             tokio::time::sleep(sleep_for).await;
