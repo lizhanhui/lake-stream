@@ -404,6 +404,16 @@ def parse_kafka_output(text: str) -> dict[str, Any]:
             if val is not None:
                 metrics[f"{role}_{suffix}"] = round(val, 4)
 
+    live = re.search(
+        r"LIVE CHECK stalled=(\d+) discontinuities=(\d+) skipped=(\d+) peak_partition_lag=(\d+)",
+        text,
+    )
+    if live:
+        for key, value in zip(("stalled_partitions", "offset_discontinuities", "skipped_records",
+                               "peak_partition_lag"), live.groups()):
+            metrics[key] = float(value)
+            invariants[key] = int(value)
+
     # Promote produce (or consume if consume-only) as canonical top-level throughput/latency.
     primary_role = "produce" if "produce" in roles_seen else (roles_seen[0] if roles_seen else "")
     if primary_role:
@@ -432,6 +442,25 @@ def parse_kafka_output(text: str) -> dict[str, Any]:
         "invariants": invariants,
         "details": {"roles": roles_seen},
     }
+
+
+def kafka_case_ok(parsed: dict[str, Any], mode: str) -> bool:
+    """Require evidence of successful delivery for every requested role."""
+    inv = parsed["invariants"]
+    mode = mode.lower()
+    if mode in ("produce", "prod", "write"):
+        roles = ("produce",)
+    elif mode in ("consume", "cons", "read"):
+        roles = ("consume",)
+    else:
+        roles = ("produce", "consume")
+        # Do not silently certify a live run from an older or truncated report.
+        if any(inv.get(key) != 0 for key in (
+            "stalled_partitions", "offset_discontinuities", "skipped_records"
+        )):
+            return False
+    return all(parsed["metrics"].get(f"{role}_records", 0) > 0
+               and inv.get(f"{role}_errors") == 0 for role in roles)
 
 
 class ProfilingSuite(SuiteRunner):
@@ -608,7 +637,8 @@ class ProfilingSuite(SuiteRunner):
                 ok = (res.returncode == 0 and bool(inv.get("summary_found"))
                       and inv.get("journal_verified", True))
                 if scenario.kind == "kafka":
-                    ok = ok and inv.get("produce_errors", 0) == 0 and inv.get("consume_errors", 0) == 0
+                    inv["kafka_valid"] = kafka_case_ok(parsed, env.get("BENCH_MODE", "both"))
+                    ok = ok and inv["kafka_valid"]
                 status = CaseStatus.PASS if ok else CaseStatus.FAIL
 
             return CaseResult(

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -16,7 +17,7 @@ use tokio::time::sleep;
 use crate::config::{
     BenchConfig, BenchMode, extract_e2e_sent_ns, past_deadline, stamp_e2e_payload,
 };
-use crate::stats::RoleCounters;
+use crate::stats::{PartitionProgress, RoleCounters};
 
 fn build_producer(
     cfg: &BenchConfig,
@@ -57,6 +58,7 @@ pub(crate) async fn producer_task(
     bench_start: Instant,
     deadline: Option<Instant>,
     counters: Arc<RoleCounters>,
+    progress: Arc<[PartitionProgress]>,
 ) {
     let template = vec![0xABu8; cfg.payload_bytes];
     let payload_len = cfg.payload_bytes as u64;
@@ -67,7 +69,7 @@ pub(crate) async fn producer_task(
     // Shard disjoint topic-partitions across producers when `total_parts >= num_producers`
     // so each producer's RecordAccumulator tracks `total_parts / num_producers` partitions
     // instead of contending across all partitions on every producer.
-    let mut targets: Vec<(String, i32)> = Vec::new();
+    let mut targets: Vec<(String, i32, usize)> = Vec::new();
     let mut owned_topics: Vec<String> = Vec::new();
     let mut flat_idx = 0usize;
     let shard_producers = total_parts >= cfg.num_producers;
@@ -75,7 +77,7 @@ pub(crate) async fn producer_task(
         let mut topic_used = false;
         for p in 0..cfg.num_partitions {
             if !shard_producers || (flat_idx % cfg.num_producers == producer_id) {
-                targets.push((t.clone(), p));
+                targets.push((t.clone(), p, flat_idx));
                 topic_used = true;
             }
             flat_idx += 1;
@@ -143,7 +145,7 @@ pub(crate) async fn producer_task(
                 template.clone()
             };
 
-            let (ref target_topic, target_partition) = targets[next_target];
+            let (ref target_topic, target_partition, partition_idx) = targets[next_target];
             burst_sent += 1;
             if burst_sent >= sticky_burst {
                 burst_sent = 0;
@@ -160,11 +162,15 @@ pub(crate) async fn producer_task(
 
             let started_at = Instant::now();
             let cb_counters = Arc::clone(&counters);
+            let live = Arc::clone(&progress);
             let cb = callback::new(move |_meta, err| {
                 if let Some(e) = err {
                     warn!("producer {producer_id}: delivery error: {e}");
                     cb_counters.record_error();
                 } else {
+                    if let Some(partition) = live.get(partition_idx) {
+                        partition.produced.fetch_add(1, Ordering::Relaxed);
+                    }
                     cb_counters.record_success(producer_id, 1, payload_len, started_at.elapsed());
                 }
                 drop(permit);
@@ -236,10 +242,17 @@ pub(crate) async fn consumer_task(
     cfg: Arc<BenchConfig>,
     bench_start: Instant,
     counters: Arc<RoleCounters>,
+    progress: Arc<[PartitionProgress]>,
     mut ready_barrier: Option<Arc<Barrier>>,
 ) {
     let active_consumers = cfg.active_consumers();
     let topic_names = cfg.topic_names();
+    let topic_indices: HashMap<&str, usize> = topic_names
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    let mut expected_offsets = HashMap::new();
     let mut assigned_tps: Vec<TopicPartition> = Vec::new();
     let mut flat_idx = 0usize;
     for t in &topic_names {
@@ -310,9 +323,16 @@ pub(crate) async fn consumer_task(
         // Force eager offset resolution for all assigned partitions before releasing the startup barrier.
         let mut initial_positions: HashMap<TopicPartition, i64> =
             HashMap::with_capacity(assigned_tps.len());
-        for tp in &assigned_tps {
+        for (local_idx, tp) in assigned_tps.iter().enumerate() {
             match consumer.position(tp).await {
                 Ok(pos) => {
+                    // Assignment is round-robin. Do not forget a gap if a reconnect
+                    // resolves a newer tail than the last successfully delivered record.
+                    if !progress.is_empty() {
+                        expected_offsets
+                            .entry(consumer_id + local_idx * active_consumers)
+                            .or_insert(pos);
+                    }
                     initial_positions.insert(tp.clone(), pos);
                 }
                 Err(e) => {
@@ -354,6 +374,13 @@ pub(crate) async fn consumer_task(
                         e2e_buf.clear();
 
                         for rec in &records {
+                            if !progress.is_empty() {
+                                let idx = topic_indices[rec.topic()] * cfg.num_partitions as usize
+                                    + rec.partition() as usize;
+                                let expected =
+                                    expected_offsets.get_mut(&idx).expect("assigned partition");
+                                progress[idx].delivered(expected, rec.offset());
+                            }
                             if let Some(k) = rec.key() {
                                 total_bytes += k.len() as u64;
                             }

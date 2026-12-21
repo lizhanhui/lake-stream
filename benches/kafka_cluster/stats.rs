@@ -158,3 +158,54 @@ impl CumulativeStats {
         }
     }
 }
+
+/// Live mode only. Delivery callbacks and consumers can run on different threads.
+/// Unlike interval counters, these totals survive reporting and reconnects.
+#[derive(Default)]
+pub(crate) struct PartitionProgress {
+    pub(crate) produced: AtomicU64,
+    pub(crate) consumed: AtomicU64,
+    pub(crate) skipped: AtomicU64,
+    pub(crate) discontinuities: AtomicU64,
+}
+
+impl PartitionProgress {
+    pub(crate) fn delivered(&self, expected: &mut i64, offset: i64) {
+        if offset != *expected {
+            self.discontinuities.fetch_add(1, Ordering::Relaxed);
+            self.skipped.fetch_add(
+                offset.saturating_sub(*expected).max(0) as u64,
+                Ordering::Relaxed,
+            );
+        }
+        *expected = offset + 1;
+        self.consumed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Sample independently of the (potentially very long) reporting interval.
+/// A caught-up partition may stay idle indefinitely; a lagging one must advance.
+#[derive(Default)]
+pub(crate) struct ProgressCheck {
+    consumed: u64,
+    behind_since: Option<Duration>,
+    pub(crate) stalled: bool,
+    pub(crate) peak_lag: u64,
+}
+
+impl ProgressCheck {
+    pub(crate) fn sample(&mut self, progress: &PartitionProgress, elapsed: Duration) {
+        let produced = progress.produced.load(Ordering::Relaxed);
+        let consumed = progress.consumed.load(Ordering::Relaxed);
+        let lag = produced.saturating_sub(consumed);
+        self.peak_lag = self.peak_lag.max(lag);
+        if lag == 0 || consumed != self.consumed {
+            self.behind_since = None;
+        }
+        self.consumed = consumed;
+        if lag > 0 {
+            let since = *self.behind_since.get_or_insert(elapsed);
+            self.stalled |= elapsed.saturating_sub(since) >= Duration::from_secs(10);
+        }
+    }
+}

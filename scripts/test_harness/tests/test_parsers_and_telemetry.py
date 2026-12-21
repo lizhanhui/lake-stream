@@ -14,6 +14,7 @@ from test_harness.suites.base import CaseStatus, parse_duration_to_ms
 from test_harness.suites.chaos import chaos_case_ok, parse_chaos_output
 from test_harness.suites.density import parse_density_output
 from test_harness.suites.profiling import (
+    kafka_case_ok,
     parse_criterion_output,
     parse_kafka_output,
     parse_pipeline_output,
@@ -196,6 +197,25 @@ DENSITY_SUMMARY streams_created=10000/10000 avg_ops=202537 avg_mb=197.79 total_a
         self.assertEqual(parsed["metrics"]["p99_ms"], 23.6)
         self.assertEqual(parsed["metrics"]["hot_appends"], 5164693.0)
         self.assertEqual(parsed["metrics"]["bp_sealed"], 0.0)
+
+    def test_kafka_live_requires_progress_and_continuous_offsets(self) -> None:
+        latency = "0 errors  0 reconn  |  avg 1ms  p50 1ms  p99 2ms  p99.9 3ms  max 4ms\n"
+        produce = "TOTAL PRODUCE 409601 rec/s 400 MB/s 409601 ops/s 122880300 records " + latency
+        consume = "TOTAL CONSUME 616 rec/s 0.60 MB/s 1 poll/s 184740 records " + latency
+        check = "LIVE CHECK stalled=0 discontinuities=0 skipped=0 peak_partition_lag=256\n"
+        reports = produce + consume
+        stalled = reports + check.replace("stalled=0", "stalled=1")
+        lossy = reports + check.replace("discontinuities=0 skipped=0", "discontinuities=1 skipped=98")
+        self.assertFalse(kafka_case_ok(parse_kafka_output(stalled), "both"))
+        self.assertFalse(kafka_case_ok(parse_kafka_output(lossy), "both"))
+        self.assertEqual(parse_kafka_output(lossy)["metrics"]["skipped_records"], 98)
+        self.assertFalse(kafka_case_ok(parse_kafka_output(reports), "both"))
+        self.assertFalse(kafka_case_ok(parse_kafka_output(produce + check), "both"))
+        self.assertFalse(kafka_case_ok(parse_kafka_output(produce + consume.replace("184740", "0") + check), "both"))
+        healthy = produce + consume.replace("184740", "122880250") + check
+        self.assertTrue(kafka_case_ok(parse_kafka_output(healthy), "both"))
+        self.assertTrue(kafka_case_ok(parse_kafka_output(produce), "produce"))
+        self.assertTrue(kafka_case_ok(parse_kafka_output(consume), "consume"))
 
     def test_parse_profiling_outputs(self) -> None:
         pipe_sample = """

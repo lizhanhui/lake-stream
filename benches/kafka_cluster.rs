@@ -37,6 +37,7 @@ mod workers;
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use confluent_kafka::admin::{AdminClient, AdminClientConfig, NewTopic};
@@ -46,7 +47,7 @@ use tokio::time::sleep;
 
 use crate::config::{BenchConfig, BenchMode, report_interval};
 use crate::reporting::{print_header, print_summary, report_tick};
-use crate::stats::{CumulativeStats, RoleCounters};
+use crate::stats::{CumulativeStats, PartitionProgress, ProgressCheck, RoleCounters};
 use crate::workers::{consumer_task, producer_task};
 
 /// Snapshot and print one interval on the blocking pool.
@@ -187,7 +188,7 @@ async fn ensure_topics(cfg: &BenchConfig) {
 
 // -- Main ---------------------------------------------------------------------
 
-fn main() {
+fn main() -> std::process::ExitCode {
     let default_workers = std::thread::available_parallelism()
         .map(|n| n.get().clamp(4, 12))
         .unwrap_or(8);
@@ -203,10 +204,10 @@ fn main() {
         .build()
         .expect("build tokio runtime");
 
-    rt.block_on(async_main(worker_threads));
+    rt.block_on(async_main(worker_threads))
 }
 
-async fn async_main(worker_threads: usize) {
+async fn async_main(worker_threads: usize) -> std::process::ExitCode {
     lake_stream::telemetry::init_telemetry("kafka-cluster-bench", "info", "");
 
     let cfg = Arc::new(BenchConfig::from_env());
@@ -231,6 +232,15 @@ async fn async_main(worker_threads: usize) {
     let active_consumers = cfg.active_consumers();
     let produce_counters = Arc::new(RoleCounters::new(cfg.num_producers, false));
     let consume_counters = Arc::new(RoleCounters::new(active_consumers, cfg.embed_e2e()));
+    let partitions = if cfg.mode == BenchMode::Both {
+        cfg.total_partitions()
+    } else {
+        0
+    };
+    let progress: Arc<[PartitionProgress]> = (0..partitions)
+        .map(|_| PartitionProgress::default())
+        .collect();
+    let mut checks: Vec<_> = (0..partitions).map(|_| ProgressCheck::default()).collect();
     let consumer_ready = if cfg.mode == BenchMode::Both {
         Some(Arc::new(Barrier::new(active_consumers + 1)))
     } else {
@@ -245,15 +255,21 @@ async fn async_main(worker_threads: usize) {
     if cfg.mode.runs_consumer() {
         for consumer_id in 0..active_consumers {
             let cfg = Arc::clone(&cfg);
+            let progress = Arc::clone(&progress);
             let counters = Arc::clone(&consume_counters);
             let ready = consumer_ready.clone();
             consumer_handles.push(tokio::spawn(async move {
-                consumer_task(consumer_id, cfg, bench_start, counters, ready).await;
+                consumer_task(consumer_id, cfg, bench_start, counters, progress, ready).await;
             }));
         }
 
-        if let Some(ref barrier) = consumer_ready {
-            let _ = tokio::time::timeout(Duration::from_secs(60), barrier.wait()).await;
+        if let Some(ref barrier) = consumer_ready
+            && tokio::time::timeout(Duration::from_secs(60), barrier.wait())
+                .await
+                .is_err()
+        {
+            warn!("consumers did not resolve their initial positions before startup");
+            consume_counters.record_error();
         }
     }
 
@@ -265,9 +281,10 @@ async fn async_main(worker_threads: usize) {
     if cfg.mode.runs_producer() {
         for producer_id in 0..cfg.num_producers {
             let cfg = Arc::clone(&cfg);
+            let progress = Arc::clone(&progress);
             let counters = Arc::clone(&produce_counters);
             producer_handles.push(tokio::spawn(async move {
-                producer_task(producer_id, cfg, bench_start, deadline, counters).await;
+                producer_task(producer_id, cfg, bench_start, deadline, counters, progress).await;
             }));
         }
     }
@@ -277,56 +294,69 @@ async fn async_main(worker_threads: usize) {
     let mut cum_prod = CumulativeStats::new(false);
     let mut cum_cons = CumulativeStats::new(cfg.embed_e2e());
 
-    match deadline {
-        Some(end_at) => {
-            let report_every = report_interval();
-            let mut last_tick = report_start;
-            loop {
-                let now = Instant::now();
-                if now >= end_at {
-                    break;
-                }
-                let step = report_every.min(end_at.saturating_duration_since(now));
-                sleep(step).await;
-                let ticked_at = Instant::now();
-                let interval_dur = ticked_at.saturating_duration_since(last_tick);
-                last_tick = ticked_at;
-                let elapsed = ticked_at.saturating_duration_since(report_start);
-                (cum_prod, cum_cons) = report_off_runtime(
-                    Arc::clone(&cfg),
-                    elapsed,
-                    interval_dur,
-                    Arc::clone(&produce_counters),
-                    Arc::clone(&consume_counters),
-                    cum_prod,
-                    cum_cons,
-                )
-                .await;
+    let report_every = report_interval();
+    let mut last_tick = report_start;
+    loop {
+        let next_report = last_tick + report_every;
+        let wake = deadline.map_or(next_report, |end| next_report.min(end));
+        let wait = wake.saturating_duration_since(Instant::now());
+        sleep(if progress.is_empty() {
+            wait
+        } else {
+            wait.min(Duration::from_secs(1))
+        })
+        .await;
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(report_start);
+        for (i, (check, counts)) in checks.iter_mut().zip(progress.iter()).enumerate() {
+            let stalled = check.stalled;
+            check.sample(counts, elapsed);
+            if !stalled && check.stalled {
+                warn!(
+                    "consumer stalled with backlog for 10s on topic={} partition={}",
+                    cfg.topic_names()[i / cfg.num_partitions as usize],
+                    i % cfg.num_partitions as usize
+                );
             }
         }
-        None => {
-            let report_every = report_interval();
-            let mut interval = tokio::time::interval(report_every);
-            interval.tick().await;
-            loop {
-                interval.tick().await;
-                let elapsed = report_start.elapsed();
-                (cum_prod, cum_cons) = report_off_runtime(
-                    Arc::clone(&cfg),
-                    elapsed,
-                    report_every,
-                    Arc::clone(&produce_counters),
-                    Arc::clone(&consume_counters),
-                    cum_prod,
-                    cum_cons,
-                )
-                .await;
-            }
+        if now < wake {
+            continue;
+        }
+        (cum_prod, cum_cons) = report_off_runtime(
+            Arc::clone(&cfg),
+            elapsed,
+            now.saturating_duration_since(last_tick),
+            Arc::clone(&produce_counters),
+            Arc::clone(&consume_counters),
+            cum_prod,
+            cum_cons,
+        )
+        .await;
+        last_tick = now;
+        if deadline.is_some_and(|end| now >= end) {
+            break;
         }
     }
 
     // -- 6. Final summary & cleanup -------------------------------------------
     let elapsed = report_start.elapsed();
+    let mut failed = cum_prod.errors != 0 || cum_cons.errors != 0;
+    if cfg.mode == BenchMode::Both {
+        let stalled = checks.iter().filter(|c| c.stalled).count();
+        let peak_lag = checks.iter().map(|c| c.peak_lag).max().unwrap_or(0);
+        let skipped: u64 = progress
+            .iter()
+            .map(|p| p.skipped.load(Ordering::Relaxed))
+            .sum();
+        let gaps: u64 = progress
+            .iter()
+            .map(|p| p.discontinuities.load(Ordering::Relaxed))
+            .sum();
+        eprintln!(
+            "  LIVE CHECK stalled={stalled} discontinuities={gaps} skipped={skipped} peak_partition_lag={peak_lag}"
+        );
+        failed |= stalled != 0 || gaps != 0 || cum_prod.records == 0 || cum_cons.records == 0;
+    }
     let cfg_summary = Arc::clone(&cfg);
     tokio::task::spawn_blocking(move || {
         print_summary(&cfg_summary, elapsed, &cum_prod, &cum_cons);
@@ -346,4 +376,9 @@ async fn async_main(worker_threads: usize) {
         delete_all_topics(&cfg, &cfg.topic_names()).await;
     }
     lake_stream::telemetry::shutdown_telemetry();
+    if failed {
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
+    }
 }
