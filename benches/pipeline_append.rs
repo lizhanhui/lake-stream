@@ -43,7 +43,7 @@ use hdrhistogram::Histogram;
 use log::{info, warn};
 use sqlx::mysql::MySqlPoolOptions;
 use stream_manager::StreamManager;
-use tokio::time::{interval, sleep};
+use tokio::time::{sleep, sleep_until};
 
 #[cfg(not(target_env = "msvc"))]
 use tikv_jemallocator::Jemalloc;
@@ -149,7 +149,7 @@ fn is_connection_broken(err: &StorageError) -> bool {
                 || msg.contains("connect timeout")
                 || msg.contains("send failed")
         }
-        StorageError::Io { .. } => true,
+        StorageError::Network { .. } | StorageError::Io { .. } => true,
         _ => false,
     }
 }
@@ -157,7 +157,8 @@ fn is_connection_broken(err: &StorageError) -> bool {
 fn is_routing_error(err: &StorageError) -> bool {
     matches!(
         err,
-        StorageError::EpochSealed { .. }
+        StorageError::NotPrimary { .. }
+            | StorageError::EpochSealed { .. }
             | StorageError::SealRequired { .. }
             | StorageError::EpochStale { .. }
     )
@@ -255,20 +256,22 @@ async fn main() {
 
     // -- 7. Spawn sender tasks ------------------------------------------------
     let start = Instant::now();
+    let deadline = start + duration;
+    let mut senders = tokio::task::JoinSet::new();
 
     for sender_id in 0..NUM_SENDERS {
         let primary_addr = initial_primary_addr.clone();
         let stream_manager_addr = stream_manager_addr.clone();
         let counters = Arc::clone(&counters);
 
-        tokio::spawn(async move {
+        senders.spawn(async move {
             sender_task(
                 sender_id,
                 stream_id,
                 initial_epoch,
                 primary_addr,
                 stream_manager_addr,
-                duration,
+                deadline,
                 counters,
             )
             .await;
@@ -282,13 +285,19 @@ async fn main() {
     let mut cumulative_errors: u64 = 0;
     let mut cumulative_reconnects: u64 = 0;
     let mut cumulative_hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).unwrap();
-    let mut interval = interval(REPORT_INTERVAL);
-    interval.tick().await; // first tick fires immediately — skip it
-
-    let total_intervals = (duration.as_secs() / REPORT_INTERVAL.as_secs()) + 1;
-    for _ in 0..total_intervals {
-        interval.tick().await;
-        let elapsed = start.elapsed();
+    let mut last_report = start;
+    while last_report < deadline {
+        let next_report = (last_report + REPORT_INTERVAL).min(deadline);
+        sleep_until(next_report.into()).await;
+        // Include the final in-flight completions, not an extra idle report period.
+        let mut now = Instant::now();
+        if now >= deadline {
+            while let Some(result) = senders.join_next().await {
+                result.expect("pipeline sender failed");
+            }
+            now = Instant::now();
+        }
+        let elapsed = now.duration_since(start);
         let (appends, bytes, errors, reconnects, hist) = counters.snapshot_and_reset();
         cumulative_appends += appends;
         cumulative_bytes += bytes;
@@ -297,17 +306,18 @@ async fn main() {
         cumulative_hist.add(&hist).ok();
         print_interval(
             elapsed,
-            REPORT_INTERVAL,
+            now.duration_since(last_report),
             appends,
             bytes,
             errors,
             reconnects,
             &hist,
         );
+        last_report = now;
     }
 
     // Final summary.
-    let elapsed = start.elapsed();
+    let elapsed = last_report.duration_since(start);
     let elapsed_secs = elapsed.as_secs_f64();
     eprintln!(
         "───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
@@ -441,11 +451,10 @@ async fn sender_task(
     initial_epoch: Epoch,
     initial_primary_addr: String,
     stream_manager_addr: String,
-    duration: Duration,
+    deadline: Instant,
     counters: Arc<SharedCounters>,
 ) {
     let payload = Bytes::from(vec![0xABu8; payload_size()]);
-    let deadline = Instant::now() + duration;
 
     let mut primary_addr = initial_primary_addr;
     let mut epoch = initial_epoch;
@@ -528,14 +537,18 @@ async fn sender_task(
                     counters.record_error();
 
                     let mut drained = 0u64;
-                    while let Some((_, res)) = in_flight.next().await {
-                        if res.is_err() {
-                            drained += 1;
+                    while let Some((started_at, res)) = in_flight.next().await {
+                        match res {
+                            Ok(_) => counters.record_success(started_at.elapsed()),
+                            Err(_) => drained += 1,
                         }
                     }
                     if drained > 0 {
                         counters.errors.fetch_add(drained, Ordering::Relaxed);
                         info!("sender {sender_id}: drained {drained} stale in-flight appends");
+                    }
+                    if past_deadline(deadline) {
+                        break 'outer;
                     }
                     counters.record_reconnect();
 
