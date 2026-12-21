@@ -52,7 +52,7 @@ url = "2"
 env_logger = { version = "0.11" }
 zstd = { version = "0.14" }
 lz4 = { version = "1.23.1" }
-flatbuffers = "25.2.10"
+flatbuffers = "26.12.11"
 kafka-protocol = { version = "0.18", default-features = false, features = ["broker", "client", "gzip", "snappy", "lz4", "zstd"] }
 crc32c = "0.6"
 crc-fast = "1.10"
