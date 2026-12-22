@@ -640,3 +640,107 @@ async fn one_entry_is_unpacked_and_releases_gate_before_ack() {
     );
     assert_eq!(client.pending_len(), 0);
 }
+
+/// Regression: concurrent callers hitting `ClusterClient::get_sm_client` while
+/// no session is cached must single-flight onto one TCP connection instead of
+/// opening one socket per caller and exhausting StreamManager's FD table.
+#[tokio::test]
+async fn cluster_client_single_flights_concurrent_sm_and_en_connects() {
+    use common::types::{ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = sm_listener.local_addr().unwrap().to_string();
+    let sm_accepts = Arc::new(AtomicUsize::new(0));
+    let sm_accepts_srv = Arc::clone(&sm_accepts);
+
+    let sm_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm_listener.accept().await {
+            sm_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = Frame::new(
+                        rpc::frame::VariableHeader::SeekResp {
+                            request_id: req.request_id(),
+                            stream_id: StreamId(1),
+                            offset: Offset(0),
+                            extents: vec![ExtentInfo {
+                                extent_id: 1,
+                                start_offset: 0,
+                                end_offset: 10,
+                                state: ExtentState::Mutable,
+                                epoch: Epoch(1),
+                                replicas: vec![ReplicaDetail {
+                                    node_addr: "127.0.0.1:9999".to_string(),
+                                    role: 0,
+                                    is_alive: true,
+                                }],
+                                s3_key: None,
+                                first_timestamp_ms: 0,
+                                max_timestamp_ms: 0,
+                            }],
+                        },
+                        None,
+                    );
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let en_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en_addr = en_listener.local_addr().unwrap().to_string();
+    let en_accepts = Arc::new(AtomicUsize::new(0));
+    let en_accepts_srv = Arc::clone(&en_accepts);
+
+    let en_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = en_listener.accept().await {
+            en_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _hold = sock;
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+
+    let client = Arc::new(crate::ClusterClient::new(vec![sm_addr]));
+    let barrier = Arc::new(tokio::sync::Barrier::new(32));
+    let mut handles = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let c = Arc::clone(&client);
+        let b = Arc::clone(&barrier);
+        let ea = en_addr.clone();
+        handles.push(tokio::spawn(async move {
+            b.wait().await;
+            let info = c.seek_extent(StreamId(1), Offset(0)).await.unwrap();
+            assert_eq!(info.extent_id, 1);
+            let _en = c.get_extent_node_client(&ea).await.unwrap();
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    assert_eq!(
+        sm_accepts.load(Ordering::SeqCst),
+        1,
+        "32 concurrent SM callers must share a single TCP connection"
+    );
+    assert_eq!(
+        en_accepts.load(Ordering::SeqCst),
+        1,
+        "32 concurrent EN callers for the same address must share a single TCP connection"
+    );
+
+    sm_srv.abort();
+    en_srv.abort();
+}

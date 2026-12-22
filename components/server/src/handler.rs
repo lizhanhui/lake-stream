@@ -1,5 +1,7 @@
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 #[cfg(feature = "tracing")]
 use fastrace::Span;
@@ -8,7 +10,7 @@ use fastrace::collector::SpanContext;
 #[cfg(feature = "tracing")]
 use fastrace::future::FutureExt as FastraceFutureExt;
 use futures_util::{FutureExt, SinkExt, StreamExt};
-use log::{error, info};
+use log::{debug, error, info};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::codec::Framed;
@@ -178,6 +180,7 @@ impl<H: RequestHandler> Server<H> {
         );
 
         let mut conn_tasks = tokio::task::JoinSet::new();
+        let mut accept_backoff = Duration::ZERO;
         loop {
             while conn_tasks.try_join_next().is_some() {}
             let accept_result = if let Some(ref mut shutdown) = self.shutdown_rx {
@@ -194,6 +197,7 @@ impl<H: RequestHandler> Server<H> {
 
             match accept_result {
                 Some(Ok((stream, _addr))) => {
+                    accept_backoff = Duration::ZERO;
                     // Disable Nagle's algorithm for low-latency RPC.
                     let _ = stream.set_nodelay(true);
                     let handler = Arc::clone(&self.handler);
@@ -223,7 +227,29 @@ impl<H: RequestHandler> Server<H> {
                     });
                 }
                 Some(Err(e)) => {
-                    error!("[server={}] accept error: {e}", self.name);
+                    if is_transient_connection_accept_error(&e) {
+                        debug!("[server={}] transient accept error: {e}", self.name);
+                        continue;
+                    }
+                    // Resource exhaustion (e.g. EMFILE/ENFILE) leaves the queued
+                    // connection in the kernel listen backlog; back off instead
+                    // of busy-looping and flooding logs.
+                    accept_backoff = next_accept_backoff(accept_backoff);
+                    error!(
+                        "[server={}] accept error (backing off {:?}): {e}",
+                        self.name, accept_backoff
+                    );
+                    if let Some(ref mut shutdown) = self.shutdown_rx {
+                        tokio::select! {
+                            _ = tokio::time::sleep(accept_backoff) => {}
+                            _ = shutdown.recv() => {
+                                info!("[server={}] shutdown signal received", self.name);
+                                break;
+                            }
+                        }
+                    } else {
+                        tokio::time::sleep(accept_backoff).await;
+                    }
                 }
                 None => break, // shutdown
             }
@@ -676,6 +702,29 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
     info!("[peer={peer} mode=deferred] closed");
 }
 
+/// Returns `true` for per-connection accept errors where the pending entry has
+/// already been removed from the kernel listen queue (so retrying immediately
+/// will not spin-loop).
+fn is_transient_connection_accept_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::Interrupted
+    )
+}
+
+/// Exponential accept-loop backoff capped at 1 s for resource-exhaustion errors
+/// (`EMFILE`, `ENFILE`, `ENOMEM`, etc.).
+fn next_accept_backoff(prev: Duration) -> Duration {
+    if prev.is_zero() {
+        Duration::from_millis(50)
+    } else {
+        (prev * 2).min(Duration::from_secs(1))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,5 +824,31 @@ mod tests {
 
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn accept_error_classification_and_backoff_progression() {
+        assert!(is_transient_connection_accept_error(&std::io::Error::from(
+            ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_connection_accept_error(&std::io::Error::from(
+            ErrorKind::ConnectionAborted
+        )));
+        assert!(is_transient_connection_accept_error(&std::io::Error::from(
+            ErrorKind::Interrupted
+        )));
+        assert!(!is_transient_connection_accept_error(
+            &std::io::Error::from_raw_os_error(24) // EMFILE
+        ));
+
+        let mut d = Duration::ZERO;
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(50));
+        d = next_accept_backoff(d);
+        assert_eq!(d, Duration::from_millis(100));
+        for _ in 0..10 {
+            d = next_accept_backoff(d);
+        }
+        assert_eq!(d, Duration::from_secs(1));
     }
 }

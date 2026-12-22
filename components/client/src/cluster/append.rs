@@ -68,7 +68,6 @@ impl ClusterClient {
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
                 Err(e) => {
-                    self.evict_extent_node_client(&route.primary_addr).await;
                     let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
                     skip_next_backoff = advanced;
                     last_err = Some(e);
@@ -142,7 +141,8 @@ impl ClusterClient {
                     let route_changed = refreshed.as_ref().is_some_and(|r| {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
-                    self.evict_extent_node_client(&route.primary_addr).await;
+                    self.evict_extent_node_client_if(&route.primary_addr, &en)
+                        .await;
                     let mut seal_err = None;
                     if route_changed {
                         skip_next_backoff = true;
@@ -199,7 +199,6 @@ impl ClusterClient {
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
                 Err(e) => {
-                    self.evict_extent_node_client(&route.primary_addr).await;
                     let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
                     skip_next_backoff = advanced;
                     last_err = Some(e);
@@ -259,7 +258,8 @@ impl ClusterClient {
                     let route_changed = refreshed.as_ref().is_some_and(|r| {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
-                    self.evict_extent_node_client(&route.primary_addr).await;
+                    self.evict_extent_node_client_if(&route.primary_addr, &en)
+                        .await;
                     let mut seal_err = None;
                     if route_changed {
                         skip_next_backoff = true;
@@ -317,7 +317,6 @@ impl ClusterClient {
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
                 Err(e) => {
-                    self.evict_extent_node_client(&route.primary_addr).await;
                     let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
                     skip_next_backoff = advanced;
                     last_err = Some(e);
@@ -375,7 +374,8 @@ impl ClusterClient {
                     let route_changed = refreshed.as_ref().is_some_and(|r| {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
-                    self.evict_extent_node_client(&route.primary_addr).await;
+                    self.evict_extent_node_client_if(&route.primary_addr, &en)
+                        .await;
                     let mut seal_err = None;
                     if route_changed {
                         skip_next_backoff = true;

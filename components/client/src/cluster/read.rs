@@ -106,7 +106,7 @@ impl ClusterClient {
                 Ok(info) => info,
                 Err(StorageError::Network { .. }) if !retried_io => {
                     retried_io = true;
-                    self.invalidate_sm_client().await;
+                    self.invalidate_sm_client_if(&sm).await;
                     continue;
                 }
                 Err(e @ StorageError::InvalidOffset { .. })
@@ -131,7 +131,7 @@ impl ClusterClient {
                         Err(unknown @ StorageError::UnknownStream { .. }) => return Err(unknown),
                         Err(StorageError::Network { .. }) if !retried_io => {
                             retried_io = true;
-                            self.invalidate_sm_client().await;
+                            self.invalidate_sm_client_if(&sm).await;
                             continue;
                         }
                         Err(_) => return Err(e),
