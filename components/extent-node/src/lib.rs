@@ -94,49 +94,62 @@ impl ExtentNode {
         let (shutdown_tx, _) = broadcast::channel(1);
         let mut task_handles = Vec::new();
 
-        // Best-effort cloud IMDS detection (AWS/GCP/Azure/Aliyun/TencentCloud)
-        // to auto-populate topology and NIC bandwidth when not set explicitly.
-        if config.availability_zone.is_empty() || config.nic_bandwidth_bytes_per_sec == 0 {
-            let detector = cloud_metadata::MetadataDetector::with_timeouts(
-                Duration::from_millis(150),
-                Duration::from_millis(500),
-            );
-            if let Some(spec) = detector.detect().await {
-                info!(
-                    "detected cloud host spec: vendor={} instance_id={} type={} az={} pricing={:?} cpu={:?} mem={:?} nic_in={:?} nic_out={:?} disks={}",
-                    spec.vendor,
-                    spec.instance_id,
-                    spec.instance_type,
-                    spec.availability_zone,
-                    spec.pricing_model,
-                    spec.cpu_cores,
-                    spec.memory_total_bytes,
-                    spec.nic_ingress_bytes_per_sec,
-                    spec.nic_egress_bytes_per_sec,
-                    spec.disks.len(),
-                );
-                if config.availability_zone.is_empty() && !spec.availability_zone.is_empty() {
-                    config.availability_zone = spec.availability_zone.clone();
+        // Query cloud IMDS only when `cloud_vendor` is explicitly configured
+        // (`"aws"`, `"gcp"`, `"azure"`, `"aliyun"`, `"tencentcloud"`).
+        if !config.cloud_vendor.trim().is_empty() {
+            match config.cloud_vendor.parse::<cloud_metadata::CloudVendor>() {
+                Ok(vendor) => {
+                    let detector = cloud_metadata::MetadataDetector::new();
+                    match detector.detect_for_vendor(vendor).await {
+                        Ok(spec) => {
+                            info!(
+                                "detected cloud host spec: vendor={} instance_id={} type={} az={} pricing={:?} cpu={:?} mem={:?} nic_in={:?} nic_out={:?} disks={}",
+                                spec.vendor,
+                                spec.instance_id,
+                                spec.instance_type,
+                                spec.availability_zone,
+                                spec.pricing_model,
+                                spec.cpu_cores,
+                                spec.memory_total_bytes,
+                                spec.nic_ingress_bytes_per_sec,
+                                spec.nic_egress_bytes_per_sec,
+                                spec.disks.len(),
+                            );
+                            if config.availability_zone.is_empty()
+                                && !spec.availability_zone.is_empty()
+                            {
+                                config.availability_zone = spec.availability_zone.clone();
+                            }
+                            if config.placement_group.is_empty()
+                                && let Some(ref pg) = spec.placement_group
+                            {
+                                config.placement_group = pg.clone();
+                            }
+                            if config.nic_bandwidth_bytes_per_sec == 0
+                                && let Some(bw) = spec.nic_bandwidth_bytes_per_sec()
+                            {
+                                config.nic_bandwidth_bytes_per_sec = bw;
+                            }
+                            if config.schedule_ingest_bytes_per_sec == 0
+                                && let Some(ing) = spec.nic_ingress_bytes_per_sec
+                            {
+                                config.schedule_ingest_bytes_per_sec = ing;
+                            }
+                            if config.schedule_outbound_bytes_per_sec == 0
+                                && let Some(eg) = spec.nic_egress_bytes_per_sec
+                            {
+                                config.schedule_outbound_bytes_per_sec = eg;
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!(
+                                "cloud IMDS detection for vendor '{vendor}' failed (continuing with local config): {e}"
+                            );
+                        }
+                    }
                 }
-                if config.placement_group.is_empty()
-                    && let Some(ref pg) = spec.placement_group
-                {
-                    config.placement_group = pg.clone();
-                }
-                if config.nic_bandwidth_bytes_per_sec == 0
-                    && let Some(bw) = spec.nic_bandwidth_bytes_per_sec()
-                {
-                    config.nic_bandwidth_bytes_per_sec = bw;
-                }
-                if config.schedule_ingest_bytes_per_sec == 0
-                    && let Some(ing) = spec.nic_ingress_bytes_per_sec
-                {
-                    config.schedule_ingest_bytes_per_sec = ing;
-                }
-                if config.schedule_outbound_bytes_per_sec == 0
-                    && let Some(eg) = spec.nic_egress_bytes_per_sec
-                {
-                    config.schedule_outbound_bytes_per_sec = eg;
+                Err(e) => {
+                    log::warn!("ignoring invalid cloud_vendor config: {e}");
                 }
             }
         }

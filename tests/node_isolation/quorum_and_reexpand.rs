@@ -517,10 +517,11 @@ async fn concurrent_rf3_panic_secondary_and_reexpand_while_draining() {
             .describe_stream(sid, 1, sm_client.request_timeout())
             .await
             .unwrap();
-        if exts
-            .first()
-            .is_some_and(|e| e.state == ExtentState::Mutable)
-        {
+        if exts.first().is_some_and(|e| {
+            e.state == ExtentState::Mutable
+                && e.replicas.len() == 3
+                && e.replicas.iter().all(|r| r.is_alive)
+        }) {
             break;
         }
         assert!(

@@ -592,6 +592,10 @@ pub struct ExtentNodeConfig {
     /// Use `O_DIRECT` for the local journal (default: `true`; auto-falls back on `tmpfs`).
     pub journal_direct_io: bool,
 
+    /// Cloud vendor for IMDS host-spec detection (`"aws"`, `"gcp"`, `"azure"`,
+    /// `"aliyun"`, `"tencentcloud"`). Empty (default) skips IMDS detection.
+    pub cloud_vendor: String,
+
     /// Sustainable NIC bandwidth in bytes/s reported to StreamManager for
     /// heterogeneous spot-instance scheduling (`0` = auto-detect from Linux
     /// `/sys/class/net/*/speed`).
@@ -657,6 +661,7 @@ impl Default for ExtentNodeConfig {
             journal_io_depth: 64,
             journal_max_batch_bytes: DEFAULT_JOURNAL_MAX_BATCH_BYTES,
             journal_direct_io: true,
+            cloud_vendor: String::new(),
             nic_bandwidth_bytes_per_sec: 0,
             schedule_ingest_bytes_per_sec: 0,
             schedule_outbound_bytes_per_sec: 0,

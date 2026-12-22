@@ -20,7 +20,7 @@ use std::fmt;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::future;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use snafu::Snafu;
 
@@ -74,6 +74,26 @@ impl fmt::Display for CloudVendor {
             Self::Unknown => "unknown",
         };
         f.write_str(s)
+    }
+}
+
+impl std::str::FromStr for CloudVendor {
+    type Err = MetadataError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "aws" | "ec2" => Ok(Self::Aws),
+            "gcp" | "gce" | "google" => Ok(Self::Gcp),
+            "azure" => Ok(Self::Azure),
+            "aliyun" | "alibaba" | "alibabacloud" => Ok(Self::Aliyun),
+            "tencent" | "tencentcloud" | "qcloud" => Ok(Self::TencentCloud),
+            other => ParseSnafu {
+                message: format!(
+                    "unknown cloud_vendor '{other}' (expected one of: aws, gcp, azure, aliyun, tencentcloud)"
+                ),
+            }
+            .fail(),
+        }
     }
 }
 
@@ -247,17 +267,18 @@ impl MetadataDetector {
         self
     }
 
-    /// Probe all registered cloud providers concurrently and return the first
-    /// detected [`HostSpec`], or `None` when not running on a recognized cloud.
+    /// Probe all registered cloud providers concurrently and return as soon as
+    /// the first matching provider succeeds, or `None` when not running on a
+    /// recognized cloud.
     pub async fn detect(&self) -> Option<HostSpec> {
-        let probes = self
+        let mut probes: FuturesUnordered<_> = self
             .providers
             .iter()
             .enumerate()
-            .map(|(idx, provider)| async move { (idx, provider.probe().await) });
-        let results = future::join_all(probes).await;
+            .map(|(idx, provider)| async move { (idx, provider.probe().await) })
+            .collect();
 
-        for (idx, matched) in results {
+        while let Some((idx, matched)) = probes.next().await {
             if !matched {
                 continue;
             }
@@ -663,6 +684,27 @@ mod tests {
         assert!(spec.cpu_cores.is_some_and(|c| c >= 1));
         assert!(spec.architecture.is_some());
         handle.abort();
+    }
+
+    #[test]
+    fn parses_cloud_vendor_names_case_insensitively() {
+        assert_eq!("aws".parse::<CloudVendor>().unwrap(), CloudVendor::Aws);
+        assert_eq!("GCP".parse::<CloudVendor>().unwrap(), CloudVendor::Gcp);
+        assert_eq!("azure".parse::<CloudVendor>().unwrap(), CloudVendor::Azure);
+        assert_eq!(
+            "aliyun".parse::<CloudVendor>().unwrap(),
+            CloudVendor::Aliyun
+        );
+        assert_eq!(
+            "tencentcloud".parse::<CloudVendor>().unwrap(),
+            CloudVendor::TencentCloud
+        );
+        assert_eq!(
+            "tencent".parse::<CloudVendor>().unwrap(),
+            CloudVendor::TencentCloud
+        );
+        assert!("".parse::<CloudVendor>().is_err());
+        assert!("other".parse::<CloudVendor>().is_err());
     }
 
     #[test]
