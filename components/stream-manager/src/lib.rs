@@ -386,6 +386,7 @@ pub async fn spawn_health_server(
                     info!("StreamManager health/metrics server stopped");
                     break;
                 }
+                tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
 

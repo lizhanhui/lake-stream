@@ -153,7 +153,10 @@ impl<H: PeerRpcHandler> PeerServer<H> {
                                 serve_peer_connection(stream, handler, staging_dir).await;
                             });
                         }
-                        Err(e) => error!("PeerServer accept error: {e}"),
+                        Err(e) => {
+                            error!("PeerServer accept error: {e}");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
                     }
                 }
                 _ = self.shutdown_rx.recv() => {

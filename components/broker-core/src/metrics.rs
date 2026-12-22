@@ -464,6 +464,7 @@ pub async fn spawn_health_server(
             tokio::select! {
                 accepted = listener.accept() => {
                     let Ok((mut socket, _)) = accepted else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     };
                     let req_ctx = ctx.clone();

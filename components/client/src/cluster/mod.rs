@@ -77,11 +77,13 @@ where
     }
 }
 
+type ExtentNodeSlot = Arc<Mutex<Option<Arc<StreamClient>>>>;
+
 /// Pooled, routing client for a Lake Stream cluster (Finding 25).
 ///
 /// Manages:
 /// - Failover across one or more Stream Manager addresses
-/// - A per-ExtentNode connection pool (`HashMap<String, Arc<StreamClient>>`)
+/// - A per-ExtentNode connection pool (`HashMap<String, ExtentNodeSlot>`)
 /// - Per-stream `(Epoch, primary_addr)` route caching
 /// - Automatic rediscovery / retry on `NotPrimary`, `EpochStale`, `ExtentSealed`,
 ///   or broken ExtentNode connections
@@ -90,7 +92,7 @@ pub struct ClusterClient {
     sm_addrs: Vec<String>,
     sm_next_idx: std::sync::atomic::AtomicUsize,
     sm_client: Mutex<Option<(Arc<StreamClient>, usize)>>,
-    en_pool: Mutex<HashMap<String, Arc<StreamClient>>>,
+    en_pool: Mutex<HashMap<String, ExtentNodeSlot>>,
     routes: Mutex<HashMap<StreamId, StreamRoute>>,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -134,17 +136,30 @@ impl ClusterClient {
         &self,
         deadline: Option<Instant>,
     ) -> Result<Arc<StreamClient>, StorageError> {
-        {
-            let mut slot = self.sm_client.lock().await;
-            if let Some((existing, idx)) = slot.as_ref() {
-                if !existing.is_closed() {
-                    return Ok(Arc::clone(existing));
-                }
-                let next = (*idx + 1) % self.sm_addrs.len().max(1);
-                self.sm_next_idx
-                    .store(next, std::sync::atomic::Ordering::Relaxed);
-                *slot = None;
+        // Hold the SM slot lock across connect so concurrent callers single-flight
+        // onto one shared multiplexed TCP session instead of stampeding SM with
+        // one socket per in-flight task.
+        let mut slot = match deadline {
+            Some(dl) => {
+                tokio::time::timeout_at(tokio::time::Instant::from_std(dl), self.sm_client.lock())
+                    .await
+                    .map_err(|_| {
+                        NetworkSnafu {
+                            message: "StreamManager connect timed out",
+                        }
+                        .build()
+                    })?
             }
+            None => self.sm_client.lock().await,
+        };
+        if let Some((existing, idx)) = slot.as_ref() {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
+            }
+            let next = (*idx + 1) % self.sm_addrs.len().max(1);
+            self.sm_next_idx
+                .store(next, std::sync::atomic::Ordering::Relaxed);
+            *slot = None;
         }
         if self.sm_addrs.is_empty() {
             return Err(NetworkSnafu {
@@ -174,7 +189,7 @@ impl ClusterClient {
             match StreamClient::connect(addr, connect_timeout, self.request_timeout).await {
                 Ok(c) => {
                     let arc = Arc::new(c);
-                    *self.sm_client.lock().await = Some((Arc::clone(&arc), idx));
+                    *slot = Some((Arc::clone(&arc), idx));
                     self.sm_next_idx
                         .store(idx, std::sync::atomic::Ordering::Relaxed);
                     return Ok(arc);
@@ -192,18 +207,6 @@ impl ClusterClient {
             }
             .build()
         }))
-    }
-
-    pub(super) async fn invalidate_sm_client(&self) {
-        let mut slot = self.sm_client.lock().await;
-        let n = self.sm_addrs.len().max(1);
-        if let Some((_, idx)) = slot.take() {
-            self.sm_next_idx
-                .store((idx + 1) % n, std::sync::atomic::Ordering::Relaxed);
-        } else {
-            self.sm_next_idx
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
     }
 
     /// Invalidate the cached SM client only if it is still `failed`, advancing
@@ -225,32 +228,58 @@ impl ClusterClient {
         self.sm_addrs.len().max(2)
     }
 
+    async fn extent_node_slot(&self, addr: &str) -> ExtentNodeSlot {
+        let mut pool = self.en_pool.lock().await;
+        if let Some(slot) = pool.get(addr) {
+            return Arc::clone(slot);
+        }
+        let slot = Arc::new(Mutex::new(None));
+        pool.insert(addr.to_string(), Arc::clone(&slot));
+        slot
+    }
+
+    pub(super) async fn has_extent_node_client(&self, addr: &str) -> bool {
+        let slot = { self.en_pool.lock().await.get(addr).cloned() };
+        let Some(slot) = slot else {
+            return false;
+        };
+        slot.lock()
+            .await
+            .as_ref()
+            .is_some_and(|existing| !existing.is_closed())
+    }
+
     /// Get or create a pooled `StreamClient` for the given ExtentNode address.
+    ///
+    /// Serialized per address so concurrent cache misses single-flight onto
+    /// one TCP connection without blocking connects to other ExtentNodes.
     pub async fn get_extent_node_client(
         &self,
         addr: &str,
     ) -> Result<Arc<StreamClient>, StorageError> {
-        {
-            let mut pool = self.en_pool.lock().await;
-            if let Some(existing) = pool.get(addr) {
-                if !existing.is_closed() {
-                    return Ok(Arc::clone(existing));
-                }
-                pool.remove(addr);
+        let slot = self.extent_node_slot(addr).await;
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
             }
+            *guard = None;
         }
         let client = Arc::new(
             StreamClient::connect(addr, self.connect_timeout, self.request_timeout).await?,
         );
-        self.en_pool
-            .lock()
-            .await
-            .insert(addr.to_string(), Arc::clone(&client));
+        *guard = Some(Arc::clone(&client));
         Ok(client)
     }
 
-    pub(super) async fn evict_extent_node_client(&self, addr: &str) {
-        self.en_pool.lock().await.remove(addr);
+    pub(super) async fn evict_extent_node_client_if(&self, addr: &str, failed: &Arc<StreamClient>) {
+        let slot = { self.en_pool.lock().await.get(addr).cloned() };
+        if let Some(slot) = slot {
+            let mut guard = slot.lock().await;
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, failed)) {
+                *guard = None;
+            }
+        }
     }
 
     /// Read from an ExtentNode via the connection pool, transparently reconnecting
@@ -267,7 +296,7 @@ impl ClusterClient {
         max_bytes: u32,
         s3_key: Option<&str>,
     ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
-        let had_pooled = self.en_pool.lock().await.contains_key(addr);
+        let had_pooled = self.has_extent_node_client(addr).await;
         let en = self.get_extent_node_client(addr).await?;
         match en
             .read_bounded_with_hwm(
@@ -283,7 +312,7 @@ impl ClusterClient {
         {
             Ok(res) => Ok(res),
             Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
-                self.evict_extent_node_client(addr).await;
+                self.evict_extent_node_client_if(addr, &en).await;
                 let fresh = self.get_extent_node_client(addr).await?;
                 match fresh
                     .read_bounded_with_hwm(
@@ -300,7 +329,7 @@ impl ClusterClient {
                     Ok(res) => Ok(res),
                     Err(retry_err) => {
                         if matches!(retry_err, StorageError::Network { .. }) {
-                            self.evict_extent_node_client(addr).await;
+                            self.evict_extent_node_client_if(addr, &fresh).await;
                         }
                         Err(retry_err)
                     }
@@ -308,7 +337,7 @@ impl ClusterClient {
             }
             Err(e) => {
                 if matches!(e, StorageError::Network { .. }) {
-                    self.evict_extent_node_client(addr).await;
+                    self.evict_extent_node_client_if(addr, &en).await;
                 }
                 Err(e)
             }

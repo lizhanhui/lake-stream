@@ -117,6 +117,7 @@ impl KafkaServer {
                             }
                             Err(e) => {
                                 warn!("kafka accept error: {e}");
+                                tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                         }
                     }

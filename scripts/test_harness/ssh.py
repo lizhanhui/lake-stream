@@ -372,7 +372,13 @@ class SshExecutor:
         # plain ``cmd &`` keeps the SSH session open until the daemon dies (and
         # the client timeout then orphans it). ``setsid -f`` double-forks: the
         # parent returns immediately and the daemon is reparented to init.
-        inner = f"echo $$ > {shlex.quote(pid_path)}; exec {effective_cmd}"
+        # Raise the soft file-descriptor limit (non-interactive SSH defaults to
+        # 1024 on many Linux images while the hard limit is 524288+).
+        nofile_cmd = (
+            'ulimit -n 65536 2>/dev/null || '
+            'ulimit -n "$(ulimit -Hn 2>/dev/null)" 2>/dev/null || true'
+        )
+        inner = f"{nofile_cmd}; echo $$ > {shlex.quote(pid_path)}; exec {effective_cmd}"
         launch = (
             f"mkdir -p {shlex.quote(parent)} {shlex.quote(pid_parent)} && "
             f"setsid -f bash -c {shlex.quote(inner)} "

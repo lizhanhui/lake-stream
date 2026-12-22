@@ -119,12 +119,13 @@ impl ClusterClient {
         stream_id: StreamId,
         offset: Offset,
     ) -> Result<ExtentInfo, StorageError> {
-        for attempt in 0..2 {
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
             let sm = self.get_sm_client(None).await?;
             match sm.seek(stream_id, offset).await {
                 Ok(info) => return Ok(info),
-                Err(StorageError::Network { .. }) if attempt == 0 => {
-                    self.invalidate_sm_client().await;
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -137,12 +138,13 @@ impl ClusterClient {
 
     /// Query the stream's earliest retained logical offset (`trim_offset`) via StreamManager.
     pub async fn stream_trim_offset(&self, stream_id: StreamId) -> Result<u64, StorageError> {
-        for attempt in 0..2 {
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
             let sm = self.get_sm_client(None).await?;
             match sm.seek_timestamp(stream_id, 0).await {
                 Ok(res) => return Ok(res.trim_offset),
-                Err(StorageError::Network { .. }) if attempt == 0 => {
-                    self.invalidate_sm_client().await;
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -170,7 +172,7 @@ impl ClusterClient {
                 },
             };
 
-            let had_pooled = self.en_pool.lock().await.contains_key(&primary_addr);
+            let had_pooled = self.has_extent_node_client(&primary_addr).await;
             if let Ok(en) = self.get_extent_node_client(&primary_addr).await {
                 match en.query_primary_offset(stream_id).await {
                     Ok(off) => return Ok(off),
@@ -184,7 +186,7 @@ impl ClusterClient {
                             ) =>
                     {
                         if had_pooled && matches!(e, StorageError::Network { .. }) {
-                            self.evict_extent_node_client(&primary_addr).await;
+                            self.evict_extent_node_client_if(&primary_addr, &en).await;
                         }
                         self.routes.lock().await.remove(&stream_id);
                         continue;
@@ -192,7 +194,6 @@ impl ClusterClient {
                     Err(e) => return Err(e),
                 }
             } else if attempt == 0 {
-                self.evict_extent_node_client(&primary_addr).await;
                 self.routes.lock().await.remove(&stream_id);
             }
         }
@@ -202,12 +203,13 @@ impl ClusterClient {
 
     /// Probe StreamManager liveness (used by broker `/readyz` checks).
     pub async fn ping_sm(&self) -> Result<(), StorageError> {
-        for attempt in 0..2 {
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
             let sm = self.get_sm_client(None).await?;
             match sm.describe_node(None).await {
                 Ok(_) => return Ok(()),
-                Err(StorageError::Network { .. }) if attempt == 0 => {
-                    self.invalidate_sm_client().await;
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -229,7 +231,7 @@ impl ClusterClient {
         max_offset: u64,
         s3_key: Option<&str>,
     ) -> Result<LookupTimestampOutcome, StorageError> {
-        let had_pooled = self.en_pool.lock().await.contains_key(addr);
+        let had_pooled = self.has_extent_node_client(addr).await;
         let en = self.get_extent_node_client(addr).await?;
         match en
             .lookup_timestamp(
@@ -244,7 +246,7 @@ impl ClusterClient {
         {
             Ok(outcome) => Ok(outcome),
             Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
-                self.evict_extent_node_client(addr).await;
+                self.evict_extent_node_client_if(addr, &en).await;
                 let fresh = self.get_extent_node_client(addr).await?;
                 match fresh
                     .lookup_timestamp(
@@ -260,7 +262,7 @@ impl ClusterClient {
                     Ok(outcome) => Ok(outcome),
                     Err(retry_err) => {
                         if matches!(retry_err, StorageError::Network { .. }) {
-                            self.evict_extent_node_client(addr).await;
+                            self.evict_extent_node_client_if(addr, &fresh).await;
                         }
                         Err(retry_err)
                     }
@@ -268,7 +270,7 @@ impl ClusterClient {
             }
             Err(e) => {
                 if matches!(e, StorageError::Network { .. }) {
-                    self.evict_extent_node_client(addr).await;
+                    self.evict_extent_node_client_if(addr, &en).await;
                 }
                 Err(e)
             }
@@ -324,7 +326,7 @@ impl ClusterClient {
             let seek_res = match sm.seek_timestamp(stream_id, timestamp_ms).await {
                 Ok(r) => r,
                 Err(e) if matches!(e, StorageError::Network { .. }) => {
-                    self.invalidate_sm_client().await;
+                    self.invalidate_sm_client_if(&sm).await;
                     last_err = Some(e);
                     continue;
                 }

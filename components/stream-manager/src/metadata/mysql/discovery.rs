@@ -579,164 +579,206 @@ impl MySqlMetadataBackend {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "seek_timestamp (acquire)",
-        })?;
-        // Force REPEATABLE READ for this single read-only transaction so all
-        // queries (trim_offset, Sealed/Flushed, Active, and tail fallback) observe
-        // one consistent MVCC snapshot even on servers defaulting to READ-COMMITTED.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *conn)
-            .await
-            .context(DatabaseSnafu {
-                message: "seek_timestamp (isolation)",
-            })?;
-        let mut tx = conn.begin().await.context(DatabaseSnafu {
-            message: "seek_timestamp (begin)",
-        })?;
+        enum TxOutcome {
+            Sealed {
+                trim_offset: u64,
+                ext: super::ExtentRow,
+            },
+            Active {
+                trim_offset: u64,
+                ext: super::ExtentRow,
+            },
+            Tail {
+                trim_offset: u64,
+                max_end: u64,
+            },
+        }
 
-        let trim_row = sqlx::query("SELECT trim_offset FROM stream WHERE stream_id = ?")
+        // Scope `conn` strictly inside the transaction block so the pooled
+        // MySQL connection is always returned to `self.pool` before any
+        // follow-up replica queries acquire a connection from the same pool.
+        // Holding `conn` across `self.get_replicas_*` deadlocks the entire
+        // pool for `acquire_timeout` (30s) whenever >= `max_connections`
+        // concurrent `SeekTimestamp` RPCs arrive simultaneously.
+        let outcome = {
+            let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+                message: "seek_timestamp (acquire)",
+            })?;
+            // Force REPEATABLE READ for this single read-only transaction so all
+            // queries (trim_offset, Sealed/Flushed, Active, and tail fallback) observe
+            // one consistent MVCC snapshot even on servers defaulting to READ-COMMITTED.
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *conn)
+                .await
+                .context(DatabaseSnafu {
+                    message: "seek_timestamp (isolation)",
+                })?;
+            let mut tx = conn.begin().await.context(DatabaseSnafu {
+                message: "seek_timestamp (begin)",
+            })?;
+
+            let trim_row = sqlx::query("SELECT trim_offset FROM stream WHERE stream_id = ?")
+                .bind(stream_id.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "seek_timestamp (trim_offset)",
+                })?;
+            let Some(trim_row) = trim_row else {
+                tx.commit().await.context(DatabaseSnafu {
+                    message: "seek_timestamp (commit missing stream)",
+                })?;
+                return Ok(None);
+            };
+            let trim_offset = trim_row.get::<u64, _>("trim_offset");
+
+            let ready = super::ActivationState::Ready.as_u8();
+            // 1. Earliest retained non-empty Sealed/Flushed extent with max_timestamp >= target_ts.
+            let sealed_row = sqlx::query(
+                "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
+                 FROM extent \
+                 WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
+                   AND end_offset > start_offset AND end_offset > ? \
+                   AND max_timestamp >= ? \
+                 ORDER BY extent_id ASC LIMIT 1",
+            )
             .bind(stream_id.0)
+            .bind(ExtentState::Immutable.as_u8())
+            .bind(ExtentState::Flushed.as_u8())
+            .bind(ready)
+            .bind(trim_offset as i64)
+            .bind(target_ts)
             .fetch_optional(&mut *tx)
             .await
             .context(DatabaseSnafu {
-                message: "seek_timestamp (trim_offset)",
+                message: "seek_timestamp (sealed/flushed)",
             })?;
-        let Some(trim_row) = trim_row else {
-            tx.commit().await.context(DatabaseSnafu {
-                message: "seek_timestamp (commit missing stream)",
-            })?;
-            return Ok(None);
-        };
-        let trim_offset = trim_row.get::<u64, _>("trim_offset");
 
-        let ready = super::ActivationState::Ready.as_u8();
-        // 1. Earliest retained non-empty Sealed/Flushed extent with max_timestamp >= target_ts.
-        let sealed_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
-             FROM extent \
-             WHERE stream_id = ? AND state IN (?, ?) AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
-               AND end_offset > start_offset AND end_offset > ? \
-               AND max_timestamp >= ? \
-             ORDER BY extent_id ASC LIMIT 1",
-        )
-        .bind(stream_id.0)
-        .bind(ExtentState::Immutable.as_u8())
-        .bind(ExtentState::Flushed.as_u8())
-        .bind(ready)
-        .bind(trim_offset as i64)
-        .bind(target_ts)
-        .fetch_optional(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "seek_timestamp (sealed/flushed)",
-        })?;
+            if let Some(r) = sealed_row {
+                tx.commit().await.context(DatabaseSnafu {
+                    message: "seek_timestamp (commit sealed)",
+                })?;
+                TxOutcome::Sealed {
+                    trim_offset,
+                    ext: Self::map_extent_row(r),
+                }
+            } else {
+                after_sealed_query().await;
 
-        if let Some(r) = sealed_row {
-            tx.commit().await.context(DatabaseSnafu {
-                message: "seek_timestamp (commit sealed)",
-            })?;
-            let ext = Self::map_extent_row(r);
-            let replicas_with_state = self
-                .get_replicas_with_node_state(stream_id, ext.epoch)
-                .await?;
-            let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
-            let replicas = self
-                .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
-                .await?;
-            let exact_match =
-                if target_ts <= ext.first_timestamp_ms && ext.start_offset >= trim_offset {
-                    Some((Offset(ext.start_offset), Some(ext.first_timestamp_ms)))
+                // 2. Fall back to the current Active extent (target_ts is in active epoch or tail).
+                let active_row = sqlx::query(
+                    "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
+                     FROM extent \
+                     WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
+                     ORDER BY extent_id DESC LIMIT 1",
+                )
+                .bind(stream_id.0)
+                .bind(ExtentState::Mutable.as_u8())
+                .bind(ready)
+                .fetch_optional(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "seek_timestamp (active)",
+                })?;
+
+                if let Some(r) = active_row {
+                    tx.commit().await.context(DatabaseSnafu {
+                        message: "seek_timestamp (commit active)",
+                    })?;
+                    TxOutcome::Active {
+                        trim_offset,
+                        ext: Self::map_extent_row(r),
+                    }
                 } else {
-                    None
+                    // 3. No active extent (e.g. SealedOnly backpressure or empty stream): resolve tail offset.
+                    let max_end: u64 = sqlx::query(
+                        "SELECT COALESCE(MAX(end_offset), 0) AS max_end \
+                         FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?)",
+                    )
+                    .bind(stream_id.0)
+                    .bind(ready)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .context(DatabaseSnafu {
+                        message: "seek_timestamp (tail)",
+                    })?
+                    .try_get::<i64, _>("max_end")
+                    .unwrap_or(0)
+                    .max(0) as u64;
+
+                    tx.commit().await.context(DatabaseSnafu {
+                        message: "seek_timestamp (commit tail)",
+                    })?;
+                    TxOutcome::Tail {
+                        trim_offset,
+                        max_end,
+                    }
+                }
+            }
+        };
+
+        match outcome {
+            TxOutcome::Sealed { trim_offset, ext } => {
+                let replicas_with_state = self
+                    .get_replicas_with_node_state(stream_id, ext.epoch)
+                    .await?;
+                let is_flushed_with_key = ext.state == ExtentState::Flushed && ext.s3_key.is_some();
+                let replicas = self
+                    .resolve_seek_replicas(replicas_with_state, is_flushed_with_key)
+                    .await?;
+                let exact_match =
+                    if target_ts <= ext.first_timestamp_ms && ext.start_offset >= trim_offset {
+                        Some((Offset(ext.start_offset), Some(ext.first_timestamp_ms)))
+                    } else {
+                        None
+                    };
+                let info = ExtentInfo {
+                    extent_id: ext.extent_id.0,
+                    start_offset: ext.start_offset,
+                    end_offset: ext.end_offset,
+                    epoch: ext.epoch,
+                    state: ext.state,
+                    replicas,
+                    s3_key: ext.s3_key,
+                    first_timestamp_ms: ext.first_timestamp_ms,
+                    max_timestamp_ms: ext.max_timestamp_ms,
                 };
-            let info = ExtentInfo {
-                extent_id: ext.extent_id.0,
-                start_offset: ext.start_offset,
-                end_offset: ext.end_offset,
-                epoch: ext.epoch,
-                state: ext.state,
-                replicas,
-                s3_key: ext.s3_key,
-                first_timestamp_ms: ext.first_timestamp_ms,
-                max_timestamp_ms: ext.max_timestamp_ms,
-            };
-            return Ok(Some(SeekTimestampDbResult {
+                Ok(Some(SeekTimestampDbResult {
+                    trim_offset,
+                    exact_match,
+                    extents: vec![info],
+                }))
+            }
+            TxOutcome::Active { trim_offset, ext } => {
+                let replicas = self
+                    .get_replicas_with_liveness(stream_id, ext.epoch)
+                    .await?;
+                let info = ExtentInfo {
+                    extent_id: ext.extent_id.0,
+                    start_offset: ext.start_offset,
+                    end_offset: ext.end_offset,
+                    epoch: ext.epoch,
+                    state: ext.state,
+                    replicas,
+                    s3_key: ext.s3_key,
+                    first_timestamp_ms: ext.first_timestamp_ms,
+                    max_timestamp_ms: ext.max_timestamp_ms,
+                };
+                Ok(Some(SeekTimestampDbResult {
+                    trim_offset,
+                    exact_match: None,
+                    extents: vec![info],
+                }))
+            }
+            TxOutcome::Tail {
                 trim_offset,
-                exact_match,
-                extents: vec![info],
-            }));
-        }
-
-        after_sealed_query().await;
-
-        // 2. Fall back to the current Active extent (target_ts is in active epoch or tail).
-        let active_row = sqlx::query(
-            "SELECT extent_id, stream_id, start_offset, end_offset, first_timestamp, max_timestamp, state, epoch, s3_key \
-             FROM extent \
-             WHERE stream_id = ? AND state = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?) \
-             ORDER BY extent_id DESC LIMIT 1",
-        )
-        .bind(stream_id.0)
-        .bind(ExtentState::Mutable.as_u8())
-        .bind(ready)
-        .fetch_optional(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "seek_timestamp (active)",
-        })?;
-
-        if let Some(r) = active_row {
-            tx.commit().await.context(DatabaseSnafu {
-                message: "seek_timestamp (commit active)",
-            })?;
-            let ext = Self::map_extent_row(r);
-            let replicas = self
-                .get_replicas_with_liveness(stream_id, ext.epoch)
-                .await?;
-            let info = ExtentInfo {
-                extent_id: ext.extent_id.0,
-                start_offset: ext.start_offset,
-                end_offset: ext.end_offset,
-                epoch: ext.epoch,
-                state: ext.state,
-                replicas,
-                s3_key: ext.s3_key,
-                first_timestamp_ms: ext.first_timestamp_ms,
-                max_timestamp_ms: ext.max_timestamp_ms,
-            };
-            return Ok(Some(SeekTimestampDbResult {
+                max_end,
+            } => Ok(Some(SeekTimestampDbResult {
                 trim_offset,
-                exact_match: None,
-                extents: vec![info],
-            }));
+                exact_match: Some((Offset(max_end.max(trim_offset)), None)),
+                extents: Vec::new(),
+            })),
         }
-
-        // 3. No active extent (e.g. SealedOnly backpressure or empty stream): resolve tail offset.
-        let max_end: u64 = sqlx::query(
-            "SELECT COALESCE(MAX(end_offset), 0) AS max_end \
-             FROM extent WHERE stream_id = ? AND EXISTS (SELECT 1 FROM epoch_transition t WHERE t.stream_id = extent.stream_id AND t.epoch = extent.epoch AND t.kind = 0 AND t.activation_state = ?)",
-        )
-        .bind(stream_id.0)
-        .bind(ready)
-        .fetch_one(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "seek_timestamp (tail)",
-        })?
-        .try_get::<i64, _>("max_end")
-        .unwrap_or(0)
-        .max(0) as u64;
-
-        tx.commit().await.context(DatabaseSnafu {
-            message: "seek_timestamp (commit tail)",
-        })?;
-
-        Ok(Some(SeekTimestampDbResult {
-            trim_offset,
-            exact_match: Some((Offset(max_end.max(trim_offset)), None)),
-            extents: Vec::new(),
-        }))
     }
 
     /// Bundled pre-seal metadata lookup: executes companion queries concurrently
