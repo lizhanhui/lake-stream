@@ -2372,7 +2372,7 @@ async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() 
 }
 
 #[tokio::test]
-async fn split_downstream_denial_stops_later_follower_jobs() {
+async fn whole_batch_rollover_denial_stops_later_follower_jobs() {
     use crate::downstream::DownstreamSender;
     use common::types::EntrySequence;
     let store = ExtentNodeStore::new();
@@ -2405,9 +2405,10 @@ async fn split_downstream_denial_stops_later_follower_jobs() {
             .is_error_response()
     );
     let stream = store.streams.pin().get(&sid).unwrap().clone();
-    // The old checksum leaves four slots. Two 80-byte framed entries need
-    // init/data/checksum/init/data, but the smaller follower would fit.
-    let (tx, mut rx) = DownstreamSender::test_channel(5);
+    // Two 64-byte framed entries fill a fresh 128-byte extent exactly.
+    // After rollover the checksum leaves 160 bytes. Init + batch needs 192,
+    // but the smaller follower needs only 128 and must not overtake it.
+    let (tx, mut rx) = DownstreamSender::channel(5, 224);
     stream.set_downstream_txs(vec![tx.clone()]);
     let seed = Frame::new(
         VariableHeader::Append {
@@ -2428,7 +2429,7 @@ async fn split_downstream_denial_stops_later_follower_jobs() {
         (
             2,
             2,
-            pack_test_batch_entries(&[(&[1; 64], 0, 1), (&[2; 64], 0, 1)]),
+            pack_test_batch_entries(&[(&[1; 48], 0, 1), (&[2; 48], 0, 1)]),
         ),
         (3, 1, pack_test_batch_entries(&[(b"tiny", 0, 1)])),
     ] {
@@ -2460,4 +2461,74 @@ async fn split_downstream_denial_stops_later_follower_jobs() {
     }
     assert_eq!(stream.in_flight().load(Ordering::Acquire), 0);
     assert_eq!(rx.len(), 1);
+}
+
+#[tokio::test]
+async fn pipelined_sequenced_appends_and_retries_observe_previous_commit() {
+    use common::types::EntrySequence;
+    for queued in [false, true] {
+        let store = ExtentNodeStore::new();
+        let sid = register_stream(&store, 910, 1).await;
+        let stream = store.streams.pin().get(&sid).unwrap().clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut frames = Vec::new();
+        for (id, base_sequence) in [0, 0, 3, 6].into_iter().enumerate() {
+            let sequence = EntrySequence {
+                producer_id: 123,
+                producer_epoch: 0,
+                base_sequence,
+            };
+            let payload = Bytes::from_static(b"batch");
+            if queued {
+                stream.in_flight().fetch_add(1, Ordering::Release);
+                stream
+                    .job_tx()
+                    .send(StreamJob::Append(AppendJob {
+                        request_id: id as u32,
+                        stream_id: sid,
+                        epoch: Epoch(0),
+                        entry_count: 0,
+                        offset_span: 3,
+                        timestamp_ms: 0,
+                        sequence,
+                        sequences: vec![],
+                        payload,
+                        response_tx: Some(tx.clone()),
+                        received_at: None,
+                    }))
+                    .unwrap();
+            } else {
+                frames.push(Frame::new(
+                    VariableHeader::Append {
+                        request_id: id as u32,
+                        stream_id: sid,
+                        epoch: Epoch(0),
+                        offset_span: 3,
+                        timestamp_ms: 0,
+                        sequence,
+                    },
+                    Some(payload),
+                ));
+            }
+        }
+        if queued {
+            assert!(store.drain_follower_jobs(sid).await.is_empty());
+        } else {
+            assert!(
+                store
+                    .handle_append_batch(&frames, Some(&tx))
+                    .await
+                    .is_empty()
+            );
+        }
+        for (id, offset) in [0, 0, 3, 6].into_iter().enumerate() {
+            let ack = rx.try_recv().unwrap();
+            assert!(!ack.is_error_response(), "{}", ack.error_message());
+            assert_eq!(
+                (ack.request_id(), ack.offset(), ack.offset_span()),
+                (id as u32, Offset(offset), 3)
+            );
+        }
+        assert_eq!(stream.max_offset(), Offset(9));
+    }
 }

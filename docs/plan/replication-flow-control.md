@@ -12,7 +12,7 @@
 | Soft threshold `k` | At least 8 MiB charged **or** at least 1,024 occupied frame slots. |
 | Grace `t` | 10 ms continuously high, observed on reservation and release. No sleep or periodic gate task. |
 | Resume | At most 4 MiB **and** at most 512 frames. |
-| Capacity | 4,096 channel slots and normally 32 MiB per shard. An idle shard can accept one oversize operation; split reservations have a stricter check. |
+| Capacity | 4,096 channel slots and normally 32 MiB per shard. An idle shard can accept one oversize operation. |
 | Temporary denial | `ResourceExhausted`, mapped to Kafka `REQUEST_TIMED_OUT` (7). No new wait queue. |
 | Permanently closed writer | `SealRequired` on the append error path. A TCP reconnect with an open channel is different. |
 | Commit rule | Unchanged. Admission reserves local queue space, not a replica acknowledgement. |
@@ -136,7 +136,7 @@ Both `t` and `k` remain **empirical constants**. Do not increase the threshold a
 | No waiting for capacity under ownership | The writer can briefly contend on the shard accounting mutex. It does not sleep, await network I/O, or hold that mutex across a channel send, another shard lock or an await. |
 | Explicit uncertainty | After local acceptance, a transport or journal fault is not equivalent to a clean queue rejection. Preserve existing timeout, deduplication, quarantine and recovery rules. |
 
-The admission unit is a new append, a coalesced forwarding group, or the planned suffix of a split request. It is **not** an entire client session. A previous group may have succeeded, or a rollover may already have sealed an old extent before a new reservation fails. A refusal does not roll back committed history. The mechanism adds neither a post-ACK replay buffer nor a durable transaction spanning recipients.
+The admission unit is a new append, a coalesced forwarding group, or the new suffix of a bounded native request. It is **not** an entire client session. A previous group may have succeeded, or a rollover may already have sealed an old extent before a new reservation fails. A refusal does not roll back committed history. The mechanism adds neither a post-ACK replay buffer nor a durable transaction spanning recipients.
 
 [Memory arena admission](memory-optimization-strategy.md) and downstream admission protect different resources. Arena reservations track full allocated capacity; downstream charges track queued or writer-held work. A small `Bytes` slice can pin a large backing arena. Never add the two metrics to estimate RSS, or infer that free arena capacity means free replication slots. The same downstream logic applies to replicated Memory, S3 and JournalS3 streams.
 
@@ -227,7 +227,7 @@ Each frame costs `max(payload_length, 64)` bytes. This is an accounting weight, 
 | --- | --- | --- | --- |
 | Unpublished ticket | Slots held by Tokio permits, tracked in `Usage.frames` | Estimated total | Drop releases unused slots and unused byte balance, including an overestimate. |
 | `QueuedFrame` | One slot per published frame | Actual payload weight | Dropping before extraction refunds both; successful extraction transfers the byte obligation. |
-| Socket writer | Dequeue returns channel space; `take_with_bytes()` subtracts one tracked frame | `BatchBytesGuard` holds the accumulated bytes for up to 256 frames | After the vectored write finishes, errors or is cancelled, dropping the guard refunds bytes. |
+| Socket writer | Dequeue returns channel space; `WriteBatchGuard::release_frames()` settles the tracked count before socket I/O | `WriteBatchGuard` holds the accumulated bytes for up to 256 frames | After the vectored write finishes, errors or is cancelled, dropping the guard refunds bytes. |
 | TCP / secondary | No shard slot | No queue charge after writer release | Only a validated watermark can advance replica ACK progress. |
 
 At a stable observation point, charged bytes equal outstanding ticket balances plus queued payload weights plus writer-held weights. The accounting lock does not span the network. Slot reservation and usage bookkeeping are separate steps, so a sampled frame gauge need not exactly equal physical channel occupancy during a concurrent operation. A low frame count with a high byte count can be normal while a large `writev` is in progress.
@@ -236,7 +236,7 @@ At a stable observation point, charged bytes equal outstanding ticket balances p
 
 The ordinary limit is 32 MiB per shard. The sender checks the residual byte budget when a charge already exists. An empty shard may admit a larger reservation so a legal large forward, including its required init, does not wait forever. The charge is the real amount, not clamped at 32 MiB. The `saturating_sub` check prevents additional positive charges while over budget. Frame limits and input validation still apply. Do not interpret a byte gauge above the nominal budget as conclusive evidence of a leak.
 
-The generic empty-shard exception is implemented at reservation granularity; the multi-frame split path performs an explicit stricter `can_fit_split()` check. Do not remove that check when refactoring. Application payload limits, the RPC wire limit, extent capacity and the shard budget are distinct boundaries.
+The empty-shard exception applies at reservation granularity. Application payload limits, the RPC wire limit, extent capacity and the shard budget are distinct boundaries.
 
 ## 6. Integration with the append and seal pipeline
 
@@ -250,7 +250,6 @@ The following links refer to the primary EN sources. Each producer-facing reques
 | [Grouped incoming frames](../../components/extent-node/src/store/append/append_batch_inner.rs) | At the first eligible new entry, estimate the remaining framed payload (`payload + ENTRY_HEADER_SIZE` per entry) for one `ForwardBatch`. | Keep one reservation for the writer turn. Reject the unaccepted suffix together on denial so later requests in that group do not overtake the refused head. Reuse neither its timestamp nor its sequence as if accepted. |
 | [Drained follower jobs](../../components/extent-node/src/store/append/drain.rs) | Coalesce eligible same-epoch single appends within existing job-count and wire-size bounds. Charge the remaining run once. | Same denied-suffix rule. Follower response ownership and drain completion are unchanged. A rejected run must not strand the stream's `in_flight` ownership. |
 | [Raw append batch](../../components/extent-node/src/store/append/raw_batch.rs) | Validate framing and entry sizes. Plan producer sequences. For a contiguous duplicate prefix, charge only `eff_payload` and forward the corresponding sequence suffix. | Reserve before `append_entries_batch_prevalidated()`. Preserve response offsets for accepted duplicates. A fully duplicate request does not need fresh downstream capacity. |
-| [Split batch](../../components/extent-node/src/store/append/split_batch.rs) | Compute one upper bound for the entire new suffix, including per-entry charges, checksums and successor init frames. Check whether the plan fits even an empty shard. | Hold one fan-out through all split entries and `seal_with_permits()` calls. A reservation failure must not occur half way through an accepted suffix. Other journal or arena errors still follow the existing recovery contract. |
 | [Autonomous rollover](../../components/extent-node/src/store/append/rollover.rs) | Reserve the checksum and any required first init before changing extent state. Control work bypasses the soft gate only. | `SealOutcome::DownstreamBusy` means no seal happened for this attempt. Do not dispatch it as a completed seal or confuse it with `SealedOnly`. |
 
 A grouped reservation can overestimate actual bytes if some entries are invalid, duplicate, or move to a later extent. Its unused balance is returned. This favors a simple bound over perfect utilization. It can refuse a group when a smaller constituent operation would have fit. A rejected suffix is local to this group; the implementation is not a cross-connection Kafka retry scheduler.
@@ -266,17 +265,15 @@ next extent:             init(new) → data(new) ... data(new) → checksum(new)
 
 Example: each target channel has two slots. The old checksum occupies one. The new extent needs two free slots for init and data. Refuse this append without consuming the init marker. Once the checksum drains, retry sends the init followed by the original data at the expected offset. Never send the init to A and then discover that B has no room for the record.
 
-### 6.3 Split planning example
+### 6.3 Whole-unit admission
 
-Take a fresh 100-byte extent with its init marker set and a 100-byte minimum successor. Suppose the two remaining entries have payloads of 40 and 60 bytes. Each needs 16 additional bytes in the extent, so the first consumes 56 bytes and the second cannot fit the remaining 44. The split path emits separate forwards: initial init, first data, checksum, successor init, second data. Reserve five slots and `3 × 64 + 64 + 64 = 320` charged bytes **per target**, not 100 bytes of application data or 132 bytes of framed arena occupancy.
-
-The planner uses current free space and simulates later extents at `max(min_extent_capacity, framed_entry_length)`. It charges one control if the current extent needs init and two more per predicted rollover. Larger successors can leave unused tickets; those are refunded. In this implementation the **estimate** determines whether the split fits, not the final observed extent sizes. A conservative estimate that exceeds a target's maximum slots or bytes returns `PayloadTooLarge` before processing the new split suffix. Retry with smaller batches. A representable split that cannot fit **right now** is instead a transient admission failure.
+A native request with 40- and 60-byte payloads needs 132 framed bytes. If the stream maximum is 100 bytes, reject it before rollover. If only the current extent is too small, roll over once to a successor of at least 132 bytes. Reserve one `ForwardBatch` plus any required init; the old seal has separate control admission. See [single-extent appends](record-batch-no-split.md).
 
 ### 6.4 Autonomous rollover versus terminal seal
 
 The [rollover implementation](../../components/extent-node/src/store/append/rollover.rs) deliberately treats two situations differently:
 
-- **Autonomous rollover:** `seal_and_create_on_stream()` calculates the control count, clones the sender handles and drops the view before sealing. `seal_with_permits()` uses the reservation to send the checksum. If no control space is available, `DownstreamBusy` is returned before seal mutation. A split operation already holds its control tickets. A subsequent `SealedOnly` means the old extent actually sealed but no successor was available, a different recovery path.
+- **Autonomous rollover:** `seal_and_create_on_stream()` calculates the control count, clones the sender handles and drops the view before sealing. The same operation uses the reservation to send the checksum. If no control space is available, `DownstreamBusy` is returned before seal mutation. A subsequent `SealedOnly` means the old extent actually sealed but no successor was available, a different recovery path.
 - **Terminal seal or shutdown:** the old epoch must be fenced even if the channel is unusable. `send_forward_checksum()` attempts an all-target reservation for the already sealed extent. On failure it logs `terminal checksum unavailable` and increments the control-drop count on every target in that fan-out. Unlike normal admission there is no later data suffix in that epoch. The gate does **not** guarantee terminal checksum delivery.
 
 Why drop the view? A `StreamView` references readable extents. If it survives across eviction it can keep the old arena alive and make `can_recycle()` fail. That can prevent rollover when the budget fits exactly the active and spare arenas. Retain sender handles, not retired arena references, when control tickets must span a rollover. The exact-budget regression test in section 9 guards this interaction.
@@ -290,7 +287,7 @@ Why drop the view? A `StreamView` references readable extents. If it survives ac
 | Open writer, no slot, insufficient residual bytes, or latched pressure | `ResourceExhausted` with `downstream replication backpressure`; Kafka maps to `REQUEST_TIMED_OUT` (7). | No new data from the refused unit. Allow existing work to drain. Client retries still have a delivery deadline. |
 | Failed admission and a cached sender is closed | `SealRequired` with `downstream writer closed`. The cluster client refreshes the route or requests a seal. If surfaced to Kafka, the mapping is `NOT_LEADER_OR_FOLLOWER` (6). | A dead writer cannot consume the old channel. Do not keep retrying it as if its queue were merely full. |
 | TCP session is reconnecting but the writer channel remains open | Data can be buffered within the same bounds. A full channel still gives transient backpressure. | Inspect connection failures, writer drain and watermark progress. The gate does not test remote liveness. |
-| Split estimate exceeds the empty shard's physical capacity | `PayloadTooLarge`; Kafka `RECORD_LIST_TOO_LARGE` (18). | Reduce the request or review extent sizing. The soft timer cannot change a hard representability limit. |
+| Explicit native request exceeds the extent or RPC capacity | `PayloadTooLarge`; Kafka `RECORD_LIST_TOO_LARGE` (18). | Reduce the request or review extent sizing. The soft timer cannot change a hard representability limit. |
 | Quorum or journal condition not satisfied after acceptance | Existing ACK timeout and recovery rules. | Never infer that the record was absent merely because its response timed out. |
 | Stale epoch, invalid sequence or malformed input | Existing validation and fencing rules. | Inspect the actual error and original order; do not translate all failures to congestion. |
 
@@ -333,7 +330,7 @@ Trace [producer validation and truncation](../../components/common/src/producer_
 
 | Metric | Interpretation | Common mistake |
 | --- | --- | --- |
-| `en_downstream_denials_total` | Sum of rejected shard reservation attempts across active handles, including unavailable slots, latch, byte limit and closed channel. | One failed fan-out can reject many client requests. A split rejected before attempting reservation is not counted here. |
+| `en_downstream_denials_total` | Sum of rejected shard reservation attempts across active handles, including unavailable slots, latch, byte limit and closed channel. | One failed fan-out can reject many client requests. A request rejected before attempting reservation is not counted here. |
 | `en_downstream_throttled_shards` | Number of active shards whose stored soft latch is set. | Zero does not exclude short hard-cap failures. Scraping does not drive the timer. |
 | `en_downstream_max_shard_frames` | Largest sampled frame occupancy among shards, including reservations. | Not a historical high-water mark or logical record count. |
 | `en_downstream_max_shard_bytes` | Largest sampled charged bytes on one shard. | The maximum frame count and byte count need not come from the same shard. |
@@ -406,14 +403,14 @@ Local library tests pass across the core crates (`common`, `rpc`, `client`, `ext
 | `post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head` | Post-rollover retry loops and multi-job drain runs refuse the remaining suffix on denial so smaller later entries cannot overtake a denied head. |
 | `exact_budget_active_plus_standby_rollover_and_recycle_register` | Do not pin the eviction victim with the reservation view under an exact arena budget. |
 | `detect_stalled_secondaries_distinguishes_progress_idle_rf2_and_quarantine` | Existing stall detection behavior; not a full partition-failure test with the new gate. |
-| `journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks` | Existing split and journal completion behavior. Does not replace RF=3 split-pressure tests. |
+| `journal_s3_group_and_whole_batch_rollover_gate_acks` | Whole-unit rollover, oversize rejection and journal completion. |
 | `idempotent_append_batch_dedup_prefix_strip_atomic_reject_and_seal_handoff` | Existing sequence planning, duplicate prefix and handoff semantics. Not proof for all Kafka retry schedules. |
 
 From the repository root, with the normal toolchain and FlatBuffers compiler available:
 
 ```bash
 cargo test --locked --lib -p extent-node -- downstream
-cargo test --locked --lib -p extent-node -- exact_budget stalled_secondaries split_batch idempotent_append_batch
+cargo test --locked --lib -p extent-node -- exact_budget stalled_secondaries whole_batch idempotent_append_batch
 cargo test --locked --lib -p common -p rpc -p client -p extent-node -p stream-manager -p broker-core -p protocol-kafka
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -425,7 +422,7 @@ git diff --check
 These scenarios are **required follow-up**, not assertions that a named test already covers the complete case.
 
 - Inject a capacity miss on the first, middle and last target and on required checksum and init reservations. Check zero data publication, unchanged producer sequence and offset, correct one-shot marker, no leaked journal or channel reservations and no stale owner count.
-- Exercise the exact byte and frame boundaries, a soft crossing by a large incoming frame, one legal oversize forward plus init, and a split plan that exceeds an empty shard by one slot. Verify the correct transient versus permanent error. Compare planned and actual control counts over variable successor capacities.
+- Exercise the exact byte and frame boundaries, a soft crossing by a large incoming frame, one legal oversize forward plus init, and a request exceeding maximum extent size by one byte. Verify the correct transient versus permanent error. Compare planned and actual control counts over variable successor capacities.
 - Race a parked TCP writer with cancellation and channel closure immediately before and after publication. Distinguish a clean capacity refusal from uncertain transport delivery. Test mixed streams sharing a socket and a different shard that remains healthy.
 - Force clean epoch changes at several offsets without congestion. Lose a client response after quorum, replay an eligible duplicate and then append the next valid sequence. Repeat with an uncommitted tail longer than the dedup window, an empty epoch, a delayed old producer request and partially duplicate batches. Compare resolved state on MySQL and Raft.
 - Verify that a valid RF=3 majority is not indefinitely blocked when a minority stops reading. Include a new stream on a congested shard with no observed quorum yet, a stalled peer without a spare and a deliberately disabled proactive heal detector. Confirm RF=2 never acknowledges local-only data.
@@ -517,10 +514,10 @@ There is no runtime gate-disable switch at this revision. Roll back by deploying
 
 ### 12.2 Review checklist for future changes
 
-1. **Describe the unit.** Is it a new frame, a batch with a duplicate prefix, a split suffix or a control? Identify the last non-mutating decision and every target that can observe it.
+1. **Describe the unit.** Is it a new frame, a batch with a duplicate prefix, a new suffix or a control? Identify the last non-mutating decision and every target that can observe it.
 2. **Prove reservation coverage.** Include metadata-only weights, deferred initialization, rollover checksums and all successor changes. Check the frame limit independently of bytes. Never use a sampled gauge as an admission permit.
 3. **Trace ownership on every exit.** Verify refunds on validation failure, journal failure, cancellation, receiver closure, writer cancellation and partial publication. Check the ticket balance, channel capacity, `Usage` and writer guard together.
-4. **Protect ordering.** Denial must leave the new unit retryable at the original offset with its producer sequence and init flag intact. Do not claim a rejected suffix makes a previously accepted prefix disappear. Test direct, coalesced, queued and split cases.
+4. **Protect ordering.** Denial must leave the new unit retryable at the original offset with its producer sequence and init flag intact. Do not claim a rejected suffix makes a previously accepted prefix disappear. Test direct, coalesced, queued and explicit batch cases.
 5. **Protect liveness.** Do not hold a reader view across arena recycling. Avoid awaits or new nested locks in the owner path. Verify that pressure on one peer does not prevent ACK draining, terminal fencing, repair or unrelated shards from progressing.
 6. **Check error semantics.** A full open sender, a closed receiver, an oversized plan and a lost TCP session are different events. Check the storage error, cluster client action, Kafka response and final delivery result separately.
 7. **Check metrics and reference drift.** Update Prometheus and OTLP together. Reconcile aggregate versus per-shard counters. Update this document, its baseline revision, test names, constants and measurement status in the same change.
@@ -530,7 +527,7 @@ There is no runtime gate-disable switch at this revision. Roll back by deploying
 - Does the first denial in the cloud workload come from slots, charged bytes or the sustained latch? Current totals cannot answer that alone.
 - Does the 5 Gbps host hit a provider limit, a single-flow ceiling or application service limits? Correlate actual Fetch egress and quota counters with the first congestion episode.
 - How long can one non-draining secondary block new RF=3 writes when there is no spare? Verify recovery both with existing lag evidence and before a new stream has a quorum frontier.
-- Are conservative group and split estimates rejecting useful work at realistic batch sizes? Quantify before introducing finer-grained planning.
+- Are conservative group estimates rejecting useful work at realistic batch sizes? Quantify before introducing finer-grained planning.
 - Does any sequence divergence remain when forced handoffs are isolated from queue pressure? If so, repair the first divergent producer-state or retry decision separately.
 
 The policy is intentionally narrow: **let a short burst drain, refuse work that cannot be replicated in order, and keep quorum completion independent of local capacity accounting.**

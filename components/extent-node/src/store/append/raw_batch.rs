@@ -135,10 +135,10 @@ impl ExtentNodeStore {
 
         let view = stream.view();
         let max_cap = view.max_extent_capacity;
-        let (total_span, client_max_ts) = match crate::extent::Extent::validate_batch_entry_sizes(
+        let (total_span, client_max_ts) = match crate::extent::Extent::validate_append_batch(
             &raw_payload,
             entry_count,
-            max_cap as usize,
+            (max_cap as usize).min(common::types::max_framed_append_bytes(sequences.len())),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -417,7 +417,11 @@ impl ExtentNodeStore {
 
         let (extent_id, batch_result, arena_slice) = match try_write(state) {
             Ok(v) => v,
-            Err(StorageError::ExtentFull { .. }) => return (None, AppendOutcome::ExtentFull),
+            Err(StorageError::ExtentFull { .. }) => {
+                // Only the new suffix needs space; a duplicate prefix stays in its original extent.
+                state.require_framed_append(eff_payload.len());
+                return (None, AppendOutcome::ExtentFull);
+            }
             Err(StorageError::ExtentImmutable { extent_id, .. }) => {
                 if view.deferred_successor.is_some()
                     && self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
@@ -426,6 +430,10 @@ impl ExtentNodeStore {
                     view = &resumed_view;
                     match try_write(state) {
                         Ok(v) => v,
+                        Err(StorageError::ExtentFull { .. }) => {
+                            state.require_framed_append(eff_payload.len());
+                            return (None, AppendOutcome::ExtentFull);
+                        }
                         Err(_) => {
                             let (err_code, err_msg) =
                                 self.classify_immutable_append_error_view(view);

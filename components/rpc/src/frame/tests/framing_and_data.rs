@@ -760,3 +760,46 @@ fn typed_error_codes_round_trip() {
         assert_eq!(decoded.error_message(), msg);
     }
 }
+
+#[test]
+fn append_wire_budget_covers_packed_replication_metadata() {
+    use common::types::{
+        EntrySequence, FRAME_LENGTH_FIELD_LEN, MAX_FRAME_BODY_LEN, max_framed_append_bytes,
+    };
+    for count in [1, 64, 1024] {
+        let sequences = vec![
+            EntrySequence {
+                producer_id: 1,
+                producer_epoch: 2,
+                base_sequence: 3
+            };
+            count
+        ];
+        for header in [
+            VariableHeader::AppendBatch {
+                request_id: 1,
+                stream_id: StreamId(2),
+                epoch: Epoch(3),
+                entry_count: count as u32,
+                sequences: sequences.clone(),
+            },
+            VariableHeader::ForwardBatch {
+                stream_id: StreamId(2),
+                extent_id: ExtentId(4),
+                epoch: Epoch(3),
+                start_offset: Offset(5),
+                start_byte_pos: 6,
+                entry_count: count as u32,
+                offset_span: count as u32,
+                sequences,
+            },
+        ] {
+            let mut buf = BytesMut::new();
+            Frame::new(header, None).encode_header(&mut buf).unwrap();
+            assert!(
+                buf.len() - FRAME_LENGTH_FIELD_LEN + max_framed_append_bytes(count)
+                    <= MAX_FRAME_BODY_LEN
+            );
+        }
+    }
+}

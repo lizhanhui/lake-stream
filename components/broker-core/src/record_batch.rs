@@ -132,234 +132,236 @@ impl ValidatedRecordBatch {
     }
 }
 
-/// Validate one or more concatenated Kafka `RecordBatch` v2 frames **without decompressing**.
-///
-/// Enforces:
-/// - `magic == 2`
-/// - `batchLength` bounds and `max_message_bytes`
-/// - Hardware-accelerated `CRC32C` over `bytes[21..total_len]`
-/// - Valid compression codec (`0..=4`) and non-negative `lastOffsetDelta` / `recordsCount`
-pub fn parse_and_validate_record_batches(
+/// Validate exactly one encoded magic-v2 batch, without decompressing its records.
+/// Native MQTT batches have no Kafka Produce API version.
+pub fn parse_and_validate_record_batch(
     raw: Bytes,
     max_message_bytes: usize,
-) -> Result<Vec<ValidatedRecordBatch>, BrokerError> {
-    if raw.is_empty() {
+) -> Result<ValidatedRecordBatch, BrokerError> {
+    validate_batch(raw, max_message_bytes, None)
+}
+
+pub fn validate_produce_batch(
+    raw: Bytes,
+    max_message_bytes: usize,
+    version: i16,
+) -> Result<ValidatedRecordBatch, BrokerError> {
+    validate_batch(raw, max_message_bytes, Some(version))
+}
+
+fn validate_batch(
+    raw: Bytes,
+    max_message_bytes: usize,
+    produce_version: Option<i16>,
+) -> Result<ValidatedRecordBatch, BrokerError> {
+    let rem = raw.len();
+    if rem == 0 {
+        return crate::errors::InvalidBatchCountSnafu.fail();
+    }
+    if rem < RECORD_BATCH_V2_HEADER_LEN {
         return InvalidRecordBatchSnafu {
-            message: "empty record batch payload",
+            message: format!("truncated RecordBatch header: {rem} < {RECORD_BATCH_V2_HEADER_LEN}"),
         }
         .fail();
     }
 
-    let mut batches = Vec::with_capacity(1);
-    let mut pos = 0usize;
-    let total = raw.len();
+    let slice = &raw[..];
+    let batch_length = i32::from_be_bytes(
+        slice[OFF_BATCH_LENGTH..OFF_BATCH_LENGTH + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if batch_length < (RECORD_BATCH_V2_HEADER_LEN - 12) as i32 {
+        return InvalidRecordBatchSnafu {
+            message: format!("invalid batchLength {batch_length} (< 49)"),
+        }
+        .fail();
+    }
+    let batch_total_len = 12usize + batch_length as usize;
+    if batch_total_len > rem {
+        return InvalidRecordBatchSnafu {
+            message: format!(
+                "truncated RecordBatch body: declared {batch_total_len} bytes, only {rem} remaining"
+            ),
+        }
+        .fail();
+    }
+    if batch_total_len != rem {
+        return crate::errors::InvalidBatchCountSnafu.fail();
+    }
+    if batch_total_len > max_message_bytes {
+        return crate::errors::MessageTooLargeSnafu {
+            actual_bytes: batch_total_len,
+            max_bytes: max_message_bytes,
+        }
+        .fail();
+    }
 
-    while pos < total {
-        let rem = total - pos;
-        if rem < RECORD_BATCH_V2_HEADER_LEN {
+    let magic = slice[OFF_MAGIC] as i8;
+    if magic != 2 {
+        return InvalidRecordBatchSnafu {
+            message: format!("unsupported RecordBatch magic {magic} (only magic v2 supported)"),
+        }
+        .fail();
+    }
+
+    let expected_crc = u32::from_be_bytes(slice[OFF_CRC..OFF_CRC + 4].try_into().unwrap());
+    let actual_crc = crc32c::crc32c(&slice[OFF_ATTRIBUTES..batch_total_len]);
+    if actual_crc != expected_crc {
+        return InvalidRecordBatchSnafu {
+            message: format!(
+                "RecordBatch CRC32C mismatch: header={expected_crc:#010x}, computed={actual_crc:#010x}"
+            ),
+        }
+        .fail();
+    }
+
+    let attributes = u16::from_be_bytes(
+        slice[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2]
+            .try_into()
+            .unwrap(),
+    );
+    let compression = attributes & ATTR_COMPRESSION_MASK;
+    if compression > 4 {
+        return InvalidRecordBatchSnafu {
+            message: format!("unknown RecordBatch compression codec {compression}"),
+        }
+        .fail();
+    }
+    if compression == 4 && produce_version.is_some_and(|v| v < 7) {
+        return crate::errors::UnsupportedCompressionSnafu.fail();
+    }
+    // KBC-009: Transactions and control batches are not supported in MVP.
+    if (attributes & (1 << 4)) != 0 {
+        return InvalidRecordBatchSnafu {
+            message: "transactional RecordBatch is not supported in MVP",
+        }
+        .fail();
+    }
+    if (attributes & (1 << 5)) != 0 {
+        return InvalidRecordBatchSnafu {
+            message: "control RecordBatch is not allowed on Produce",
+        }
+        .fail();
+    }
+
+    let last_offset_delta = i32::from_be_bytes(
+        slice[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if last_offset_delta < 0 {
+        return InvalidRecordBatchSnafu {
+            message: format!("negative lastOffsetDelta {last_offset_delta}"),
+        }
+        .fail();
+    }
+
+    let record_count = i32::from_be_bytes(
+        slice[OFF_RECORDS_COUNT..OFF_RECORDS_COUNT + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if record_count <= 0 {
+        return InvalidRecordBatchSnafu {
+            message: format!("invalid recordsCount {record_count} (must be >= 1)"),
+        }
+        .fail();
+    }
+    if record_count > 0 && last_offset_delta < record_count - 1 {
+        return InvalidRecordBatchSnafu {
+            message: format!(
+                "lastOffsetDelta ({last_offset_delta}) < recordsCount - 1 ({})",
+                record_count - 1
+            ),
+        }
+        .fail();
+    }
+
+    let producer_id = i64::from_be_bytes(
+        slice[OFF_PRODUCER_ID..OFF_PRODUCER_ID + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let producer_epoch = i16::from_be_bytes(
+        slice[OFF_PRODUCER_EPOCH..OFF_PRODUCER_EPOCH + 2]
+            .try_into()
+            .unwrap(),
+    );
+    let base_sequence = i32::from_be_bytes(
+        slice[OFF_BASE_SEQUENCE..OFF_BASE_SEQUENCE + 4]
+            .try_into()
+            .unwrap(),
+    );
+    if producer_id < NO_PRODUCER_ID {
+        return InvalidRecordBatchSnafu {
+            message: format!("invalid negative producerId {producer_id} (< -1)"),
+        }
+        .fail();
+    }
+    if producer_id >= 0 {
+        if producer_epoch < 0 {
             return InvalidRecordBatchSnafu {
                 message: format!(
-                    "truncated RecordBatch header at byte {pos}: {rem} < {RECORD_BATCH_V2_HEADER_LEN}"
+                    "invalid negative producerEpoch {producer_epoch} for producerId {producer_id}"
                 ),
             }
             .fail();
         }
-
-        let slice = &raw[pos..];
-        let batch_length = i32::from_be_bytes(
-            slice[OFF_BATCH_LENGTH..OFF_BATCH_LENGTH + 4]
-                .try_into()
-                .unwrap(),
-        );
-        if batch_length < (RECORD_BATCH_V2_HEADER_LEN - 12) as i32 {
-            return InvalidRecordBatchSnafu {
-                message: format!("invalid batchLength {batch_length} (< 49)"),
-            }
-            .fail();
-        }
-        let batch_total_len = 12usize + batch_length as usize;
-        if batch_total_len > rem {
+        if base_sequence < 0 {
             return InvalidRecordBatchSnafu {
                 message: format!(
-                    "truncated RecordBatch body: declared {batch_total_len} bytes, only {rem} remaining"
+                    "invalid negative baseSequence {base_sequence} for producerId {producer_id}"
                 ),
             }
             .fail();
         }
-        if max_message_bytes > 0 && batch_total_len > max_message_bytes {
-            return crate::errors::RecordListTooLargeSnafu {
-                actual_bytes: batch_total_len,
-                max_bytes: max_message_bytes,
-            }
-            .fail();
-        }
-
-        let magic = slice[OFF_MAGIC] as i8;
-        if magic != 2 {
-            return InvalidRecordBatchSnafu {
-                message: format!("unsupported RecordBatch magic {magic} (only magic v2 supported)"),
-            }
-            .fail();
-        }
-
-        let expected_crc = u32::from_be_bytes(slice[OFF_CRC..OFF_CRC + 4].try_into().unwrap());
-        let actual_crc = crc32c::crc32c(&slice[OFF_ATTRIBUTES..batch_total_len]);
-        if actual_crc != expected_crc {
+        if last_offset_delta != record_count - 1 {
             return InvalidRecordBatchSnafu {
                 message: format!(
-                    "RecordBatch CRC32C mismatch: header={expected_crc:#010x}, computed={actual_crc:#010x}"
-                ),
-            }
-            .fail();
-        }
-
-        let attributes = u16::from_be_bytes(
-            slice[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2]
-                .try_into()
-                .unwrap(),
-        );
-        let compression = attributes & ATTR_COMPRESSION_MASK;
-        if compression > 4 {
-            return InvalidRecordBatchSnafu {
-                message: format!("unknown RecordBatch compression codec {compression}"),
-            }
-            .fail();
-        }
-        // KBC-009: Transactions and control batches are not supported in MVP.
-        if (attributes & (1 << 4)) != 0 {
-            return InvalidRecordBatchSnafu {
-                message: "transactional RecordBatch is not supported in MVP",
-            }
-            .fail();
-        }
-        if (attributes & (1 << 5)) != 0 {
-            return InvalidRecordBatchSnafu {
-                message: "control RecordBatch is not allowed on Produce",
-            }
-            .fail();
-        }
-
-        let last_offset_delta = i32::from_be_bytes(
-            slice[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
-                .try_into()
-                .unwrap(),
-        );
-        if last_offset_delta < 0 {
-            return InvalidRecordBatchSnafu {
-                message: format!("negative lastOffsetDelta {last_offset_delta}"),
-            }
-            .fail();
-        }
-
-        let record_count = i32::from_be_bytes(
-            slice[OFF_RECORDS_COUNT..OFF_RECORDS_COUNT + 4]
-                .try_into()
-                .unwrap(),
-        );
-        if record_count <= 0 {
-            return InvalidRecordBatchSnafu {
-                message: format!("invalid recordsCount {record_count} (must be >= 1)"),
-            }
-            .fail();
-        }
-        if record_count > 0 && last_offset_delta < record_count - 1 {
-            return InvalidRecordBatchSnafu {
-                message: format!(
-                    "lastOffsetDelta ({last_offset_delta}) < recordsCount - 1 ({})",
+                    "idempotent RecordBatch lastOffsetDelta ({last_offset_delta}) != recordsCount - 1 ({})",
                     record_count - 1
                 ),
             }
             .fail();
         }
-
-        let producer_id = i64::from_be_bytes(
-            slice[OFF_PRODUCER_ID..OFF_PRODUCER_ID + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let producer_epoch = i16::from_be_bytes(
-            slice[OFF_PRODUCER_EPOCH..OFF_PRODUCER_EPOCH + 2]
-                .try_into()
-                .unwrap(),
-        );
-        let base_sequence = i32::from_be_bytes(
-            slice[OFF_BASE_SEQUENCE..OFF_BASE_SEQUENCE + 4]
-                .try_into()
-                .unwrap(),
-        );
-        if producer_id < NO_PRODUCER_ID {
-            return InvalidRecordBatchSnafu {
-                message: format!("invalid negative producerId {producer_id} (< -1)"),
-            }
-            .fail();
-        }
-        if producer_id >= 0 {
-            if producer_epoch < 0 {
-                return InvalidRecordBatchSnafu {
-                    message: format!(
-                        "invalid negative producerEpoch {producer_epoch} for producerId {producer_id}"
-                    ),
-                }
-                .fail();
-            }
-            if base_sequence < 0 {
-                return InvalidRecordBatchSnafu {
-                    message: format!(
-                        "invalid negative baseSequence {base_sequence} for producerId {producer_id}"
-                    ),
-                }
-                .fail();
-            }
-            if last_offset_delta != record_count - 1 {
-                return InvalidRecordBatchSnafu {
-                    message: format!(
-                        "idempotent RecordBatch lastOffsetDelta ({last_offset_delta}) != recordsCount - 1 ({})",
-                        record_count - 1
-                    ),
-                }
-                .fail();
-            }
-        }
-
-        let max_ts = i64::from_be_bytes(
-            slice[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let first_ts = i64::from_be_bytes(
-            slice[OFF_FIRST_TIMESTAMP..OFF_FIRST_TIMESTAMP + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let chosen_ts = if max_ts >= 0 {
-            max_ts as u64
-        } else if first_ts >= 0 {
-            first_ts as u64
-        } else {
-            0
-        };
-
-        let offset_span = (last_offset_delta as u32).checked_add(1).ok_or_else(|| {
-            InvalidRecordBatchSnafu {
-                message: "lastOffsetDelta overflow",
-            }
-            .build()
-        })?;
-
-        batches.push(ValidatedRecordBatch {
-            raw: raw.slice(pos..pos + batch_total_len),
-            offset_span,
-            timestamp_ms: chosen_ts,
-            record_count: record_count as u32,
-            producer_id,
-            producer_epoch,
-            base_sequence,
-            last_offset_delta,
-        });
-        pos += batch_total_len;
     }
 
-    Ok(batches)
+    let max_ts = i64::from_be_bytes(
+        slice[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let first_ts = i64::from_be_bytes(
+        slice[OFF_FIRST_TIMESTAMP..OFF_FIRST_TIMESTAMP + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let chosen_ts = if max_ts >= 0 {
+        max_ts as u64
+    } else if first_ts >= 0 {
+        first_ts as u64
+    } else {
+        0
+    };
+
+    let offset_span = (last_offset_delta as u32).checked_add(1).ok_or_else(|| {
+        InvalidRecordBatchSnafu {
+            message: "lastOffsetDelta overflow",
+        }
+        .build()
+    })?;
+
+    Ok(ValidatedRecordBatch {
+        raw,
+        offset_span,
+        timestamp_ms: chosen_ts,
+        record_count: record_count as u32,
+        producer_id,
+        producer_epoch,
+        base_sequence,
+        last_offset_delta,
+    })
 }
 
 /// Append a stored `RecordBatch v2` into `dst` and patch its wire header for Kafka `Fetch`:
@@ -786,16 +788,15 @@ mod tests {
             Compression::Zstd,
         ] {
             let raw = build_sample_batch(codec, 5);
-            let validated = parse_and_validate_record_batches(raw, 1024 * 1024).unwrap();
-            assert_eq!(validated.len(), 1);
-            assert_eq!(validated[0].offset_span, 5);
-            assert_eq!(validated[0].record_count, 5);
-            assert_eq!(validated[0].timestamp_ms, 1_700_000_000_040);
+            let validated = parse_and_validate_record_batch(raw, 1024 * 1024).unwrap();
+            assert_eq!(validated.offset_span, 5);
+            assert_eq!(validated.record_count, 5);
+            assert_eq!(validated.timestamp_ms, 1_700_000_000_040);
 
             // Patch for Fetch on CreateTime topic (zero CRC recomputation)
             let mut out = BytesMut::new();
             patch_record_batch_for_fetch(
-                &validated[0].raw,
+                &validated.raw,
                 420,
                 7,
                 TimestampType::CreateTime,
@@ -815,10 +816,10 @@ mod tests {
     #[test]
     fn patch_log_append_time_updates_timestamp_and_crc() {
         let raw = build_sample_batch(Compression::Zstd, 3);
-        let validated = parse_and_validate_record_batches(raw, 1024 * 1024).unwrap();
+        let validated = parse_and_validate_record_batch(raw, 1024 * 1024).unwrap();
         let mut out = BytesMut::new();
         patch_record_batch_for_fetch(
-            &validated[0].raw,
+            &validated.raw,
             100,
             2,
             TimestampType::LogAppendTime,
@@ -844,14 +845,42 @@ mod tests {
     }
 
     #[test]
+    fn produce_checks_encoded_size_cardinality_and_codec_version() {
+        let raw = build_sample_batch(Compression::Zstd, 3);
+        let n = raw.len();
+        let parsed = validate_produce_batch(raw.clone(), n, 7).unwrap();
+        assert_eq!(parsed.raw, raw);
+        assert_eq!(parsed.offset_span, 3);
+        assert!(matches!(
+            validate_produce_batch(raw.clone(), n - 1, 7),
+            Err(BrokerError::MessageTooLarge { .. })
+        ));
+        assert!(matches!(
+            validate_produce_batch(raw.clone(), n, 6),
+            Err(BrokerError::UnsupportedCompression { .. })
+        ));
+        for bad in [
+            Bytes::new(),
+            Bytes::from([raw.as_ref(), raw.as_ref()].concat()),
+            Bytes::from([raw.as_ref(), b"x"].concat()),
+        ] {
+            assert!(matches!(
+                validate_produce_batch(bad, 2 * n, 7),
+                Err(BrokerError::InvalidBatchCount { .. })
+            ));
+        }
+        assert!(validate_produce_batch(raw.slice(..n - 1), n, 7).is_err());
+    }
+
+    #[test]
     fn rejects_corrupt_crc_and_oversized_batch() {
         let mut raw = BytesMut::from(&build_sample_batch(Compression::None, 2)[..]);
         let last = raw.len() - 1;
         raw[last] ^= 0xFF;
-        assert!(parse_and_validate_record_batches(raw.freeze(), 1024 * 1024).is_err());
+        assert!(parse_and_validate_record_batch(raw.freeze(), 1024 * 1024).is_err());
 
         let valid = build_sample_batch(Compression::None, 2);
-        assert!(parse_and_validate_record_batches(valid, 32).is_err());
+        assert!(parse_and_validate_record_batch(valid, 32).is_err());
     }
 
     #[test]
@@ -866,8 +895,8 @@ mod tests {
             timestamp_ms: 1_765_000_000_123,
         };
         let batch = encode_canonical_to_record_batch(&msg).unwrap();
-        let validated = parse_and_validate_record_batches(batch.clone(), 1024 * 1024).unwrap();
-        assert_eq!(validated[0].offset_span, 1);
+        let validated = parse_and_validate_record_batch(batch.clone(), 1024 * 1024).unwrap();
+        assert_eq!(validated.offset_span, 1);
 
         let mut patched = BytesMut::new();
         patch_record_batch_for_fetch(&batch, 55, 1, TimestampType::CreateTime, 0, &mut patched)
@@ -925,14 +954,13 @@ mod tests {
         .unwrap();
         let valid = buf.freeze();
 
-        let parsed = parse_and_validate_record_batches(valid.clone(), 1024 * 1024).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].is_idempotent());
-        assert_eq!(parsed[0].producer_id, 1000);
-        assert_eq!(parsed[0].producer_epoch, 2);
-        assert_eq!(parsed[0].base_sequence, 7);
-        assert_eq!(parsed[0].last_sequence(), 9);
-        assert_eq!(parsed[0].offset_span, 3);
+        let parsed = parse_and_validate_record_batch(valid.clone(), 1024 * 1024).unwrap();
+        assert!(parsed.is_idempotent());
+        assert_eq!(parsed.producer_id, 1000);
+        assert_eq!(parsed.producer_epoch, 2);
+        assert_eq!(parsed.base_sequence, 7);
+        assert_eq!(parsed.last_sequence(), 9);
+        assert_eq!(parsed.offset_span, 3);
 
         // Helper to mutate header bytes and recompute CRC32C.
         let mutate = |f: fn(&mut [u8])| -> Bytes {
@@ -947,19 +975,19 @@ mod tests {
         let bad_epoch = mutate(|m| {
             m[OFF_PRODUCER_EPOCH..OFF_PRODUCER_EPOCH + 2].copy_from_slice(&(-1i16).to_be_bytes());
         });
-        assert!(parse_and_validate_record_batches(bad_epoch, 1024 * 1024).is_err());
+        assert!(parse_and_validate_record_batch(bad_epoch, 1024 * 1024).is_err());
 
         // Negative base_sequence with producer_id >= 0 -> rejected.
         let bad_seq = mutate(|m| {
             m[OFF_BASE_SEQUENCE..OFF_BASE_SEQUENCE + 4].copy_from_slice(&(-1i32).to_be_bytes());
         });
-        assert!(parse_and_validate_record_batches(bad_seq, 1024 * 1024).is_err());
+        assert!(parse_and_validate_record_batch(bad_seq, 1024 * 1024).is_err());
 
         // lastOffsetDelta != recordCount - 1 for idempotent batch -> rejected.
         let bad_delta = mutate(|m| {
             m[OFF_LAST_OFFSET_DELTA..OFF_LAST_OFFSET_DELTA + 4]
                 .copy_from_slice(&(5i32).to_be_bytes());
         });
-        assert!(parse_and_validate_record_batches(bad_delta, 1024 * 1024).is_err());
+        assert!(parse_and_validate_record_batch(bad_delta, 1024 * 1024).is_err());
     }
 }

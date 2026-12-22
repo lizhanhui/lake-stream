@@ -125,7 +125,7 @@ extentNode:
     path: ""
     sizeBytes: 10737418240
     ioDepth: 64
-    maxBatchBytes: 524288
+    maxBatchBytes: 1052672
     directIo: true
     # Set true only for non-production tests that intentionally run JournalS3 on ephemeral storage.
     allowEphemeral: false

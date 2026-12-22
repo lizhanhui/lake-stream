@@ -11,8 +11,6 @@ use crate::stream::{
 };
 
 impl ExtentNodeStore {
-    /// Seal the active extent and create a new one under exclusive single-writer
-    /// ownership of `stream`.
     fn seal_reason_due(&self, stream: &Stream, reason: SealReason) -> bool {
         match reason {
             SealReason::IdleShrink => {
@@ -27,7 +25,22 @@ impl ExtentNodeStore {
         }
     }
 
+    /// Seal and replace the active extent under exclusive writer ownership.
     pub(crate) fn seal_and_create_on_stream(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        reason: SealReason,
+    ) -> SealOutcome {
+        let outcome = self.try_seal_and_create(stream, state, reason);
+        // Only a sealed extent awaiting a successor can carry a floor across turns.
+        if matches!(reason, SealReason::ExtentFull) && !stream.has_deferred_successor() {
+            state.require_framed_append(0);
+        }
+        outcome
+    }
+
+    fn try_seal_and_create(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
@@ -65,28 +78,7 @@ impl ExtentNodeStore {
         ) else {
             return SealOutcome::DownstreamBusy;
         };
-        self.seal_with_permits(stream, state, reason, &mut permits)
-    }
-
-    pub(super) fn seal_with_permits(
-        &self,
-        stream: &Stream,
-        state: &mut StreamWriterState,
-        reason: SealReason,
-        permits: &mut crate::downstream::Fanout<'_>,
-    ) -> SealOutcome {
         let stream_id = stream.id;
-        {
-            let view = stream.view();
-            let epoch = view.epoch;
-            if view.is_epoch_sealed(epoch) || view.primary_replica_at(epoch).is_none() {
-                return SealOutcome::Skipped;
-            }
-        }
-        if !self.seal_reason_due(stream, reason) {
-            return SealOutcome::Skipped;
-        }
-
         let init = {
             let view = stream.view();
             if view.storage_class.uses_journal() {
@@ -146,7 +138,7 @@ impl ExtentNodeStore {
                     stream,
                     stream_id,
                     n.sealed_extent_id,
-                    permits,
+                    &mut permits,
                 );
                 info!(
                     "seal_and_create: stream={}, sealed={}, new={}, capacity={}, reason={:?}, duration={}us",
@@ -182,7 +174,12 @@ impl ExtentNodeStore {
                     });
                 }
                 drop(view);
-                self.send_forward_checksum_on_stream(stream, stream_id, *sealed_extent_id, permits);
+                self.send_forward_checksum_on_stream(
+                    stream,
+                    stream_id,
+                    *sealed_extent_id,
+                    &mut permits,
+                );
                 warn!(
                     "seal_and_create: stream={}, sealed={} (end_offset={}) without successor due to backpressure, reason={:?}, duration={}us",
                     stream_id, sealed_extent_id, end_offset, reason, seal_us,

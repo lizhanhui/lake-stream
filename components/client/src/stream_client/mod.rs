@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::BytesMut;
 use common::errors::{
     EpochSealedSnafu, EpochStaleSnafu, InternalSnafu, InvalidOffsetSnafu,
     InvalidProducerEpochSnafu, InvalidRequestSnafu, NetworkSnafu, NodeShuttingDownSnafu,
@@ -15,34 +15,20 @@ use common::errors::{
     UnknownNodeSnafu, UnknownProducerIdSnafu, UnknownStreamSnafu,
 };
 use common::hasher::IdentityBuildHasher;
-use common::types::{ENTRY_HEADER_SIZE, ErrorCode, Offset, StreamId, TimestampType};
+use common::types::{ErrorCode, Offset, StreamId};
 use futures_util::StreamExt;
 use log::warn;
 use parking_lot::Mutex as SyncMutex;
 use rpc::codec::FrameCodec;
-use rpc::frame::{Frame, VariableHeader};
+use rpc::frame::Frame;
 use rpc::vectored::write_frames_vectored;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::codec::FramedRead;
 
-/// Maximum number of queued single `Append` frames auto-coalesced into one `AppendBatch`.
-const MAX_COALESCED_RECORDS: usize = 64;
-/// Maximum raw byte size of one auto-coalesced `AppendBatch` payload (256 KiB).
-const MAX_COALESCED_BYTES: usize = 256 * 1024;
-
 type ResponseTx = oneshot::Sender<Result<Frame, StorageError>>;
-/// Per-waiter metadata for auto-coalesced `Append` -> `AppendBatch` requests:
-/// `(original_request_id, offset_span, requested_timestamp_ms, response_tx)`.
-type CoalescedWaiters = Vec<(u32, u32, u64, ResponseTx)>;
-
-enum PendingWaiter {
-    Single(ResponseTx),
-    Coalesced(CoalescedWaiters),
-}
-
-type PendingMap = HashMap<u32, PendingWaiter, IdentityBuildHasher>;
+type PendingMap = HashMap<u32, ResponseTx, IdentityBuildHasher>;
 
 struct PendingState {
     map: PendingMap,
@@ -86,15 +72,7 @@ impl Drop for PendingWaiterGuard<'_> {
         if !self.armed {
             return;
         }
-        let mut state = self.inner.pending.lock();
-        if state.map.remove(&self.request_id).is_none() {
-            state.map.retain(|_, waiter| match waiter {
-                PendingWaiter::Single(tx) => !tx.is_closed(),
-                PendingWaiter::Coalesced(waiters) => {
-                    waiters.iter().any(|(_, _, _, tx)| !tx.is_closed())
-                }
-            });
-        }
+        self.inner.pending.lock().map.remove(&self.request_id);
     }
 }
 
@@ -186,9 +164,8 @@ impl StreamClient {
         self.inner.pending.lock().map.len()
     }
 
-    /// Background writer task: drains queued frames, transparently auto-coalesces
-    /// consecutive same-`(stream_id, epoch)` `Append` frames into a single
-    /// `AppendBatch` (zero linger delay), and transmits via zero-copy `writev`.
+    /// Batch socket writes, not independent append requests. Only the EN
+    /// knows the stream's extent size and can group entries at safe boundaries.
     async fn writer_task(
         mut write_half: tokio::net::tcp::OwnedWriteHalf,
         mut write_rx: mpsc::Receiver<Frame>,
@@ -196,7 +173,6 @@ impl StreamClient {
     ) {
         let mut header_buf = BytesMut::with_capacity(4096);
         let mut drained: Vec<Frame> = Vec::with_capacity(64);
-        let mut out_frames: Vec<Frame> = Vec::with_capacity(64);
 
         loop {
             let first = tokio::select! {
@@ -210,176 +186,31 @@ impl StreamClient {
             if inner.closed.load(Ordering::Acquire) {
                 break;
             }
-            drained.clear();
             drained.push(first);
-            while let Ok(next) = write_rx.try_recv() {
+            while drained.len() < 256
+                && let Ok(next) = write_rx.try_recv()
+            {
                 drained.push(next);
             }
 
-            out_frames.clear();
-            let mut idx = 0usize;
-            while idx < drained.len() {
-                // Check if `drained[idx]` starts a run of >= 2 plain Append frames
-                // targeting the same `(stream_id, epoch)`.
-                if let VariableHeader::Append {
-                    stream_id,
-                    epoch,
-                    offset_span,
-                    sequence,
-                    ..
-                } = drained[idx].variable_header
-                    && drained[idx].flags() == 0
-                    && offset_span >= 1
-                    && !sequence.is_enabled()
-                {
-                    let mut end = idx + 1;
-                    let mut total_bytes =
-                        ENTRY_HEADER_SIZE + drained[idx].payload.as_ref().map_or(0, Bytes::len);
-                    let mut total_span = offset_span as u64;
-                    while end < drained.len() && (end - idx) < MAX_COALESCED_RECORDS {
-                        if let VariableHeader::Append {
-                            stream_id: s2,
-                            epoch: e2,
-                            offset_span: sp2,
-                            sequence: seq2,
-                            ..
-                        } = drained[end].variable_header
-                            && drained[end].flags() == 0
-                            && s2 == stream_id
-                            && e2 == epoch
-                            && sp2 >= 1
-                            && !seq2.is_enabled()
-                        {
-                            let entry_bytes = ENTRY_HEADER_SIZE
-                                + drained[end].payload.as_ref().map_or(0, Bytes::len);
-                            if total_bytes + entry_bytes > MAX_COALESCED_BYTES
-                                || total_span + sp2 as u64 > u32::MAX as u64
-                            {
-                                break;
-                            }
-                            total_bytes += entry_bytes;
-                            total_span += sp2 as u64;
-                            end += 1;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    if end - idx >= 2 {
-                        const {
-                            assert!(MAX_COALESCED_RECORDS <= 64);
-                        }
-                        let batch_req_id = inner.next_request_id.fetch_add(1, Ordering::Relaxed);
-                        let mut waiters: CoalescedWaiters = Vec::with_capacity(end - idx);
-                        let mut live_mask = 0u64;
-                        let mut count = 0u32;
-
-                        // Keep `inner.pending.lock()` hold time minimal: swap waiters in
-                        // the map first, then pack payload bytes lock-free below.
-                        {
-                            let mut state = inner.pending.lock();
-                            if state.closed {
-                                break;
-                            }
-                            for (slot, frame) in drained[idx..end].iter().enumerate() {
-                                let orig_id = frame.request_id();
-                                if let Some(PendingWaiter::Single(tx)) = state.map.remove(&orig_id)
-                                {
-                                    let (span, req_ts) = match frame.variable_header {
-                                        VariableHeader::Append {
-                                            offset_span,
-                                            timestamp_ms,
-                                            ..
-                                        } => (offset_span, timestamp_ms),
-                                        _ => (1, 0),
-                                    };
-                                    live_mask |= 1u64 << slot;
-                                    waiters.push((orig_id, span, req_ts, tx));
-                                    count += 1;
-                                }
-                            }
-                            if count > 0 {
-                                state
-                                    .map
-                                    .insert(batch_req_id, PendingWaiter::Coalesced(waiters));
-                            }
-                        }
-
-                        if count > 0 {
-                            let mut packed = BytesMut::with_capacity(total_bytes);
-                            for (slot, frame) in drained[idx..end].iter().enumerate() {
-                                if (live_mask >> slot) & 1 == 0 {
-                                    continue;
-                                }
-                                let (span, req_ts) = match frame.variable_header {
-                                    VariableHeader::Append {
-                                        offset_span,
-                                        timestamp_ms,
-                                        ..
-                                    } => (offset_span, timestamp_ms),
-                                    _ => (1, 0),
-                                };
-                                let bytes = frame.payload.as_deref().unwrap_or(&[]);
-                                packed.put_u32(bytes.len() as u32);
-                                packed.put_u64(req_ts);
-                                packed.put_u32(span);
-                                packed.extend_from_slice(bytes);
-                            }
-                            out_frames.push(Frame::new(
-                                VariableHeader::AppendBatch {
-                                    request_id: batch_req_id,
-                                    stream_id,
-                                    epoch,
-                                    entry_count: count,
-                                    sequences: Vec::new(),
-                                },
-                                Some(packed.freeze()),
-                            ));
-                        }
-                        idx = end;
-                        continue;
-                    }
-                }
-
-                // Single frame (or non-append): move out via dummy swap? Just clone cheap Arc/Bytes.
-                out_frames.push(drained[idx].clone());
-                idx += 1;
-            }
-
-            if inner.closed.load(Ordering::Acquire) {
-                break;
-            }
-
-            if let Err(e) =
-                write_frames_vectored(&mut write_half, &mut header_buf, &out_frames).await
+            if let Err(e) = write_frames_vectored(&mut write_half, &mut header_buf, &drained).await
             {
                 warn!("StreamClient writer error: {e}");
                 inner.close_and_fail_pending(&format!("connection write error: {e}"));
                 return;
             }
+            drained.clear();
         }
 
         inner.close_and_fail_pending("connection closed");
     }
 
     fn fail_pending_map(pending: &mut PendingMap, msg: &str) {
-        for (_, waiter) in pending.drain() {
-            match waiter {
-                PendingWaiter::Single(tx) => {
-                    let _ = tx.send(Err(NetworkSnafu {
-                        message: msg.to_string(),
-                    }
-                    .build()));
-                }
-                PendingWaiter::Coalesced(waiters) => {
-                    for (_, _, _, tx) in waiters {
-                        let _ = tx.send(Err(NetworkSnafu {
-                            message: msg.to_string(),
-                        }
-                        .build()));
-                    }
-                }
+        for (_, tx) in pending.drain() {
+            let _ = tx.send(Err(NetworkSnafu {
+                message: msg.to_owned(),
             }
+            .build()));
         }
     }
 
@@ -393,68 +224,8 @@ impl StreamClient {
                 Some(Ok(frame)) => {
                     let request_id = frame.request_id();
                     let waiter = inner.pending.lock().map.remove(&request_id);
-                    match waiter {
-                        Some(PendingWaiter::Single(tx)) => {
-                            // Ignore send error: caller may have timed out and dropped the receiver.
-                            let _ = tx.send(Ok(frame));
-                        }
-                        Some(PendingWaiter::Coalesced(waiters)) => match &frame.variable_header {
-                            VariableHeader::AppendBatchAck {
-                                stream_id,
-                                epoch,
-                                extent_id,
-                                base_offset,
-                                timestamp_ms,
-                                timestamp_type,
-                                trim_offset,
-                                ..
-                            } => {
-                                let (sid, ep, eid, mut cur_offset, batch_ts, ts_type, trim) = (
-                                    *stream_id,
-                                    *epoch,
-                                    *extent_id,
-                                    base_offset.0,
-                                    *timestamp_ms,
-                                    *timestamp_type,
-                                    *trim_offset,
-                                );
-                                for (orig_req_id, span, req_ts, tx) in waiters {
-                                    let effective_ts = match ts_type {
-                                        TimestampType::LogAppendTime => batch_ts,
-                                        TimestampType::CreateTime => req_ts,
-                                    };
-                                    let ack = Frame::new(
-                                        VariableHeader::AppendAck {
-                                            request_id: orig_req_id,
-                                            stream_id: sid,
-                                            epoch: ep,
-                                            extent_id: eid,
-                                            offset: Offset(cur_offset),
-                                            offset_span: span,
-                                            timestamp_ms: effective_ts,
-                                            trim_offset: trim,
-                                        },
-                                        None,
-                                    );
-                                    cur_offset = cur_offset.saturating_add(span as u64);
-                                    let _ = tx.send(Ok(ack));
-                                }
-                            }
-                            _ => {
-                                for (orig_req_id, _, _, tx) in waiters {
-                                    let mut cloned = frame.clone();
-                                    if let VariableHeader::AppendAckError {
-                                        ref mut request_id,
-                                        ..
-                                    } = cloned.variable_header
-                                    {
-                                        *request_id = orig_req_id;
-                                    }
-                                    let _ = tx.send(Ok(cloned));
-                                }
-                            }
-                        },
-                        None => {}
+                    if let Some(tx) = waiter {
+                        let _ = tx.send(Ok(frame));
                     }
                 }
                 Some(Err(e)) => {
@@ -494,7 +265,7 @@ impl StreamClient {
                 }
                 .build());
             }
-            state.map.insert(request_id, PendingWaiter::Single(tx));
+            state.map.insert(request_id, tx);
         }
 
         // Guard removes the waiter if `write_tx.send(frame)` times out, fails, or
@@ -504,7 +275,6 @@ impl StreamClient {
             request_id,
             armed: true,
         };
-        let rx = rx;
 
         match tokio::time::timeout(timeout, self.inner.write_tx.send(frame)).await {
             Ok(Ok(())) => {
@@ -528,15 +298,11 @@ impl StreamClient {
         rx: oneshot::Receiver<Result<Frame, StorageError>>,
         timeout: Duration,
     ) -> Result<Frame, StorageError> {
-        // Declare `guard` BEFORE rebinding `rx` so on cancellation or timeout `rx`
-        // drops first (closing the oneshot so `tx.is_closed()` is true for both
-        // Single and Coalesced batches) and `guard`'s `Drop` cleans `pending.map`.
         let mut guard = PendingWaiterGuard {
             inner: &self.inner,
             request_id,
             armed: true,
         };
-        let rx = rx;
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(result)) => {

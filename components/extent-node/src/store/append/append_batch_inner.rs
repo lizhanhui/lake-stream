@@ -178,7 +178,8 @@ impl ExtentNodeStore {
                 }
                 let (sealed_err_code, sealed_err_msg) =
                     self.classify_immutable_append_error_view(&view);
-                let max_cap = view.max_extent_capacity;
+                let max_cap = (view.max_extent_capacity as usize)
+                    .min(common::types::max_framed_append_bytes(0));
                 let ts_type = view.timestamp_type;
                 let trim_offset = view.trim_offset;
                 let mut log_append_ts = None;
@@ -302,7 +303,7 @@ impl ExtentNodeStore {
 
                         if max_cap > 0
                             && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len)
-                                > max_cap as usize
+                                > max_cap
                         {
                             deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
                                 Frame::append_ack_error(
@@ -311,7 +312,7 @@ impl ExtentNodeStore {
                                     epoch,
                                     ExtentId(0),
                                     ErrorCode::PayloadTooLarge,
-                                    "payload exceeds max_extent_capacity",
+                                    "payload exceeds extent or RPC capacity",
                                 ),
                             )));
                             continue;

@@ -65,7 +65,7 @@ Add `"components/journal"` to `[workspace] members` in [Cargo.toml](../../Cargo.
       - `SealExtent`: `(stream_id, epoch, extent_id, start_offset, end_offset, first_ts, max_ts, producer_state_blob)`.
 - **`components/journal/src/uring_engine.rs` — Dedicated `en-journal-uring` Reactor Thread**:
   - Add `io-uring = "0.7"` under `[target.'cfg(target_os = "linux")'.dependencies]` in `components/journal/Cargo.toml` (with a portable `pwrite` + `fdatasync` backend in `portable_engine.rs` for non-Linux targets, and automatic fallback from `O_DIRECT` to buffered + `RWF_DSYNC` when tests run on `tmpfs`).
-  - Pre-allocate `journal_io_depth` (default `64`) 4 KiB-aligned DMA buffers of `journal_max_batch_bytes` (default `512 KiB`) and register them via `io_uring` `register_buffers` + `register_files`.
+  - Pre-allocate `journal_io_depth` (default `64`) 4 KiB-aligned DMA buffers of `journal_max_batch_bytes` (default `1028 KiB`) and register them via `io_uring` `register_buffers` + `register_files`.
   - Work-conserving loop: drain queued `JournalOp`s from a lock-free channel into free DMA buffer slots, pack each batch, submit `opcode::WriteFixed` SQEs with **`rw_flags(libc::RWF_DSYNC)`** (single-command media durability without separate `fsync` SQEs), and batch submit + reap via `submit_and_wait`.
   - **Contiguous `durable_lsn` prefix watermark**: Out-of-order NVMe CQEs mark individual `[batch_lsn, end_lsn)` slots complete, advancing `durable_lsn` contiguously so no batch is ever acknowledged past an un-persisted hole. Each newly contiguous batch invokes `CompletionSink::on_stream_durable`.
 - **`components/journal/src/tracker.rs` & `replay.rs` — Per-Extent LSN Reclamation, Backpressure & Scanner**:
@@ -101,7 +101,7 @@ Add `"components/journal"` to `[workspace] members` in [Cargo.toml](../../Cargo.
 ## 5. Configuration, Observability & Verification Plan
 
 - **Configuration & Helm**:
-  - Add `journal_path`, `journal_size_bytes` (`10 GiB` default for files; `0` = full block device), `journal_io_depth` (`64`), `journal_max_batch_bytes` (`512 KiB`), and `journal_direct_io` (`true`) to [components/common/src/config.rs](../../components/common/src/config.rs), [conf/extent-node.toml](../../conf/extent-node.toml), [deploy/helm/lake-stream/values.yaml](../../deploy/helm/lake-stream/values.yaml), and [deploy/helm/lake-stream/templates/configmap-en.yaml](../../deploy/helm/lake-stream/templates/configmap-en.yaml).
+  - Add `journal_path`, `journal_size_bytes` (`10 GiB` default for files; `0` = full block device), `journal_io_depth` (`64`), `journal_max_batch_bytes` (`1028 KiB`), and `journal_direct_io` (`true`) to [components/common/src/config.rs](../../components/common/src/config.rs), [conf/extent-node.toml](../../conf/extent-node.toml), [deploy/helm/lake-stream/values.yaml](../../deploy/helm/lake-stream/values.yaml), and [deploy/helm/lake-stream/templates/configmap-en.yaml](../../deploy/helm/lake-stream/templates/configmap-en.yaml).
   - Export Prometheus & OTLP metrics (`en_journal_writes_total`, `en_journal_bytes_written_total`, `en_journal_batches_total`, `en_journal_inflight_io`, `en_journal_used_bytes`, `en_journal_capacity_bytes`, `en_journal_sync_duration_us`) in [components/extent-node/src/metrics/](../../components/extent-node/src/metrics/).
 - **Tests & Benchmarks**:
   - **Isolated crate unit tests (`components/journal/src/tests.rs`, `cargo test -p journal`)**:

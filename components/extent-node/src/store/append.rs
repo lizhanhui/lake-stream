@@ -2,7 +2,6 @@ mod append_batch_inner;
 mod drain;
 mod raw_batch;
 mod rollover;
-mod split_batch;
 
 use bytes::Bytes;
 use common::errors::StorageError;
@@ -12,7 +11,6 @@ use common::types::{
 use log::info;
 use quanta::Instant;
 use rpc::frame::{Frame, VariableHeader};
-use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
 use super::{AppendJob, ExtentNodeStore, StreamJob};
@@ -383,7 +381,9 @@ impl ExtentNodeStore {
             let mut leader = leader_opt?;
             let stream = std::sync::Arc::clone(leader.stream());
             let seal_outcome = leader.with_state_mut(|state| {
-                state.require_append(batch_entry_count, payload.len());
+                if batch_entry_count == 0 {
+                    state.require_entry(payload.len());
+                }
                 self.seal_and_create_on_stream(&stream, state, SealReason::ExtentFull)
             });
 
@@ -427,7 +427,6 @@ impl ExtentNodeStore {
                 return Some(err);
             }
 
-            let mut extra_seals: SmallVec<[SealOutcome; 2]> = SmallVec::new();
             let retry_result = leader.with_state_mut(|state| {
                 let (mut res, retry_outcome) = if batch_entry_count > 0 {
                     self.do_append_raw_batch_and_respond(
@@ -458,35 +457,19 @@ impl ExtentNodeStore {
                     )
                 };
                 if retry_outcome == AppendOutcome::ExtentFull {
-                    if batch_entry_count > 1 {
-                        (res, _) = self.append_split_raw_batch(
-                            &stream,
-                            state,
-                            request_id,
-                            stream_id,
-                            epoch,
-                            batch_entry_count,
-                            &batch_sequences,
-                            &payload,
-                            response_tx,
-                            &mut extra_seals,
-                            received_at,
-                        );
+                    let err = Frame::append_ack_error(
+                        request_id,
+                        stream_id,
+                        epoch,
+                        ExtentId(0),
+                        ErrorCode::PayloadTooLarge,
+                        "payload exceeds extent capacity after seal and retry",
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                        res = None;
                     } else {
-                        let err = Frame::append_ack_error(
-                            request_id,
-                            stream_id,
-                            epoch,
-                            ExtentId(0),
-                            ErrorCode::PayloadTooLarge,
-                            "payload exceeds extent capacity after seal and retry",
-                        );
-                        if let Some(tx) = response_tx {
-                            let _ = tx.try_send(err);
-                            res = None;
-                        } else {
-                            res = Some(err);
-                        }
+                        res = Some(err);
                     }
                 }
                 res
@@ -499,9 +482,6 @@ impl ExtentNodeStore {
                 }
             }
             self.dispatch_seal_outcome(stream_id, &seal_outcome);
-            for outcome in &extra_seals {
-                self.dispatch_seal_outcome(stream_id, outcome);
-            }
             return retry_result;
         }
 
@@ -764,17 +744,16 @@ impl ExtentNodeStore {
         } else {
             None
         };
-        let max_cap = view.max_extent_capacity;
-        if max_cap > 0
-            && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize
-        {
+        let max_cap =
+            (view.max_extent_capacity as usize).min(common::types::max_framed_append_bytes(0));
+        if max_cap > 0 && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
                 epoch,
                 ExtentId(0),
                 ErrorCode::PayloadTooLarge,
-                "payload exceeds max_extent_capacity",
+                "payload exceeds extent or RPC capacity",
             );
             if let Some(tx) = response_tx {
                 let _ = tx.try_send(err);
@@ -826,6 +805,9 @@ impl ExtentNodeStore {
                         timestamp_ms,
                     ) {
                         Ok(r) => r,
+                        Err(StorageError::ExtentFull { .. }) => {
+                            return (None, AppendOutcome::ExtentFull);
+                        }
                         Err(_) => {
                             let (err_code, err_msg) =
                                 self.classify_immutable_append_error_view(view);

@@ -252,15 +252,10 @@ impl TopicCatalog {
             }
             .fail();
         }
-        if spec.max_message_bytes < 64 {
-            return InvalidConfigSnafu {
-                message: format!(
-                    "max.message.bytes must be >= 64, got {}",
-                    spec.max_message_bytes
-                ),
-            }
-            .fail();
-        }
+        validate_batch_limit(
+            spec.max_message_bytes,
+            self.config.default_max_extent_capacity,
+        )?;
         let validated_exchange_filters: Vec<String> = spec
             .mqtt_bindings
             .iter()
@@ -1025,9 +1020,33 @@ fn decode_joined_topic_rows(
     })))
 }
 
+/// A topic must admit its largest encoded batch as one framed entry.
+fn validate_batch_limit(limit: i32, max_capacity: u32) -> Result<(), BrokerError> {
+    let capacity = if max_capacity == 0 {
+        common::config::DEFAULT_MAX_EXTENT_CAPACITY
+    } else {
+        max_capacity
+    };
+    let max = (capacity as usize)
+        .min(common::types::max_framed_append_bytes(0))
+        .saturating_sub(common::types::ENTRY_HEADER_SIZE);
+    if limit < 64 || limit as usize > max {
+        return InvalidConfigSnafu {message: format!("max.message.bytes must be in 64..={max} for the configured extent and RPC limits, got {limit}")}.fail();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_limit_accounts_for_framing_and_default_capacity() {
+        assert!(validate_batch_limit(1_048_588, 0).is_ok());
+        assert!(validate_batch_limit(1008, 1024).is_ok());
+        assert!(validate_batch_limit(1009, 1024).is_err());
+        assert!(validate_batch_limit(64 * 1024 * 1024, 0).is_err());
+    }
 
     #[test]
     fn validates_kafka_topic_names() {

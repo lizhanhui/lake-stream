@@ -105,7 +105,7 @@ impl CachedPartitionState {
     }
 }
 
-/// Result of appending one or more validated `RecordBatch v2` frames to a partition.
+/// Result of appending one validated `RecordBatch v2` frame to a partition.
 #[derive(Debug, Clone, Copy)]
 pub struct AppendPartitionResult {
     pub base_offset: i64,
@@ -226,37 +226,31 @@ impl PartitionLogManager {
         self.notifiers.pin().remove(&stream_id);
     }
 
-    /// Append one or more validated `RecordBatch v2` frames to `stream_id`, notifying
-    /// `on_enqueued` immediately after the `AppendBatch` frame enters `StreamClient`'s FIFO
+    /// Append one validated `RecordBatch v2` frame to `stream_id`, notifying
+    /// `on_enqueued` immediately after the append frame enters `StreamClient`'s FIFO
     /// writer channel so pipelined Kafka `ProduceRequest`s preserve TCP arrival order.
-    #[fastrace::trace(name = "broker.append_record_batches")]
-    pub async fn append_record_batches(
+    #[fastrace::trace(name = "broker.append_record_batch")]
+    pub async fn append_record_batch(
         &self,
         stream_id: StreamId,
         timestamp_type: TimestampType,
-        batches: Vec<ValidatedRecordBatch>,
+        batch: ValidatedRecordBatch,
         on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendPartitionResult, BrokerError> {
-        let batch_count = batches.len() as u64;
-        let total_bytes: u64 = batches.iter().map(|b| b.raw.len() as u64).sum();
-
-        let entries: Vec<AppendEntryInput> = batches
-            .into_iter()
-            .map(|b| AppendEntryInput {
-                sequence: b.is_idempotent().then_some(EntrySequence {
-                    producer_id: b.producer_id,
-                    producer_epoch: b.producer_epoch,
-                    base_sequence: b.base_sequence,
-                }),
-                payload: b.raw,
-                offset_span: b.offset_span,
-                timestamp_ms: b.timestamp_ms,
-            })
-            .collect();
-
+        let total_bytes = batch.raw.len() as u64;
+        let entry = AppendEntryInput {
+            sequence: batch.is_idempotent().then_some(EntrySequence {
+                producer_id: batch.producer_id,
+                producer_epoch: batch.producer_epoch,
+                base_sequence: batch.base_sequence,
+            }),
+            payload: batch.raw,
+            offset_span: batch.offset_span,
+            timestamp_ms: batch.timestamp_ms,
+        };
         let res = self
             .cluster_client
-            .append_entries(stream_id, &entries, on_enqueued)
+            .append_entries(stream_id, &[entry], on_enqueued)
             .await?;
         let base_offset = res.base_offset.0;
         let next_offset = base_offset.saturating_add(res.offset_span as u64);
@@ -302,7 +296,7 @@ impl PartitionLogManager {
 
         self.notify_offset(stream_id, next_offset);
         self.metrics
-            .add_ticker(&self.metrics.produce_batches_total, batch_count);
+            .add_ticker(&self.metrics.produce_batches_total, 1);
         self.metrics
             .add_ticker(&self.metrics.produce_bytes_total, total_bytes);
 

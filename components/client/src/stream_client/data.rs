@@ -1,5 +1,5 @@
 use bytes::{BufMut, Bytes, BytesMut};
-use common::errors::{InvalidFrameSnafu, StorageError};
+use common::errors::{InvalidFrameSnafu, PayloadTooLargeSnafu, StorageError};
 use common::types::{
     ENTRY_HEADER_SIZE, EntrySequence, Epoch, ExtentId, ExtentPolicy, Offset, StorageClass,
     StreamId, StreamRecord, TimestampLookupResult, TimestampType,
@@ -9,6 +9,17 @@ use tokio::sync::oneshot;
 
 use super::StreamClient;
 use crate::{AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOutcome};
+
+fn check_append_size(framed: usize, sequence_slots: usize) -> Result<(), StorageError> {
+    let limit = common::types::max_framed_append_bytes(sequence_slots);
+    if framed > limit {
+        return Err(PayloadTooLargeSnafu {
+            message: format!("framed append size {framed} exceeds RPC limit {limit}"),
+        }
+        .build());
+    }
+    Ok(())
+}
 
 impl StreamClient {
     /// Create a new stream on the StreamManager with an explicit [`TimestampType`]
@@ -82,6 +93,34 @@ impl StreamClient {
         offset_span: u32,
         timestamp_ms: u64,
     ) -> Result<AppendResult, StorageError> {
+        self.send_entry(
+            stream_id,
+            epoch,
+            AppendEntryInput {
+                payload,
+                offset_span,
+                timestamp_ms,
+                sequence: None,
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn send_entry(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entry: AppendEntryInput,
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendResult, StorageError> {
+        let AppendEntryInput {
+            payload,
+            offset_span,
+            timestamp_ms,
+            sequence,
+        } = entry;
+        check_append_size(payload.len().saturating_add(ENTRY_HEADER_SIZE), 0)?;
         if offset_span == 0 {
             return Err(InvalidFrameSnafu {
                 message: "append_entry requires offset_span >= 1",
@@ -95,13 +134,11 @@ impl StreamClient {
                 epoch,
                 offset_span,
                 timestamp_ms,
-                sequence: EntrySequence::NONE,
+                sequence: sequence.unwrap_or(EntrySequence::NONE),
             },
             Some(payload),
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
-
+        let resp = self.send_append(req, on_enqueued).await?;
         match &resp.variable_header {
             VariableHeader::AppendAck {
                 extent_id,
@@ -127,7 +164,7 @@ impl StreamClient {
     }
 
     /// Append a batch of stride-1 records (`offset_span = 1`, `timestamp_ms = 0`) in a single
-    /// universally framed `AppendBatch` RPC.
+    /// universally framed `AppendBatch` RPC. The complete request must fit one extent.
     ///
     /// Intended for [`TimestampType::LogAppendTime`] streams (where the Primary stamps
     /// monotonic server time on every entry). On [`TimestampType::CreateTime`] streams this
@@ -144,7 +181,10 @@ impl StreamClient {
             }
             .build());
         }
-        let total_bytes: usize = payloads.iter().map(|p| ENTRY_HEADER_SIZE + p.len()).sum();
+        let total_bytes = payloads.iter().fold(0usize, |n, p| {
+            n.saturating_add(ENTRY_HEADER_SIZE).saturating_add(p.len())
+        });
+        check_append_size(total_bytes, 0)?;
         let mut packed = BytesMut::with_capacity(total_bytes);
         for p in payloads {
             packed.put_u32(p.len() as u32);
@@ -164,9 +204,10 @@ impl StreamClient {
     }
 
     /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps and
-    /// idempotent producer sequences) in a single universally framed `AppendBatch` RPC.
+    /// idempotent producer sequences). One entry uses `Append` directly. Explicit
+    /// multi-entry requests must fit one fresh extent and never split.
     /// If provided, `on_enqueued` is notified immediately after the
-    /// `AppendBatch` frame is pushed onto the FIFO TCP writer channel (before awaiting ACK).
+    /// request frame is pushed onto the FIFO TCP writer channel (before awaiting ACK).
     pub async fn append_entries(
         &self,
         stream_id: StreamId,
@@ -174,6 +215,20 @@ impl StreamClient {
         entries: &[AppendEntryInput],
         on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendBatchResult, StorageError> {
+        if let [entry] = entries {
+            let ack = self
+                .send_entry(stream_id, epoch, entry.clone(), on_enqueued)
+                .await?;
+            return Ok(AppendBatchResult {
+                base_offset: ack.offset,
+                entry_count: 1,
+                offset_span: ack.offset_span,
+                timestamp_ms: ack.timestamp_ms,
+                extent_id: ack.extent_id,
+                epoch: ack.epoch,
+                trim_offset: ack.trim_offset,
+            });
+        }
         if entries.is_empty() {
             return Err(InvalidFrameSnafu {
                 message: "append_entries requires at least one entry",
@@ -221,6 +276,7 @@ impl StreamClient {
                 any_seq = true;
             }
         }
+        check_append_size(total_bytes, if any_seq { entries.len() } else { 0 })?;
         let mut packed = BytesMut::with_capacity(total_bytes);
         let sequences = if any_seq {
             entries
@@ -247,6 +303,25 @@ impl StreamClient {
         .await
     }
 
+    /// Release the Produce ordering gate after FIFO enqueue, never after quorum.
+    async fn send_append(
+        &self,
+        req: Frame,
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<Frame, StorageError> {
+        let deadline = std::time::Instant::now() + self.request_timeout;
+        let (request_id, rx) = self.enqueue_request(req, self.request_timeout).await?;
+        if let Some(gate) = on_enqueued {
+            let _ = gate.send(());
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let resp = self
+            .await_enqueued_response(request_id, rx, remaining)
+            .await?;
+        Self::check_error(&resp)?;
+        Ok(resp)
+    }
+
     async fn send_packed_append_batch(
         &self,
         stream_id: StreamId,
@@ -266,15 +341,7 @@ impl StreamClient {
             },
             Some(packed_payload),
         );
-        let (request_id, rx) = self.enqueue_request(req, self.request_timeout).await?;
-        if let Some(gate) = on_enqueued {
-            let _ = gate.send(());
-        }
-        let resp = self
-            .await_enqueued_response(request_id, rx, self.request_timeout)
-            .await?;
-        Self::check_error(&resp)?;
-
+        let resp = self.send_append(req, on_enqueued).await?;
         match &resp.variable_header {
             VariableHeader::AppendBatchAck {
                 extent_id,
