@@ -228,3 +228,132 @@ The Kafka suite requires a reachable, disposable MySQL test database: the setup 
 - Do not compensate for R2 by changing `Acquire`/`Release` to `SeqCst` without changing the critical section. Review every byte decrement against the gate. A refund must not publish a lower charge while the corresponding old high interval remains unobserved.
 - Do not substitute `len()` for occupied capacity when changing writer batching. Check early exit, cancellation, partial fan-out failure and held permits. Byte charges must reconcile to zero once tickets, queued items and writers have all released their work.
 - For performance acceptance, compare identical release builds on the same hosts. Use RF=1 as a no-forward control, RF=3 with many streams per shard for contention, single and many producer IDs for coalescing, and an intentionally stalled secondary for grace and recovery. Track throughput, tail latency, denials, throttled shards, downstream drops, replay continuity and epoch seals. The local probes are not substitutes for this distributed exercise.
+
+---
+
+## Follow-up review of `5a48fb4` (parent `220a574`)
+
+The review reran 409 library tests and 8 TCP replication tests successfully. Two additional writer interleavings failed. The references below are to `5a48fb4`; the earlier R1–R5 analysis describes its own review baseline.
+
+### R6 · P1 — A writer can expose a lower frame count before expired grace is observed
+
+**Locations:** `components/extent-node/src/downstream.rs:185–204,559–573` and `components/extent-node/src/downstream/admission.rs:35–45,96–107,273–285`.
+
+`5a48fb4` moved slow-path ticket rollback under the pressure mutex. It did not order socket-writer slot returns with admission or metrics. Tokio returns a slot as soon as `recv_raw()` succeeds. The writer only reports the transition after `WriteBatchGuard::collect` has drained up to 256 items. Reconstructing the previous count with `occupied_frames() + 1` cannot recover a timestamp already erased by an observer.
+
+**Reproduction:** Put 1,024 small frames into a 4,096-slot shard. Backdate `high_since` by at least 10 ms without first sampling the latch. Bytes remain below 4 MiB. Await one successful receive, pause before collection and exercise each schedule independently:
+
+| Observer | Execution on the reviewed revision | Violation |
+| --- | --- | --- |
+| Producer | Tokio reports 1,023. A new one-slot reservation sees 1,024 including its own slot, subtracts one, observes mid-range and clears the old timer. | Data is accepted, starting a fresh grace interval. |
+| Metrics | `snapshot()` sees 1,023, clears the timer and drops the slow-path bit. Complete a 256-frame collection, counting the first receive. | Data is accepted at 768 slots instead of waiting for 512. |
+
+A producer ordered before the drain must see expired high pressure; one ordered after the drain must see a latched shard above recovery. Neither order permits admission. This is a soft-throttling violation, not evidence of a hard-cap overrun or lost data. Merely moving the observation earlier after `recv`, changing atomic memory ordering, or locking around the post-drain sample still leaves a gap. Do not hold a blocking lock across an asynchronous receive or socket write.
+
+### R7 · P2 — The sequential ticket test did not distinguish the race fix
+
+**Location:** `components/extent-node/src/downstream/admission.rs:444–477` at `5a48fb4`.
+
+`expired_frame_grace_latches_on_unused_ticket_drop` checks the latch only after `drop(unused)` returns. The exact test also passed on `220a574`, where returning a permit before acquiring `pressure` allowed a competing observer to erase expired grace. Keep the sequential test for recovery boundaries, but exercise an observer at the rollback boundary as well. The regression must distinguish pre-fix behavior without relying on a lucky scheduler delay. Include both writer schedules, a short burst below 10 ms, and recovery at exactly 512 occupied slots.
+
+### Why the race exists even when the channel and counters are correct
+
+The writer is the only consumer of a physical shard, but it is not the only observer. Stream owners and metrics collection can run on separate cores. A successful `recv` releases capacity synchronously inside Tokio. The first instruction after that receive is already too late to prevent a simultaneous observation; no `.await` between the receive and the accounting call is needed to reproduce the bug. Synchronous `try_recv` inside collection has the same property. Neither a single-writer stream guard nor an atomic byte counter orders the channel's slot release with these reads.
+
+At the review baseline, `high_since` could be present without `throttled` being set. That is intentional: enforcement is event-driven, not a periodic task. At exactly `t0 + 10 ms` there may have been no observation since the crossing at `t0`. The next observer must decide whether the **preceding** high interval expired before using the **current** sample to determine recovery. The broken branch instead checked for a high sample first. A mid-range sample with an unlatched timer took the short-burst reset branch, regardless of the age of the interval.
+
+#### Timeline A: reservation wins the mutex after the first dequeue
+
+| Order | Writer | Producer | Observable state at `5a48fb4` |
+| ---: | --- | --- | --- |
+| 1 | Has not dequeued yet | No new data requests | 1,024 × 64 B = 65,536 B; only the frame threshold is high. `high_since = t0`; `throttled = false`. |
+| 2 | Takes the first item; preempted before collection | — | 1,023 slots occupied. The socket writer still owns the first item's byte charge. |
+| 3 | Paused | `try_reserve_many(1)` succeeds | 1,024 including the producer's tentative slot. No new byte charge yet. |
+| 4 | Paused | Computes the pre-request count as `1,024 − 1` | At least 10 ms have elapsed. Old code sees 1,023, cancels `high_since` and accepts data. |
+| 5 | Collects remaining items | Starts a fresh high interval | Recovering an older count cannot reconstruct `t0` or undo the acceptance. |
+
+The failed probe reported `accepted data while first dequeue was between receive and collection; throttled=false`. Admission first would have observed an expired high interval. Drain first would have latched pressure and remained above the frame low mark. There is no correct ordering that admits the producer in this trace.
+
+#### Timeline B: a metrics observation wins instead
+
+Start again from the same fixture. After one dequeue, take a snapshot rather than reserving a slot. The original `snapshot` refreshed pressure at 1,023 and cleared `SLOW_PATH_BIT`. `WriteBatchGuard::collect` then completed a total of 256 receives (first item plus 255 more). Its healthy frame-only release returned without looking at the clock. The shard ended at 768 slots with no remembered pressure, so the next data reservation succeeded. The failed probe reported `scrape erased an expired grace before drain to 768 frames`.
+
+A scrape must be allowed to advance the pressure clock on an otherwise stalled shard. Making metrics passive would only hide the second schedule; the producer schedule would still be incorrect. The same invariant applies to controls that bypass soft throttling but still observe pressure and consume hard capacity.
+
+### Resolution: account for the preceding interval at the first observer
+
+The earlier review proposed ordering pressure-sensitive slot transitions without a lock across `await`. The implementation uses the existing `high_since` as the logical record of a pending high interval rather than introducing a second frame counter. The distinction is important: **the sample describes where the shard is now; the timestamp describes the interval that just elapsed.** The correction belongs in `PressureState::observe`, not in each caller that might happen to see a lower capacity count first.
+
+The following rules supersede the pre/post sampling description of R2 and the reconstructed count described in R3 above. Those sections remain as historical context.
+
+| Current sample | Prior state | Action | Reason |
+| --- | --- | --- | --- |
+| Low: bytes ≤ 4 MiB **and** slots ≤ 512 | Any | Clear latch and timestamp | Even a newly expired interval would recover immediately at this sample. No intermediate latch is externally observable. |
+| High or mid | Already throttled | Keep latch | Recovery requires both low marks, not merely crossing below one high mark. |
+| High or mid | Tracking for ≥ 10 ms | Latch | A first mid-range observation after the deadline cannot retroactively cancel elapsed grace. |
+| High | Open or tracking for < 10 ms | Start or retain original timestamp | Switching from high bytes to high slots does not restart the interval. |
+| Mid | Open or tracking for < 10 ms | Clear timestamp | Short observed bursts do not accumulate. A later high crossing starts a new interval. |
+
+**Concrete boundary examples.** For 1,024 → 1,023 slots and low bytes, a mid-range observation at 9,999,999 ns clears grace; at 10,000,000 ns or 10,000,001 ns it latches. Once latched, a sample at 513 stays closed; 512 reopens only if bytes are also ≤ 4 MiB. A first sample directly at low can reset immediately. An elapsed 8 MiB → 6 MiB transition with low frames follows the same rule. This is one OR condition for starting pressure and one AND condition for ending throttling, not independent clocks for bytes and slots.
+
+#### Ownership and synchronization after the fix
+
+| Path | State consulted or changed | What must remain true |
+| --- | --- | --- |
+| `DownstreamSender::reserve` | Reserves hard slots from Tokio, then evaluates the previous count excluding the candidate's own slots before making a soft decision. | If the first post-dequeue observer is a producer, the expired interval latches before its new charge can be accepted. A rejection drops the temporary permits. |
+| `ShardAccounting::snapshot` | Refreshes a gated interval under the shard pressure mutex. | A metrics reader may latch expired grace, but cannot reset an expired mid-range interval. Sampling is not required for enforcement. |
+| `WriteBatchGuard::collect` / `DownstreamReceiver::observe_drain` | Uses current capacity once during a pressure-sensitive drain, not a reconstructed `before = occupied + 1`. | No old frame count is replayed after another observer has already settled the interval. A collected batch still owns its byte charge. |
+| `ShardAccounting::release_locked` | Reasserts the gate, computes the post-refund byte balance, samples the current slot count and evaluates one transition under the mutex. | Releasing bytes cannot expose a lower packed charge before the latch is settled. The updated gate and byte balance are stored together. |
+| `Ticket::drop` | For tracked pressure, returns unused permits inside `release_locked`; healthy refunds retain the lock-free path. | The ticket regression checks the actual instant of permit return. The sequential test still covers the final latch and reopening. |
+| Writer completion, cancellation, receiver teardown | The guard refunds bytes once. Unread queued items are drained and refunded together. | No duplicate slot refund, new per-frame accounting `Arc`, network wait under a mutex, or change in quorum semantics. |
+
+The healthy frame-only drain still exits through `try_release_healthy(0)` without a clock read, pressure mutex or atomic write. Healthy byte refunds still use compare-and-exchange against the entire gated word. The new decision uses existing state, removes the extra pre-collection capacity sample, and adds no per-item accounting operation. These are structural observations, **not** a throughput benchmark.
+
+#### Why this approach rather than another frame counter?
+
+- **Keep Tokio as the slot authority.** A parallel logical counter would need matching increments, partial fan-out rollback, control handling, dequeue debits and cancellation cleanup. Divergence is particularly costly at 1,024 → 1,023 and 513 → 512. Retaining the interval timestamp is enough to make the first observer responsible for the missed transition in both reproduced schedules.
+- **Do not lock around the receive future.** The writer can be parked indefinitely waiting for traffic. Holding a blocking mutex while waiting would obstruct producers, metrics and possibly the very work needed to wake the writer. Locking only after `recv` does not prevent the observed gap.
+- **Do not reconstruct history from a later capacity sample.** A count plus one assumes that only the first receive changed capacity. Producers can reserve or return several permits during collection. Replaying an older high sample after a different observer has settled that interval is not a reliable substitute for the shared timestamp.
+- **Do not await an extra timer or change thresholds.** The change is local to the existing event-driven policy. It does not modify the 10 ms grace, 8/4 MiB byte thresholds, 1,024/512 frame thresholds, 4,096 default hard slots, 32 MiB normal budget, 256-frame writer limit or ACK requirements.
+
+**Observation-time limitation.** The timestamp records the first observed high sample, not every internal transition in Tokio. If physical occupancy falls just before the deadline but no pressure observer runs until after it, the first mid-range observation is treated conservatively as expired. A mid-range observation *before* the deadline cancels the interval immediately. A low sample always reopens the shard. This policy cannot reconstruct a transient excursion that no observer saw. If a future requirement calls for exact wall-clock accounting of every dequeue, revisit the channel/pressure synchronization design rather than inferring it from sampled capacity.
+
+### R7 resolution: observe the real permit return, not just the final count
+
+`ticket_returns_permit_under_pressure_lock` isolates an internal synchronization guarantee from the R6 state-machine behavior. It uses an actual Tokio bounded channel, no production callback and no sleeps:
+
+1. Create a 1,024-slot test channel. Reserve 1,023 slots in a held ticket and one more in the ticket to be dropped. Backdate the tracked high interval. The small channel is intentional: the next Tokio waiter must park.
+2. Poll a separate, test-only `Sender::reserve()` future once with a custom `Waker`. Require `Pending`; this establishes a real permit waiter before the ticket is dropped. Production admission continues to use nonblocking `try_reserve_many`.
+3. Drop the one-slot ticket. With the locked Tokio version, handing a slot to the queued waiter invokes its wake callback synchronously. The callback performs a nonblocking `try_lock` on the same shard's pressure mutex. It must **not** be able to acquire it. Never take a blocking lock or call admission recursively from this callback.
+4. Cancel the waiter to return the temporary slot, check occupancy 1,023 and the throttle latch, then release the large held ticket and check zero occupied frames and zero charged bytes.
+
+The wake probe checks the critical section directly. It is not a simulated successful producer reservation: Tokio can transfer the returning permit straight to a pending waiter. Its value is detecting rollback **outside** the mutex even if the common elapsed-interval rule would mask the old acceptance symptom. The separate R6 tests check user-visible decisions. If a Tokio upgrade defers notifications, first confirm that the hook still runs at permit return; replace the observation mechanism rather than adding a sleep. Retain `expired_frame_grace_latches_on_unused_ticket_drop` for the independent end-state and recovery checks.
+
+### Verification matrix and reproduction procedure
+
+The following four new tests live in `components/extent-node/src/downstream/admission.rs`. The same test block was inserted into isolated `git archive` copies of each historical revision, without transplanting production code. The ticket lock probe uses Tokio 1.54.2 from `Cargo.lock`. The historical failures below are expected negative controls, not failures on the corrected tree.
+
+| Test | `220a574` | `5a48fb4` | Corrected tree | Distinguishing assertion |
+| --- | --- | --- | --- | --- |
+| `first_mid_range_observation_settles_previous_frame_interval` | FAIL | FAIL | PASS | A mid-range observation latches at the deadline but not one nanosecond earlier. The latch persists at 513 and clears at 512. |
+| `first_dequeue_cannot_let_producer_restart_expired_grace` | FAIL | FAIL | PASS | The producer receives `Full` between the first receive and collection, even though the hard queue has room. |
+| `first_dequeue_cannot_let_snapshot_erase_expired_grace` | FAIL | FAIL | PASS | The first snapshot reports a latch; the next data reservation at 768 fails. |
+| `ticket_returns_permit_under_pressure_lock` | FAIL | PASS | PASS | The waker cannot acquire the pressure mutex during a tracked permit return. |
+
+Both writer tests call `first_dequeue_with_observer` with different observers. This deliberately executes the operations in a legal interleaving instead of trying to induce an OS preemption. It uses the actual asynchronous `recv_raw`, actual admission or snapshot code, and `WriteBatchGuard::collect` with the production 256-frame limit. It also verifies that all 65,536 bytes remain charged during the first write, admission stays closed at 768, reopens at 512, and receiver cleanup brings charged bytes to zero. The synthetic clock test uses explicit `Instant` values; the integration-style shard tests backdate the start rather than sleeping.
+
+To repeat the comparison, save the test block from the first new `#[test]` before `first_mid_range_observation_settles_previous_frame_interval` through the closing brace of `ticket_returns_permit_under_pressure_lock`, including the shared async helper. In each temporary historical tree insert it into the existing `mod tests`, immediately before `jitter_resets_timer_and_recovery_requires_both_low_marks`. Leave the original module imports and all production code untouched. The older `expired_frame_grace_latches_on_unused_ticket_drop` test is not one of these four. Specify the matching FlatBuffers compiler and use the normal Linux build environment from the verification section above.
+
+```bash
+cargo test --locked -p extent-node --lib -- first_dequeue_cannot first_mid_range_observation ticket_returns_permit_under_pressure_lock
+cargo test --locked -p extent-node --lib downstream
+cargo test --locked -p common -p rpc -p client -p broker-core -p protocol-kafka -p extent-node -p journal --lib
+cargo test --locked --test replication
+cargo clippy --locked -p extent-node --lib --tests -- -D warnings
+cargo fmt --all -- --check
+git diff --check
+```
+
+**Follow-up results:** 21 downstream-filtered tests passed, included in the 269 `extent-node` library tests. The seven library suites passed **413 tests** in total, up from 409 on `5a48fb4`. All **8** loopback TCP replication tests passed. Strict `extent-node` Clippy, workspace formatting and whitespace checks passed. The MySQL-dependent Kafka suite and distributed throughput benchmarks were not rerun as part of R6/R7. Their earlier limitations still apply; the shard tests do not measure cluster throughput, remote durability or every possible interleaving.
+
+**Future review checklist:** When changing channel internals, verify that (1) permits awaiting publication still count toward occupancy, (2) a data request cannot restart expired grace at mid-range, (3) a scrape cannot weaken the admission decision, (4) a short observed exit still resets grace, (5) bytes remain charged across socket I/O and cancellation, and (6) no blocking lock spans a receive or write future. If the timer policy changes, update [the canonical state machine](../plan/replication-flow-control.md#4-per-shard-pressure-state-machine) and these negative controls together.
