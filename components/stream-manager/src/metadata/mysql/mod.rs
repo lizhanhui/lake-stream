@@ -5,6 +5,7 @@ mod extent_lifecycle;
 mod node_metrics_and_lease;
 mod nodes;
 mod progress_flush_and_gc;
+mod schedule;
 mod streams;
 
 use common::errors::{DatabaseSnafu, InternalSnafu, MigrationSnafu, StorageError};

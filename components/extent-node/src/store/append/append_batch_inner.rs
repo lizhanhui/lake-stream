@@ -613,6 +613,7 @@ impl ExtentNodeStore {
                         let total_bytes: u64 = entries.iter().map(|e| e.payload_len as u64).sum();
                         self.metrics
                             .record_primary_append(entries.len() as u64, total_bytes);
+                        self.record_schedule_bytes(stream, total_bytes);
                     }
                     let committed_slice: &[BatchEntry] =
                         if journal_submit_failed { &[] } else { &entries };

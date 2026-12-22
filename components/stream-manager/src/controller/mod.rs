@@ -12,6 +12,7 @@
 
 pub mod gc_controller;
 pub mod node_controller;
+pub(crate) mod schedule_controller;
 pub mod stream_controller;
 
 use std::collections::HashMap;
@@ -101,6 +102,7 @@ pub async fn run_controller(
 
     info!("SM controller started, interval={check_interval:?}");
     let mut is_leader = leader_lease.is_leader();
+    let mut scheduler = schedule_controller::Worker::default();
     let mut last_gc_at: Option<Instant> = None;
     let mut reconcile_handle: Option<tokio::task::JoinHandle<()>> = None;
     let mut transition_handle: Option<tokio::task::JoinHandle<()>> = None;
@@ -180,6 +182,9 @@ pub async fn run_controller(
             }
         };
         metrics.set_leader(is_leader);
+        if !is_leader || became_leader {
+            scheduler.stop(&sm_store);
+        }
 
         if became_leader {
             sm_store.on_became_leader();
@@ -301,6 +306,13 @@ pub async fn run_controller(
                             &mut last_gc_at,
                         )
                         .await;
+                        if !lease_lost.load(Ordering::Acquire) {
+                            let quiet = dead_count == 0
+                                && recovered_count == 0
+                                && repaired_count == 0
+                                && reconcile_handle.as_ref().is_none_or(|t| t.is_finished());
+                            scheduler.tick(&sm_store, &node_id, quiet);
+                        }
                     }
                 }
                 Err(e) => {
@@ -313,6 +325,7 @@ pub async fn run_controller(
             let _ = renew_handle.await;
 
             if lease_lost.load(Ordering::Acquire) || !still_leader {
+                scheduler.stop(&sm_store);
                 is_leader = false;
                 leader_lease.clear();
                 metrics.set_leader(false);

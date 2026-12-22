@@ -572,9 +572,10 @@ impl MySqlMetadataBackend {
     ) -> Result<bool, StorageError> {
         let result = sqlx::query(
             "UPDATE stream_manager_leadership \
-             SET node_id = ?, peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
+             SET generation = generation + IF(lease_until < NOW(3) OR node_id <> ?, 1, 0), node_id = ?, peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
              WHERE id = 1 AND (lease_until < NOW(3) OR node_id = ?)",
         )
+        .bind(node_id)
         .bind(node_id)
         .bind(peer_addr)
         .bind(lease_duration_secs)
@@ -597,7 +598,7 @@ impl MySqlMetadataBackend {
     ) -> Result<bool, StorageError> {
         let result = sqlx::query(
             "UPDATE stream_manager_leadership \
-             SET peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
+             SET generation = generation + IF(lease_until < NOW(3), 1, 0), peer_addr = ?, lease_until = DATE_ADD(NOW(3), INTERVAL ? SECOND) \
              WHERE id = 1 AND node_id = ?",
         )
         .bind(peer_addr)

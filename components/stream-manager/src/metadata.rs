@@ -1,5 +1,6 @@
 mod mysql;
 pub mod raft;
+pub(crate) mod schedule;
 pub mod types;
 
 use std::collections::HashMap;
@@ -671,9 +672,40 @@ impl MetadataStore {
         producer_state: &common::producer_state::ProducerStateUpdate,
         initial_activation: InitialActivation,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
+        self.commit_seal(
+            stream_id,
+            expected_epoch,
+            extent_id,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            nodes,
+            reconciled_extents,
+            producer_state,
+            initial_activation,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_seal(
+        &self,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        extent_id: ExtentId,
+        end_offset: u64,
+        first_timestamp_ms: u64,
+        max_timestamp_ms: u64,
+        nodes: &[(String, u8)],
+        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        producer_state: &common::producer_state::ProducerStateUpdate,
+        initial_activation: InitialActivation,
+        schedule: Option<&schedule::CommitGuard>,
+    ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
-                m.bump_epoch_and_seal_allocate(
+                m.bump_epoch_and_seal_allocate_inner(
                     stream_id,
                     expected_epoch,
                     extent_id,
@@ -683,12 +715,14 @@ impl MetadataStore {
                     nodes,
                     reconciled_extents,
                     producer_state,
+                    false,
                     initial_activation,
+                    schedule,
                 )
                 .await
             }
             MetadataBackend::Raft(r) => {
-                r.bump_epoch_and_seal_allocate(
+                r.bump_epoch_and_seal_allocate_inner(
                     stream_id,
                     expected_epoch,
                     extent_id,
@@ -698,7 +732,9 @@ impl MetadataStore {
                     nodes,
                     reconciled_extents,
                     producer_state,
+                    false,
                     initial_activation,
+                    schedule,
                 )
                 .await
             }

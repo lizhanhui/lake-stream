@@ -902,6 +902,7 @@ pub(super) fn apply_stamped_command(
     db: &DB,
     batch: &mut WriteBatch,
     cmd_bytes: &[u8],
+    term: u64,
 ) -> RaftResponse {
     let stamped = match flatbuffers::root::<fb::StampedCommand>(cmd_bytes) {
         Ok(s) => s,
@@ -914,7 +915,7 @@ pub(super) fn apply_stamped_command(
     };
     let orig_counters = ctx.counters;
 
-    let resp = match dispatch_command(&mut ctx, stamped) {
+    let resp = match dispatch_command(&mut ctx, stamped, term) {
         Ok(r) => r,
         Err(e) => RaftResponse::ErrInternal(e),
     };
@@ -941,6 +942,7 @@ pub(super) fn apply_stamped_command(
 fn dispatch_command(
     ctx: &mut ApplyCtx<'_>,
     stamped: fb::StampedCommand<'_>,
+    term: u64,
 ) -> Result<RaftResponse, String> {
     match stamped.payload_type() {
         fb::RaftCommandPayload::CmdCreateStream => {
@@ -1005,11 +1007,38 @@ fn dispatch_command(
                 .ok_or("missing CmdMarkNodeAliveFromDraining")?;
             apply_mark_node_alive_from_draining(ctx, cmd.node_id().unwrap_or_default())
         }
+        fb::RaftCommandPayload::CmdScheduleIntent => {
+            let cmd = stamped
+                .payload_as_cmd_schedule_intent()
+                .ok_or("missing schedule intent")?;
+            let f: crate::metadata::schedule::Fence =
+                serde_json::from_slice(cmd.fence().ok_or("missing fence")?.bytes())
+                    .map_err(|e| e.to_string())?;
+            let key = super::SCHEDULE_KEY;
+            let cf = cf(ctx.db, CF_SM_METADATA);
+            let row = ctx.db.get_cf(cf, key).map_err(|e| e.to_string())?;
+            let same_epoch = ctx
+                .get_stream(StreamId(f.intent.stream))?
+                .is_some_and(|s| s.epoch.0 == f.intent.epoch);
+            let bytes = serde_json::to_vec(&f.intent).map_err(|e| e.to_string())?;
+            if f.generation != term
+                || same_epoch == cmd.clear()
+                || row != cmd.clear().then(|| bytes.clone())
+            {
+                return Ok(RaftResponse::Bool(false));
+            }
+            if cmd.clear() {
+                ctx.batch.delete_cf(cf, key);
+            } else {
+                ctx.batch.put_cf(cf, key, bytes);
+            }
+            Ok(RaftResponse::Bool(true))
+        }
         fb::RaftCommandPayload::CmdBumpEpochAndSealAllocate => {
             let cmd = stamped
                 .payload_as_cmd_bump_epoch_and_seal_allocate()
                 .ok_or("missing CmdBumpEpochAndSealAllocate")?;
-            apply_bump_epoch_and_seal_allocate(ctx, cmd)
+            apply_bump_epoch_and_seal_allocate(ctx, cmd, term)
         }
         fb::RaftCommandPayload::CmdSealEpochOnly => {
             let cmd = stamped
@@ -1601,6 +1630,7 @@ fn apply_mark_node_alive_from_draining(
 fn apply_bump_epoch_and_seal_allocate(
     ctx: &mut ApplyCtx<'_>,
     cmd: fb::CmdBumpEpochAndSealAllocate<'_>,
+    term: u64,
 ) -> Result<RaftResponse, String> {
     let nodes: Vec<(String, u8)> = cmd
         .nodes()
@@ -1632,6 +1662,27 @@ fn apply_bump_epoch_and_seal_allocate(
         ));
     }
 
+    if let Some(raw) = cmd.schedule_guard() {
+        let g: crate::metadata::schedule::CommitGuard =
+            serde_json::from_slice(raw.bytes()).map_err(|e| e.to_string())?;
+        let marker = ctx
+            .db
+            .get_cf(cf(ctx.db, CF_SM_METADATA), super::SCHEDULE_KEY)
+            .map_err(|e| e.to_string())?;
+        if g.fence.generation != term
+            || !g.matches(sid.0, expected_epoch.0, &nodes)
+            || marker != Some(serde_json::to_vec(&g.fence.intent).map_err(|e| e.to_string())?)
+        {
+            return Err("stale scheduled epoch".into());
+        }
+        for m in &g.members {
+            if !ctx.get_node(&m.id)?.is_some_and(|n| {
+                n.addr == m.addr && n.incarnation_id == m.incarnation && n.state == NodeState::Alive
+            }) {
+                return Err("scheduled target changed".into());
+            }
+        }
+    }
     let old_advance = if cmd.require_unready() {
         let adv = ctx.get_transition(sid, expected_epoch, TransitionKind::Advance)?;
         let unready = adv

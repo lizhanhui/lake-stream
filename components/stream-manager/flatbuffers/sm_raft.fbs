@@ -259,6 +259,7 @@ table CmdBumpEpochAndSealAllocate {
     producer_state: [ubyte];
     require_unready: bool;
     initial_ready: bool;
+    schedule_guard: [ubyte];
 }
 
 table CmdSealEpochOnly {
@@ -353,6 +354,8 @@ table CmdNotePhase2Failure {
     error: string;
 }
 
+table CmdScheduleIntent { fence: [ubyte]; clear: bool; }
+
 union RaftCommandPayload {
     CmdCreateStream,
     CmdDeclareStream,
@@ -376,6 +379,7 @@ union RaftCommandPayload {
     CmdMarkReadyIfCurrent,
     CmdCompletePhase2,
     CmdNotePhase2Failure,
+    CmdScheduleIntent,
 }
 
 table StampedCommand {

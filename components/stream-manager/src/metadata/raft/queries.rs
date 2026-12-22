@@ -74,6 +74,20 @@ impl<'a> SnapReader<'a> {
         })
     }
 
+    pub(super) fn schedule_intent(
+        &self,
+    ) -> Result<Option<crate::metadata::schedule::Intent>, StorageError> {
+        let bytes = self
+            .snap
+            .get_cf(cf(self.db, CF_SM_METADATA), super::SCHEDULE_KEY)
+            .map_err(crate::metadata::schedule::invalid)?;
+        bytes
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(crate::metadata::schedule::invalid)
+    }
+
     pub fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
         Ok(self.get_stream_rec(id)?.map(|r| r.to_stream_row()))
     }

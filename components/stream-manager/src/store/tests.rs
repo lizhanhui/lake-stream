@@ -137,6 +137,175 @@ mod stream_gate_regressions {
         (addr, hits, handle)
     }
 
+    #[tokio::test]
+    async fn scheduled_seal_recovers_in_off_mode_and_fences_stale_intents() {
+        use crate::metadata::schedule::{CommitGuard, Fence, Intent, Member};
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let mut tasks = Vec::new();
+        let mut members = Vec::new();
+        for i in 1..=3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let id = format!("en-{i}");
+            meta.register_node_with_incarnation(&id, &addr, 30_000, &id, "pg", i)
+                .await
+                .unwrap();
+            members.push(Member {
+                id,
+                addr,
+                incarnation: i,
+            });
+            tasks.push(tokio::spawn(async move {
+                while let Ok((sock, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut conn = Framed::new(sock, FrameCodec);
+                        while let Some(Ok(f)) = conn.next().await {
+                            let reply = match f.variable_header {
+                                VariableHeader::RegisterExtent {
+                                    request_id,
+                                    extent_id,
+                                    config,
+                                    ..
+                                } => VariableHeader::RegisterExtentAck {
+                                    request_id,
+                                    stream_id: config.stream_id,
+                                    extent_id,
+                                },
+                                VariableHeader::SealExtentNodePrepare {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    extent_id_from,
+                                    start_offset,
+                                } => VariableHeader::SealExtentNodeResp {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    extent_id: extent_id_from,
+                                    start_offset,
+                                    end_offset: 42,
+                                    first_timestamp_ms: 10,
+                                    max_timestamp_ms: 20,
+                                    predecessors: vec![],
+                                    producer_state: None,
+                                    recovered_from_journal: false,
+                                },
+                                VariableHeader::SealExtentNodeCommit {
+                                    request_id,
+                                    stream_id,
+                                    extent_id,
+                                    ..
+                                } => VariableHeader::SealExtentNodeCommitResp {
+                                    request_id,
+                                    stream_id,
+                                    extent_id,
+                                },
+                                _ => panic!("unexpected RPC"),
+                            };
+                            if conn.send(Frame::new(reply, None)).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            }));
+        }
+        let old = members[..2].to_vec();
+        let desired = vec![members[2].clone(), members[1].clone()];
+        let (sid, extent, _) = meta
+            .create_stream_with_initial_extent(
+                "schedule",
+                2,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        let (generation, marker) = meta.schedule_state("sm").await.unwrap();
+        assert!(marker.is_none());
+        let fence = Fence {
+            generation,
+            leader: "sm".into(),
+            intent: Intent {
+                stream: sid.0,
+                epoch: 1,
+                old,
+                desired: desired.clone(),
+                started_ms: 1,
+            },
+        };
+        let mut stale = fence.clone();
+        stale.generation += 1;
+        assert!(!meta.set_schedule_intent(&stale, false).await.unwrap());
+        assert!(meta.set_schedule_intent(&fence, false).await.unwrap());
+        assert!(!meta.set_schedule_intent(&fence, false).await.unwrap());
+        assert!(!meta.set_schedule_intent(&fence, true).await.unwrap());
+        let mut guard = CommitGuard {
+            fence: fence.clone(),
+            members: desired.clone(),
+        };
+        guard.members[0].incarnation += 1;
+        assert!(
+            meta.commit_seal(
+                sid,
+                Epoch(1),
+                extent,
+                42,
+                10,
+                20,
+                &[(desired[0].addr.clone(), 0), (desired[1].addr.clone(), 1)],
+                &[],
+                &common::producer_state::ProducerStateUpdate::Preserve,
+                InitialActivation::Pending,
+                Some(&guard)
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(1));
+        // A replacement SM has no telemetry or planning state; even off mode
+        // must finish the durable obligation without client traffic.
+        let sm = StreamManagerStore::new(meta.clone());
+        for _ in 0..20 {
+            sm.scheduler
+                .reconcile(&sm, "sm".into(), false)
+                .await
+                .unwrap();
+            if meta.schedule_state("sm").await.unwrap().1.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(meta.schedule_state("sm").await.unwrap().1.is_none());
+        sm.scheduler
+            .reconcile(&sm, "sm".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
+        assert_eq!(
+            meta.get_mutable_extent(sid)
+                .await
+                .unwrap()
+                .unwrap()
+                .start_offset,
+            42
+        );
+        let mut actual = meta.get_replicas(sid, Epoch(2)).await.unwrap();
+        actual.sort_by_key(|r| r.role);
+        assert_eq!(actual[0].node_addr, desired[0].addr);
+        assert_eq!(actual[1].node_addr, desired[1].addr);
+        assert_eq!(sm.metrics().schedule_completed.load(Ordering::Relaxed), 1);
+        for task in tasks {
+            task.abort();
+        }
+        backend.shutdown().await;
+    }
+
     /// Declarative CreateStream with 0 Alive ExtentNodes persists the desired
     /// stream spec at Epoch(0) (`Pending`), records `placement_failed`, stays
     /// excluded from `SealedOnly` scans, and converges to Epoch(1) `Ready` once

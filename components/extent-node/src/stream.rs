@@ -362,6 +362,7 @@ pub struct Stream {
     epoch: AtomicU32,
 
     /// Highest epoch fenced by an explicit SM seal (`u64::MAX` = none).
+    pub(crate) schedule_bytes: AtomicU64,
     sealed_epoch: AtomicU64,
 
     /// Permanently set when this stream is deleted.
@@ -455,6 +456,7 @@ impl Stream {
         Self {
             id,
             epoch: AtomicU32::new(0),
+            schedule_bytes: AtomicU64::new(0),
             sealed_epoch: AtomicU64::new(u64::MAX),
             deleted: Arc::new(AtomicBool::new(false)),
             view: Arc::new(ArcSwap::from_pointee(StreamView::initial())),
