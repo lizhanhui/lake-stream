@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
+use crate::schedule::ScheduleConfig;
+
 /// Default timeout for establishing an RPC TCP connection (LAN, RTT < 10ms).
 pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 500;
 
@@ -669,7 +671,7 @@ impl ExtentNodeConfig {
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct StreamManagerConfig {
-    pub schedule: crate::schedule::ScheduleConfig,
+    pub schedule: ScheduleConfig,
     /// IP to bind the TCP listener on. Defaults to `0.0.0.0` (all interfaces).
     pub bind_ip: String,
     /// Port to listen on. Defaults to 9800.
