@@ -367,12 +367,13 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
     );
 
     // Produce to `ct-topic` with explicit CreateTime timestamps and test ListOffsets (EARLIEST, LATEST, BY_TIMESTAMP).
+    // Kafka Produce accepts exactly one encoded RecordBatch per partition; concatenated batches return INVALID_RECORD (87).
     let b1 = encode_batch(&[(5000, "a", "1"), (5100, "b", "2")], Compression::None);
     let b2 = encode_batch(&[(9000, "c", "3")], Compression::Zstd);
     let mut combined = BytesMut::new();
     combined.extend_from_slice(&b1);
     combined.extend_from_slice(&b2);
-    let preq = ProduceRequest::default()
+    let reject_req = ProduceRequest::default()
         .with_acks(-1)
         .with_timeout_ms(5000)
         .with_topic_data(vec![
@@ -384,13 +385,36 @@ async fn test_kafka_wire_long_poll_list_offsets_and_log_append_time() {
                         .with_records(Some(combined.freeze())),
                 ]),
         ]);
-    let presp: ProduceResponse = client.call(ApiKey::Produce, 9, &preq).await;
-    assert_eq!(presp.responses[0].partition_responses[0].error_code, 0);
-    assert_eq!(presp.responses[0].partition_responses[0].base_offset, 0);
+    let reject_resp: ProduceResponse = client.call(ApiKey::Produce, 9, &reject_req).await;
     assert_eq!(
-        presp.responses[0].partition_responses[0].log_append_time_ms,
-        -1
+        reject_resp.responses[0].partition_responses[0].error_code,
+        87
     );
+
+    for (batch, expected_base_offset) in [(b1, 0i64), (b2, 2i64)] {
+        let preq = ProduceRequest::default()
+            .with_acks(-1)
+            .with_timeout_ms(5000)
+            .with_topic_data(vec![
+                TopicProduceData::default()
+                    .with_name(TopicName(StrBytes::from_static_str("ct-topic")))
+                    .with_partition_data(vec![
+                        PartitionProduceData::default()
+                            .with_index(0)
+                            .with_records(Some(batch)),
+                    ]),
+            ]);
+        let presp: ProduceResponse = client.call(ApiKey::Produce, 9, &preq).await;
+        assert_eq!(presp.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(
+            presp.responses[0].partition_responses[0].base_offset,
+            expected_base_offset
+        );
+        assert_eq!(
+            presp.responses[0].partition_responses[0].log_append_time_ms,
+            -1
+        );
+    }
 
     // ListOffsets: EARLIEST (-2) -> 0, LATEST (-1) -> 3, ts=6000 -> offset 2 (ts=9000), ts=99999 -> (-1, -1)
     for (query_ts, expect_off, expect_ts) in [
