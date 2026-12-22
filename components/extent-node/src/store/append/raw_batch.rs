@@ -337,7 +337,7 @@ impl ExtentNodeStore {
 
         let journal_reservation = if uses_journal {
             match self
-                .estimate_chunked_journal_batch(&eff_payload, eff_entry_count, has_idempotent_seqs)
+                .estimate_chunked_journal_batch(&eff_payload, eff_entry_count, eff_sequences)
                 .and_then(|(total_enc, max_single)| {
                     self.reserve_journal_bytes(total_enc, max_single)
                 }) {

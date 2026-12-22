@@ -356,3 +356,68 @@ fn snapshot_encode_decode_and_truncate_round_trip() {
     assert!(ProducerStateTable::decode_snapshot(&bad).is_err());
     assert!(truncate_producer_state_blob(&bad, 5).is_err());
 }
+
+#[test]
+fn overlay_promotes_without_losing_sequences_or_mutating_rollback_history() {
+    let mut table = ProducerStateTable::new();
+    table.record_committed(seq(0, 0, 0), 0, 1, 100, 100, 0);
+    table.record_committed(seq(0, 1, 0), 1, 1, 101, 101, 0);
+    let original = table.get(0).unwrap().clone();
+    assert_eq!(original.prev_epochs.len(), 1);
+    let mut overlay = ProducerBatchOverlay::default();
+    for pid in 0..1024 {
+        let s = if pid == 0 {
+            seq(0, 1, 1)
+        } else {
+            seq(pid, 0, 0)
+        };
+        overlay.record_speculative(&table, s, pid as u64 + 2, 1, 102, 102, 0);
+        assert_eq!(
+            overlay.index.is_some(),
+            pid as usize >= ProducerBatchOverlay::INDEX_THRESHOLD
+        );
+    }
+    for pid in (0..1024).rev() {
+        let s = if pid == 0 {
+            seq(0, 1, 1)
+        } else {
+            seq(pid, 0, 0)
+        };
+        let SequenceCheck::Duplicate(meta) = overlay.check_entry(&table, s, 1, 103, 0) else {
+            panic!("missing duplicate for {pid}")
+        };
+        assert_eq!(meta.base_offset, pid as u64 + 2);
+        let next = EntrySequence {
+            base_sequence: s.base_sequence + 1,
+            ..s
+        };
+        assert_eq!(
+            overlay.check_entry(&table, next, 1, 103, 0),
+            SequenceCheck::AcceptNext
+        );
+    }
+    assert!(matches!(
+        overlay.check_entry(&table, seq(0, 1, 0), 1, 103, 0),
+        SequenceCheck::Duplicate(_)
+    ));
+    overlay.record_speculative(&table, seq(0, 2, 0), 1026, 1, 104, 104, 0);
+    assert!(matches!(
+        overlay.check_entry(&table, seq(0, 1, 1), 1, 105, 0),
+        SequenceCheck::Reject {
+            code: ErrorCode::InvalidProducerEpoch,
+            ..
+        }
+    ));
+    assert!(overlay.entries[0].prev_epochs.is_empty());
+    assert_eq!(
+        overlay.check_entry(&table, seq(0, 0, 0), 1, 200, 10),
+        SequenceCheck::AcceptNew
+    );
+    overlay.record_speculative(&table, seq(0, 0, 0), 1027, 1, 200, 200, 10);
+    assert_eq!(
+        overlay.check_entry(&table, seq(0, 0, 1), 1, 201, 10),
+        SequenceCheck::AcceptNext
+    );
+    assert_eq!(table.get(0), Some(&original));
+    assert_eq!(table.len(), 1);
+}

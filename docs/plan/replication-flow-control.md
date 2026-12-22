@@ -144,9 +144,9 @@ The admission unit is a new append, a coalesced forwarding group, or the new suf
 
 ### 4.1 State and thresholds
 
-[DownstreamPool](../../components/extent-node/src/downstream.rs) maps a stream to `stream_id % conns_per_peer` separately for each secondary address. The default is four connections per peer, with a minimum of one. For four shards, streams 1 and 5 share shard 1 if they target the same peer. `get_or_create_sender()` creates the writer lazily and registration caches sender handles in the stream view. Clones share the same `Usage` and channel; there is no separate budget per handle.
+[DownstreamPool](../../components/extent-node/src/downstream.rs) maps a stream to `stream_id % conns_per_peer` separately for each secondary address. The default is four connections per peer, with a minimum of one. For four shards, streams 1 and 5 share shard 1 if they target the same peer. `get_or_create_sender()` creates the writer lazily and registration caches sender handles in the stream view. Clones share the same `ShardAccounting` and channel; there is no separate budget per handle.
 
-[Admission](../../components/extent-node/src/downstream/admission.rs) stores charged bytes and a slow-path bit in one cache-line-aligned `AtomicU64` (`ShardAccounting::packed_bytes`, bits `0..62` = bytes, bit `63` = `SLOW_PATH_BIT`), keeps monotonic `denials` and `dropped` counters in relaxed `AtomicU64`s, derives exact occupied frames lock-free from Tokio's `mpsc::Sender::capacity()`, and guards `high_since` and `throttled` under a cold-path `parking_lot::Mutex<PressureState>` entered only when pressure is active or an operation crosses a threshold. Define:
+[Admission](../../components/extent-node/src/downstream/admission.rs) stores charged bytes and a slow-path bit in one cache-line-aligned `AtomicU64` (`ShardAccounting::packed_bytes`, bits `0..62` = bytes, bit `63` = `SLOW_PATH_BIT`), keeps monotonic `denials` and `dropped` counters in relaxed `AtomicU64`s, samples occupied slots on both sender and receiver as `max_capacity() - capacity()` (including unpublished permits), and guards `high_since` and `throttled` under a cold-path `parking_lot::Mutex<PressureState>` entered only when pressure is active or an operation crosses a threshold. Define:
 
 ```text
 high = bytes >= 8 MiB OR  frames >= 1,024
@@ -170,9 +170,9 @@ The low-water requirement applies **after** the latch trips. An unthrottled 9 ms
 
 ### 4.2 Event-driven clock
 
-`Usage::refresh()` reads the monotonic clock only when tracking a high interval or when a high mark is reached. Reservation refreshes before checking the latch and again after adding the charge. `Usage::release()` refreshes before and after subtracting counts. This matters when the first event after 10 ms is a drain: the old occupancy can trip the latch before the new occupancy is evaluated.
+`PressureState::observe_if_needed()` reads the monotonic clock when tracking a high interval or reaching a high mark. Slow reservations check pressure before admitting new data and after adding the charge. `ShardAccounting::release()` uses a CAS loop while healthy. If the pressure bit is set, it takes the pressure mutex **before** refunding bytes, reasserts the bit and observes the old and new occupancy with one timestamp. This ensures a first drain after 10 ms can latch pressure before falling to mid-range. The mutex never spans a socket write.
 
-There is no timer that wakes exactly at 10 ms. A failed attempt to obtain Tokio slots can return immediately without refreshing the latch. A metrics scrape reads the stored state, not a recalculated decision. Consequently a fully blocked channel can register hard denials without appearing as a throttled shard. Control reservations bypass the soft latch but not channel capacity or ordinary byte accounting.
+There is no timer that wakes exactly at 10 ms. An attempt that cannot obtain Tokio slots can fail without refreshing the clock. `DownstreamPool::stats()` calls `ShardAccounting::snapshot()`, which can refresh an existing grace interval and latch a stalled shard even without a new reservation. A scrape is an observation, not a periodic enforcement mechanism; short hard-cap denials may leave no sampled latch. Control reservations bypass the soft latch but not channel capacity or ordinary byte accounting.
 
 ### 4.3 Worked timelines
 
@@ -214,7 +214,7 @@ stream owner: validate role, sequence, payload and new suffix
 ```
 
 1. `Fanout::reserve()` visits current targets. Each `DownstreamSender::reserve()` first calls `try_reserve_many(frames)`. This either owns the requested channel slots immediately or reports `Full` / `Closed`. No sender waits while retaining a permit on a different shard.
-2. On the **healthy fast path** (`occupied_frames < 1,024`, `SLOW_PATH_BIT == 0`, and `bytes + req_bytes < min(8 MiB, max_bytes + 1)`), `DownstreamSender::reserve()` updates `packed_bytes` with a single lock-free CAS — zero mutex locks and zero `Instant::now()` calls. Otherwise it acquires `pressure` mutex, sets `SLOW_PATH_BIT` (preventing concurrent fast-path CAS from bypassing the check), refreshes the clock, verifies the byte limit and soft latch, and adds the charge before returning a `Ticket`. On rejection the local permit iterator returns the slots and the denying shard increments `denials`.
+2. On the **healthy fast path** (`occupied_frames < 1,024`, `SLOW_PATH_BIT == 0`, and `bytes + req_bytes < min(8 MiB, max_bytes + 1)`), `DownstreamSender::reserve()` updates `packed_bytes` with a lock-free CAS loop — zero mutex locks and zero `Instant::now()` calls. Otherwise it acquires `pressure` mutex, sets `SLOW_PATH_BIT` (preventing concurrent fast-path CAS from bypassing the check), refreshes the clock, verifies the byte limit and soft latch, and adds the charge before returning a `Ticket`. On rejection the local permit iterator returns the slots and the denying shard increments `denials`.
 3. A `Fanout` stores its tickets in `SmallVec<[Ticket; 2]>`, covering ordinary RF=3 inline. If a later target fails, dropping the partially built fan-out refunds all earlier tickets. Other streams may briefly see a provisional charge. The all-or-none property is about **publishing new data on a capacity miss**, not making all counters change at the same instant.
 4. Only after a successful reservation does the writer proceed with the protected mutation. Existing storage validation and journal reservations may also fail. Dropping a ticket refunds the balance, not already published work. There is no new way to undo a write after the commit point.
 5. `Fanout::send()` consumes a reserved slot and the actual frame charge per target. It clones the frame for all but the final target and moves the original to that target into an `Arc`-free `QueuedFrame { frame, bytes }` (zero per-frame refcount RMWs on the accounting cache line). There is no second fallible capacity check. A missing slot or insufficient byte balance violates an internal assertion; it is not a routine backpressure response. Keep the estimator and emitted frames in sync.
@@ -227,7 +227,7 @@ Each frame costs `max(payload_length, 64)` bytes. This is an accounting weight, 
 | --- | --- | --- | --- |
 | Unpublished ticket | Slots held by Tokio permits (`max_capacity - capacity`) | Estimated total in `packed_bytes` | Drop returns unused Tokio permits and releases unused byte balance, including an overestimate. |
 | `QueuedFrame` | One Tokio channel slot per published frame | Actual payload weight (no `Arc` or `Drop` per frame) | Dequeue immediately restores the Tokio channel slot; `DownstreamReceiver::drop` drains and refunds any unread items in one bulk pass. |
-| Socket writer | Tokio restores slots on `recv_raw`/`try_recv_raw`; `on_frames_drained()` touches `pressure` only if `SLOW_PATH_BIT == 1` | `WriteBatchGuard` holds the accumulated bytes for up to 256 frames | After the vectored write finishes, errors or is cancelled, `finish()` / `Drop` refunds bytes with one `fetch_sub` (lock-free when healthy). |
+| Socket writer | `WriteBatchGuard::collect` observes capacity after Tokio restores slots; `len()` would miss held permits. | The guard holds the accumulated bytes for up to 256 frames. | On completion, error or cancellation, `Drop` refunds once, sampling current slot occupancy on the slow path. |
 | TCP / secondary | No shard slot | No queue charge after writer release | Only a validated watermark can advance replica ACK progress. |
 
 At a stable observation point, charged bytes equal outstanding ticket balances plus queued payload weights plus writer-held weights. The accounting lock does not span the network. Slot reservation and usage bookkeeping are separate steps, so a sampled frame gauge need not exactly equal physical channel occupancy during a concurrent operation. A low frame count with a high byte count can be normal while a large `writev` is in progress.
@@ -253,6 +253,8 @@ The following links refer to the primary EN sources. Each producer-facing reques
 | [Autonomous rollover](../../components/extent-node/src/store/append/rollover.rs) | Reserve the checksum and any required first init before changing extent state. Control work bypasses the soft gate only. | `SealOutcome::DownstreamBusy` means no seal happened for this attempt. Do not dispatch it as a completed seal or confuse it with `SealedOnly`. |
 
 A grouped reservation can overestimate actual bytes if some entries are invalid, duplicate, or move to a later extent. Its unused balance is returned. This favors a simple bound over perfect utilization. It can refuse a group when a smaller constituent operation would have fit. A rejected suffix is local to this group; the implementation is not a cross-connection Kafka retry scheduler.
+
+For JournalS3, sequence metadata belongs to each journal chunk, not the entire writer turn. `visit_journal_chunks` omits the vector for an unsequenced chunk and retains one positional slot per entry in a mixed chunk. Raw-batch admission and encoding use the same chunk boundaries; a coalesced single entry must fit a fresh chunk at exactly its standalone reserved size. See the [Astra regression report](../flow-control-issues-astra.md) for boundary examples.
 
 ### 6.2 Initialization and extent ordering
 
@@ -326,12 +328,12 @@ Trace [producer validation and truncation](../../components/common/src/producer_
 
 ### 8.1 What is actually exported
 
-`DownstreamPool::stats()` walks active writer handles and samples each shard under its accounting lock. The store exports a resource snapshot through [Prometheus](../../components/extent-node/src/metrics/prometheus.rs) and [OTLP](../../components/extent-node/src/metrics/otlp.rs). Values below refer to a single EN, not the cluster. They do not include a stream or producer label.
+`DownstreamPool::stats()` walks active writer handles and samples healthy shards atomically. For tracked pressure it refreshes the latch under the pressure mutex. Frame and byte samples are not one atomic snapshot. The store exports a resource snapshot through [Prometheus](../../components/extent-node/src/metrics/prometheus.rs) and [OTLP](../../components/extent-node/src/metrics/otlp.rs). Values below refer to a single EN, not the cluster. They do not include a stream or producer label.
 
 | Metric | Interpretation | Common mistake |
 | --- | --- | --- |
 | `en_downstream_denials_total` | Sum of rejected shard reservation attempts across active handles, including unavailable slots, latch, byte limit and closed channel. | One failed fan-out can reject many client requests. A request rejected before attempting reservation is not counted here. |
-| `en_downstream_throttled_shards` | Number of active shards whose stored soft latch is set. | Zero does not exclude short hard-cap failures. Scraping does not drive the timer. |
+| `en_downstream_throttled_shards` | Number of active shards throttled at observation time. | Zero does not exclude short hard-cap failures. A scrape can latch an elapsed grace interval. |
 | `en_downstream_max_shard_frames` | Largest sampled frame occupancy among shards, including reservations. | Not a historical high-water mark or logical record count. |
 | `en_downstream_max_shard_bytes` | Largest sampled charged bytes on one shard. | The maximum frame count and byte count need not come from the same shard. |
 | `en_memory_downstream_queued_bytes` | Sum of charged bytes, including provisional balances and writer-held charges. | Not the exact number of bytes still in the Tokio channel or TCP send buffer. |
@@ -394,6 +396,9 @@ Local library tests pass across the core crates (`common`, `rpc`, `client`, `ext
 
 | Regression test | Contract checked |
 | --- | --- |
+| `expired_grace_blocks_healthy_refund_until_pressure_is_observed` | The healthy CAS cannot debit a tracked shard before the slow path evaluates expired grace. |
+| `writer_counts_unpublished_permits_through_recovery` | One unpublished permit keeps 512 queued frames above the recovery boundary. |
+| `mixed_journal_chunks_preserve_standalone_limits_and_sequence_positions` | Exact-limit unsequenced entries and mixed sequence vectors survive grouping on both append paths. |
 | `jitter_resets_timer_and_recovery_requires_both_low_marks` | A short high interval does not accumulate with the next one; equality at the boundaries and dual low marks matter. |
 | `sustained_pressure_blocks_data_not_controls_and_refunds_on_drain` | Sustained high usage rejects data, control work can proceed with capacity, and release reopens the gate. |
 | `fanout_rolls_back_all_slots_and_bytes_and_preserves_writer_charge` | A failed later reservation refunds the earlier target. Unused balances, writer-held bytes and a closed receiver are exercised. |
@@ -516,7 +521,7 @@ There is no runtime gate-disable switch at this revision. Roll back by deploying
 
 1. **Describe the unit.** Is it a new frame, a batch with a duplicate prefix, a new suffix or a control? Identify the last non-mutating decision and every target that can observe it.
 2. **Prove reservation coverage.** Include metadata-only weights, deferred initialization, rollover checksums and all successor changes. Check the frame limit independently of bytes. Never use a sampled gauge as an admission permit.
-3. **Trace ownership on every exit.** Verify refunds on validation failure, journal failure, cancellation, receiver closure, writer cancellation and partial publication. Check the ticket balance, channel capacity, `Usage` and writer guard together.
+3. **Trace ownership on every exit.** Verify refunds on validation failure, journal failure, cancellation, receiver closure, writer cancellation and partial publication. Check the ticket balance, channel capacity, `ShardAccounting` and writer guard together.
 4. **Protect ordering.** Denial must leave the new unit retryable at the original offset with its producer sequence and init flag intact. Do not claim a rejected suffix makes a previously accepted prefix disappear. Test direct, coalesced, queued and explicit batch cases.
 5. **Protect liveness.** Do not hold a reader view across arena recycling. Avoid awaits or new nested locks in the owner path. Verify that pressure on one peer does not prevent ACK draining, terminal fencing, repair or unrelated shards from progressing.
 6. **Check error semantics.** A full open sender, a closed receiver, an oversized plan and a lost TCP session are different events. Check the storage error, cluster client action, Kafka response and final delivery result separately.
@@ -564,13 +569,13 @@ Early matched release-mode store and shared-channel probes on AMD EPYC 9K65 (`ru
 | Q Senders: 1 (ns/frame) | 189.83 | 571.96 | 361.58 | +90.48% |
 | Q Senders: 4 (ns/frame) | 453.97 | 683.21 | 565.11 | +24.48% |
 
-Subsequent optimizations addressed every major source of that overhead while preserving the exact §3–§5 safety contract:
+Subsequent optimizations and [review fixes](../flow-control-issues-astra.md) target that overhead under the §3–§5 safety contract:
 
 1. **Empty-target bypass & view borrowing (`6d7f4c3`, P0-A + P1-A):** Skipped admission setup when `!view.has_secondaries()` and borrowed `&*view` on the stable extent path instead of cloning `Arc<StreamView>`, cutting primary single-entry time by 6.0% (RF1), 1.8% (RF2) and 3.1% (RF3) versus `297cce0`.
 2. **Unified `WriteBatchGuard` (`6d7f4c3`, P0-B hardening):** Consolidated writer frame/byte ownership across collection and `writev` cancellation.
-3. **Lock-free healthy fast path & Tokio `capacity()` frame tracking (`admission.rs`, `downstream.rs`):** Replaced duplicate `Usage.frames` tracking with Tokio's lock-free `tx.max_capacity() - tx.capacity()` (also eliminating the §8.3 deferred-release boundary skew) and packed `bytes` + `SLOW_PATH_BIT` into one cache-line-aligned `AtomicU64`. Healthy reserve/release perform zero mutex locks and zero `Instant::now()` calls, while threshold crossings, grace timing, throttling and idle-oversize admission remain serialized under `Mutex<PressureState>`.
+3. **Lock-free healthy fast path & Tokio `capacity()` frame tracking (`admission.rs`, `downstream.rs`):** Replaced duplicate `Usage.frames` tracking with Tokio's `max_capacity() - capacity()` on both ends of the channel and packed `bytes` + `SLOW_PATH_BIT` into one cache-line-aligned `AtomicU64`. Healthy reserve/release perform zero mutex locks and zero `Instant::now()` calls, while threshold crossings, grace timing, throttling and idle-oversize admission remain serialized under `Mutex<PressureState>`.
 4. **`Arc`-free `QueuedFrame` (`downstream.rs`):** Moved `Arc<ShardAccounting>` from per-frame `QueuedFrame` onto `DownstreamReceiver`, eliminating up to 512 cross-core refcount RMWs per 256-frame `writev` batch on the shared accounting cache line.
-5. **EN-side coalescing of pipelined sequenced `Append`s (`store/mod.rs`, `append_batch_inner.rs`, `drain.rs`):** Added `ProducerBatchOverlay` (`SmallVec<[(i64, ProducerStateEntry); 4]>`) so pipelined idempotent Kafka `RecordBatch`es coalesce into one `ForwardBatch`, one `Fanout::reserve` and one chunked journal batch while preserving strict FIFO response order and safe in-turn duplicate handling on journal failure.
+5. **EN-side coalescing of pipelined sequenced `Append`s (`store/mod.rs`, `append_batch_inner.rs`, `drain.rs`):** Added `ProducerBatchOverlay` (four inline entries, lazy producer index above 32 distinct producers, no speculative rollback history) so pipelined idempotent Kafka `RecordBatch`es coalesce into one `ForwardBatch`, one `Fanout::reserve` and one chunked journal batch while preserving strict FIFO response order and safe in-turn duplicate handling on journal failure.
 6. **Zero-alloc `PrimaryWriteReplica` & single-pass drain estimation (`store/types.rs`, `drain.rs`, P1-B):** Replaced per-append `ReplicaInfo::clone()` (`Vec<String>`) with a `Copy` `(ExtentId, replication_factor)` summary and accumulated valid framed bytes during `drain.rs`'s existing run-formation loop.
 
 Read-path note: active reads execute zero admission operations (`Fanout::reserve`, `ShardAccounting` or `Mutex<PressureState>` are never touched by `handle_read`). Earlier Series A/B/C read swings (+10% in A, ~1% in B, −6% to −10% in C) were build/layout sensitive rather than admission overhead; keep Fetch latency as an independent distributed gate.
