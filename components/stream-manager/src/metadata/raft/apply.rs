@@ -20,6 +20,7 @@ use super::types::{
     AllocatedTransitionWire, EpochSealResultWire, EpochTransitionRowWire,
     InitialExtentAllocationWire, MetadataGcStatsWire, NodeRowWire, RaftResponse,
 };
+use crate::metadata::schedule::Intent;
 use crate::metadata::types::{
     ActivationState, ClusterInventorySnapshot, Phase2State, TransitionAxis, TransitionKind,
     can_transition_activation, can_transition_phase2,
@@ -1014,22 +1015,34 @@ fn dispatch_command(
             let f: crate::metadata::schedule::Fence =
                 serde_json::from_slice(cmd.fence().ok_or("missing fence")?.bytes())
                     .map_err(|e| e.to_string())?;
+            if f.intent.attempt_id == 0 {
+                return Ok(RaftResponse::Bool(false));
+            }
             let key = super::SCHEDULE_KEY;
             let cf = cf(ctx.db, CF_SM_METADATA);
-            let row = ctx.db.get_cf(cf, key).map_err(|e| e.to_string())?;
+            let existing: Option<Intent> = ctx
+                .db
+                .get_cf(cf, key)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                .map(serde_json::from_slice)
+                .transpose()
+                .map_err(|e| e.to_string())?;
             let same_epoch = ctx
                 .get_stream(StreamId(f.intent.stream))?
                 .is_some_and(|s| s.epoch.0 == f.intent.epoch);
-            let bytes = serde_json::to_vec(&f.intent).map_err(|e| e.to_string())?;
-            if f.generation != term
-                || same_epoch == cmd.clear()
-                || row != cmd.clear().then(|| bytes.clone())
-            {
+            let slot_matches = if cmd.clear() {
+                existing.is_some_and(|e| e.attempt_id == f.intent.attempt_id)
+            } else {
+                existing.is_none()
+            };
+            if f.generation != term || same_epoch == cmd.clear() || !slot_matches {
                 return Ok(RaftResponse::Bool(false));
             }
             if cmd.clear() {
                 ctx.batch.delete_cf(cf, key);
             } else {
+                let bytes = serde_json::to_vec(&f.intent).map_err(|e| e.to_string())?;
                 ctx.batch.put_cf(cf, key, bytes);
             }
             Ok(RaftResponse::Bool(true))
@@ -1665,21 +1678,39 @@ fn apply_bump_epoch_and_seal_allocate(
     if let Some(raw) = cmd.schedule_guard() {
         let g: crate::metadata::schedule::CommitGuard =
             serde_json::from_slice(raw.bytes()).map_err(|e| e.to_string())?;
-        let marker = ctx
+        let marker: Option<Intent> = ctx
             .db
             .get_cf(cf(ctx.db, CF_SM_METADATA), super::SCHEDULE_KEY)
+            .map_err(|e| e.to_string())?
+            .as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
             .map_err(|e| e.to_string())?;
         if g.fence.generation != term
             || !g.matches(sid.0, expected_epoch.0, &nodes)
-            || marker != Some(serde_json::to_vec(&g.fence.intent).map_err(|e| e.to_string())?)
+            || !marker.is_some_and(|m| {
+                m.attempt_id == g.fence.intent.attempt_id
+                    && m.stream == sid.0
+                    && m.epoch == expected_epoch.0
+            })
         {
-            return Err("stale scheduled epoch".into());
+            return Err(format!(
+                "{} stale scheduled epoch",
+                crate::metadata::schedule::SCHEDULE_GUARD_ERR_PREFIX
+            ));
         }
         for m in &g.members {
             if !ctx.get_node(&m.id)?.is_some_and(|n| {
-                n.addr == m.addr && n.incarnation_id == m.incarnation && n.state == NodeState::Alive
+                let threshold_ms = ((n.heartbeat_interval_ms.max(0) as u64) * 3) / 2;
+                n.addr == m.addr
+                    && n.incarnation_id == m.incarnation
+                    && n.state == NodeState::Alive
+                    && ctx.now_ms.saturating_sub(n.last_heartbeat_ms) <= threshold_ms
             }) {
-                return Err("scheduled target changed".into());
+                return Err(format!(
+                    "{} scheduled target changed",
+                    crate::metadata::schedule::SCHEDULE_GUARD_ERR_PREFIX
+                ));
             }
         }
     }

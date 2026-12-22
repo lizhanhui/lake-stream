@@ -208,6 +208,9 @@ impl StreamController {
             }
         }
 
+        if !failures.is_empty() {
+            ctx.note_backlog();
+        }
         let mut recovered_count = 0usize;
         for batch in failures.chunks(MAX_CONCURRENT_FAILOVERS) {
             if ctx.is_lease_lost() {
@@ -318,6 +321,7 @@ impl StreamController {
             if !primary_alive || alive_count < epoch_quorum || alive_count >= configured_rf {
                 continue;
             }
+            ctx.note_backlog();
 
             let mut reachable_for_reexpand = alive_count;
             for node in &ctx.alive_nodes {
@@ -352,6 +356,9 @@ impl StreamController {
         }
 
         let sealed_only_streams = store.get_streams_without_mutable_extent().await?;
+        if !sealed_only_streams.is_empty() {
+            ctx.note_backlog();
+        }
         for info in sealed_only_streams {
             if ctx.is_lease_lost() {
                 return Ok(0);

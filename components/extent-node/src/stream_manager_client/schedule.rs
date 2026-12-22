@@ -10,11 +10,20 @@ use std::{
 };
 use tokio::task::JoinHandle;
 
+/// Flush backlog high-water mark beyond which a node is treated as impaired for
+/// discretionary scheduling.
+const MAX_SAFE_FLUSH_BACKLOG: u32 = 32;
+/// Rotate the bottom-32 stream cohort every 3 windows (30s) so all replicas
+/// observe the same medium-sized streams across enough consecutive windows for
+/// EMA smoothing and cross-replica rate verification.
+const COHORT_BUCKET_MS: u64 = 3 * WINDOW_SECS * 1000;
+
 impl ExtentNodeStore {
     #[inline]
-    pub(crate) fn record_schedule_bytes(&self, stream: &Stream, bytes: u64) {
+    pub(crate) fn record_schedule_ingest(&self, stream: &Stream, ops: u64, bytes: u64) {
         if self.scheduling.load(Ordering::Relaxed) {
             stream.schedule_bytes.fetch_add(bytes, Ordering::Relaxed);
+            stream.schedule_ops.fetch_add(ops, Ordering::Relaxed);
         }
     }
 }
@@ -34,7 +43,9 @@ struct Counters {
     read: u64,
     denials: u64,
     flush_errors: u64,
-    streams: HashMap<StreamId, (u32, u8, u64)>,
+    had_denials: bool,
+    had_flush_errors: bool,
+    streams: HashMap<StreamId, (u32, u8, u64, u64)>,
 }
 
 impl Sampler {
@@ -52,13 +63,14 @@ impl Sampler {
         incarnation: u64,
     ) -> Option<bytes::Bytes> {
         let deadline = self.next?;
+        let mut encoded = None;
         if let Some(scan) = &mut self.scan {
             use futures_util::FutureExt;
             let result = scan.now_or_never()?;
             self.scan = None;
             if let Ok((counters, report)) = result {
                 self.previous = Some(counters);
-                return report.map(|r| r.encode());
+                encoded = report.map(|r| r.encode());
             }
         }
         let now = Instant::now();
@@ -72,12 +84,32 @@ impl Sampler {
                 sample(&store, incarnation, seq, old)
             }));
         }
-        None
+        encoded
     }
 }
 
-fn rate(bytes: u64, ms: u64) -> u64 {
-    bytes.saturating_mul(1000) / ms.max(1)
+fn rate(value: u64, ms: u64) -> u64 {
+    value.saturating_mul(1000) / ms.max(1)
+}
+
+/// Deterministic SplitMix64 mix so all replicas independently pick the same
+/// rotating subset of medium-sized streams for the same coarse time bucket.
+fn cohort_rank(bucket: u64, stream_id: u32) -> u64 {
+    let mut z = bucket
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(u64::from(stream_id).wrapping_add(1));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+fn select_candidates(rows: &mut Vec<StreamLoad>, bucket: u64) {
+    rows.sort_unstable_by_key(|r| (std::cmp::Reverse(r.rate), r.stream));
+    if rows.len() > MAX_SAMPLES {
+        let rest = &mut rows[MAX_SAMPLES / 2..];
+        rest.sort_unstable_by_key(|r| (cohort_rank(bucket, r.stream), r.stream));
+        rows.truncate(MAX_SAMPLES);
+    }
 }
 
 fn sample(
@@ -87,13 +119,28 @@ fn sample(
     old: Option<Counters>,
 ) -> (Counters, Option<LoadReport>) {
     let metrics = &store.metrics;
+    let denials = store.downstream.get().map_or(0, |d| d.stats().denials);
+    let flush_errors = metrics.s3_flushes_err_total.load(Ordering::Relaxed);
+    let flush_backlog = metrics
+        .s3_flushes_in_flight
+        .load(Ordering::Relaxed)
+        .min(u64::from(u32::MAX)) as u32;
+    let denials_delta = old
+        .as_ref()
+        .map_or(0, |c| denials.saturating_sub(c.denials));
+    let flush_errors_delta = old
+        .as_ref()
+        .map_or(0, |c| flush_errors.saturating_sub(c.flush_errors));
+
     let mut current = Counters {
         at: Instant::now(),
         primary: metrics.primary_append_bytes_total.load(Ordering::Relaxed),
         secondary: metrics.secondary_append_bytes_total.load(Ordering::Relaxed),
         read: metrics.read_bytes_total.load(Ordering::Relaxed),
-        denials: store.downstream.get().map_or(0, |d| d.stats().denials),
-        flush_errors: metrics.s3_flushes_err_total.load(Ordering::Relaxed),
+        denials,
+        flush_errors,
+        had_denials: denials_delta > 0,
+        had_flush_errors: flush_errors_delta > 0,
         streams: HashMap::new(),
     };
     let elapsed_ms = old
@@ -101,7 +148,6 @@ fn sample(
         .map_or(0, |c| current.at.duration_since(c.at).as_millis() as u64);
     let mut rows = Vec::new();
     let mut fanout = 0u64;
-    let mut impaired = store.is_s3_impaired();
     for (sid, stream) in store.streams.pin().iter() {
         let view = stream.view();
         let Some(rep) = &view.replica else { continue };
@@ -115,50 +161,58 @@ fn sample(
             continue;
         }
         let total = stream.schedule_bytes.load(Ordering::Relaxed);
+        let total_ops = stream.schedule_ops.load(Ordering::Relaxed);
         current
             .streams
-            .insert(*sid, (view.epoch.0, rep.role, total));
-        let Some(&(epoch, role, prev)) = old.as_ref().and_then(|o| o.streams.get(sid)) else {
+            .insert(*sid, (view.epoch.0, rep.role, total, total_ops));
+        let Some(&(epoch, role, prev, prev_ops)) = old.as_ref().and_then(|o| o.streams.get(sid))
+        else {
             continue;
         };
-        if epoch != view.epoch.0 || role != rep.role || total < prev {
+        if epoch != view.epoch.0 || role != rep.role || total < prev || total_ops < prev_ops {
             continue;
         }
         let delta = total - prev;
+        let ops_delta = total_ops - prev_ops;
         if rep.is_primary() {
             fanout = fanout.saturating_add(
                 delta.saturating_mul(rep.replication_factor.saturating_sub(1) as u64),
             );
         }
+        // Stream-local backpressure or quarantine excludes this stream from
+        // discretionary moves without marking the entire node impaired.
         if view.deferred_successor.is_some()
             || view.is_s3_backpressured()
             || store.forwarding_quarantined(*sid, view.epoch)
         {
-            impaired = true;
             continue;
         }
         if delta > 0 && tail.epoch == view.epoch {
+            let age_secs = view
+                .active_extent_created_at
+                .map_or(0, |t| t.elapsed().as_secs().min(u64::from(u32::MAX)) as u32);
             rows.push(StreamLoad {
                 stream: sid.0,
                 epoch,
                 extent: tail.id.0,
                 role,
                 rate: rate(delta, elapsed_ms),
+                ops: rate(ops_delta, elapsed_ms),
                 filled: tail.bytes_written(),
                 capacity: tail.capacity(),
+                age_secs,
             });
         }
     }
     let Some(old) = old else {
         return (current, None);
     };
-    rows.sort_unstable_by_key(|r| (std::cmp::Reverse(r.rate), r.stream));
-    if rows.len() > MAX_SAMPLES {
-        let rest = &mut rows[MAX_SAMPLES / 2..];
-        rest.sort_unstable_by_key(|r| r.stream);
-        rest.rotate_left((sequence as usize).wrapping_mul(MAX_SAMPLES / 2) % rest.len());
-        rows.truncate(MAX_SAMPLES);
-    }
+    let bucket = common::producer_state::unix_now_ms() / COHORT_BUCKET_MS;
+    select_candidates(&mut rows, bucket);
+
+    let sustained_denials = denials_delta >= 5 || (denials_delta > 0 && old.had_denials);
+    let sustained_flush_errors =
+        flush_errors_delta >= 2 || (flush_errors_delta > 0 && old.had_flush_errors);
     let report = LoadReport {
         incarnation,
         sequence,
@@ -171,10 +225,94 @@ fn sample(
         ),
         arena_used: store.arena_budget.reserved_bytes(),
         arena_limit: store.arena_budget.max_bytes(),
-        impaired: impaired
-            || current.denials != old.denials
-            || current.flush_errors != old.flush_errors,
+        flush_backlog,
+        impaired: store.is_s3_impaired()
+            || flush_backlog >= MAX_SAFE_FLUSH_BACKLOG
+            || sustained_denials
+            || sustained_flush_errors,
         streams: rows,
     };
     (current, Some(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_bucket_selects_identical_medium_streams_across_differently_sized_nodes() {
+        let mk = |stream: u32, rate: u64| StreamLoad {
+            stream,
+            epoch: 1,
+            extent: 1,
+            role: 0,
+            rate,
+            ops: 10,
+            filled: 50,
+            capacity: 100,
+            age_secs: 600,
+        };
+        // Node A has 120 streams (top 32 hot + 88 medium); Node B has 90 streams
+        // sharing the same top 32 hot + a subset of the medium streams.
+        let mut node_a: Vec<_> = (1..=32)
+            .map(|id| mk(id, 10_000 - u64::from(id)))
+            .chain((33..=120).map(|id| mk(id, 100)))
+            .collect();
+        let mut node_b: Vec<_> = (1..=32)
+            .map(|id| mk(id, 10_000 - u64::from(id)))
+            .chain((33..=90).map(|id| mk(id, 100)))
+            .collect();
+
+        let bucket = 42;
+        select_candidates(&mut node_a, bucket);
+        select_candidates(&mut node_b, bucket);
+        assert_eq!(node_a.len(), MAX_SAMPLES);
+        assert_eq!(node_b.len(), MAX_SAMPLES);
+
+        // Every medium stream selected on the larger node that also exists on
+        // the smaller node MUST also be selected on the smaller node.
+        let b_ids: std::collections::HashSet<u32> = node_b.iter().map(|r| r.stream).collect();
+        let a_medium_shared: Vec<u32> = node_a[MAX_SAMPLES / 2..]
+            .iter()
+            .map(|r| r.stream)
+            .filter(|id| *id <= 90)
+            .collect();
+        assert!(!a_medium_shared.is_empty());
+        for id in a_medium_shared {
+            assert!(
+                b_ids.contains(&id),
+                "shared medium stream {id} missing from peer cohort"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn sampler_starts_next_scan_when_harvesting_at_or_past_deadline() {
+        let store = Arc::new(ExtentNodeStore::new());
+        let mut sampler = Sampler::default();
+        sampler.request(&store, true);
+
+        // Poll 1 starts warmup scan 1.
+        assert!(sampler.poll(&store, 7).is_none());
+        assert!(sampler.scan.is_some());
+        // Wait for scan 1 to complete, then push deadline into the past to
+        // simulate a >= 10s heartbeat interval.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sampler.next = Some(Instant::now() - Duration::from_secs(1));
+
+        // Poll 2 harvests scan 1 (report=None) AND immediately starts scan 2
+        // (moving scan 1's counters into scan 2 as `old`).
+        assert!(sampler.poll(&store, 7).is_none());
+        assert!(sampler.scan.is_some());
+        assert_eq!(sampler.seq, 2);
+
+        // Once scan 2 finishes, Poll 3 emits the encoded LoadReport for seq=2.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let bytes = sampler
+            .poll(&store, 7)
+            .expect("scan 2 must emit LoadReport");
+        let report = LoadReport::decode(&bytes).expect("valid LoadReport");
+        assert_eq!(report.incarnation, 7);
+        assert_eq!(report.sequence, 2);
+    }
 }

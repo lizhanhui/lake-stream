@@ -189,6 +189,98 @@ impl StreamManagerStore {
         .await
     }
 
+    async fn select_rebalance_successor(
+        &self,
+        fence: &crate::metadata::schedule::Fence,
+        replication_factor: usize,
+        quorum: usize,
+        failed_addrs: &[String],
+        storage_class: StorageClass,
+        prefer_desired: bool,
+    ) -> Result<
+        (
+            Vec<crate::metadata::schedule::Member>,
+            Vec<(String, u8)>,
+            bool,
+        ),
+        StorageError,
+    > {
+        let alive = self.store.get_alive_nodes().await?;
+        let desired_valid = if prefer_desired && fence.intent.desired.len() == replication_factor {
+            let mut desired_nodes = Vec::with_capacity(replication_factor);
+            let mut ok = true;
+            for (i, m) in fence.intent.desired.iter().enumerate() {
+                let duplicate = fence.intent.desired[..i]
+                    .iter()
+                    .any(|prev| prev.addr == m.addr || prev.id == m.id);
+                let matched = alive.iter().find(|n| {
+                    n.incarnation_id != 0
+                        && !failed_addrs.contains(&n.addr)
+                        && !self.is_node_suspect(&n.addr)
+                        && crate::metadata::schedule::Member::from(*n) == *m
+                });
+                match (duplicate, matched) {
+                    (false, Some(node)) => desired_nodes.push(node),
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                let old_nodes: Vec<_> = fence
+                    .intent
+                    .old
+                    .iter()
+                    .filter_map(|m| alive.iter().find(|n| n.node_id == m.id && n.addr == m.addr))
+                    .collect();
+                if old_nodes.len() == fence.intent.old.len() {
+                    let before = crate::controller::schedule_controller::collisions(&old_nodes);
+                    let after = crate::controller::schedule_controller::collisions(&desired_nodes);
+                    if after.iter().zip(before).any(|(a, b)| *a > b) {
+                        ok = false;
+                    }
+                }
+            }
+            ok
+        } else {
+            false
+        };
+
+        let members = if desired_valid {
+            fence.intent.desired.clone()
+        } else {
+            // Phase 1 may already have fenced the old epoch, or leadership
+            // changed since planning. Discard stale placement preferences and
+            // hand off to ordinary availability recovery (`select_from_candidates`
+            // prefers non-excluded, non-suspect nodes first and falls back to
+            // `alive` only when needed to maintain quorum).
+            let available: Vec<_> = alive
+                .into_iter()
+                .filter(|n| n.incarnation_id != 0)
+                .collect();
+            self.allocator
+                .select_from_candidates_for_storage_class(
+                    available,
+                    replication_factor,
+                    quorum,
+                    failed_addrs,
+                    storage_class,
+                )
+                .await?
+                .iter()
+                .map(crate::metadata::schedule::Member::from)
+                .collect()
+        };
+        let replicas = members
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.addr.clone(), i as u8))
+            .collect();
+        let degraded = members.len() < replication_factor;
+        Ok((members, replicas, degraded))
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn advance_locked(
         &self,
@@ -214,14 +306,21 @@ impl StreamManagerStore {
         if let Some(f) = schedule {
             let (term, intent) = self.store.schedule_state(&f.leader).await?;
             if term != f.generation
-                || intent.as_ref() != Some(&f.intent)
-                || ctx.current_epoch != expected_epoch
-                || !ctx.is_epoch_ready
-                || !ctx.has_active_extent
+                || !intent
+                    .as_ref()
+                    .is_some_and(|i| i.attempt_id == f.intent.attempt_id)
                 || ctx.stream.storage_class != StorageClass::S3
             {
                 return Err(InternalSnafu {
                     message: "stale or inactive scheduling intent",
+                }
+                .build());
+            }
+            if ctx.current_epoch == expected_epoch
+                && (!ctx.is_epoch_ready || !ctx.has_active_extent)
+            {
+                return Err(InternalSnafu {
+                    message: "scheduled epoch is no longer ready and active",
                 }
                 .build());
             }
@@ -518,46 +617,17 @@ impl StreamManagerStore {
             "preserve_replicas must have contiguous roles 0..len with Primary at role 0"
         );
         let mut guard = None;
-        let (new_replicas, degraded) = if let Some(f) = schedule {
-            let alive = self.store.get_alive_nodes().await?;
-            let eligible: Vec<_> = alive
-                .iter()
-                .filter(|n| {
-                    n.incarnation_id != 0
-                        && !failed_addrs.contains(&n.addr)
-                        && !self.is_node_suspect(&n.addr)
-                })
-                .collect();
-            let members = if f.intent.desired.len() == replication_factor
-                && f.intent.desired.iter().all(|m| {
-                    eligible
-                        .iter()
-                        .any(|n| crate::metadata::schedule::Member::from(*n) == *m)
-                }) {
-                f.intent.desired.clone()
-            } else {
-                // A prepare may already have fenced the old epoch. Never reuse a
-                // failed target just to match the original scheduling preference.
-                let available = eligible.into_iter().cloned().collect();
-                self.allocator
-                    .select_from_candidates_for_storage_class(
-                        available,
-                        replication_factor,
-                        quorum,
-                        &failed_addrs,
-                        storage_class,
-                    )
-                    .await?
-                    .iter()
-                    .map(crate::metadata::schedule::Member::from)
-                    .collect()
-            };
-            let replicas = members
-                .iter()
-                .enumerate()
-                .map(|(i, m)| (m.addr.clone(), i as u8))
-                .collect();
-            let degraded = members.len() < replication_factor;
+        let (mut new_replicas, mut degraded) = if let Some(f) = schedule {
+            let (members, replicas, degraded) = self
+                .select_rebalance_successor(
+                    f,
+                    replication_factor,
+                    quorum,
+                    &failed_addrs,
+                    storage_class,
+                    !f.intent.is_takeover(&f.leader, f.generation),
+                )
+                .await?;
             guard = Some(crate::metadata::schedule::CommitGuard {
                 fence: f.clone(),
                 members,
@@ -637,7 +707,7 @@ impl StreamManagerStore {
             asynchronous "seal.before-commit",
             return Err(InternalSnafu { message: "injected seal failure" }.build())
         );
-        let (tx_result, allocated) = self
+        let (tx_result, allocated) = match self
             .store
             .commit_seal(
                 stream_id,
@@ -652,7 +722,60 @@ impl StreamManagerStore {
                 InitialActivation::Pending,
                 guard.as_ref(),
             )
-            .await?;
+            .await
+        {
+            Ok(res) => res,
+            Err(err) if schedule.is_some() && crate::metadata::schedule::is_guard_error(&err) => {
+                // §5.1 step 5: if atomic target validation failed after Phase 1
+                // fenced the old epoch, re-select a fresh recovery placement
+                // under the same expected_epoch rather than abandoning the seal.
+                let f = schedule.expect("checked is_some");
+                let (term, intent) = self.store.schedule_state(&f.leader).await?;
+                if term != f.generation
+                    || !intent
+                        .as_ref()
+                        .is_some_and(|i| i.attempt_id == f.intent.attempt_id)
+                {
+                    return Err(err);
+                }
+                warn!(
+                    "scheduled commit guard rejected target for stream {} epoch {} ({err}); retrying with fresh recovery selection",
+                    stream_id, expected_epoch
+                );
+                let (members, replicas, is_degraded) = self
+                    .select_rebalance_successor(
+                        f,
+                        replication_factor,
+                        quorum,
+                        &failed_addrs,
+                        storage_class,
+                        false,
+                    )
+                    .await?;
+                new_replicas = replicas;
+                degraded = is_degraded;
+                let retry_guard = crate::metadata::schedule::CommitGuard {
+                    fence: f.clone(),
+                    members,
+                };
+                self.store
+                    .commit_seal(
+                        stream_id,
+                        expected_epoch,
+                        sealed_extent_id,
+                        end_offset,
+                        first_timestamp_ms,
+                        max_timestamp_ms,
+                        &new_replicas,
+                        &reconciled_extents,
+                        &producer_state,
+                        InitialActivation::Pending,
+                        Some(&retry_guard),
+                    )
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
 
         common::fault_point!(
             asynchronous "seal.after-commit",

@@ -911,7 +911,7 @@ impl ExtentNodeStore {
             let total_bytes: u64 = committed.iter().map(|c| c.payload_len as u64).sum();
             self.metrics
                 .record_primary_append(committed.len() as u64, total_bytes);
-            self.record_schedule_bytes(stream, total_bytes);
+            self.record_schedule_ingest(stream, committed.len() as u64, total_bytes);
         }
 
         let committed_slice: &[CommittedJob] = if journal_submit_failed {

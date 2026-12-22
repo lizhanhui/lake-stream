@@ -41,6 +41,7 @@ pub(crate) struct ReconcileContext<'a> {
     pub lease_lost: &'a Arc<AtomicBool>,
     pub alive_nodes: Vec<NodeRow>,
     pub probe_cache: tokio::sync::Mutex<HashMap<String, bool>>,
+    backlog: AtomicBool,
 }
 
 impl<'a> ReconcileContext<'a> {
@@ -60,7 +61,16 @@ impl<'a> ReconcileContext<'a> {
             lease_lost,
             alive_nodes,
             probe_cache: tokio::sync::Mutex::new(HashMap::new()),
+            backlog: AtomicBool::new(false),
         }
+    }
+
+    pub fn note_backlog(&self) {
+        self.backlog.store(true, Ordering::Relaxed);
+    }
+
+    pub fn has_backlog(&self) -> bool {
+        self.backlog.load(Ordering::Relaxed)
     }
 
     pub fn is_lease_lost(&self) -> bool {
@@ -285,7 +295,13 @@ pub async fn run_controller(
             let mut still_leader = !lease_lost.load(Ordering::Acquire);
 
             match pass_result {
-                Ok((dead_count, recovered_count, repaired_count, pass_still_leader)) => {
+                Ok((
+                    dead_count,
+                    recovered_count,
+                    repaired_count,
+                    has_backlog,
+                    pass_still_leader,
+                )) => {
                     still_leader = still_leader && pass_still_leader;
                     if !still_leader {
                         warn!(
@@ -307,11 +323,18 @@ pub async fn run_controller(
                         )
                         .await;
                         if !lease_lost.load(Ordering::Acquire) {
-                            let quiet = dead_count == 0
+                            let quiet = !has_backlog
+                                && dead_count == 0
                                 && recovered_count == 0
                                 && repaired_count == 0
                                 && reconcile_handle.as_ref().is_none_or(|t| t.is_finished());
-                            scheduler.tick(&sm_store, &node_id, quiet);
+                            scheduler.tick(
+                                &sm_store,
+                                &node_id,
+                                Arc::clone(&leader_lease),
+                                store.is_raft(),
+                                quiet,
+                            );
                         }
                     }
                 }
@@ -452,21 +475,23 @@ pub async fn reconcile_once_with_lease(
         let _ = handle.await;
     }
 
-    res
+    res.map(|(dead, recovered, repaired, _backlog, still_leader)| {
+        (dead, recovered, repaired, still_leader)
+    })
 }
 
 async fn reconcile_once_fenced(
     sm_store: &Arc<StreamManagerStore>,
     lease_lost: &Arc<AtomicBool>,
-) -> Result<(usize, usize, usize, bool), common::errors::StorageError> {
+) -> Result<(usize, usize, usize, bool, bool), common::errors::StorageError> {
     if lease_lost.load(Ordering::Acquire) {
-        return Ok((0, 0, 0, false));
+        return Ok((0, 0, 0, false, false));
     }
 
     // 1. Node liveness: fence expired nodes to Dead before any placement runs.
     let dead_count = NodeController::reconcile_liveness(sm_store, lease_lost).await?;
     if lease_lost.load(Ordering::Acquire) {
-        return Ok((dead_count, 0, 0, false));
+        return Ok((dead_count, 0, 0, dead_count > 0, false));
     }
 
     // Load shared cluster Alive snapshot and reachability cache once for the pass.
@@ -476,7 +501,7 @@ async fn reconcile_once_fenced(
     let (failure_recovered, repaired_count) =
         StreamController::reconcile_failures_and_transitions(&ctx).await?;
     if ctx.is_lease_lost() {
-        return Ok((dead_count, failure_recovered, repaired_count, false));
+        return Ok((dead_count, failure_recovered, repaired_count, true, false));
     }
 
     // 3. Node drains: Planned evacuation, Panic SealedOnly, and peer S3 offload.
@@ -486,6 +511,7 @@ async fn reconcile_once_fenced(
             dead_count,
             failure_recovered + drain_recovered,
             repaired_count,
+            true,
             false,
         ));
     }
@@ -496,10 +522,12 @@ async fn reconcile_once_fenced(
     let cap_ctx = ReconcileContext::load(sm_store, lease_lost).await;
     let capacity_recovered = StreamController::reconcile_capacity(&cap_ctx).await?;
 
+    let has_backlog = ctx.has_backlog() || cap_ctx.has_backlog();
     Ok((
         dead_count,
         failure_recovered + drain_recovered + capacity_recovered,
         repaired_count,
+        has_backlog,
         !ctx.is_lease_lost(),
     ))
 }

@@ -3,9 +3,11 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use serde::Deserialize;
 
-pub const REQUEST: &[u8] = b"LS-SCHEDULE-1";
+pub const REQUEST: &[u8] = b"LS-SCHEDULE-2";
 pub const MAX_SAMPLES: usize = 64;
 pub const WINDOW_SECS: u64 = 10;
+const HEADER_LEN: usize = 70;
+const STREAM_ENTRY_LEN: usize = 45;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -41,15 +43,17 @@ impl ScheduleConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamLoad {
     pub stream: u32,
     pub epoch: u32,
     pub extent: u32,
     pub role: u8,
     pub rate: u64,
+    pub ops: u64,
     pub filled: u64,
     pub capacity: u32,
+    pub age_secs: u32,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,13 +66,15 @@ pub struct LoadReport {
     pub outbound: u64,
     pub arena_used: u64,
     pub arena_limit: u64,
+    pub flush_backlog: u32,
     pub impaired: bool,
     pub streams: Vec<StreamLoad>,
 }
 
 impl LoadReport {
     pub fn encode(&self) -> Bytes {
-        let mut b = BytesMut::with_capacity(REQUEST.len() + 66 + 33 * self.streams.len());
+        let count = self.streams.len().min(MAX_SAMPLES);
+        let mut b = BytesMut::with_capacity(REQUEST.len() + HEADER_LEN + STREAM_ENTRY_LEN * count);
         b.extend_from_slice(REQUEST);
         for value in [
             self.incarnation,
@@ -82,23 +88,26 @@ impl LoadReport {
         ] {
             b.put_u64(value);
         }
+        b.put_u32(self.flush_backlog);
         b.put_u8(self.impaired.into());
-        b.put_u8(self.streams.len().min(MAX_SAMPLES) as u8);
+        b.put_u8(count as u8);
         for s in self.streams.iter().take(MAX_SAMPLES) {
             b.put_u32(s.stream);
             b.put_u32(s.epoch);
             b.put_u32(s.extent);
             b.put_u8(s.role);
             b.put_u64(s.rate);
+            b.put_u64(s.ops);
             b.put_u64(s.filled);
             b.put_u32(s.capacity);
+            b.put_u32(s.age_secs);
         }
         b.freeze()
     }
 
     pub fn decode(payload: &[u8]) -> Option<Self> {
         let mut b = payload.strip_prefix(REQUEST)?;
-        if b.len() < 66 {
+        if b.len() < HEADER_LEN {
             return None;
         }
         let mut report = Self {
@@ -110,13 +119,15 @@ impl LoadReport {
             outbound: b.get_u64(),
             arena_used: b.get_u64(),
             arena_limit: b.get_u64(),
+            flush_backlog: b.get_u32(),
             impaired: b.get_u8() != 0,
             streams: Vec::new(),
         };
         let count = b.get_u8() as usize;
-        if count > MAX_SAMPLES || b.len() != 33 * count {
+        if count > MAX_SAMPLES || b.len() != STREAM_ENTRY_LEN * count {
             return None;
         }
+        report.streams.reserve(count);
         for _ in 0..count {
             report.streams.push(StreamLoad {
                 stream: b.get_u32(),
@@ -124,8 +135,10 @@ impl LoadReport {
                 extent: b.get_u32(),
                 role: b.get_u8(),
                 rate: b.get_u64(),
+                ops: b.get_u64(),
                 filled: b.get_u64(),
                 capacity: b.get_u32(),
+                age_secs: b.get_u32(),
             });
         }
         Some(report)
@@ -143,13 +156,16 @@ mod tests {
             extent: 3,
             role: 0,
             rate: 4,
+            ops: 9,
             filled: 5,
             capacity: 6,
+            age_secs: 600,
         };
         let mut report = LoadReport {
             incarnation: 7,
             sequence: 8,
             elapsed_ms: 10_000,
+            flush_backlog: 3,
             streams: vec![sample; MAX_SAMPLES + 1],
             ..Default::default()
         };

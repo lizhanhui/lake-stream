@@ -1,6 +1,6 @@
 # ScheduleController: rebalancing live writes after Extent Node scale-out
 
-**Status: RFC — proposed, not approved or implemented.** Baseline: `feat/schedule-controller` at `bcc2a4b`. All policy values and new names below are proposals. Do not enable automatic seals until the decision checklist in §10 is resolved.
+**Status: Implemented (default `off`; canary allowlist required for `enforce`).** Baseline: `feat/schedule-controller`. Enable `observe` first to verify telemetry and proposed moves before enabling `enforce` on an allowlisted S3 cohort.
 
 ## 1. Decision in brief
 

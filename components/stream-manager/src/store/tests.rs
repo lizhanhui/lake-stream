@@ -137,13 +137,17 @@ mod stream_gate_regressions {
         (addr, hits, handle)
     }
 
-    #[tokio::test]
-    async fn scheduled_seal_recovers_in_off_mode_and_fences_stale_intents() {
-        use crate::metadata::schedule::{CommitGuard, Fence, Intent, Member};
-        let (_dir, meta, backend) = start_single_node_raft_store().await;
+    async fn spawn_mock_schedule_ens(
+        meta: &MetadataStore,
+        count: u64,
+    ) -> (
+        Vec<crate::metadata::schedule::Member>,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
+        use crate::metadata::schedule::Member;
         let mut tasks = Vec::new();
         let mut members = Vec::new();
-        for i in 1..=3 {
+        for i in 1..=count {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let id = format!("en-{i}");
@@ -210,6 +214,14 @@ mod stream_gate_regressions {
                 }
             }));
         }
+        (members, tasks)
+    }
+
+    #[tokio::test]
+    async fn scheduled_seal_recovers_in_off_mode_and_fences_stale_intents() {
+        use crate::metadata::schedule::{CommitGuard, Fence, Intent, next_attempt_id};
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (members, tasks) = spawn_mock_schedule_ens(&meta, 3).await;
         let old = members[..2].to_vec();
         let desired = vec![members[2].clone(), members[1].clone()];
         let (sid, extent, _) = meta
@@ -232,10 +244,14 @@ mod stream_gate_regressions {
             generation,
             leader: "sm".into(),
             intent: Intent {
+                attempt_id: next_attempt_id(),
                 stream: sid.0,
                 epoch: 1,
+                role: 0,
                 old,
                 desired: desired.clone(),
+                origin_leader: "sm".into(),
+                origin_generation: generation,
                 started_ms: 1,
             },
         };
@@ -245,6 +261,9 @@ mod stream_gate_regressions {
         assert!(meta.set_schedule_intent(&fence, false).await.unwrap());
         assert!(!meta.set_schedule_intent(&fence, false).await.unwrap());
         assert!(!meta.set_schedule_intent(&fence, true).await.unwrap());
+
+        // Mismatched attempt_id cannot clear even after epoch changes (tested below),
+        // and mismatched incarnation is rejected by CommitGuard.
         let mut guard = CommitGuard {
             fence: fence.clone(),
             members: desired.clone(),
@@ -268,8 +287,7 @@ mod stream_gate_regressions {
             .is_err()
         );
         assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(1));
-        // A replacement SM has no telemetry or planning state; even off mode
-        // must finish the durable obligation without client traffic.
+        // Even in Off mode, an existing durable obligation must finish without client traffic.
         let sm = StreamManagerStore::new(meta.clone());
         for _ in 0..20 {
             sm.scheduler
@@ -300,6 +318,283 @@ mod stream_gate_regressions {
         assert_eq!(actual[0].node_addr, desired[0].addr);
         assert_eq!(actual[1].node_addr, desired[1].addr);
         assert_eq!(sm.metrics().schedule_completed.load(Ordering::Relaxed), 1);
+
+        let prom = sm
+            .metrics()
+            .render_prometheus("sm", &crate::metadata::ClusterInventorySnapshot::default());
+        assert!(prom.contains("# HELP sm_schedule_skips_total"));
+        assert!(prom.contains("# TYPE sm_schedule_attempts_total counter"));
+        assert!(prom.contains(
+            "sm_schedule_attempts_total{node_id=\"sm\",result=\"activated\",role=\"primary\"} 1"
+        ));
+
+        for task in tasks {
+            task.abort();
+        }
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_seal_fallback_recovers_when_target_dies_and_peer_is_suspect() {
+        use crate::metadata::schedule::{Fence, Intent, next_attempt_id};
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (members, tasks) = spawn_mock_schedule_ens(&meta, 3).await;
+        let old = members[..2].to_vec();
+        let desired = vec![members[2].clone(), members[1].clone()];
+        let (sid, _, _) = meta
+            .create_stream_with_initial_extent(
+                "schedule-fallback",
+                2,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        let (generation, _) = meta.schedule_state("sm").await.unwrap();
+        let fence = Fence {
+            generation,
+            leader: "sm".into(),
+            intent: Intent {
+                attempt_id: next_attempt_id(),
+                stream: sid.0,
+                epoch: 1,
+                role: 0,
+                old: old.clone(),
+                desired: desired.clone(),
+                origin_leader: "sm".into(),
+                origin_generation: generation,
+                started_ms: 1,
+            },
+        };
+        assert!(meta.set_schedule_intent(&fence, false).await.unwrap());
+
+        // Desired target en-3 dies before commit, AND surviving peer en-1 is
+        // transiently suspect. Post-prepare availability recovery must still
+        // select surviving Alive peers rather than stranding the fenced stream.
+        meta.mark_node_dead(&members[2].id).await.unwrap();
+        let sm = StreamManagerStore::new(meta.clone());
+        sm.mark_addrs_suspect(std::slice::from_ref(&members[0].addr));
+
+        for _ in 0..20 {
+            sm.scheduler
+                .reconcile(&sm, "sm".into(), false)
+                .await
+                .unwrap();
+            if meta.schedule_state("sm").await.unwrap().1.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(meta.schedule_state("sm").await.unwrap().1.is_none());
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
+        // Fallback succeeded for availability, so it is NOT counted as a matched scheduled move.
+        assert_eq!(sm.metrics().schedule_completed.load(Ordering::Relaxed), 0);
+        let prom = sm
+            .metrics()
+            .render_prometheus("sm", &crate::metadata::ClusterInventorySnapshot::default());
+        assert!(prom.contains(
+            "sm_schedule_attempts_total{node_id=\"sm\",result=\"fallback\",role=\"primary\"} 1"
+        ));
+
+        for task in tasks {
+            task.abort();
+        }
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_seal_handles_concurrent_client_seal_and_deleted_stream() {
+        use crate::metadata::schedule::{Fence, Intent, next_attempt_id};
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (members, tasks) = spawn_mock_schedule_ens(&meta, 3).await;
+        let old = members[..2].to_vec();
+        let desired = vec![members[2].clone(), members[1].clone()];
+        let (sid, _, _) = meta
+            .create_stream_with_initial_extent(
+                "schedule-race",
+                2,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        let (generation, _) = meta.schedule_state("sm").await.unwrap();
+        let fence = Fence {
+            generation,
+            leader: "sm".into(),
+            intent: Intent {
+                attempt_id: next_attempt_id(),
+                stream: sid.0,
+                epoch: 1,
+                role: 0,
+                old: old.clone(),
+                desired: desired.clone(),
+                origin_leader: "old-sm".into(),
+                origin_generation: generation.saturating_sub(1),
+                started_ms: 1,
+            },
+        };
+        assert!(meta.set_schedule_intent(&fence, false).await.unwrap());
+
+        // Case 1: Concurrent client seal advances Epoch(1) -> Epoch(2).
+        let sm = StreamManagerStore::new(meta.clone());
+        let (new_ep, _, _) = sm.seal_and_advance_epoch(sid, Epoch(1)).await.unwrap();
+        assert_eq!(new_ep, Epoch(2));
+
+        // Wrong attempt_id must NOT be able to clear the intent.
+        let mut wrong_attempt = fence.clone();
+        wrong_attempt.intent.attempt_id += 1;
+        assert!(
+            !meta
+                .set_schedule_intent(&wrong_attempt, true)
+                .await
+                .unwrap()
+        );
+
+        // Reconcile adopts Epoch(2), clears intent, and NEVER bumps to Epoch(3).
+        for _ in 0..20 {
+            sm.scheduler
+                .reconcile(&sm, "sm".into(), false)
+                .await
+                .unwrap();
+            if meta.schedule_state("sm").await.unwrap().1.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(meta.schedule_state("sm").await.unwrap().1.is_none());
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
+
+        // Case 2: Stream deleted while an intent is active -> reconcile clears
+        // intent cleanly and resets inflight gauge to 0.
+        let (sid_del, _, _) = meta
+            .create_stream_with_initial_extent(
+                "schedule-deleted",
+                2,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        let fence_del = Fence {
+            generation,
+            leader: "sm".into(),
+            intent: Intent {
+                attempt_id: next_attempt_id(),
+                stream: sid_del.0,
+                epoch: 1,
+                role: 1,
+                old,
+                desired,
+                origin_leader: "sm".into(),
+                origin_generation: generation,
+                started_ms: 1,
+            },
+        };
+        assert!(meta.set_schedule_intent(&fence_del, false).await.unwrap());
+        meta.delete_stream(sid_del).await.unwrap();
+        sm.scheduler
+            .reconcile(&sm, "sm".into(), false)
+            .await
+            .unwrap();
+        assert!(meta.schedule_state("sm").await.unwrap().1.is_none());
+        assert_eq!(sm.metrics().schedule_inflight.load(Ordering::Relaxed), 0);
+
+        for task in tasks {
+            task.abort();
+        }
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_seal_takeover_discards_stale_desired_placement() {
+        use crate::metadata::schedule::{Fence, Intent, next_attempt_id};
+        let (_dir, meta, backend) = start_single_node_raft_store().await;
+        let (members, tasks) = spawn_mock_schedule_ens(&meta, 3).await;
+        // Mark desired target en-3 as heavily loaded so a fresh allocator
+        // selection (ignoring stale `desired`) picks en-1 / en-2 instead.
+        meta.persist_node_metrics(
+            &members[2].id,
+            &common::types::NodeMetrics {
+                available_memory_bytes: 1,
+                total_memory_bytes: 1000,
+                appends_per_sec: 50_000,
+                active_extent_count: 100,
+                bytes_written_per_sec: 100 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap();
+        let old = members[..2].to_vec();
+        let desired = vec![members[2].clone(), members[1].clone()];
+        let (sid, _, _) = meta
+            .create_stream_with_initial_extent(
+                "schedule-takeover",
+                2,
+                StorageClass::S3,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+                &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
+                Epoch(1),
+                InitialActivation::Ready,
+            )
+            .await
+            .unwrap();
+        let (generation, _) = meta.schedule_state("sm").await.unwrap();
+        // Intent originated on a previous leader ("old-sm").
+        let fence = Fence {
+            generation,
+            leader: "sm".into(),
+            intent: Intent {
+                attempt_id: next_attempt_id(),
+                stream: sid.0,
+                epoch: 1,
+                role: 0,
+                old: old.clone(),
+                desired: desired.clone(),
+                origin_leader: "old-sm".into(),
+                origin_generation: generation.saturating_sub(1),
+                started_ms: 1,
+            },
+        };
+        assert!(meta.set_schedule_intent(&fence, false).await.unwrap());
+
+        let sm = StreamManagerStore::new(meta.clone());
+        for _ in 0..20 {
+            sm.scheduler
+                .reconcile(&sm, "sm".into(), false)
+                .await
+                .unwrap();
+            if meta.schedule_state("sm").await.unwrap().1.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(meta.schedule_state("sm").await.unwrap().1.is_none());
+        assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
+        let mut actual = meta.get_replicas(sid, Epoch(2)).await.unwrap();
+        actual.sort_by_key(|r| r.role);
+        // Takeover discarded stale desired[0] (overloaded en-3) and selected
+        // the lightly loaded nodes instead.
+        assert_ne!(actual[0].node_addr, desired[0].addr);
+        assert_eq!(sm.metrics().schedule_completed.load(Ordering::Relaxed), 0);
+
         for task in tasks {
             task.abort();
         }
