@@ -218,6 +218,49 @@ impl Stream {
     }
 
     #[inline]
+    pub(crate) fn check_producer_sequence_with_overlay(
+        &self,
+        state: &StreamWriterState,
+        overlay: &crate::producer_state::ProducerBatchOverlay,
+        seq: common::types::EntrySequence,
+        offset_span: u32,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> crate::producer_state::SequenceCheck {
+        overlay.check_entry(
+            &state.producer_state,
+            seq,
+            offset_span,
+            now_ms,
+            expiration_ms,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn record_producer_speculative_with_overlay(
+        &self,
+        state: &StreamWriterState,
+        overlay: &mut crate::producer_state::ProducerBatchOverlay,
+        seq: common::types::EntrySequence,
+        base_offset: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        overlay.record_speculative(
+            &state.producer_state,
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+        );
+    }
+
+    #[inline]
     pub(crate) fn plan_producer_batch_with_state(
         &self,
         state: &mut StreamWriterState,

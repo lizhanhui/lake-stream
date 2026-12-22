@@ -16,14 +16,13 @@
 //! inline, calling `ack_queue.drain_quorum()` directly on the store.
 
 mod admission;
-use admission::Usage;
+use admission::ShardAccounting;
 pub(crate) use admission::{Fanout, charge};
 use arc_swap::ArcSwap;
 use bytes::BytesMut;
 use common::types::{Epoch, ExtentId, StreamId};
 use futures_util::{FutureExt, StreamExt};
 use log::{error, info, warn};
-use parking_lot::Mutex;
 use rpc::codec::FrameCodec;
 use rpc::frame::{Frame, VariableHeader};
 use rpc::vectored::write_frames_vectored;
@@ -57,61 +56,148 @@ const DEFAULT_DOWNSTREAM_CHANNEL_MAX_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum frames drained per `writev` batch in `downstream_writer_task`.
 const MAX_WRITEV_BATCH: usize = 256;
 
-/// A frame held inside a bounded downstream channel with RAII byte accounting.
+/// Frame stored inside a bounded downstream channel.
 ///
-/// Dropping a `QueuedFrame` (on normal send, channel close, TCP disconnect, or
-/// unwind) automatically releases its reserved bytes back to `queued_bytes`.
+/// Carries no `Arc` or `Drop` implementation so sending and dequeuing frames
+/// perform zero refcount RMWs on the shared shard accounting cache line.
+/// Remaining unread items are released in one bulk pass by [`DownstreamReceiver::drop`].
 pub(crate) struct QueuedFrame {
-    pub(crate) frame: Option<Frame>,
+    pub(crate) frame: Frame,
     bytes: usize,
-    usage: Arc<Mutex<Usage>>,
 }
 
-impl QueuedFrame {
+/// Receiver paired with a [`DownstreamSender`]. Drains and refunds any unread
+/// queued frames in one bulk release when dropped.
+pub(crate) struct DownstreamReceiver {
+    rx: mpsc::Receiver<QueuedFrame>,
+    usage: Arc<ShardAccounting>,
+}
+
+impl DownstreamReceiver {
+    async fn recv_raw(&mut self) -> Option<QueuedFrame> {
+        self.rx.recv().await
+    }
+
+    pub(crate) fn try_recv_raw(&mut self) -> Result<QueuedFrame, mpsc::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    fn is_closed(&self) -> bool {
+        self.rx.is_closed()
+    }
+
+    fn close(&mut self) {
+        self.rx.close();
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rx.len()
+    }
+
     #[cfg(test)]
-    pub(crate) fn into_frame(mut self) -> Frame {
-        self.frame.take().expect("QueuedFrame already taken")
+    pub(crate) fn try_recv(&mut self) -> Result<TestReceivedFrame, mpsc::error::TryRecvError> {
+        let item = self.rx.try_recv()?;
+        let cur_frames = self.rx.len();
+        self.usage.on_frames_drained(cur_frames + 1, cur_frames);
+        Ok(TestReceivedFrame {
+            frame: Some(item.frame),
+            bytes: item.bytes,
+            cur_frames,
+            usage: Arc::clone(&self.usage),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn recv(&mut self) -> Option<TestReceivedFrame> {
+        let item = self.rx.recv().await?;
+        let cur_frames = self.rx.len();
+        self.usage.on_frames_drained(cur_frames + 1, cur_frames);
+        Some(TestReceivedFrame {
+            frame: Some(item.frame),
+            bytes: item.bytes,
+            cur_frames,
+            usage: Arc::clone(&self.usage),
+        })
     }
 }
 
-impl Drop for QueuedFrame {
+impl Drop for DownstreamReceiver {
     fn drop(&mut self) {
-        if self.bytes > 0 {
-            self.usage.lock().release(1, self.bytes);
+        self.rx.close();
+        let mut dropped_bytes = 0usize;
+        let mut dropped_frames = 0usize;
+        while let Ok(item) = self.rx.try_recv() {
+            dropped_bytes += item.bytes;
+            dropped_frames += 1;
+        }
+        if dropped_bytes != 0 || dropped_frames != 0 {
+            self.usage
+                .release_bytes_with_frames(dropped_bytes, dropped_frames, 0);
         }
     }
 }
 
-/// Own both charges during synchronous collection. Settle frames in one
-/// operation before socket I/O; keep bytes charged through completion or cancellation.
-struct WriteBatchGuard<'a> {
-    usage: &'a Mutex<Usage>,
-    frames: usize,
+#[cfg(test)]
+pub(crate) struct TestReceivedFrame {
+    pub(crate) frame: Option<Frame>,
     bytes: usize,
+    cur_frames: usize,
+    usage: Arc<ShardAccounting>,
+}
+
+#[cfg(test)]
+impl TestReceivedFrame {
+    pub(crate) fn into_frame(mut self) -> Frame {
+        self.frame.take().expect("TestReceivedFrame already taken")
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestReceivedFrame {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.usage.release_bytes(self.bytes, self.cur_frames);
+        }
+    }
+}
+
+/// Holds byte charges accumulated during synchronous collection through
+/// completion or cancellation of `write_frames_vectored`.
+///
+/// Channel slot accounting is already maintained lock-free by Tokio's bounded
+/// channel (`tx.capacity()`), so the writer only refunds bytes once per batch.
+struct WriteBatchGuard<'a> {
+    usage: &'a ShardAccounting,
+    bytes: usize,
+    cur_frames: usize,
 }
 
 impl<'a> WriteBatchGuard<'a> {
-    fn new(usage: &'a Mutex<Usage>) -> Self {
+    fn new(usage: &'a ShardAccounting) -> Self {
         Self {
             usage,
-            frames: 0,
             bytes: 0,
+            cur_frames: 0,
         }
     }
 
-    fn take(&mut self, mut item: QueuedFrame) -> Frame {
-        debug_assert!(std::ptr::eq(self.usage, item.usage.as_ref()));
-        let frame = item.frame.take().expect("QueuedFrame already taken");
+    #[inline]
+    fn take(&mut self, item: QueuedFrame) -> Frame {
         self.bytes += item.bytes;
-        self.frames += 1;
-        item.bytes = 0;
-        frame
+        item.frame
     }
 
-    fn release_frames(&mut self) {
-        if self.frames != 0 {
-            self.usage.lock().release(self.frames, 0);
-            self.frames = 0;
+    #[inline]
+    fn set_cur_frames(&mut self, cur_frames: usize) {
+        self.cur_frames = cur_frames;
+    }
+
+    #[inline]
+    fn finish(mut self, cur_frames: usize) {
+        if self.bytes != 0 {
+            let bytes = self.bytes;
+            self.bytes = 0;
+            self.usage.release_bytes(bytes, cur_frames);
         }
     }
 }
@@ -119,8 +205,7 @@ impl<'a> WriteBatchGuard<'a> {
 impl Drop for WriteBatchGuard<'_> {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            // Also covers early exit during collection, before release_frames().
-            self.usage.lock().release(self.frames, self.bytes);
+            self.usage.release_bytes(self.bytes, self.cur_frames);
         }
     }
 }
@@ -136,30 +221,33 @@ pub(crate) enum DownstreamSendError {
 #[derive(Debug, Clone)]
 pub(crate) struct DownstreamSender {
     tx: mpsc::Sender<QueuedFrame>,
-    usage: Arc<Mutex<Usage>>,
+    usage: Arc<ShardAccounting>,
     max_bytes: usize,
 }
 
 impl DownstreamSender {
-    pub(crate) fn channel(
-        capacity: usize,
-        max_bytes: usize,
-    ) -> (Self, mpsc::Receiver<QueuedFrame>) {
+    pub(crate) fn channel(capacity: usize, max_bytes: usize) -> (Self, DownstreamReceiver) {
         let (tx, rx) = mpsc::channel(capacity);
+        let usage = Arc::new(ShardAccounting::default());
         (
             Self {
                 tx,
-                usage: Default::default(),
+                usage: Arc::clone(&usage),
                 max_bytes,
             },
-            rx,
+            DownstreamReceiver { rx, usage },
         )
     }
 
     /// Create a test channel with default byte budget and explicit frame capacity.
     #[cfg(test)]
-    pub(crate) fn test_channel(capacity: usize) -> (Self, mpsc::Receiver<QueuedFrame>) {
+    pub(crate) fn test_channel(capacity: usize) -> (Self, DownstreamReceiver) {
         Self::channel(capacity, DEFAULT_DOWNSTREAM_CHANNEL_MAX_BYTES)
+    }
+
+    #[inline]
+    pub(crate) fn occupied_frames(&self) -> usize {
+        self.tx.max_capacity().saturating_sub(self.tx.capacity())
     }
 
     #[cfg(test)]
@@ -170,7 +258,7 @@ impl DownstreamSender {
     }
 
     pub(crate) fn record_control_drop(&self) {
-        self.usage.lock().dropped += 1;
+        self.usage.record_drop();
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -184,12 +272,12 @@ impl DownstreamSender {
 
     #[cfg(test)]
     pub(crate) fn queued_bytes(&self) -> usize {
-        self.usage.lock().bytes
+        self.usage.charged_bytes()
     }
 
     #[cfg(test)]
     pub(crate) fn denials(&self) -> u64 {
-        self.usage.lock().denials
+        self.usage.denials()
     }
 }
 
@@ -286,15 +374,15 @@ impl DownstreamPool {
             ..Default::default()
         };
         for handle in map.values() {
-            let mut usage = handle.tx.usage.lock();
-            usage.refresh();
-            stats.queued_bytes += usage.bytes as u64;
-            stats.denials += usage.denials;
-            stats.throttled_shards += u64::from(usage.throttled);
-            stats.max_shard_frames = stats.max_shard_frames.max(usage.frames as u64);
-            stats.max_shard_bytes = stats.max_shard_bytes.max(usage.bytes as u64);
+            let frames = handle.tx.occupied_frames();
+            let (bytes, throttled, denials, dropped) = handle.tx.usage.snapshot(frames);
+            stats.queued_bytes += bytes as u64;
+            stats.denials += denials;
+            stats.throttled_shards += u64::from(throttled);
+            stats.max_shard_frames = stats.max_shard_frames.max(frames as u64);
+            stats.max_shard_bytes = stats.max_shard_bytes.max(bytes as u64);
             stats.max_bytes = stats.max_bytes.saturating_add(handle.tx.max_bytes as u64);
-            stats.dropped_frames += usage.dropped;
+            stats.dropped_frames += dropped;
         }
         stats
     }
@@ -399,8 +487,8 @@ async fn connect_tcp(addr: &str) -> Result<TcpStream, std::io::Error> {
 /// before a single `flush()`.
 async fn downstream_writer_task(
     addr: String,
-    mut rx: mpsc::Receiver<QueuedFrame>,
-    usage: Arc<Mutex<Usage>>,
+    mut rx: DownstreamReceiver,
+    usage: Arc<ShardAccounting>,
     mut shutdown_rx: broadcast::Receiver<()>,
     store: Arc<ExtentNodeStore>,
 ) {
@@ -473,26 +561,29 @@ async fn downstream_writer_task(
                     warn!("reader for secondary {addr} exited; ending writer session to reconnect");
                     break;
                 }
-                frame = rx.recv() => match frame {
+                frame = rx.recv_raw() => match frame {
                     Some(f) => f,
                     None => { should_exit = true; break; } // channel closed
                 },
             };
 
             pending_frames.clear();
+            let prev_frames = rx.len() + 1;
             let mut batch_guard = WriteBatchGuard::new(&usage);
             pending_frames.push(batch_guard.take(first));
             while pending_frames.len() < MAX_WRITEV_BATCH
-                && let Ok(item) = rx.try_recv()
+                && let Ok(item) = rx.try_recv_raw()
             {
                 pending_frames.push(batch_guard.take(item));
             }
-            batch_guard.release_frames();
+            let cur_frames = rx.len();
+            usage.on_frames_drained(prev_frames, cur_frames);
+            batch_guard.set_cur_frames(cur_frames);
 
             let write_res =
                 write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await;
             pending_frames.clear();
-            drop(batch_guard);
+            batch_guard.finish(rx.len());
             if let Err(e) = write_res {
                 warn!("writer to {addr} writev error: {e}");
                 break; // TCP error → reconnect
@@ -805,12 +896,11 @@ mod tests {
         assert_eq!(tx.queued_bytes(), 1024);
 
         let mut guard = WriteBatchGuard::new(&tx.usage);
-        let frame = guard.take(rx.try_recv().unwrap());
-        guard.release_frames();
+        let frame = guard.take(rx.try_recv_raw().unwrap());
         assert_eq!(guard.bytes, 512);
         assert_eq!(frame.payload.as_ref().unwrap().len(), 512);
         assert_eq!(tx.queued_bytes(), 1024);
-        drop(guard);
+        guard.finish(tx.occupied_frames());
         assert_eq!(tx.queued_bytes(), 512);
         drop(rx);
         assert_eq!(tx.queued_bytes(), 0);
@@ -825,14 +915,14 @@ mod tests {
         }
         let mut guard = WriteBatchGuard::new(&tx.usage);
         for _ in 0..3 {
-            guard.take(rx.try_recv().unwrap());
+            guard.take(rx.try_recv_raw().unwrap());
         }
         drop(guard);
-        assert_eq!(tx.usage.lock().frames, 1);
+        assert_eq!(tx.occupied_frames(), 1);
         assert_eq!(tx.queued_bytes(), MIN_QUEUED_FRAME_BYTES);
         assert_eq!(tx.tx.capacity(), 3);
         drop(rx);
-        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.occupied_frames(), 0);
         assert_eq!(tx.queued_bytes(), 0);
     }
 
@@ -849,21 +939,21 @@ mod tests {
         let mut write = Box::pin(async {
             let mut guard = WriteBatchGuard::new(&tx.usage);
             for _ in 0..MAX_WRITEV_BATCH {
-                guard.take(rx.try_recv().unwrap());
+                guard.take(rx.try_recv_raw().unwrap());
             }
-            guard.release_frames();
+            guard.set_cur_frames(rx.len());
             std::future::pending::<()>().await;
         });
         assert!(futures_util::poll!(&mut write).is_pending());
-        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.occupied_frames(), 0);
         assert_eq!(tx.tx.capacity(), MAX_WRITEV_BATCH);
         tx.try_send(tick()).unwrap();
         assert_eq!(tx.try_send(tick()), Err(DownstreamSendError::Full));
         drop(write);
-        assert_eq!(tx.usage.lock().frames, 1);
+        assert_eq!(tx.occupied_frames(), 1);
         assert_eq!(tx.queued_bytes(), MIN_QUEUED_FRAME_BYTES);
         drop(rx);
-        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.occupied_frames(), 0);
         assert_eq!(tx.queued_bytes(), 0);
     }
 
@@ -895,7 +985,6 @@ mod tests {
         assert_eq!(pool.stats().throttled_shards, 0);
 
         tx.usage
-            .lock()
             .set_high_since_for_test(std::time::Instant::now() - Duration::from_millis(20));
         assert_eq!(pool.stats().throttled_shards, 1);
     }
