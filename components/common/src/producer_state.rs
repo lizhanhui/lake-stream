@@ -27,10 +27,41 @@ const MAX_PREV_EPOCHS_PER_PRODUCER: usize = 64;
 /// [`ProducerStateTable`] until local write and journal submission succeed.
 #[derive(Default)]
 pub struct ProducerBatchOverlay {
-    entries: SmallVec<[(i64, ProducerStateEntry); 4]>,
+    entries: SmallVec<[ProducerStateEntry; 4]>,
+    index: Option<HashMap<i64, usize>>,
 }
 
 impl ProducerBatchOverlay {
+    // Short scans beat hashing for small turns. Index only after the scan cost
+    // becomes significant, and keep indices stable by appending only.
+    const INDEX_THRESHOLD: usize = 32;
+
+    #[inline]
+    fn position(&self, pid: i64) -> Option<usize> {
+        if let Some(index) = &self.index {
+            index.get(&pid).copied()
+        } else {
+            self.entries.iter().position(|e| e.producer_id == pid)
+        }
+    }
+
+    fn insert(&mut self, entry: ProducerStateEntry) {
+        if self.entries.len() == Self::INDEX_THRESHOLD {
+            let mut index = HashMap::with_capacity(Self::INDEX_THRESHOLD * 2);
+            index.extend(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| (e.producer_id, i)),
+            );
+            self.index = Some(index);
+        }
+        if let Some(index) = &mut self.index {
+            index.insert(entry.producer_id, self.entries.len());
+        }
+        self.entries.push(entry);
+    }
+
     pub fn check_entry(
         &self,
         table: &ProducerStateTable,
@@ -43,10 +74,8 @@ impl ProducerBatchOverlay {
             return SequenceCheck::NonIdempotent;
         }
         let existing = self
-            .entries
-            .iter()
-            .find(|(pid, _)| *pid == seq.producer_id)
-            .map(|(_, entry)| entry)
+            .position(seq.producer_id)
+            .map(|i| &self.entries[i])
             .or_else(|| table.entries.get(&seq.producer_id));
         ProducerStateTable::check_against_entry(existing, seq, offset_span, now_ms, expiration_ms)
     }
@@ -75,70 +104,53 @@ impl ProducerBatchOverlay {
             offset_span,
             timestamp_ms,
         };
-        if let Some((_, entry)) = self
-            .entries
-            .iter_mut()
-            .find(|(pid, _)| *pid == seq.producer_id)
-        {
-            Self::apply_meta(entry, seq, meta, last_seq, now_ms, expiration_ms);
+        if let Some(i) = self.position(seq.producer_id) {
+            Self::apply_meta(&mut self.entries[i], meta, now_ms, expiration_ms);
             return;
         }
-        if let Some(existing) = table.entries.get(&seq.producer_id) {
-            let mut cloned = existing.clone();
-            Self::apply_meta(&mut cloned, seq, meta, last_seq, now_ms, expiration_ms);
-            self.entries.push((seq.producer_id, cloned));
-            return;
-        }
-        let mut batches = SmallVec::new();
-        batches.push(meta);
-        self.entries.push((
-            seq.producer_id,
-            ProducerStateEntry {
+        // Only the active dedup window participates in sequence validation.
+        // The committed table owns rollback history, even across in-turn bumps.
+        let mut entry = match table.entries.get(&seq.producer_id) {
+            Some(existing) => ProducerStateEntry {
+                producer_id: existing.producer_id,
+                producer_epoch: existing.producer_epoch,
+                batches: existing.batches.clone(),
+                prev_epochs: Vec::new(),
+                last_updated_ms: existing.last_updated_ms,
+            },
+            None => ProducerStateEntry {
                 producer_id: seq.producer_id,
                 producer_epoch: seq.producer_epoch,
-                batches,
+                batches: SmallVec::new(),
                 prev_epochs: Vec::new(),
                 last_updated_ms: now_ms,
             },
-        ));
+        };
+        Self::apply_meta(&mut entry, meta, now_ms, expiration_ms);
+        self.insert(entry);
     }
 
     fn apply_meta(
         entry: &mut ProducerStateEntry,
-        seq: EntrySequence,
         meta: ProducerBatchMeta,
-        last_seq: i32,
         now_ms: u64,
         expiration_ms: u64,
     ) {
-        if expiration_ms > 0 && now_ms.saturating_sub(entry.last_updated_ms) > expiration_ms {
-            entry.producer_epoch = seq.producer_epoch;
+        let expired =
+            expiration_ms > 0 && now_ms.saturating_sub(entry.last_updated_ms) > expiration_ms;
+        if expired || meta.producer_epoch > entry.producer_epoch {
+            entry.producer_epoch = meta.producer_epoch;
             entry.batches.clear();
-            entry.prev_epochs.clear();
-            entry.push_batch(meta, now_ms);
+        } else if meta.producer_epoch < entry.producer_epoch {
+            return;
+        } else if entry
+            .find_duplicate(meta.producer_epoch, meta.first_seq, meta.last_seq)
+            .is_some()
+        {
+            entry.last_updated_ms = now_ms;
             return;
         }
-        if seq.producer_epoch > entry.producer_epoch {
-            let prev_epoch = entry.producer_epoch;
-            let prev_batches = std::mem::take(&mut entry.batches);
-            if !prev_batches.is_empty() {
-                if entry.prev_epochs.len() >= MAX_PREV_EPOCHS_PER_PRODUCER {
-                    entry.prev_epochs.remove(1);
-                }
-                entry.prev_epochs.push((prev_epoch, prev_batches));
-            }
-            entry.producer_epoch = seq.producer_epoch;
-            entry.push_batch(meta, now_ms);
-        } else if seq.producer_epoch == entry.producer_epoch {
-            if entry
-                .find_duplicate(seq.producer_epoch, seq.base_sequence, last_seq)
-                .is_some()
-            {
-                entry.last_updated_ms = now_ms;
-                return;
-            }
-            entry.push_batch(meta, now_ms);
-        }
+        entry.push_batch(meta, now_ms);
     }
 }
 

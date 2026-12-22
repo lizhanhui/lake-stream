@@ -998,3 +998,114 @@ async fn oversized_single_append_on_journal_s3_returns_payload_too_large_before_
 
     let _ = std::fs::remove_file(&jpath);
 }
+
+#[tokio::test]
+async fn mixed_journal_chunks_preserve_standalone_limits_and_sequence_positions() {
+    let jpath = std::env::temp_dir().join(format!(
+        "en-mixed-{}-{}.ring",
+        std::process::id(),
+        common::producer_state::unix_now_ms()
+    ));
+    let store = Arc::new(ExtentNodeStore::new());
+    let sink = Arc::new(ExtentNodeJournalSink::new(&store));
+    let cfg = JournalConfig {
+        path: jpath.clone(),
+        size_bytes: 4 * 1024 * 1024,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let (engine, _) = JournalEngine::open_and_replay(cfg, sink).unwrap();
+    let engine = Arc::new(engine);
+    store.set_journal(Arc::clone(&engine));
+    let limit = engine.max_record_encoded_bytes();
+    let size =
+        limit - JournalRecord::append_entries_encoded_len(common::types::ENTRY_HEADER_SIZE, 0);
+    let seq = EntrySequence {
+        producer_id: 55,
+        producer_epoch: 0,
+        base_sequence: 0,
+    };
+    for queued in [false, true] {
+        let sid = StreamId(if queued { 94 } else { 93 });
+        register_journals3_primary(&store, sid.0, 1, 1, 1, 128 * 1024).await;
+        let stream = store.streams.pin().get(&sid).unwrap().clone();
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut frames = Vec::new();
+        for (request_id, sequence, n) in [
+            (1, EntrySequence::NONE, size),
+            (2, seq, 16),
+            (3, EntrySequence::NONE, 16),
+        ] {
+            let payload = Bytes::from(vec![0; n]);
+            if queued {
+                stream.in_flight().fetch_add(1, Ordering::Release);
+                stream
+                    .job_tx()
+                    .send(StreamJob::Append(AppendJob {
+                        request_id,
+                        stream_id: sid,
+                        epoch: Epoch(1),
+                        entry_count: 0,
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence,
+                        sequences: vec![],
+                        payload,
+                        response_tx: Some(tx.clone()),
+                        received_at: None,
+                    }))
+                    .unwrap();
+            } else {
+                frames.push(Frame::new(
+                    VariableHeader::Append {
+                        request_id,
+                        stream_id: sid,
+                        epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence,
+                    },
+                    Some(payload),
+                ));
+            }
+        }
+        if queued {
+            assert!(store.drain_follower_jobs(sid).await.is_empty());
+        } else {
+            assert!(
+                store
+                    .handle_append_batch(&frames, Some(&tx))
+                    .await
+                    .is_empty()
+            );
+        }
+        for offset in 0..3 {
+            let ack = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!ack.is_error_response(), "{}", ack.error_message());
+            assert_eq!(ack.offset(), Offset(offset));
+        }
+        assert_eq!(stream.max_offset(), Offset(3));
+    }
+    let mut raw = Vec::new();
+    for n in [size, 16, 16] {
+        raw.extend_from_slice(&crate::extent::encode_entry_header(n as u32, 0, 1));
+        raw.resize(raw.len() + n, 0);
+    }
+    let sequences = [EntrySequence::NONE, seq, EntrySequence::NONE];
+    let mut chunks = Vec::new();
+    store
+        .visit_journal_chunks(&raw, 3, &sequences, |_, _, _, s| chunks.push(s.to_vec()))
+        .unwrap();
+    assert_eq!(chunks, [vec![], vec![seq, EntrySequence::NONE]]);
+    let too_large = store
+        .estimate_chunked_journal_batch(&raw, 3, &[seq, EntrySequence::NONE, EntrySequence::NONE])
+        .unwrap_err();
+    assert_eq!(too_large.0, ErrorCode::PayloadTooLarge);
+    engine.shutdown();
+    let _ = std::fs::remove_file(jpath);
+}

@@ -90,6 +90,17 @@ impl DownstreamReceiver {
         self.rx.close();
     }
 
+    /// Includes reserved, unpublished permits, unlike `Receiver::len()`.
+    #[inline]
+    fn occupied_frames(&self) -> usize {
+        self.rx.max_capacity() - self.rx.capacity()
+    }
+
+    fn observe_drain(&self, before: usize) {
+        self.usage.release(0, || (before, self.occupied_frames()));
+    }
+
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.rx.len()
     }
@@ -97,8 +108,8 @@ impl DownstreamReceiver {
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<TestReceivedFrame, mpsc::error::TryRecvError> {
         let item = self.rx.try_recv()?;
-        let cur_frames = self.rx.len();
-        self.usage.on_frames_drained(cur_frames + 1, cur_frames);
+        let cur_frames = self.occupied_frames();
+        self.observe_drain(cur_frames + 1);
         Ok(TestReceivedFrame {
             frame: Some(item.frame),
             bytes: item.bytes,
@@ -110,8 +121,8 @@ impl DownstreamReceiver {
     #[cfg(test)]
     pub(crate) async fn recv(&mut self) -> Option<TestReceivedFrame> {
         let item = self.rx.recv().await?;
-        let cur_frames = self.rx.len();
-        self.usage.on_frames_drained(cur_frames + 1, cur_frames);
+        let cur_frames = self.occupied_frames();
+        self.observe_drain(cur_frames + 1);
         Some(TestReceivedFrame {
             frame: Some(item.frame),
             bytes: item.bytes,
@@ -125,14 +136,13 @@ impl Drop for DownstreamReceiver {
     fn drop(&mut self) {
         self.rx.close();
         let mut dropped_bytes = 0usize;
-        let mut dropped_frames = 0usize;
+        let prev_frames = self.occupied_frames();
         while let Ok(item) = self.rx.try_recv() {
             dropped_bytes += item.bytes;
-            dropped_frames += 1;
         }
-        if dropped_bytes != 0 || dropped_frames != 0 {
+        if dropped_bytes != 0 {
             self.usage
-                .release_bytes_with_frames(dropped_bytes, dropped_frames, 0);
+                .release(dropped_bytes, || (prev_frames, self.occupied_frames()));
         }
     }
 }
@@ -156,7 +166,7 @@ impl TestReceivedFrame {
 impl Drop for TestReceivedFrame {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            self.usage.release_bytes(self.bytes, self.cur_frames);
+            self.usage.release_bytes(self.bytes, || self.cur_frames);
         }
     }
 }
@@ -167,46 +177,40 @@ impl Drop for TestReceivedFrame {
 /// Channel slot accounting is already maintained lock-free by Tokio's bounded
 /// channel (`tx.capacity()`), so the writer only refunds bytes once per batch.
 struct WriteBatchGuard<'a> {
-    usage: &'a ShardAccounting,
+    rx: &'a mut DownstreamReceiver,
     bytes: usize,
-    cur_frames: usize,
 }
 
 impl<'a> WriteBatchGuard<'a> {
-    fn new(usage: &'a ShardAccounting) -> Self {
-        Self {
-            usage,
-            bytes: 0,
-            cur_frames: 0,
+    fn collect(
+        rx: &'a mut DownstreamReceiver,
+        first: QueuedFrame,
+        pending: &mut Vec<Frame>,
+        limit: usize,
+    ) -> Self {
+        let before = rx.occupied_frames() + 1;
+        let mut batch = Self {
+            rx,
+            bytes: first.bytes,
+        };
+        pending.clear();
+        pending.push(first.frame);
+        while pending.len() < limit
+            && let Ok(item) = batch.rx.try_recv_raw()
+        {
+            batch.bytes += item.bytes;
+            pending.push(item.frame);
         }
-    }
-
-    #[inline]
-    fn take(&mut self, item: QueuedFrame) -> Frame {
-        self.bytes += item.bytes;
-        item.frame
-    }
-
-    #[inline]
-    fn set_cur_frames(&mut self, cur_frames: usize) {
-        self.cur_frames = cur_frames;
-    }
-
-    #[inline]
-    fn finish(mut self, cur_frames: usize) {
-        if self.bytes != 0 {
-            let bytes = self.bytes;
-            self.bytes = 0;
-            self.usage.release_bytes(bytes, cur_frames);
-        }
+        batch.rx.observe_drain(before);
+        batch
     }
 }
 
 impl Drop for WriteBatchGuard<'_> {
     fn drop(&mut self) {
-        if self.bytes != 0 {
-            self.usage.release_bytes(self.bytes, self.cur_frames);
-        }
+        self.rx
+            .usage
+            .release_bytes(self.bytes, || self.rx.occupied_frames());
     }
 }
 
@@ -375,7 +379,7 @@ impl DownstreamPool {
         };
         for handle in map.values() {
             let frames = handle.tx.occupied_frames();
-            let (bytes, throttled, denials, dropped) = handle.tx.usage.snapshot(frames);
+            let (bytes, throttled, denials, dropped) = handle.tx.usage.snapshot(&handle.tx);
             stats.queued_bytes += bytes as u64;
             stats.denials += denials;
             stats.throttled_shards += u64::from(throttled);
@@ -437,12 +441,11 @@ impl DownstreamPool {
             DEFAULT_DOWNSTREAM_CHANNEL_MAX_BYTES,
         );
 
-        let usage = Arc::clone(&tx.usage);
         let addr_owned = addr.to_string();
         let shutdown_rx = self.shutdown_tx.subscribe();
         let store = Arc::clone(&self.store);
         tokio::spawn(async move {
-            downstream_writer_task(addr_owned, rx, usage, shutdown_rx, store).await;
+            downstream_writer_task(addr_owned, rx, shutdown_rx, store).await;
         });
 
         let sender = tx.clone();
@@ -488,7 +491,6 @@ async fn connect_tcp(addr: &str) -> Result<TcpStream, std::io::Error> {
 async fn downstream_writer_task(
     addr: String,
     mut rx: DownstreamReceiver,
-    usage: Arc<ShardAccounting>,
     mut shutdown_rx: broadcast::Receiver<()>,
     store: Arc<ExtentNodeStore>,
 ) {
@@ -567,23 +569,12 @@ async fn downstream_writer_task(
                 },
             };
 
-            pending_frames.clear();
-            let prev_frames = rx.len() + 1;
-            let mut batch_guard = WriteBatchGuard::new(&usage);
-            pending_frames.push(batch_guard.take(first));
-            while pending_frames.len() < MAX_WRITEV_BATCH
-                && let Ok(item) = rx.try_recv_raw()
-            {
-                pending_frames.push(batch_guard.take(item));
-            }
-            let cur_frames = rx.len();
-            usage.on_frames_drained(prev_frames, cur_frames);
-            batch_guard.set_cur_frames(cur_frames);
-
+            let batch_guard =
+                WriteBatchGuard::collect(&mut rx, first, &mut pending_frames, MAX_WRITEV_BATCH);
             let write_res =
                 write_frames_vectored(&mut write_half, &mut header_buf, &pending_frames).await;
             pending_frames.clear();
-            batch_guard.finish(rx.len());
+            drop(batch_guard);
             if let Err(e) = write_res {
                 warn!("writer to {addr} writev error: {e}");
                 break; // TCP error → reconnect
@@ -895,12 +886,14 @@ mod tests {
         assert_eq!(tx.try_send(make_frame()), Err(DownstreamSendError::Full));
         assert_eq!(tx.queued_bytes(), 1024);
 
-        let mut guard = WriteBatchGuard::new(&tx.usage);
-        let frame = guard.take(rx.try_recv_raw().unwrap());
+        let mut pending = Vec::new();
+        let first = rx.try_recv_raw().unwrap();
+        let guard = WriteBatchGuard::collect(&mut rx, first, &mut pending, 1);
+        let frame = &pending[0];
         assert_eq!(guard.bytes, 512);
         assert_eq!(frame.payload.as_ref().unwrap().len(), 512);
         assert_eq!(tx.queued_bytes(), 1024);
-        guard.finish(tx.occupied_frames());
+        drop(guard);
         assert_eq!(tx.queued_bytes(), 512);
         drop(rx);
         assert_eq!(tx.queued_bytes(), 0);
@@ -913,10 +906,8 @@ mod tests {
             tx.try_send(Frame::system_tick(StreamId(1), Epoch(1)))
                 .unwrap();
         }
-        let mut guard = WriteBatchGuard::new(&tx.usage);
-        for _ in 0..3 {
-            guard.take(rx.try_recv_raw().unwrap());
-        }
+        let first = rx.try_recv_raw().unwrap();
+        let guard = WriteBatchGuard::collect(&mut rx, first, &mut Vec::new(), 3);
         drop(guard);
         assert_eq!(tx.occupied_frames(), 1);
         assert_eq!(tx.queued_bytes(), MIN_QUEUED_FRAME_BYTES);
@@ -937,11 +928,9 @@ mod tests {
             tx.try_send(tick()).unwrap();
         }
         let mut write = Box::pin(async {
-            let mut guard = WriteBatchGuard::new(&tx.usage);
-            for _ in 0..MAX_WRITEV_BATCH {
-                guard.take(rx.try_recv_raw().unwrap());
-            }
-            guard.set_cur_frames(rx.len());
+            let first = rx.try_recv_raw().unwrap();
+            let mut pending = Vec::new();
+            let _guard = WriteBatchGuard::collect(&mut rx, first, &mut pending, MAX_WRITEV_BATCH);
             std::future::pending::<()>().await;
         });
         assert!(futures_util::poll!(&mut write).is_pending());

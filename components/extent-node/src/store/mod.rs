@@ -572,38 +572,80 @@ impl ExtentNodeStore {
             .map_or(0, |j| j.max_record_encoded_bytes())
     }
 
-    /// Compute the conservative total encoded size and max single-record encoded
-    /// size for a contiguous 16-byte-framed batch that may be split across multiple
-    /// `JournalRecord::AppendEntries` records.
-    pub(crate) fn estimate_chunked_journal_batch(
+    /// Visit the same chunk boundaries for raw-batch admission and journal encoding.
+    /// Coalesced single appends have already reserved each entry independently:
+    /// a fresh chunk must therefore cost exactly its standalone reservation.
+    fn visit_journal_chunks(
         &self,
-        raw_payload: &[u8],
+        raw: &[u8],
         entry_count: u32,
-        has_seqs: bool,
-    ) -> Result<(usize, usize), (ErrorCode, String)> {
-        let max_rec = self.journal_max_record_bytes();
-        if max_rec == 0 {
+        sequences: &[common::types::EntrySequence],
+        mut visit: impl FnMut(std::ops::Range<usize>, u32, u32, &[common::types::EntrySequence]),
+    ) -> Result<(), (ErrorCode, String)> {
+        let limit = self.journal_max_record_bytes();
+        if limit == 0 {
             return Err((
                 ErrorCode::ResourceExhausted,
                 "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
             ));
         }
-        let mut max_single = 0usize;
-        let mut pos = 0usize;
-        for _ in 0..entry_count {
-            let (len, _, _) = decode_entry_header(&raw_payload[pos..]);
-            let entry_bytes = ENTRY_HEADER_SIZE + len;
-            let single_enc =
-                JournalRecord::append_entries_encoded_len(entry_bytes, usize::from(has_seqs));
-            if single_enc > max_single {
-                max_single = single_enc;
+        debug_assert!(sequences.is_empty() || sequences.len() == entry_count as usize);
+        let mut idx = 0;
+        let mut pos = 0;
+        while idx < entry_count as usize {
+            let first = idx;
+            let start = pos;
+            let mut span = 0u32;
+            let mut sequenced = false;
+            while idx < entry_count as usize {
+                let (len, _, entry_span) = decode_entry_header(&raw[pos..]);
+                let end = pos + ENTRY_HEADER_SIZE + len;
+                // The first enabled sequence adds placeholders for earlier entries
+                // only if this entry actually fits in the current chunk.
+                let next_sequenced =
+                    sequenced || sequences.get(idx).is_some_and(|s| s.is_enabled());
+                let slots = if next_sequenced { idx + 1 - first } else { 0 };
+                let encoded = JournalRecord::append_entries_encoded_len(end - start, slots);
+                if encoded > limit {
+                    if idx == first {
+                        return Err((
+                            ErrorCode::PayloadTooLarge,
+                            format!(
+                                "single journal record ({encoded} bytes) exceeds max batch payload ({limit} bytes)"
+                            ),
+                        ));
+                    }
+                    break;
+                }
+                sequenced = next_sequenced;
+                span += entry_span;
+                pos = end;
+                idx += 1;
             }
-            pos += entry_bytes;
+            let seqs = if sequenced {
+                &sequences[first..idx]
+            } else {
+                &[]
+            };
+            visit(start..pos, (idx - first) as u32, span, seqs);
         }
-        let seq_cnt = if has_seqs { entry_count as usize } else { 0 };
-        let chunks = (raw_payload.len() / max_rec.saturating_sub(128).max(1)) + 1;
-        let total_enc = chunks * 53 + seq_cnt * 14 + raw_payload.len();
-        Ok((total_enc, max_single))
+        Ok(())
+    }
+
+    fn estimate_chunked_journal_batch(
+        &self,
+        raw: &[u8],
+        entry_count: u32,
+        sequences: &[common::types::EntrySequence],
+    ) -> Result<(usize, usize), (ErrorCode, String)> {
+        let mut total = 0;
+        let mut largest = 0;
+        self.visit_journal_chunks(raw, entry_count, sequences, |range, _, _, seqs| {
+            let encoded = JournalRecord::append_entries_encoded_len(range.len(), seqs.len());
+            total += encoded;
+            largest = largest.max(encoded);
+        })?;
+        Ok((total, largest))
     }
 
     /// Split a contiguous slice of already-framed 16-byte arena entries into one or
@@ -622,102 +664,27 @@ impl ExtentNodeStore {
         entry_count: u32,
         sequences: &[common::types::EntrySequence],
     ) -> Result<(), (ErrorCode, String)> {
-        let max_rec = self.journal_max_record_bytes();
-        if max_rec == 0 {
-            return Err((
-                ErrorCode::ResourceExhausted,
-                "JournalS3 stream requires local journal (journal_path not configured)".to_string(),
-            ));
-        }
-        let has_seqs = !sequences.is_empty() && sequences.iter().any(|s| s.is_enabled());
-        let full_seq_cnt = if has_seqs { sequences.len() } else { 0 };
-        if JournalRecord::append_entries_encoded_len(raw_arena_slice.len(), full_seq_cnt) <= max_rec
-        {
-            let mut total_span = 0u32;
-            let mut pos = 0usize;
-            for _ in 0..entry_count {
-                let (len, _, span) = decode_entry_header(&raw_arena_slice[pos..]);
-                total_span = total_span.saturating_add(span);
-                pos += ENTRY_HEADER_SIZE + len;
-            }
-            out.push(JournalRecord::AppendEntries {
-                stream_id,
-                epoch,
-                extent_id,
-                start_offset: base_offset,
-                max_offset: base_offset + total_span.saturating_sub(1) as u64,
-                start_byte_pos: base_byte_pos,
-                entry_count,
-                offset_span: total_span,
-                sequences: if has_seqs {
-                    sequences.to_vec()
-                } else {
-                    Vec::new()
-                },
-                raw_entries: raw_arena_slice.clone(),
-            });
-            return Ok(());
-        }
-
-        let mut idx = 0usize;
-        let mut pos = 0usize;
-        let mut cur_offset = base_offset;
-        while idx < entry_count as usize {
-            let chunk_start_pos = pos;
-            let chunk_start_offset = cur_offset;
-            let chunk_start_byte_pos = base_byte_pos + pos as u64;
-            let chunk_start_idx = idx;
-            let mut chunk_span = 0u32;
-            let mut chunk_count = 0u32;
-
-            while idx < entry_count as usize {
-                let (len, _, span) = decode_entry_header(&raw_arena_slice[pos..]);
-                let entry_bytes = ENTRY_HEADER_SIZE + len;
-                let next_raw_len = (pos - chunk_start_pos) + entry_bytes;
-                let next_seq_cnt = if has_seqs {
-                    (idx - chunk_start_idx) + 1
-                } else {
-                    0
-                };
-                let next_enc =
-                    JournalRecord::append_entries_encoded_len(next_raw_len, next_seq_cnt);
-                if next_enc > max_rec {
-                    if chunk_count == 0 {
-                        return Err((
-                            ErrorCode::PayloadTooLarge,
-                            format!(
-                                "single journal record ({next_enc} bytes) exceeds max batch payload ({max_rec} bytes)"
-                            ),
-                        ));
-                    }
-                    break;
-                }
-                pos += entry_bytes;
-                cur_offset += span as u64;
-                chunk_span = chunk_span.saturating_add(span);
-                chunk_count += 1;
-                idx += 1;
-            }
-
-            let chunk_seqs = if has_seqs {
-                sequences[chunk_start_idx..idx].to_vec()
-            } else {
-                Vec::new()
-            };
-            out.push(JournalRecord::AppendEntries {
-                stream_id,
-                epoch,
-                extent_id,
-                start_offset: chunk_start_offset,
-                max_offset: chunk_start_offset + chunk_span.saturating_sub(1) as u64,
-                start_byte_pos: chunk_start_byte_pos,
-                entry_count: chunk_count,
-                offset_span: chunk_span,
-                sequences: chunk_seqs,
-                raw_entries: raw_arena_slice.slice(chunk_start_pos..pos),
-            });
-        }
-        Ok(())
+        let mut offset = base_offset;
+        self.visit_journal_chunks(
+            raw_arena_slice,
+            entry_count,
+            sequences,
+            |range, count, span, seqs| {
+                out.push(JournalRecord::AppendEntries {
+                    stream_id,
+                    epoch,
+                    extent_id,
+                    start_offset: offset,
+                    max_offset: offset + u64::from(span) - 1,
+                    start_byte_pos: base_byte_pos + range.start as u64,
+                    entry_count: count,
+                    offset_span: span,
+                    sequences: seqs.to_vec(),
+                    raw_entries: raw_arena_slice.slice(range),
+                });
+                offset += u64::from(span);
+            },
+        )
     }
 
     /// Submit a best-effort non-blocking metadata record (e.g. `SealExtent`) to the

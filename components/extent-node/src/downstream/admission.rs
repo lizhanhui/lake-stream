@@ -59,7 +59,7 @@ impl PressureState {
 
 /// Cache-line-aligned per-shard admission state.
 ///
-/// Healthy `reserve()` and `release_bytes()` touch only `packed_bytes` (no mutex,
+/// Healthy `reserve()` and `release()` touch only `packed_bytes` (no mutex,
 /// no `Instant::now()`). Pressure transitions serialize on `pressure`.
 #[repr(align(64))]
 #[derive(Debug, Default)]
@@ -91,93 +91,79 @@ impl ShardAccounting {
         self.dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Snapshot `(charged_bytes, throttled, denials, dropped)`, refreshing an
-    /// elapsed grace timer if the shard is currently in slow-path tracking.
-    pub(super) fn snapshot(&self, occupied_frames: usize) -> (usize, bool, u64, u64) {
+    /// Refresh a tracked grace interval even when there are no new writes.
+    pub(super) fn snapshot(&self, tx: &DownstreamSender) -> (usize, bool, u64, u64) {
         let raw = self.packed_bytes.load(Ordering::Acquire);
-        let bytes = (raw & BYTES_MASK) as usize;
-        let throttled = if (raw & SLOW_PATH_BIT) != 0
-            || bytes >= BACKLOG_BYTES
-            || occupied_frames >= BACKLOG_FRAMES
-        {
+        let (bytes, throttled) = if raw & SLOW_PATH_BIT != 0 {
             let mut pressure = self.pressure.lock();
-            let cur_bytes = self.charged_bytes();
-            pressure.observe_if_needed(cur_bytes, occupied_frames);
-            if !pressure.needs_slow_path() {
-                self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
+            // A concurrent drain may already have ended this pressure interval.
+            let current = self.packed_bytes.load(Ordering::Acquire);
+            let bytes = (current & BYTES_MASK) as usize;
+            if current & SLOW_PATH_BIT != 0 {
+                pressure.observe_if_needed(bytes, tx.occupied_frames());
+                if !pressure.needs_slow_path() {
+                    self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
+                }
             }
-            pressure.throttled
+            (bytes, pressure.throttled)
         } else {
-            false
+            (raw as usize, false)
         };
         (bytes, throttled, self.denials(), self.dropped())
     }
 
-    /// Release charged bytes after a `writev` batch or ticket/receiver drop.
-    ///
-    /// Healthy fast path: one atomic `fetch_sub`, zero mutex acquisitions.
-    pub(super) fn release_bytes(&self, bytes: usize, cur_frames: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let prev = self.packed_bytes.fetch_sub(bytes as u64, Ordering::AcqRel);
-        if (prev & SLOW_PATH_BIT) == 0 {
-            return;
-        }
-        let prev_bytes = (prev & BYTES_MASK) as usize;
-        let mut pressure = self.pressure.lock();
-        let cur_bytes = self.charged_bytes();
-        let now = Instant::now();
-        // Observe pre-release occupancy first so an expired grace latches before
-        // subtracting drops bytes below the high mark.
-        pressure.observe(now, prev_bytes, cur_frames);
-        pressure.observe(now, cur_bytes, cur_frames);
-        if !pressure.needs_slow_path() {
-            self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
-        }
-    }
-
-    /// Release both bytes and frames when dropping unused permits or unread items.
-    pub(super) fn release_bytes_with_frames(
-        &self,
-        bytes: usize,
-        prev_frames: usize,
-        cur_frames: usize,
-    ) {
-        let prev = if bytes != 0 {
-            self.packed_bytes.fetch_sub(bytes as u64, Ordering::AcqRel)
-        } else {
-            self.packed_bytes.load(Ordering::Acquire)
-        };
-        if (prev & SLOW_PATH_BIT) == 0 {
-            return;
-        }
-        let prev_bytes = (prev & BYTES_MASK) as usize;
-        let mut pressure = self.pressure.lock();
-        let cur_bytes = self.charged_bytes();
-        let now = Instant::now();
-        pressure.observe(now, prev_bytes, prev_frames);
-        pressure.observe(now, cur_bytes, cur_frames);
-        if !pressure.needs_slow_path() {
-            self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
-        }
-    }
-
-    /// Observe a frame-count drop (e.g. after writer batch extraction) only when
-    /// the shard is actively tracking pressure (`SLOW_PATH_BIT == 1`).
+    /// Never subtract across a concurrent transition into pressure tracking.
     #[inline]
-    pub(super) fn on_frames_drained(&self, prev_frames: usize, cur_frames: usize) {
-        if (self.packed_bytes.load(Ordering::Acquire) & SLOW_PATH_BIT) == 0 {
+    fn try_release_healthy(&self, bytes: u64) -> bool {
+        let mut cur = self.packed_bytes.load(Ordering::Acquire);
+        while cur & SLOW_PATH_BIT == 0 {
+            if bytes == 0 {
+                return true;
+            }
+            match self.packed_bytes.compare_exchange_weak(
+                cur,
+                cur - bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+        false
+    }
+
+    /// Frame-only drains, write completion and unused tickets share one pressure
+    /// transition. Sample current occupancy under the lock, not before waiting.
+    #[inline]
+    pub(super) fn release(&self, bytes: usize, frames: impl FnOnce() -> (usize, usize)) {
+        if self.try_release_healthy(bytes as u64) {
             return;
         }
         let mut pressure = self.pressure.lock();
-        let cur_bytes = self.charged_bytes();
+        // Reassert the gate: another slow operation may have cleared it while
+        // we waited. Neither fast reservations nor refunds can now intervene.
+        let prev = self.packed_bytes.fetch_or(SLOW_PATH_BIT, Ordering::AcqRel);
+        let before = prev & BYTES_MASK;
+        let after = before - bytes as u64;
+        let (prev_frames, cur_frames) = frames();
         let now = Instant::now();
-        pressure.observe(now, cur_bytes, prev_frames);
-        pressure.observe(now, cur_bytes, cur_frames);
-        if !pressure.needs_slow_path() {
-            self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
-        }
+        pressure.observe(now, before as usize, prev_frames);
+        pressure.observe(now, after as usize, cur_frames);
+        let gate = if pressure.needs_slow_path() {
+            SLOW_PATH_BIT
+        } else {
+            0
+        };
+        self.packed_bytes.store(after | gate, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn release_bytes(&self, bytes: usize, occupancy: impl FnOnce() -> usize) {
+        self.release(bytes, || {
+            let frames = occupancy();
+            (frames, frames)
+        });
     }
 
     #[cfg(test)]
@@ -211,12 +197,12 @@ impl Drop for Ticket<'_> {
             let prev_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
             // Return unused Tokio channel permits before reading `cur_frames`.
             for _ in &mut self.permits {}
-            let cur_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
-            self.usage
-                .release_bytes_with_frames(self.bytes, prev_frames, cur_frames);
+            self.usage.release(self.bytes, || {
+                (prev_frames, self.tx.max_capacity() - self.tx.capacity())
+            });
         } else if self.bytes != 0 {
-            let cur_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
-            self.usage.release_bytes(self.bytes, cur_frames);
+            self.usage
+                .release_bytes(self.bytes, || self.tx.max_capacity() - self.tx.capacity());
         }
     }
 }
@@ -279,6 +265,7 @@ impl DownstreamSender {
             .packed_bytes
             .fetch_or(SLOW_PATH_BIT, Ordering::AcqRel);
         let cur_bytes = self.usage.charged_bytes();
+        let occupied_frames = self.occupied_frames();
         let prev_frames = occupied_frames.saturating_sub(frames);
         pressure.observe_if_needed(cur_bytes, prev_frames);
 
@@ -406,22 +393,61 @@ mod tests {
         // the batch takes occupancy below the high mark. Only 512 reopens it.
         tx.usage
             .set_high_since_for_test(Instant::now() - JITTER_GRACE);
+        let mut pending = Vec::new();
         for (batch, remaining) in [(256, 768), (255, 513), (1, 512)] {
-            let prev_frames = tx.occupied_frames();
-            let mut writer = super::super::WriteBatchGuard::new(&tx.usage);
-            for _ in 0..batch {
-                writer.take(rx.try_recv_raw().unwrap());
-            }
-            let cur_frames = tx.occupied_frames();
-            tx.usage.on_frames_drained(prev_frames, cur_frames);
-            assert_eq!(cur_frames, remaining);
+            let first = rx.try_recv_raw().unwrap();
+            let writer =
+                super::super::WriteBatchGuard::collect(&mut rx, first, &mut pending, batch);
+            assert_eq!(tx.occupied_frames(), remaining);
             assert_eq!(tx.queued_bytes(), (remaining + batch) * charge(0));
             assert_eq!(tx.reserve(1, charge(0), false).is_ok(), remaining == 512);
-            writer.finish(tx.occupied_frames());
+            drop(writer);
         }
         drop(rx);
         assert_eq!(tx.occupied_frames(), 0);
         assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn expired_grace_blocks_healthy_refund_until_pressure_is_observed() {
+        let (tx, _rx) = DownstreamSender::test_channel(4096);
+        let remaining = tx.reserve(1, BACKLOG_BYTES * 3 / 4, false).unwrap();
+        let refund = tx.reserve(1, BACKLOG_BYTES / 4, false).unwrap();
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
+        // A producer taking the lock before this refund must still see 8 MiB.
+        assert!(!tx.usage.try_release_healthy(refund.bytes as u64));
+        assert_eq!(tx.queued_bytes(), BACKLOG_BYTES);
+        drop(refund);
+        assert_eq!(tx.queued_bytes(), BACKLOG_BYTES * 3 / 4);
+        assert!(matches!(
+            tx.reserve(1, 64, false),
+            Err(DownstreamSendError::Full)
+        ));
+        drop(remaining);
+        assert!(tx.reserve(1, 64, false).is_ok());
+    }
+
+    #[test]
+    fn writer_counts_unpublished_permits_through_recovery() {
+        let (tx, mut rx) = DownstreamSender::test_channel(4096);
+        for _ in 0..BACKLOG_FRAMES - 1 {
+            tx.try_send(Frame::system_tick(StreamId(1), Epoch(1)))
+                .unwrap();
+        }
+        let _reserved = tx.reserve(1, charge(0), false).unwrap();
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
+        let mut pending = Vec::new();
+        for (count, left) in [(256, 768), (255, 513), (1, 512)] {
+            let first = rx.try_recv_raw().unwrap();
+            let guard = super::super::WriteBatchGuard::collect(&mut rx, first, &mut pending, count);
+            assert_eq!(tx.occupied_frames(), left);
+            assert_eq!(tx.usage.is_throttled_for_test(), left > 512);
+            drop(guard);
+            assert_eq!(rx.len(), left - 1);
+            assert_eq!(tx.reserve(1, charge(0), false).is_ok(), left == 512);
+        }
     }
 
     #[test]
@@ -457,11 +483,11 @@ mod tests {
         reservation.send(Frame::system_tick(StreamId(1), Epoch(1)));
         drop(reservation);
         assert_eq!(peers[0].queued_bytes(), 64);
-        let mut writer = super::super::WriteBatchGuard::new(&peers[0].usage);
-        writer.take(rx.try_recv_raw().unwrap());
+        let first = rx.try_recv_raw().unwrap();
+        let writer = super::super::WriteBatchGuard::collect(&mut rx, first, &mut Vec::new(), 1);
         assert_eq!(peers[0].tx.capacity(), 2);
         assert!(peers[0].reserve(1, 128, false).is_err());
-        writer.finish(peers[0].occupied_frames());
+        drop(writer);
         assert_eq!(peers[0].queued_bytes(), 0);
         drop(other);
         assert!(matches!(
@@ -496,16 +522,13 @@ mod tests {
             }
             barrier.wait();
             let mut received = 0usize;
+            let mut pending = Vec::new();
             while received < threads * per_thread {
-                let mut guard = super::super::WriteBatchGuard::new(&tx.usage);
-                while let Ok(item) = rx.try_recv_raw() {
-                    guard.take(item);
-                    received += 1;
-                    if received.is_multiple_of(64) {
-                        break;
-                    }
+                if let Ok(first) = rx.try_recv_raw() {
+                    let _guard =
+                        super::super::WriteBatchGuard::collect(&mut rx, first, &mut pending, 64);
+                    received += pending.len();
                 }
-                guard.finish(tx.occupied_frames());
             }
         });
         assert_eq!(tx.queued_bytes(), 0);
