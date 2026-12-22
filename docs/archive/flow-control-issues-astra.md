@@ -2,7 +2,7 @@
 
 **Repository:** `lake-stream` · **Branch:** `opt/flow-control-v2` · **Parent:** `9206c38` · **Review date:** 2026-12-22
 
-The reviewed commit removed a mutex from healthy replication admission, removed per-frame accounting references, and coalesced pipelined sequenced appends. This report records the failures found in that revision, why ordinary tests missed them, and how to verify the corrections. The [replication flow-control guide](plan/replication-flow-control.md) is the normative design. Line numbers below refer to `940678e`, not the corrected tree. Use `git show 940678e:<path>` to inspect that version.
+The reviewed commit removed a mutex from healthy replication admission, removed per-frame accounting references, and coalesced pipelined sequenced appends. This report records the failures found in that revision, why ordinary tests missed them, and how to verify the corrections. The [replication flow-control guide](../plan/replication-flow-control.md) is the normative design. Line numbers below refer to `940678e`, not the corrected tree. Use `git show 940678e:<path>` to inspect that version.
 
 ## Findings and evidence
 
