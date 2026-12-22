@@ -22,7 +22,7 @@ pub use header::{FixedHeader, VariableHeader};
 ///
 /// Enforced on both encode and decode so a malformed or malicious peer cannot
 /// trigger multi-gigabyte allocations from a 32-bit wire length prefix.
-pub const MAX_FRAME_BODY_LEN: usize = 64 * 1024 * 1024;
+pub use common::types::MAX_FRAME_BODY_LEN;
 
 /// A wire protocol frame.
 ///

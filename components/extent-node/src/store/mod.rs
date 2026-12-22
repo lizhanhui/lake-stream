@@ -1622,13 +1622,14 @@ impl RequestHandler for ExtentNodeStore {
         if frames.is_empty() {
             return Vec::new();
         }
-        // Single or heterogeneous batches use per-frame validation. The server
-        // normally groups by stream+client epoch, but this boundary fails safe
-        // for direct callers too.
+        // Group publication advances producer state only at the end of the
+        // turn. Validate sequenced appends individually so a pipelined batch
+        // sees its predecessor's sequence and retries cannot append twice.
         let first = &frames[0];
         if frames.len() == 1
             || frames.iter().any(|frame| {
                 frame.opcode() != Opcode::Append
+                    || matches!(frame.variable_header, VariableHeader::Append { sequence, .. } if sequence.is_enabled())
                     || frame.stream_id() != first.stream_id()
                     || frame.epoch() != first.epoch()
             })

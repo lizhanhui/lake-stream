@@ -23,7 +23,7 @@ use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::record_batch::{
     COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMeta, TOPIC_HEADER_KEY,
     decode_record_batch_to_canonical, encode_canonical_to_record_batch,
-    parse_and_validate_record_batches,
+    parse_and_validate_record_batch,
 };
 use crate::routing::{
     BindingStore, MqttPartitionStrategy, TopicFilter, kafka_topic_to_routing_filter,
@@ -243,13 +243,13 @@ impl PublishRouter {
                 );
                 if let Some(sid) = topic_info.stream_id_for_partition(part) {
                     let raw_batch = encode_mqtt_record_batch(&input, record_key, now_ms, false)?;
-                    let validated = parse_and_validate_record_batches(
+                    let validated = parse_and_validate_record_batch(
                         raw_batch.clone(),
                         topic_info.max_message_bytes.max(64) as usize,
                     )?;
                     let res = self
                         .log_manager
-                        .append_record_batches(sid, topic_info.timestamp_type, validated, None)
+                        .append_record_batch(sid, topic_info.timestamp_type, validated, None)
                         .await?;
                     self.mesh.broadcast_peers(&MeshMsg::PartitionHwmAdvance {
                         stream_id: sid,
@@ -270,10 +270,10 @@ impl PublishRouter {
             }
             let record_key = Bytes::copy_from_slice(input.topic.as_bytes());
             let raw_batch = encode_mqtt_record_batch(&input, record_key, now_ms, false)?;
-            let validated = parse_and_validate_record_batches(raw_batch.clone(), usize::MAX)?;
+            let validated = parse_and_validate_record_batch(raw_batch.clone(), usize::MAX)?;
             let res = self
                 .log_manager
-                .append_record_batches(atg_sid, TimestampType::CreateTime, validated, None)
+                .append_record_batch(atg_sid, TimestampType::CreateTime, validated, None)
                 .await?;
             canonical_stream_id = Some(atg_sid);
             canonical_offset = Some(res.base_offset as u64);
@@ -305,13 +305,13 @@ impl PublishRouter {
                     if let Some(sid) = topic_info.stream_id_for_partition(part) {
                         let raw_batch =
                             encode_mqtt_record_batch(input_ref, record_key, now_ms, is_copy)?;
-                        let validated = parse_and_validate_record_batches(
+                        let validated = parse_and_validate_record_batch(
                             raw_batch,
                             topic_info.max_message_bytes.max(64) as usize,
                         )?;
                         let res = self
                             .log_manager
-                            .append_record_batches(sid, topic_info.timestamp_type, validated, None)
+                            .append_record_batch(sid, topic_info.timestamp_type, validated, None)
                             .await?;
                         self.mesh.broadcast_peers(&MeshMsg::PartitionHwmAdvance {
                             stream_id: sid,

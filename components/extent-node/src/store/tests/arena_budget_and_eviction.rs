@@ -786,14 +786,14 @@ async fn memory_cross_stream_reclamation_preserves_active_arenas() {
 }
 
 #[tokio::test]
-async fn memory_deferred_retry_preserves_single_raw_entry_size() {
+async fn memory_deferred_retry_preserves_framed_request_size() {
     let mut store = ExtentNodeStore::new();
     store.set_max_memory_bytes(2048);
     assert!(!register_memory(&store, 1, 0).await.is_error_response());
     let stream = store.streams.pin().get(&StreamId(1)).unwrap().clone();
     let pin = store.arena_budget.try_reserve(1500).unwrap();
     let mut leader = stream.try_acquire_leader(1).ok().unwrap();
-    leader.with_state_mut(|state| state.require_append(1, 400));
+    leader.with_state_mut(|state| state.require_framed_append(400));
     let _ = leader.finish();
     assert!(matches!(
         store.seal_and_create(StreamId(1), SealReason::ExtentFull),
@@ -829,4 +829,65 @@ async fn memory_delete_releases_window_inline_even_with_external_stream_ref() {
     // Must release immediately on the inline delete path, before `held_ref` drops.
     assert_eq!(store.arena_budget.minimum_windows(), 0);
     drop(held_ref);
+}
+
+#[tokio::test]
+async fn whole_batch_grows_successor_beyond_normal_tier_without_splitting() {
+    for class in [StorageClass::Memory, StorageClass::S3] {
+        let store = ExtentNodeStore::new();
+        let sid = StreamId(501);
+        let mut config = test_config(sid.0, 1);
+        config.storage_class = class;
+        config.policy.min_capacity = 256;
+        config.policy.max_capacity = 2048;
+        config.policy.scale_factor = 2;
+        let reg = Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 1,
+                extent_id: ExtentId(1),
+                role: 0,
+                start_offset: Offset(0),
+                config,
+                replica_addrs: vec![],
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+                producer_state: None,
+            },
+            None,
+        );
+        assert!(
+            !store
+                .handle_frame(reg, None)
+                .await
+                .unwrap()
+                .is_error_response()
+        );
+        let stream = store.streams.pin().get(&sid).unwrap().clone();
+        let request = |size| {
+            let data = vec![1u8; size];
+            Frame::new(
+                VariableHeader::AppendBatch {
+                    request_id: 2,
+                    stream_id: sid,
+                    epoch: Epoch(0),
+                    entry_count: 2,
+                    sequences: vec![],
+                },
+                Some(pack_test_batch_entries(&[(&data, 0, 3), (&data, 0, 5)])),
+            )
+        };
+        // Each entry fits individually. Together they exceed the maximum by two bytes.
+        let err = store.handle_frame(request(1009), None).await.unwrap();
+        assert_eq!(err.error_code(), ErrorCode::PayloadTooLarge as u16);
+        assert_eq!(stream.max_offset(), Offset(0));
+        assert_eq!(stream.mutable_extent_id(), Some(ExtentId(1)));
+        let ack = store.handle_frame(request(1008), None).await.unwrap();
+        assert!(!ack.is_error_response(), "{}", ack.error_message());
+        assert_eq!(ack.extent_id(), ExtentId(2));
+        assert_eq!(stream.max_offset(), Offset(8));
+        let view = stream.view();
+        let active = view.extents.last().unwrap();
+        assert_eq!(active.capacity(), 2048);
+        assert_eq!(active.bytes_written(), 2048);
+    }
 }

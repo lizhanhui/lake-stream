@@ -184,27 +184,20 @@ impl StreamWriterState {
         }
     }
 
-    /// Ordinary entries are unframed. A raw batch already contains headers;
-    /// only multi-entry batches can split across multiple successors.
-    pub(crate) fn require_append(&mut self, entries: u32, bytes: usize) {
-        match entries {
-            0 => self.require_entry(bytes),
-            1 => self.require_entry(bytes.saturating_sub(crate::extent::ENTRY_HEADER_SIZE)),
-            _ => self.rollover_floor = 0,
-        }
+    /// The entire validated request must fit the successor. Packed batches
+    /// already contain the universal header for every entry.
+    pub(crate) fn require_framed_append(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.max_extent_capacity as usize);
+        self.rollover_floor = bytes as u32;
     }
 
-    /// Carry the offending entry's framed size across a deferred rollover.
     pub(crate) fn require_entry(&mut self, payload: usize) {
-        self.rollover_floor =
-            u32::try_from(payload.saturating_add(crate::extent::ENTRY_HEADER_SIZE))
-                .unwrap_or(u32::MAX)
-                .min(self.max_extent_capacity);
+        self.require_framed_append(payload + crate::extent::ENTRY_HEADER_SIZE);
     }
 
     pub(super) fn memory_target(&self, budget: &ArenaBudget, requested: u32) -> u32 {
         if self.memory_window.is_none() || self.min_extent_capacity == 0 {
-            return requested;
+            return requested.max(self.rollover_floor);
         }
         let peers = self
             .replica

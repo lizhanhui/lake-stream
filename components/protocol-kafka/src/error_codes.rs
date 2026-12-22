@@ -12,6 +12,9 @@ pub const REQUEST_TIMED_OUT: i16 = 7;
 pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
 pub const NOT_COORDINATOR: i16 = 16;
 pub const INVALID_TOPIC_EXCEPTION: i16 = 17;
+pub const MESSAGE_TOO_LARGE: i16 = 10;
+pub const UNSUPPORTED_COMPRESSION_TYPE: i16 = 76;
+pub const INVALID_RECORD: i16 = 87;
 pub const RECORD_LIST_TOO_LARGE: i16 = 18;
 pub const INVALID_REQUIRED_ACKS: i16 = 21;
 pub const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
@@ -59,7 +62,9 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::InvalidTopic { .. } => INVALID_TOPIC_EXCEPTION,
         BrokerError::InvalidConfig { .. } => INVALID_CONFIG,
         BrokerError::InvalidRecordBatch { .. } => CORRUPT_MESSAGE,
-        BrokerError::RecordListTooLarge { .. } => RECORD_LIST_TOO_LARGE,
+        BrokerError::MessageTooLarge { .. } => MESSAGE_TOO_LARGE,
+        BrokerError::InvalidBatchCount { .. } => INVALID_RECORD,
+        BrokerError::UnsupportedCompression { .. } => UNSUPPORTED_COMPRESSION_TYPE,
         BrokerError::OffsetOutOfRange { .. } => OFFSET_OUT_OF_RANGE,
         BrokerError::FetchMetadataTimeout { .. } => REQUEST_TIMED_OUT,
         BrokerError::NotCoordinator { .. } => NOT_COORDINATOR,
@@ -105,6 +110,28 @@ mod tests {
     };
 
     use common::types::{Epoch, ExtentId, StreamId};
+
+    #[test]
+    fn produce_rejections_have_distinct_wire_codes() {
+        assert_eq!(
+            broker_error_to_kafka_code(&broker_core::errors::InvalidBatchCountSnafu.build()),
+            87
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(&broker_core::errors::UnsupportedCompressionSnafu.build()),
+            76
+        );
+        assert_eq!(
+            broker_error_to_kafka_code(
+                &broker_core::errors::MessageTooLargeSnafu {
+                    actual_bytes: 1025usize,
+                    max_bytes: 1024usize
+                }
+                .build()
+            ),
+            10
+        );
+    }
 
     #[test]
     fn readiness_deadline_but_not_internal_errors_is_retriable() {
@@ -233,13 +260,13 @@ mod tests {
 
         assert_eq!(
             broker_error_to_kafka_code(
-                &broker_core::errors::RecordListTooLargeSnafu {
+                &broker_core::errors::MessageTooLargeSnafu {
                     actual_bytes: 2_000_000usize,
                     max_bytes: 1_048_576usize,
                 }
                 .build()
             ),
-            RECORD_LIST_TOO_LARGE
+            MESSAGE_TOO_LARGE
         );
         assert_eq!(
             broker_error_to_kafka_code(&BrokerError::from(

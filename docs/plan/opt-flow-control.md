@@ -449,7 +449,7 @@ The drain path already walks jobs to form a same-epoch run. It currently uses `M
 2. Subtract only entries already passed before the first eligible new entry; retain the same conservative remainder as today. Compute the 64-byte charge floor **once per actual grouped frame**, not per constituent. Include any init as a separate charge and slot.
 3. For a retry on a new extent or changed run boundary recompute the correct remaining suffix. Earlier skipped duplicates, errors and previously published entries cannot be charged again. If no new work remains, do not reserve.
 4. Do not reuse a post-commit metric sum for a pre-mutation decision. The sum over committed payload lengths excludes headers and arrives too late. If grouped input has no equivalent earlier pass, leave its current bounded scan alone.
-5. Leave [split planning](../../components/extent-node/src/store/append/split_batch.rs) separate. A split's per-entry forwards, individual floors, checksums and successor init controls are not equivalent to one grouped frame.
+5. Leave split planning (historical; removed by the [single-extent contract](record-batch-no-split.md)) separate. A split's per-entry forwards, individual floors, checksums and successor init controls are not equivalent to one grouped frame.
 
 Example: sixteen 1 KiB payloads with 16-byte entry headers require `16 × (1,024 + 16) = 16,640` bytes for one grouped payload. The run wire estimate is `16 × (1,024 + 16 + 32) = 17,152`. After a three-entry skipped prefix the remaining grouped payload estimate is 13,520 bytes, not 17,152 or 13,312. Add a separate 64-byte init only when needed.
 

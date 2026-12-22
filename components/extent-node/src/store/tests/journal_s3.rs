@@ -40,8 +40,16 @@ async fn register_journals3_primary(
     );
 }
 
+#[test]
+fn default_journal_holds_a_maximum_kafka_batch_with_sequence() {
+    let framed = 1_048_588 + common::types::ENTRY_HEADER_SIZE;
+    let required =
+        journal::BATCH_HEADER_SIZE + journal::JournalRecord::append_entries_encoded_len(framed, 1);
+    assert!(JournalConfig::default().max_batch_bytes >= required);
+}
+
 #[tokio::test]
-async fn journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks() {
+async fn journal_s3_group_and_whole_batch_rollover_gate_acks() {
     let unique = format!(
         "en-store-journal-{}-{}.ring",
         std::process::id(),
@@ -98,8 +106,7 @@ async fn journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks() {
     let previous_writes = engine.stats().writes_total.load(Ordering::Relaxed);
     assert!(previous_writes >= 2);
 
-    // Register RF=1 JournalS3 stream with 16 KiB extent capacity so an AppendBatch
-    // larger than 16 KiB exercises `split_batch.rs`.
+    // A complete six-entry batch fits a fresh 16 KiB extent, but not its current tail.
     register_journals3_primary(&store, 42, 1, 1, 1, 16 * 1024).await;
 
     // Concurrent retries must not emit another initializer.
@@ -153,11 +160,10 @@ async fn journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks() {
         "handle_append_batch_inner must emit InitExtent + AppendEntries (got {writes_after_batch})"
     );
 
-    // 2. AppendBatch exceeding 16 KiB extent capacity exercises `split_batch.rs`
-    //    and must journal every entry across rollovers + gate final ACK on journal.
+    // 2. 6 × 2516 bytes will roll over after the 4 × 528 bytes above.
     let mut raw = Vec::new();
     for i in 0..6u32 {
-        let payload = vec![b'b' + (i as u8); 4000];
+        let payload = vec![b'b' + (i as u8); 2500];
         raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         raw.extend_from_slice(&0u64.to_be_bytes());
         raw.extend_from_slice(&1u32.to_be_bytes());
@@ -176,21 +182,41 @@ async fn journal_s3_append_batch_inner_and_split_batch_journal_and_gate_acks() {
     let immediate = store.handle_append(batch_frame, Some(&tx)).await;
     assert!(
         immediate.is_none(),
-        "split_batch on RF=1 JournalS3 must gate ACK on journal durability"
+        "whole batch on RF=1 JournalS3 must gate ACK on journal durability"
     );
-    let split_ack = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+    let batch_ack = tokio::time::timeout(Duration::from_secs(3), rx.recv())
         .await
-        .expect("timed out waiting for split_batch AppendBatchAck")
+        .expect("timed out waiting for whole batch AppendBatchAck")
         .expect("channel closed");
     assert!(
-        !split_ack.is_error_response(),
-        "split_batch failed: {}",
-        split_ack.error_message()
+        !batch_ack.is_error_response(),
+        "whole batch failed: {}",
+        batch_ack.error_message()
     );
     assert!(
         engine.stats().writes_total.load(Ordering::Relaxed) > writes_after_batch,
-        "split_batch must submit journal records for rolled-over entries"
+        "whole batch must submit journal records for rolled-over entries"
     );
+
+    assert_eq!(batch_ack.extent_id(), ExtentId(2));
+    let oversized = Frame::new(
+        VariableHeader::AppendBatch {
+            request_id: 101,
+            stream_id: StreamId(42),
+            epoch: Epoch(1),
+            entry_count: 2,
+            sequences: vec![],
+        },
+        Some(pack_test_batch_entries(&[
+            (&[0; 8192], 0, 1),
+            (&[1; 8192], 0, 1),
+        ])),
+    );
+    let rejected = store.handle_append(oversized, None).await.unwrap();
+    assert_eq!(rejected.error_code(), ErrorCode::PayloadTooLarge as u16);
+    let stream = store.streams.pin().get(&StreamId(42)).unwrap().clone();
+    assert_eq!(stream.mutable_extent_at_epoch(Epoch(1)), Some(ExtentId(2)));
+    assert_eq!(stream.max_offset(), Offset(10));
 
     // 3. QueryOffset on RF=1 JournalS3 returns durable HWM (10 = 4 + 6).
     let qo = store.handle_query_offset(Frame::new(

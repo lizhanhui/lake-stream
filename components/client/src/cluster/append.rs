@@ -290,8 +290,8 @@ impl ClusterClient {
         }))
     }
 
-    /// Append a batch of variable-stride entries to `stream_id`, notifying `on_enqueued`
-    /// immediately after the first attempt's `AppendBatch` frame enters `StreamClient`'s FIFO
+    /// Append one bounded unit of variable-stride entries (never split across extents), notifying `on_enqueued`
+    /// immediately after the first attempt's append frame enters `StreamClient`'s FIFO
     /// TCP writer channel (so pipelined Kafka `ProduceRequest`s preserve strict arrival order
     /// without waiting for quorum ACKs).
     pub async fn append_entries(

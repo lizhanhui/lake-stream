@@ -169,10 +169,6 @@ impl DownstreamSender {
         Ok(())
     }
 
-    pub(crate) fn can_fit_split(&self, frames: usize, bytes: usize) -> bool {
-        frames <= self.tx.max_capacity() && bytes <= self.max_bytes
-    }
-
     pub(crate) fn record_control_drop(&self) {
         self.usage.lock().dropped += 1;
     }

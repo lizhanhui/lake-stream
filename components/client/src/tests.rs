@@ -30,11 +30,9 @@ fn maps_not_primary_response_to_domain_error() {
     ));
 }
 
-/// CARBON-014: When concurrent `append()` calls are coalesced by `writer_task`
-/// into `PendingWaiter::Coalesced` and subsequently time out on an unresponsive
-/// server, `inner.pending` must be cleaned up instead of leaking entries forever.
+/// A timed out request must not leak its waiter, even when sharing a writev.
 #[tokio::test]
-async fn coalesced_append_timeout_cleans_pending_map() {
+async fn pipelined_append_timeout_cleans_pending_map() {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -75,7 +73,7 @@ async fn coalesced_append_timeout_cleans_pending_map() {
     let remaining = client.pending_len();
     assert_eq!(
         remaining, 0,
-        "CARBON-014: inner.pending must have 0 leaked entries after coalesced append timeouts"
+        "CARBON-014: inner.pending must have 0 leaked entries after pipelined append timeouts"
     );
 
     blackhole.abort();
@@ -553,4 +551,92 @@ async fn read_reseeks_when_rollover_metadata_lags_committed_tail() {
     assert!(client.read(sid, Offset(64), 1).await.unwrap().is_empty());
     manager.await.unwrap();
     node.await.unwrap();
+}
+
+#[tokio::test]
+async fn one_entry_is_unpacked_and_releases_gate_before_ack() {
+    use common::types::{EntrySequence, Offset};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::codec::FrameCodec;
+    use rpc::frame::VariableHeader;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::Framed;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let timeout = Duration::from_secs(2);
+    let client = StreamClient::connect(
+        &listener.local_addr().unwrap().to_string(),
+        timeout,
+        timeout,
+    )
+    .await
+    .unwrap();
+    let mut io = Framed::new(listener.accept().await.unwrap().0, FrameCodec);
+    let (gate, ready) = tokio::sync::oneshot::channel();
+    let sequence = EntrySequence {
+        producer_id: 11,
+        producer_epoch: 2,
+        base_sequence: 17,
+    };
+    let entries = [crate::AppendEntryInput {
+        payload: Bytes::from_static(b"encoded batch"),
+        offset_span: 1000,
+        timestamp_ms: 12,
+        sequence: Some(sequence),
+    }];
+    let (ack, ()) = tokio::join!(
+        client.append_entries(StreamId(3), Epoch(7), &entries, Some(gate)),
+        async {
+            tokio::time::timeout(timeout, ready).await.unwrap().unwrap();
+            let req = tokio::time::timeout(timeout, io.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let VariableHeader::Append {
+                request_id,
+                stream_id,
+                epoch,
+                offset_span,
+                timestamp_ms,
+                sequence: actual,
+            } = req.variable_header
+            else {
+                panic!("expected a single Append")
+            };
+            assert_eq!(
+                (stream_id, epoch, offset_span, timestamp_ms, actual),
+                (StreamId(3), Epoch(7), 1000, 12, sequence)
+            );
+            assert_eq!(req.payload.unwrap(), entries[0].payload);
+            io.send(Frame::new(
+                VariableHeader::AppendAck {
+                    request_id,
+                    stream_id,
+                    epoch,
+                    extent_id: ExtentId(4),
+                    offset: Offset(42000),
+                    offset_span,
+                    timestamp_ms: 123,
+                    trim_offset: 10,
+                },
+                None,
+            ))
+            .await
+            .unwrap();
+        }
+    );
+    assert_eq!(
+        ack.unwrap(),
+        crate::AppendBatchResult {
+            base_offset: Offset(42000),
+            entry_count: 1,
+            offset_span: 1000,
+            timestamp_ms: 123,
+            extent_id: ExtentId(4),
+            epoch: Epoch(7),
+            trim_offset: 10
+        }
+    );
+    assert_eq!(client.pending_len(), 0);
 }

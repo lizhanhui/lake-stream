@@ -46,7 +46,7 @@ Use a single big-endian entry layout everywhere (`AppendBatch`, `Extent` arena, 
   - `offset_span >= 1` (`0` rejected with `InvalidFrame`). Normal/MQTT records use `offset_span = 1`; Kafka `RecordBatch`es use `offset_span = lastOffsetDelta + 1`.
   - On ingest (`Append` / `AppendBatch`), timestamp handling is governed strictly by the stream's configured `TimestampType` (see [`timestamp-type.md`](timestamp-type.md)): `LogAppendTime` streams stamp monotonic server time on every entry (overwriting client timestamps), whereas `CreateTime` streams preserve client-supplied timestamps verbatim (including `0` and out-of-order values).
 - **Hot-path benefit for `AppendBatch`**:
-  - `StreamClient`'s zero-linger auto-coalescer can seamlessly coalesce `append` and `append_entry` (`offset_span`, `timestamp_ms`) requests into a single `AppendBatch` frame, dispatching per-waiter timestamps based on `AppendBatchAck.timestamp_type`.
+  - Independent `Append` frames share vectored writes but retain separate request IDs. The EN groups compatible entries; explicit `AppendBatch` submissions must fit a single extent. See [single-extent appends](record-batch-no-split.md).
   - Primary `append_entries_batch` performs a single contiguous `memcpy` into the arena — with zero header rewrites on `CreateTime` streams, and stamping `batch_timestamp_ms` in-place on all entries for `LogAppendTime` streams before CRC32/replication.
 
 ### 2. Heap-Allocated 4 KiB Byte-Sparse Dual `SparseExtentIndex` (No `mmap`)
@@ -131,7 +131,7 @@ Update [`components/extent-node/src/s3_codec.rs`](../../components/extent-node/s
    - Cleanly update `S3ExtentFooter` (`offset_span`, `entry_count`), `ExtentFlushSnapshot` (`byte_end_for_offset` DR trimming), and 16-byte Data Block encode/decode in [`components/extent-node/src/s3_codec.rs`](../../components/extent-node/src/s3_codec.rs).
    - Update `S3ReadCache` (`CachedRecord`, floor-aligned `read_extent_by_key` with `max_offset`/`max_bytes`, and out-of-order `CreateTime` intra-block scan in `lookup_timestamp_by_key`) in [`components/extent-node/src/s3_reader.rs`](../../components/extent-node/src/s3_reader.rs).
 5. **Client Library (`StreamClient` & `ClusterClient`)**
-   - Update [`components/client/src/lib.rs`](../../components/client/src/lib.rs) in place: universal 16-byte `AppendBatch` auto-coalescer & `ReadResp` decoder, `append_entry` / `read_bytes` APIs, `max_offset = extent_info.end_offset` for non-Active extents (`ISSUE5-001`), and `last.next_offset()` multi-extent advancement.
+   - Update [`components/client/src/lib.rs`](../../components/client/src/lib.rs) in place: universal 16-byte `AppendBatch` encoder & `ReadResp` decoder, `append_entry` / `read_bytes` APIs, `max_offset = extent_info.end_offset` for non-Active extents (`ISSUE5-001`), and `last.next_offset()` multi-extent advancement.
 6. **Tests, Benchmarks & Docs**
    - Update existing tests/examples/benches directly in place (zero compat shims).
    - Add targeted unit & integration tests covering: mixed `offset_span` (1, 10, 500, >65535), mid-batch floor-aligned hot RAM + cold S3 reads, `max_offset` / `max_bytes` clamping on sealed/DR extents, `RF=2`/`RF=3` replication + failover reconciliation with variable-stride entries, out-of-order `CreateTime` + `LogAppendTime` timestamp lookups across 4 KiB RAM spans and 128 KiB S3 Data Blocks, and `SparseExtentIndex` reset/recycle safety.

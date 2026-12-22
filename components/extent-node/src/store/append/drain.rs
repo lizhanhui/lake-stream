@@ -213,7 +213,8 @@ impl ExtentNodeStore {
 
             while idx < batch_len {
                 let job = &batch[idx];
-                if job.entry_count == 0 && job.offset_span > 0 {
+                // A producer's next sequence depends on committing the preceding job.
+                if job.entry_count == 0 && job.offset_span > 0 && !job.sequence.is_enabled() {
                     const MAX_COALESCED_RUN_WIRE_BYTES: usize = 8 * 1024 * 1024;
                     const MAX_COALESCED_RUN_JOBS: usize = 1024;
                     const PER_ENTRY_WIRE_OVERHEAD: usize = ENTRY_HEADER_SIZE + 32;
@@ -221,11 +222,13 @@ impl ExtentNodeStore {
                     let run_epoch = job.epoch;
                     let mut run_wire_bytes =
                         PER_ENTRY_WIRE_OVERHEAD.saturating_add(job.payload.len());
+                    let mut run_span = job.offset_span;
                     let mut run_end = idx + 1;
                     while run_end < batch_len
                         && run_end - idx < MAX_COALESCED_RUN_JOBS
                         && batch[run_end].entry_count == 0
                         && batch[run_end].offset_span > 0
+                        && !batch[run_end].sequence.is_enabled()
                         && batch[run_end].epoch == run_epoch
                     {
                         let next_bytes =
@@ -234,6 +237,10 @@ impl ExtentNodeStore {
                         {
                             break;
                         }
+                        let Some(span) = run_span.checked_add(batch[run_end].offset_span) else {
+                            break;
+                        };
+                        run_span = span;
                         run_wire_bytes += next_bytes;
                         run_end += 1;
                     }
@@ -418,10 +425,6 @@ impl ExtentNodeStore {
                     }
                     AppendOutcome::ExtentFull => {
                         if just_sealed && idx == cursor {
-                            if job.entry_count > 1 {
-                                extent_full_at = Some(idx);
-                                break;
-                            }
                             let err = Frame::append_ack_error(
                                 job.request_id,
                                 job.stream_id,
@@ -448,32 +451,9 @@ impl ExtentNodeStore {
             }
 
             if let Some(index) = extent_full_at {
-                if just_sealed && index == cursor && batch[index].entry_count > 1 {
-                    let job = &batch[index];
-                    let mut extra: SmallVec<[SealOutcome; 2]> = SmallVec::new();
-                    let (_, outcome) = self.append_split_raw_batch(
-                        stream,
-                        state,
-                        job.request_id,
-                        job.stream_id,
-                        job.epoch,
-                        job.entry_count,
-                        &job.sequences,
-                        &job.payload,
-                        job.response_tx.as_ref(),
-                        &mut extra,
-                        job.received_at,
-                    );
-                    notifications.extend(extra);
-                    if outcome == AppendOutcome::DownstreamDenied {
-                        deny_suffix(stream, &batch[index + 1..]);
-                        return;
-                    }
-                    cursor = index + 1;
-                    just_sealed = false;
-                    continue;
+                if batch[index].entry_count == 0 {
+                    state.require_entry(batch[index].payload.len());
                 }
-                state.require_append(batch[index].entry_count, batch[index].payload.len());
                 let seal_outcome =
                     self.seal_and_create_on_stream(stream, state, SealReason::ExtentFull);
                 match seal_outcome {
@@ -547,7 +527,8 @@ impl ExtentNodeStore {
         {
             view = stream.view_full();
         }
-        let max_cap = view.max_extent_capacity;
+        let max_cap =
+            (view.max_extent_capacity as usize).min(common::types::max_framed_append_bytes(0));
         let ts_type = view.timestamp_type;
         let trim_offset = view.trim_offset;
         let mut log_append_ts = None;
@@ -657,7 +638,7 @@ impl ExtentNodeStore {
                 }
             }
 
-            if max_cap > 0 && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap as usize {
+            if max_cap > 0 && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap {
                 deferred_events.push(DeferredJobEvent::Error {
                     job_idx,
                     frame: Box::new(Frame::append_ack_error(
@@ -666,7 +647,7 @@ impl ExtentNodeStore {
                         epoch,
                         ExtentId(0),
                         ErrorCode::PayloadTooLarge,
-                        "payload exceeds max_extent_capacity",
+                        "payload exceeds extent or RPC capacity",
                     )),
                 });
                 continue;

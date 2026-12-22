@@ -44,7 +44,7 @@ pub struct JournalConfig {
     pub size_bytes: u64,
     /// Maximum concurrent in-flight `io_uring` `WriteFixed` operations (default: `64`).
     pub io_depth: usize,
-    /// Maximum 4 KiB-aligned group-commit batch buffer size in bytes (default: `512 KiB`).
+    /// Maximum 4 KiB-aligned group-commit batch buffer size in bytes (default: `1028 KiB`).
     pub max_batch_bytes: usize,
     /// Prefer `O_DIRECT` (falls back automatically on filesystems like `tmpfs`).
     pub direct_io: bool,
@@ -67,7 +67,7 @@ impl Default for JournalConfig {
             path: PathBuf::new(),
             size_bytes: 10 * 1024 * 1024 * 1024, // 10 GiB
             io_depth: 64,
-            max_batch_bytes: 512 * 1024, // 512 KiB
+            max_batch_bytes: common::config::DEFAULT_JOURNAL_MAX_BATCH_BYTES,
             direct_io: true,
             reclaim_high_watermark_ratio: 0.80,
             force_disable_rwf_dsync: false,

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use broker_core::BrokerContext;
 use broker_core::errors::BrokerError;
-use broker_core::record_batch::{ValidatedRecordBatch, parse_and_validate_record_batches};
+use broker_core::record_batch::{ValidatedRecordBatch, validate_produce_batch};
 use common::errors::StorageError;
 use futures_util::future;
 use kafka_protocol::messages::produce_response::{PartitionProduceResponse, TopicProduceResponse};
@@ -99,7 +99,7 @@ pub async fn handle_produce(
     }
 
     // Wait for the preceding pipelined `ProduceRequest` on this TCP connection to finish
-    // enqueuing its `AppendBatch` frame(s) onto `StreamClient::write_tx`, then release the
+    // enqueuing its append frame(s) onto `StreamClient::write_tx`, then release the
     // next `ProduceRequest` immediately once our frames are enqueued (before awaiting ACKs).
     let gate_release = match produce_gate {
         Some(ProduceEnqueueGate { wait, release }) => {
@@ -112,7 +112,7 @@ pub async fn handle_produce(
     };
 
     // Resolve topics & validate RecordBatches in deterministic arrival order while holding
-    // `gate_release`, then release `gate_release` as soon as all `AppendBatch` frames have
+    // `gate_release`, then release `gate_release` as soon as all `Append` frames have
     // been pushed onto `StreamClient`'s FIFO writer channel.
     struct PreparedPartition {
         topic_idx: usize,
@@ -121,7 +121,7 @@ pub async fn handle_produce(
             (
                 Arc<broker_core::catalog::TopicInfo>,
                 common::types::StreamId,
-                Vec<ValidatedRecordBatch>,
+                ValidatedRecordBatch,
             ),
             PartitionProduceResponse,
         >,
@@ -183,7 +183,7 @@ pub async fn handle_produce(
                         outcome: Err(build_partition_error(
                             api_version,
                             partition_index,
-                            error_codes::CORRUPT_MESSAGE,
+                            error_codes::INVALID_RECORD,
                             -1,
                             Some("empty produce records".to_string()),
                         )),
@@ -193,7 +193,7 @@ pub async fn handle_produce(
             };
 
             let max_bytes = topic.max_message_bytes.max(64) as usize;
-            let batches = match parse_and_validate_record_batches(raw_records, max_bytes) {
+            let batch = match validate_produce_batch(raw_records, max_bytes, api_version) {
                 Ok(b) => b,
                 Err(e) => {
                     let code = error_codes::broker_error_to_kafka_code(&e);
@@ -221,7 +221,7 @@ pub async fn handle_produce(
 
             // Idempotent producer batches require acknowledgement (Kafka forbids acks=0 with
             // enable.idempotence=true); drop without appending or emitting a wire response.
-            if acks == 0 && batches.iter().any(ValidatedRecordBatch::is_idempotent) {
+            if acks == 0 && batch.is_idempotent() {
                 warn!(
                     "broker={} dropping idempotent Produce with acks=0 on topic='{}' partition={}",
                     ctx.registry.local().broker_id,
@@ -245,7 +245,7 @@ pub async fn handle_produce(
             prepared.push(PreparedPartition {
                 topic_idx,
                 partition_index,
-                outcome: Ok((topic, stream_id, batches)),
+                outcome: Ok((topic, stream_id, batch)),
             });
         }
     }
@@ -259,7 +259,7 @@ pub async fn handle_produce(
         single_gate_tx = gate_release;
     } else if let Some(release) = gate_release {
         // Release the connection enqueue gate as soon as all partitions in this ProduceRequest
-        // have pushed their AppendBatch frames onto StreamClient::write_tx.
+        // have pushed their Append frames onto StreamClient::write_tx.
         let (txs, rxs): (Vec<_>, Vec<_>) =
             (0..valid_count).map(|_| oneshot::channel::<()>()).unzip();
         tokio::spawn(async move {
@@ -339,13 +339,13 @@ async fn execute_prepared_partition(
         (
             Arc<broker_core::catalog::TopicInfo>,
             common::types::StreamId,
-            Vec<ValidatedRecordBatch>,
+            ValidatedRecordBatch,
         ),
         PartitionProduceResponse,
     >,
     on_enqueued: Option<oneshot::Sender<()>>,
 ) -> PartitionProduceResponse {
-    let (topic, stream_id, batches) = match outcome {
+    let (topic, stream_id, batch) = match outcome {
         Ok(v) => v,
         Err(err_resp) => {
             drop(on_enqueued);
@@ -356,12 +356,7 @@ async fn execute_prepared_partition(
     let mut effective_stream_id = stream_id;
     let mut append_res = ctx
         .log_manager
-        .append_record_batches(
-            stream_id,
-            topic.timestamp_type,
-            batches.clone(),
-            on_enqueued,
-        )
+        .append_record_batch(stream_id, topic.timestamp_type, batch.clone(), on_enqueued)
         .await;
 
     // KB-004: If the stream was deleted/recreated by another broker while cached,
@@ -378,10 +373,18 @@ async fn execute_prepared_partition(
             && fresh_sid != stream_id
         {
             effective_stream_id = fresh_sid;
-            append_res = ctx
-                .log_manager
-                .append_record_batches(fresh_sid, fresh_topic.timestamp_type, batches, None)
-                .await;
+            let max_bytes = fresh_topic.max_message_bytes.max(64) as usize;
+            append_res = if batch.raw.len() > max_bytes {
+                Err(broker_core::errors::MessageTooLargeSnafu {
+                    actual_bytes: batch.raw.len(),
+                    max_bytes,
+                }
+                .build())
+            } else {
+                ctx.log_manager
+                    .append_record_batch(fresh_sid, fresh_topic.timestamp_type, batch, None)
+                    .await
+            };
         }
     }
 

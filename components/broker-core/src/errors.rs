@@ -57,8 +57,14 @@ pub enum BrokerError {
         location: Location,
     },
 
+    #[snafu(display("expected exactly one RecordBatch per partition"))]
+    InvalidBatchCount {},
+
+    #[snafu(display("Zstandard requires Produce version 7 or later"))]
+    UnsupportedCompression {},
+
     #[snafu(display("RecordBatch size {actual_bytes} exceeds max.message.bytes ({max_bytes})"))]
-    RecordListTooLarge {
+    MessageTooLarge {
         actual_bytes: usize,
         max_bytes: usize,
         #[snafu(implicit)]

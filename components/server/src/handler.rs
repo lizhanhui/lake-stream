@@ -535,6 +535,7 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
             let batch_stream_id = frame.stream_id();
             let batch_epoch = frame.epoch();
             let mut batch_bytes = frame.payload.as_ref().map_or(0, |p| p.len());
+            let mut batch_span = frame.offset_span();
             batch.clear();
             batch.push(frame);
 
@@ -549,7 +550,9 @@ async fn serve_connection_with_deferred<H: RequestHandler>(stream: TcpStream, ha
                         let next_bytes = next.payload.as_ref().map_or(0, |p| p.len());
                         if same_append_batch(batch_stream_id, batch_epoch, &next)
                             && batch_bytes.saturating_add(next_bytes) <= MAX_COALESCED_BATCH_BYTES
+                            && let Some(span) = batch_span.checked_add(next.offset_span())
                         {
+                            batch_span = span;
                             batch_bytes += next_bytes;
                             batch.push(next);
                         } else {

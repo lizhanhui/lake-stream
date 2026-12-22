@@ -387,10 +387,10 @@ async fn broadcast_replication_rf1_immediate_ack() {
     );
 }
 
-/// Test explicit `append_batch` AND concurrent pipelined single `append()` auto-coalescing
+/// Test explicit `append_batch` AND concurrent pipelined single `append()` server-side coalescing
 /// over RF=2 broadcast replication (`AppendBatch` -> `ForwardBatch` -> `Watermark` -> `AppendBatchAck`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn append_batch_and_auto_coalescing_rf2() {
+async fn append_batch_and_pipelined_singles_rf2() {
     support::init_logging("warn");
     let (primary_addr, _) = start_extent_node().await;
     let (secondary_addr, _) = start_extent_node().await;
@@ -431,7 +431,7 @@ async fn append_batch_and_auto_coalescing_rf2() {
     assert_eq!(batch_res.base_offset, Offset(0));
     assert_eq!(batch_res.entry_count, 16);
 
-    // 2. 32 concurrent single `append()` calls (exercising writer_task auto-coalescing).
+    // 2. 32 concurrent single `append()` calls (exercising writer_task server-side coalescing).
     let mut handles = Vec::with_capacity(32);
     for i in 0..32u64 {
         let c = Arc::clone(&client);
@@ -598,7 +598,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     assert_eq!(batch_read[0].timestamp_ms, 4000);
     assert_eq!(batch_read[1].timestamp_ms, 0);
 
-    // 3. Concurrent variable-stride `append_entry` calls exercising client auto-coalescing,
+    // 3. Concurrent variable-stride `append_entry` calls exercising server-side coalescing,
     //    including a CreateTime == 0 entry that must NOT be overwritten by batch_ts!
     let mut handles = Vec::new();
     for i in 0..8u32 {
@@ -835,5 +835,122 @@ async fn log_append_time_enforces_server_timestamp_over_client_values_rf2() {
             assert!(w[0].timestamp_ms > 1_700_000_000_000);
             assert!(w[1].timestamp_ms >= w[0].timestamp_ms);
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compressed_kafka_batch_survives_rf2_duplicate_and_mid_batch_read() {
+    use broker_core::record_batch::{
+        RECORD_BATCH_V2_HEADER_LEN, patch_record_batch_for_fetch, validate_produce_batch,
+    };
+    use common::types::{EntrySequence, TimestampType};
+    use kafka_protocol::records::{
+        Compression, Record, RecordBatchEncoder, RecordEncodeOptions,
+        TimestampType as KafkaTimestamp,
+    };
+    let (primary, _) = start_extent_node().await;
+    let (secondary, _) = start_extent_node().await;
+    let sid = StreamId(799);
+    for (addr, role, peers) in [
+        (&secondary, 1, vec![]),
+        (&primary, 0, vec![secondary.as_str()]),
+    ] {
+        register_extent_with_timestamp_type(
+            addr,
+            sid.0,
+            1,
+            role,
+            2,
+            TimestampType::CreateTime,
+            &peers,
+        )
+        .await;
+    }
+    let records: Vec<_> = (0..3)
+        .map(|i| Record {
+            transactional: false,
+            control: false,
+            delete_horizon: false,
+            partition_leader_epoch: 0,
+            producer_id: 123,
+            producer_epoch: 0,
+            timestamp_type: KafkaTimestamp::Creation,
+            offset: i as i64,
+            sequence: i,
+            timestamp: 100 + i as i64,
+            key: None,
+            value: Some(Bytes::from_static(b"compressed payload")),
+            headers: Default::default(),
+        })
+        .collect();
+    let mut encoded = bytes::BytesMut::new();
+    RecordBatchEncoder::encode(
+        &mut encoded,
+        &records,
+        &RecordEncodeOptions {
+            version: 2,
+            compression: Compression::Zstd,
+        },
+    )
+    .unwrap();
+    let raw = encoded.freeze();
+    let batch = validate_produce_batch(raw.clone(), raw.len(), 7).unwrap();
+    let entries = [client::AppendEntryInput {
+        payload: batch.raw,
+        offset_span: batch.offset_span,
+        timestamp_ms: batch.timestamp_ms,
+        sequence: Some(EntrySequence {
+            producer_id: batch.producer_id,
+            producer_epoch: batch.producer_epoch,
+            base_sequence: batch.base_sequence,
+        }),
+    }];
+    let writer = StreamClient::connect(&primary, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let result = writer
+            .append_entries(sid, Epoch(0), &entries, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                result.base_offset,
+                result.entry_count,
+                result.offset_span,
+                result.timestamp_ms
+            ),
+            (Offset(0), 1, 3, 102)
+        );
+    }
+    assert_eq!(writer.query_offset(sid).await.unwrap(), Offset(3));
+    for addr in [&primary, &secondary] {
+        let reader = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+            .await
+            .unwrap();
+        let read = reader.read(sid, ExtentId(1), Offset(1), 1).await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!((read[0].offset, read[0].offset_span), (Offset(0), 3));
+        assert_eq!(read[0].payload, raw);
+        let mut fetch = bytes::BytesMut::new();
+        patch_record_batch_for_fetch(
+            &read[0].payload,
+            0,
+            1,
+            TimestampType::CreateTime,
+            102,
+            &mut fetch,
+        )
+        .unwrap();
+        assert_eq!(
+            &fetch[RECORD_BATCH_V2_HEADER_LEN..],
+            &raw[RECORD_BATCH_V2_HEADER_LEN..]
+        );
+        assert_eq!(
+            validate_produce_batch(fetch.freeze(), raw.len(), 7)
+                .unwrap()
+                .record_count,
+            3
+        );
     }
 }

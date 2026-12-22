@@ -27,6 +27,9 @@ pub const DEFAULT_MIN_EXTENT_CAPACITY: u32 = 8 * 1024 * 1024;
 /// Hot streams grow up to this capacity via doubling on extent-full.
 pub const DEFAULT_MAX_EXTENT_CAPACITY: u32 = 256 * 1024 * 1024;
 
+/// One MiB plus one 4 KiB block for the Kafka, entry and journal headers.
+pub const DEFAULT_JOURNAL_MAX_BATCH_BYTES: usize = 1024 * 1024 + 4096;
+
 /// Default growth factor for adaptive extent capacity scaling.
 /// On extent-full, `next_extent_capacity = min(current * growth_factor, max)`.
 /// Higher values (e.g. 8) reach steady-state faster with fewer extent transitions,
@@ -581,7 +584,7 @@ pub struct ExtentNodeConfig {
     /// Maximum concurrent in-flight `io_uring` `WriteFixed` operations (default: `64`).
     pub journal_io_depth: usize,
 
-    /// Maximum 4 KiB-aligned group-commit batch buffer size in bytes (default: `512 KiB`).
+    /// Maximum 4 KiB-aligned group-commit batch buffer size in bytes (default: `1028 KiB`).
     pub journal_max_batch_bytes: usize,
 
     /// Use `O_DIRECT` for the local journal (default: `true`; auto-falls back on `tmpfs`).
@@ -637,7 +640,7 @@ impl Default for ExtentNodeConfig {
             journal_path: String::new(),
             journal_size_bytes: 10 * 1024 * 1024 * 1024,
             journal_io_depth: 64,
-            journal_max_batch_bytes: 512 * 1024,
+            journal_max_batch_bytes: DEFAULT_JOURNAL_MAX_BATCH_BYTES,
             journal_direct_io: true,
         }
     }

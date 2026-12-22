@@ -731,6 +731,16 @@ impl std::fmt::Display for HealReplicaAction {
 /// `[payload_len: u32 BE (4B)][timestamp_ms: u64 BE (8B)][offset_span: u32 BE (4B)]`.
 pub const ENTRY_HEADER_SIZE: usize = 16;
 
+/// RPC body ceiling, including encoded metadata and its length prefix.
+pub const MAX_FRAME_BODY_LEN: usize = 64 * 1024 * 1024;
+
+/// Reserve 1 KiB for the fixed FlatBuffers envelopes of Append, Forward and
+/// ReadResp. A packed sequence vector additionally uses 16 bytes per slot.
+/// Framed storage bytes already include ENTRY_HEADER_SIZE for each entry.
+pub const fn max_framed_append_bytes(sequence_slots: usize) -> usize {
+    (MAX_FRAME_BODY_LEN - 1024).saturating_sub(sequence_slots.saturating_mul(16))
+}
+
 /// A single stream entry returned by Read operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRecord {

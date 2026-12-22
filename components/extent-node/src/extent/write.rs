@@ -47,14 +47,12 @@ impl Extent {
     /// universally framed 16-byte-header entries
     /// (`[payload_len: u32 BE][timestamp_ms: u64 BE][offset_span: u32 BE][payload]...`)
     /// whose total byte length equals `raw_entries.len()`, every `offset_span >= 1`,
-    /// total offset span fits in `u32`, and (when `max_entry_bytes` is `Some(cap)`)
-    /// every entry's header+payload fits in `cap`.
+    /// total offset span fits in `u32`.
     ///
     /// Returns `(total_offset_span, max_timestamp_ms_seen)`.
-    pub(super) fn validate_universal_batch_inner(
+    pub(super) fn validate_universal_batch(
         raw_entries: &[u8],
         entry_count: u32,
-        max_entry_bytes: Option<usize>,
     ) -> Result<(u32, u64), StorageError> {
         let mut pos = 0usize;
         let mut total_span = 0u32;
@@ -72,16 +70,6 @@ impl Extent {
             if span == 0 {
                 return Err(InvalidFrameSnafu {
                     message: format!("entry {idx} in batch has invalid offset_span=0"),
-                }
-                .build());
-            }
-            if let Some(max_cap) = max_entry_bytes
-                && ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap
-            {
-                return Err(common::errors::PayloadTooLargeSnafu {
-                    message: format!(
-                        "batch entry {idx} size ({payload_len} + {ENTRY_HEADER_SIZE}B header) exceeds max_extent_capacity ({max_cap})"
-                    ),
                 }
                 .build());
             }
@@ -124,22 +112,22 @@ impl Extent {
         Ok((total_span, max_ts))
     }
 
-    pub(super) fn validate_universal_batch(
+    /// An explicit AppendBatch must be representable in one fresh extent.
+    pub(crate) fn validate_append_batch(
         raw_entries: &[u8],
         entry_count: u32,
+        max_bytes: usize,
     ) -> Result<(u32, u64), StorageError> {
-        Self::validate_universal_batch_inner(raw_entries, entry_count, None)
-    }
-
-    /// Validate framing and ensure every individual entry fits within `max_entry_bytes`
-    /// (`max_extent_capacity`). Used by `AppendBatch` ingress to reject oversized entries
-    /// before touching the active extent (CRB-003).
-    pub(crate) fn validate_batch_entry_sizes(
-        raw_entries: &[u8],
-        entry_count: u32,
-        max_entry_bytes: usize,
-    ) -> Result<(u32, u64), StorageError> {
-        Self::validate_universal_batch_inner(raw_entries, entry_count, Some(max_entry_bytes))
+        if raw_entries.len() > max_bytes {
+            return Err(common::errors::PayloadTooLargeSnafu {
+                message: format!(
+                    "framed append size {} exceeds max_extent_capacity {max_bytes}",
+                    raw_entries.len()
+                ),
+            }
+            .build());
+        }
+        Self::validate_universal_batch(raw_entries, entry_count)
     }
 }
 
@@ -459,7 +447,7 @@ impl ExtentWriter {
     }
 
     /// Single-pass hot-path batch append where `raw_entries` has already been validated
-    /// by [`Extent::validate_batch_entry_sizes`] (avoiding duplicate header decoding).
+    /// by [`Extent::validate_append_batch`] (avoiding duplicate header decoding).
     pub(crate) fn append_entries_batch_prevalidated(
         &mut self,
         raw_entries: &[u8],
