@@ -38,6 +38,7 @@ impl StreamManagerClient {
         let interval_duration = Duration::from_millis((heartbeat_interval_ms as u64).max(1));
         let mut heartbeat_interval = tokio::time::interval(interval_duration);
         heartbeat_interval.tick().await; // consume immediate first tick
+        let mut sampler = super::schedule::Sampler::default();
         let journal_impaired_notify = store.journal_impaired_notify();
 
         loop {
@@ -95,7 +96,7 @@ impl StreamManagerClient {
                         windows: store.arena_budget.minimum_windows(),
                     },
                 },
-                None,
+                sampler.poll(&store, session.registration.incarnation_id),
             );
 
             match session
@@ -104,6 +105,10 @@ impl StreamManagerClient {
             {
                 Ok((client, resp, addr)) => match resp.variable_header {
                     VariableHeader::HeartbeatAck { arena_hints, .. } => {
+                        sampler.request(
+                            &store,
+                            resp.payload.as_deref() == Some(common::schedule::REQUEST),
+                        );
                         store.arena_budget.update_peer_growth(
                             arena_hints
                                 .into_iter()

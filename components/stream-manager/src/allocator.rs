@@ -134,7 +134,7 @@ impl Allocator {
     }
 
     /// Extract the host/fault-domain key from a `host:port` address (WAS §4.1).
-    fn fault_domain(addr: &str) -> &str {
+    pub(crate) fn fault_domain(addr: &str) -> &str {
         if let Some(rest) = addr.strip_prefix('[')
             && let Some(end) = rest.find(']')
         {

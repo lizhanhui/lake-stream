@@ -13,6 +13,7 @@
 //!   the socket until final `UpdateExtentFlushed` ACKs drain).
 
 mod heartbeat;
+mod schedule;
 mod updates;
 
 use std::sync::Arc;

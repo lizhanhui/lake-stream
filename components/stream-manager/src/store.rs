@@ -51,6 +51,8 @@ pub enum SealMode {
     /// so a concurrent `IsolateNode`/`Disconnect` can never turn a re-expansion
     /// into a pointless same-width epoch bump.
     PlannedReexpand,
+    /// Guarded scheduled handoff or recovery of its durable pre-prepare marker.
+    PlannedRebalance,
     /// Operator-initiated force-seal (`RepairStream` with `accept_data_loss = true`):
     /// attempts normal Phase 1 + Secondary quorum first (zero data loss if possible),
     /// then falls back to best-effort surviving Secondary or durable metadata floor.
@@ -432,6 +434,7 @@ pub struct StreamManagerStore {
     node_addrs: Arc<parking_lot::Mutex<HashMap<String, String>>>,
     /// Soft placement advice by replica address. Never persisted across leaders.
     arena_reports: Arc<parking_lot::Mutex<ArenaReports>>,
+    pub(crate) scheduler: Arc<crate::controller::schedule_controller::ScheduleController>,
     /// Immediate wake-up signal for [`crate::controller::run_controller`]
     /// (fired when an ExtentNode connects, disconnects, is isolated, or is unisolated).
     controller_wake: Arc<tokio::sync::Notify>,
@@ -480,6 +483,7 @@ impl StreamManagerStore {
             suspects,
             node_addrs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             arena_reports: Default::default(),
+            scheduler: Default::default(),
             controller_wake: Arc::new(tokio::sync::Notify::new()),
             transition_wake: Arc::new(tokio::sync::Notify::new()),
             sweep_guard: Arc::new(tokio::sync::Mutex::new(())),

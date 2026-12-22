@@ -73,6 +73,7 @@ impl StreamManagerStore {
                     .lock()
                     .insert(node_id.to_string(), addr.to_string());
                 self.arena_reports.lock().remove(addr);
+                self.scheduler.forget(node_id);
                 self.clear_addr_suspect(addr);
                 self.controller_wake.notify_one();
                 self.transition_wake.notify_one();
@@ -154,7 +155,11 @@ impl StreamManagerStore {
                         request_id,
                         arena_hints,
                     },
-                    None,
+                    self.scheduler.heartbeat(
+                        node_id,
+                        frame.payload.as_deref(),
+                        metrics.available_memory_bytes,
+                    ),
                 )
             }
             Err(e) => {

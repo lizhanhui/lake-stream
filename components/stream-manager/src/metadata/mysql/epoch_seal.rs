@@ -48,6 +48,7 @@ impl MySqlMetadataBackend {
             producer_state,
             false,
             initial_activation,
+            None,
         )
         .await
     }
@@ -80,6 +81,7 @@ impl MySqlMetadataBackend {
             &common::producer_state::ProducerStateUpdate::Preserve,
             true,
             InitialActivation::Pending,
+            None,
         )
         .await
     }
@@ -136,7 +138,7 @@ impl MySqlMetadataBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn bump_epoch_and_seal_allocate_inner(
+    pub(crate) async fn bump_epoch_and_seal_allocate_inner(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
@@ -149,6 +151,7 @@ impl MySqlMetadataBackend {
         producer_state: &common::producer_state::ProducerStateUpdate,
         require_unready: bool,
         initial_activation: InitialActivation,
+        schedule: Option<&crate::metadata::schedule::CommitGuard>,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         if nodes.is_empty() {
             return InternalSnafu {
@@ -182,6 +185,12 @@ impl MySqlMetadataBackend {
             .build()
         })?;
 
+        if let Some(g) = schedule {
+            if !g.matches(stream_id.0, expected_epoch.0, nodes) {
+                return Err(crate::metadata::schedule::invalid("membership mismatch"));
+            }
+            super::schedule::validate_commit(&mut tx, g).await?;
+        }
         let current_epoch = Epoch(stream_row.get::<i32, _>("epoch") as u32);
         let trim_offset = stream_row.get::<u64, _>("trim_offset");
         let mut effective_producer_state: Option<bytes::Bytes> = stream_row

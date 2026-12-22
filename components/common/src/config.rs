@@ -669,6 +669,7 @@ impl ExtentNodeConfig {
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct StreamManagerConfig {
+    pub schedule: crate::schedule::ScheduleConfig,
     /// IP to bind the TCP listener on. Defaults to `0.0.0.0` (all interfaces).
     pub bind_ip: String,
     /// Port to listen on. Defaults to 9800.
@@ -756,6 +757,7 @@ pub struct StreamManagerConfig {
 impl std::fmt::Debug for StreamManagerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("StreamManagerConfig")
+            .field("schedule", &self.schedule)
             .field("bind_ip", &self.bind_ip)
             .field("port", &self.port)
             .field("advertise_ip", &self.advertise_ip)
@@ -872,6 +874,7 @@ impl Default for StreamManagerConfig {
         Self {
             bind_ip: "0.0.0.0".to_string(),
             port: 9800,
+            schedule: Default::default(),
             advertise_ip: String::new(),
             mysql_host: env_string("MYSQL_HOST", "localhost"),
             mysql_port: env_u16("MYSQL_PORT", 3306),

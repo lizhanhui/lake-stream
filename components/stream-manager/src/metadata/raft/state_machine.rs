@@ -578,7 +578,12 @@ impl RaftStateMachine<SmRaftTypeConfig> for RocksStateMachine {
 
                 let response = match entry.payload {
                     EntryPayload::Blank => RaftResponse::Unit,
-                    EntryPayload::Normal(cmd) => apply_stamped_command(&db, &mut wb, &cmd.0),
+                    EntryPayload::Normal(cmd) => apply_stamped_command(
+                        &db,
+                        &mut wb,
+                        &cmd.0,
+                        log_id.committed_leader_id().term,
+                    ),
                     EntryPayload::Membership(m) => {
                         let stored = StoredMembership::new(Some(log_id), m);
                         let bytes = serde_json::to_vec(&stored)

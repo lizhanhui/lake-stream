@@ -72,7 +72,42 @@ pub struct RaftMetadataBackend {
     snapshot_dir: PathBuf,
 }
 
+const SCHEDULE_KEY: &[u8] = b"schedule_intent_v1";
+
 impl RaftMetadataBackend {
+    pub(crate) async fn schedule_state(
+        &self,
+    ) -> Result<(u64, Option<crate::metadata::schedule::Intent>), StorageError> {
+        let term = self.raft_term_and_applied().0;
+        let marker = self.read_linearizable(|r| r.schedule_intent()).await?;
+        if !self.is_local_leader() || self.raft_term_and_applied().0 != term {
+            return Err(crate::metadata::schedule::invalid("leadership changed"));
+        }
+        Ok((term, marker))
+    }
+    async fn local_schedule_write(
+        &self,
+        cmd: RaftCommandData,
+    ) -> Result<RaftResponse, StorageError> {
+        self.propose_local_only(cmd)
+            .await
+            .map_err(|_| crate::metadata::schedule::invalid("local Raft write failed"))
+    }
+    pub(crate) async fn set_schedule_intent(
+        &self,
+        f: &crate::metadata::schedule::Fence,
+        clear: bool,
+    ) -> Result<bool, StorageError> {
+        let data = serde_json::to_vec(f).map_err(crate::metadata::schedule::invalid)?;
+        let cmd = types::schedule_command(self.stamp_now_ms(), &data, clear);
+        self.local_schedule_write(cmd)
+            .await?
+            .into_error_or(|r| match r {
+                RaftResponse::Bool(v) => Ok(v),
+                other => Err(other),
+            })
+    }
+
     /// Open RocksDB, construct `RocksLogStore` & `RocksStateMachine`, and start
     /// the embedded OpenRaft node.
     pub async fn start(
@@ -1268,6 +1303,7 @@ impl RaftMetadataBackend {
             producer_state,
             false,
             initial_activation,
+            None,
         )
         .await
     }
@@ -1292,12 +1328,13 @@ impl RaftMetadataBackend {
             &ProducerStateUpdate::Preserve,
             true,
             InitialActivation::Pending,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn bump_epoch_and_seal_allocate_inner(
+    pub(crate) async fn bump_epoch_and_seal_allocate_inner(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
@@ -1310,6 +1347,7 @@ impl RaftMetadataBackend {
         producer_state: &ProducerStateUpdate,
         require_unready: bool,
         initial_activation: InitialActivation,
+        schedule: Option<&crate::metadata::schedule::CommitGuard>,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         let cmd = build_cmd_bump_epoch_and_seal_allocate(
             self.stamp_now_ms(),
@@ -1324,8 +1362,18 @@ impl RaftMetadataBackend {
             producer_state,
             require_unready,
             initial_activation.is_ready(),
+            schedule
+                .map(serde_json::to_vec)
+                .transpose()
+                .map_err(crate::metadata::schedule::invalid)?
+                .as_deref(),
         );
-        self.propose(cmd).await?.into_error_or(|r| match r {
+        let response = if schedule.is_some() {
+            self.local_schedule_write(cmd).await?
+        } else {
+            self.propose(cmd).await?
+        };
+        response.into_error_or(|r| match r {
             RaftResponse::EpochSeal(w) => Ok(w.into_result_and_allocated()),
             other => Err(other),
         })

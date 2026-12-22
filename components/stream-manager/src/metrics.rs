@@ -44,6 +44,12 @@ pub struct RocksDbMetricsSnapshot {
 /// Lock-free monotonic counters, latency accumulators, and leadership state for `StreamManager`.
 pub struct StreamManagerMetrics {
     pub is_leader: AtomicBool,
+    pub schedule_evaluations: AtomicU64,
+    pub schedule_proposals: AtomicU64,
+    pub schedule_attempts: AtomicU64,
+    pub schedule_completed: AtomicU64,
+    pub schedule_errors: AtomicU64,
+    pub schedule_inflight: AtomicU64,
     pub leadership_transitions_total: AtomicU64,
 
     pub proactive_failovers_ok_total: AtomicU64,
@@ -99,6 +105,12 @@ impl Default for StreamManagerMetrics {
     fn default() -> Self {
         Self {
             is_leader: AtomicBool::new(false),
+            schedule_evaluations: Default::default(),
+            schedule_proposals: Default::default(),
+            schedule_attempts: Default::default(),
+            schedule_completed: Default::default(),
+            schedule_errors: Default::default(),
+            schedule_inflight: Default::default(),
             leadership_transitions_total: AtomicU64::new(0),
             proactive_failovers_ok_total: AtomicU64::new(0),
             proactive_failovers_err_total: AtomicU64::new(0),
@@ -193,6 +205,20 @@ impl StreamManagerMetrics {
         let escaped = escape_label_value(node_id);
         let base = format!("node_id=\"{escaped}\"");
         let mut out = String::with_capacity(4096);
+        for (name, counter) in [
+            ("evaluations_total", &self.schedule_evaluations),
+            ("proposals_total", &self.schedule_proposals),
+            ("attempts_total", &self.schedule_attempts),
+            ("completed_total", &self.schedule_completed),
+            ("errors_total", &self.schedule_errors),
+            ("inflight", &self.schedule_inflight),
+        ] {
+            let _ = writeln!(
+                out,
+                "sm_schedule_{name}{{{base}}} {}",
+                counter.load(Ordering::Relaxed)
+            );
+        }
 
         let is_leader = u64::from(self.is_leader.load(Ordering::Relaxed));
         let _ = writeln!(

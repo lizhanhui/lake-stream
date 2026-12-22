@@ -693,6 +693,18 @@ pub fn build_cmd_persist_node_metrics(
     )
 }
 
+pub(super) fn schedule_command(now: u64, data: &[u8], clear: bool) -> RaftCommandData {
+    let mut b = flatbuffers::FlatBufferBuilder::new();
+    let fence = Some(b.create_vector(data));
+    let cmd = fb::CmdScheduleIntent::create(&mut b, &fb::CmdScheduleIntentArgs { fence, clear });
+    finish_stamped(
+        b,
+        now,
+        fb::RaftCommandPayload::CmdScheduleIntent,
+        cmd.as_union_value(),
+    )
+}
+
 pub fn build_cmd_mark_node_dead(now_ms: u64, node_id: &str) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(96);
     let nid = b.create_string(node_id);
@@ -756,6 +768,7 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
     producer_state: &ProducerStateUpdate,
     require_unready: bool,
     initial_ready: bool,
+    schedule: Option<&[u8]>,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(512);
     let mut node_offs = Vec::with_capacity(nodes.len());
@@ -788,6 +801,7 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
     let rec_vec = b.create_vector(&rec_offs);
     let (ps_mode, ps_vec) = encode_producer_state_update(&mut b, producer_state);
 
+    let schedule_guard = schedule.map(|g| b.create_vector(g));
     let cmd = fb::CmdBumpEpochAndSealAllocate::create(
         &mut b,
         &fb::CmdBumpEpochAndSealAllocateArgs {
@@ -803,6 +817,7 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
             producer_state: ps_vec,
             require_unready,
             initial_ready,
+            schedule_guard,
         },
     );
     finish_stamped(

@@ -160,6 +160,46 @@ impl StreamManagerStore {
         extra_exclude_addrs: &[String],
         preserve_replicas: Option<&[(String, u8)]>,
     ) -> Result<PlannedSealOutcome, StorageError> {
+        self.advance_locked(
+            permit,
+            stream_id,
+            expected_epoch,
+            mode,
+            extra_exclude_addrs,
+            preserve_replicas,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn schedule_locked(
+        &self,
+        permit: &StreamPermit,
+        fence: &crate::metadata::schedule::Fence,
+    ) -> Result<PlannedSealOutcome, StorageError> {
+        self.advance_locked(
+            permit,
+            StreamId(fence.intent.stream),
+            Epoch(fence.intent.epoch),
+            SealMode::PlannedRebalance,
+            &[],
+            None,
+            Some(fence),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_locked(
+        &self,
+        permit: &StreamPermit,
+        stream_id: StreamId,
+        expected_epoch: Epoch,
+        mode: SealMode,
+        extra_exclude_addrs: &[String],
+        preserve_replicas: Option<&[(String, u8)]>,
+        schedule: Option<&crate::metadata::schedule::Fence>,
+    ) -> Result<PlannedSealOutcome, StorageError> {
         debug_assert_eq!(permit.stream_id(), stream_id);
         let seal_t0 = Instant::now();
 
@@ -171,6 +211,21 @@ impl StreamManagerStore {
             .await?
             .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
 
+        if let Some(f) = schedule {
+            let (term, intent) = self.store.schedule_state(&f.leader).await?;
+            if term != f.generation
+                || intent.as_ref() != Some(&f.intent)
+                || ctx.current_epoch != expected_epoch
+                || !ctx.is_epoch_ready
+                || !ctx.has_active_extent
+                || ctx.stream.storage_class != StorageClass::S3
+            {
+                return Err(InternalSnafu {
+                    message: "stale or inactive scheduling intent",
+                }
+                .build());
+            }
+        }
         let current_epoch = ctx.current_epoch;
         if current_epoch == Epoch(0) && ctx.active_extent.is_none() {
             if expected_epoch.0 > 0 {
@@ -427,6 +482,14 @@ impl StreamManagerStore {
         };
         self.metrics.record_seal_phase1(phase1_t0.elapsed());
 
+        if schedule.is_some()
+            && (data_loss || resolution_source != SealResolutionSource::NormalQuorum)
+        {
+            return Err(InternalSnafu {
+                message: "scheduled seal requires an authoritative quorum",
+            }
+            .build());
+        }
         // Record failed Phase 1 replicas as suspect so background `ReexpandDegraded`
         // sweeps never re-allocate a degraded stream back onto a crashed node
         // before its heartbeat expires.
@@ -454,7 +517,53 @@ impl StreamManagerStore {
             preserve_replicas.is_none() || preserve_roles_valid,
             "preserve_replicas must have contiguous roles 0..len with Primary at role 0"
         );
-        let (new_replicas, degraded) = if let Some(preserved) = preserve_replicas
+        let mut guard = None;
+        let (new_replicas, degraded) = if let Some(f) = schedule {
+            let alive = self.store.get_alive_nodes().await?;
+            let eligible: Vec<_> = alive
+                .iter()
+                .filter(|n| {
+                    n.incarnation_id != 0
+                        && !failed_addrs.contains(&n.addr)
+                        && !self.is_node_suspect(&n.addr)
+                })
+                .collect();
+            let members = if f.intent.desired.len() == replication_factor
+                && f.intent.desired.iter().all(|m| {
+                    eligible
+                        .iter()
+                        .any(|n| crate::metadata::schedule::Member::from(*n) == *m)
+                }) {
+                f.intent.desired.clone()
+            } else {
+                // A prepare may already have fenced the old epoch. Never reuse a
+                // failed target just to match the original scheduling preference.
+                let available = eligible.into_iter().cloned().collect();
+                self.allocator
+                    .select_from_candidates_for_storage_class(
+                        available,
+                        replication_factor,
+                        quorum,
+                        &failed_addrs,
+                        storage_class,
+                    )
+                    .await?
+                    .iter()
+                    .map(crate::metadata::schedule::Member::from)
+                    .collect()
+            };
+            let replicas = members
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.addr.clone(), i as u8))
+                .collect();
+            let degraded = members.len() < replication_factor;
+            guard = Some(crate::metadata::schedule::CommitGuard {
+                fence: f.clone(),
+                members,
+            });
+            (replicas, degraded)
+        } else if let Some(preserved) = preserve_replicas
             && preserve_roles_valid
             && !preserved
                 .iter()
@@ -530,7 +639,7 @@ impl StreamManagerStore {
         );
         let (tx_result, allocated) = self
             .store
-            .bump_epoch_and_seal_allocate(
+            .commit_seal(
                 stream_id,
                 expected_epoch,
                 sealed_extent_id,
@@ -541,6 +650,7 @@ impl StreamManagerStore {
                 &reconciled_extents,
                 &producer_state,
                 InitialActivation::Pending,
+                guard.as_ref(),
             )
             .await?;
 
@@ -626,6 +736,9 @@ impl StreamManagerStore {
                     (transition, None)
                 };
                 let actor = match resolution_source {
+                    SealResolutionSource::NormalQuorum if schedule.is_some() => {
+                        "scheduled_rebalance"
+                    }
                     SealResolutionSource::AutoAllUnknownStream => "auto_seal_all_unknown_stream",
                     SealResolutionSource::ManualSurvivor
                     | SealResolutionSource::ManualMetadataFloor => "repair_stream_force_seal",

@@ -108,6 +108,7 @@ pub struct ExtentNodeStore {
     pub(crate) last_snapshot_appends: AtomicU64,
     pub(crate) last_snapshot_bytes: AtomicU64,
     /// Monotonic counters & gauges for OTLP / Prometheus resource metrics.
+    pub(crate) scheduling: std::sync::atomic::AtomicBool,
     pub(crate) metrics: ExtentNodeMetrics,
     /// Channel to send sealed extent flush requests to the S3 flusher task.
     /// None when S3 is not configured.
@@ -267,6 +268,7 @@ impl ExtentNodeStore {
             replication_timeout: DEFAULT_REPLICATION_TIMEOUT,
             last_snapshot_appends: AtomicU64::new(0),
             last_snapshot_bytes: AtomicU64::new(0),
+            scheduling: Default::default(),
             metrics: ExtentNodeMetrics::default(),
             flush_tx: None,
             s3_read_cache: S3ReadCache::default(),

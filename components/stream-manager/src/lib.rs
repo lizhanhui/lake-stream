@@ -141,11 +141,14 @@ impl StreamManager {
 
         // 3. Create StreamManagerStore and wrap it with SmRequestRouter for
         //    unified Single-Leader execution + Follower frame forwarding.
-        let stream_manager_store = Arc::new(StreamManagerStore::with_timeouts(
-            store.clone(),
-            connect_timeout,
-            request_timeout,
-        ));
+        config
+            .schedule
+            .validate()
+            .expect("invalid StreamManager schedule");
+        let mut sm =
+            StreamManagerStore::with_timeouts(store.clone(), connect_timeout, request_timeout);
+        Arc::get_mut(&mut sm.scheduler).expect("new store").config = config.schedule.clone();
+        let stream_manager_store = Arc::new(sm);
         let leader_lease = Arc::new(LeaderLeaseState::new());
         let router = Arc::new(SmRequestRouter::new(
             Arc::clone(&stream_manager_store),
