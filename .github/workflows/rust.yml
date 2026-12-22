@@ -154,7 +154,7 @@ jobs:
         target-key: ${{ steps.cache-coverage.outputs.target-key }}
         target-hit: ${{ steps.cache-coverage.outputs.target-hit }}
     - name: Upload to Codecov
-      uses: codecov/codecov-action@v5
+      uses: codecov/codecov-action@v7
       with:
         files: lcov.info
         fail_ci_if_error: false
