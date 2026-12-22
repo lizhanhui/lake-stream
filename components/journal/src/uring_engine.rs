@@ -454,8 +454,9 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 }
                 EngineCmd::TriggerReclaim => {
                     urgent = true;
-                    if tail_lsn > persisted_tail_lsn && !sb_in_flight {
-                        sb_pending_tail = Some(tail_lsn);
+                    if tail_lsn > persisted_tail_lsn {
+                        sb_pending_tail =
+                            Some(sb_pending_tail.map_or(tail_lsn, |cur| cur.max(tail_lsn)));
                     }
                     let targets = tracker.collect_reclaim_candidates(
                         next_write_lsn,
@@ -474,6 +475,8 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                     if pending_records.is_empty()
                         && in_flight.is_empty()
                         && pad_in_flight.is_empty()
+                        && !sb_in_flight
+                        && sb_pending_tail.is_none()
                     {
                         let _ = reply.send(Ok(()));
                     } else {
@@ -798,8 +801,9 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             // checkpoint any unpersisted tail immediately and ask ExtentNode to seal
             // & flush the oldest pinned extents ahead of wrap.
             if used_after >= high_watermark_bytes {
-                if tail_lsn > persisted_tail_lsn && !sb_in_flight {
-                    sb_pending_tail = Some(tail_lsn);
+                if tail_lsn > persisted_tail_lsn {
+                    sb_pending_tail =
+                        Some(sb_pending_tail.map_or(tail_lsn, |cur| cur.max(tail_lsn)));
                 }
                 let reclaim_horizon = next_write_lsn
                     .saturating_sub(usable_ring_bytes.saturating_sub(reclaim_free_target_bytes));
@@ -881,6 +885,20 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             return;
         }
 
+        // Satisfy any FlushSync waiters if Step 3 cleared a redundant superblock
+        // request and nothing remains in flight.
+        if pending_records.is_empty()
+            && in_flight.is_empty()
+            && pad_in_flight.is_empty()
+            && !sb_in_flight
+            && sb_pending_tail.is_none()
+            && !pending_sync_waiters.is_empty()
+        {
+            for w in pending_sync_waiters.drain(..) {
+                let _ = w.send(Ok(()));
+            }
+        }
+
         // 5. Submit SQEs and wait for at least 1 CQE (or eventfd wakeup) when no more work is ready.
         let need_wait = (!submitted_any
             && (pending_records.is_empty()
@@ -937,6 +955,9 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                         sb_in_flight = false;
                         persisted_tail_lsn = sb_inflight_tail;
                         tail_lsn_atomic.store(persisted_tail_lsn, Ordering::Release);
+                        if sb_pending_tail.is_some_and(|t| t <= persisted_tail_lsn) {
+                            sb_pending_tail = None;
+                        }
                     } else {
                         // Wait for linked SUPERBLOCK_FSYNC_UD before advancing persisted_tail_lsn.
                         sb_write_ok = true;
@@ -964,6 +985,9 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 if sb_write_ok && res >= 0 {
                     persisted_tail_lsn = sb_inflight_tail;
                     tail_lsn_atomic.store(persisted_tail_lsn, Ordering::Release);
+                    if sb_pending_tail.is_some_and(|t| t <= persisted_tail_lsn) {
+                        sb_pending_tail = None;
+                    }
                 } else if sb_write_ok && res < 0 {
                     let msg = format!(
                         "journal superblock linked fdatasync failed: {}",
@@ -1097,20 +1121,30 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             durable_lsn = done.end_lsn;
             if tracker.complete(durable_lsn, sink.as_ref()) {
                 tail_lsn = tail_lsn.max(tracker.reclaimable_tail_lsn(durable_lsn));
-                sb_pending_tail = Some(tail_lsn);
+                if tail_lsn > persisted_tail_lsn {
+                    sb_pending_tail =
+                        Some(sb_pending_tail.map_or(tail_lsn, |cur| cur.max(tail_lsn)));
+                }
             }
             for n in done.notifications {
                 sink.on_stream_durable(n.stream_id, n.epoch, n.extent_id, n.max_offset);
             }
-            for w in done.sync_waiters {
-                let _ = w.send(Ok(()));
+            if sb_in_flight || sb_pending_tail.is_some() {
+                pending_sync_waiters.extend(done.sync_waiters);
+            } else {
+                for w in done.sync_waiters {
+                    let _ = w.send(Ok(()));
+                }
             }
         }
 
-        // If all in-flight work drained and there are standalone FlushSync waiters, satisfy them.
+        // If all in-flight work (including any pending superblock checkpoint) drained
+        // and there are FlushSync waiters, satisfy them now.
         if pending_records.is_empty()
             && in_flight.is_empty()
             && pad_in_flight.is_empty()
+            && !sb_in_flight
+            && sb_pending_tail.is_none()
             && !pending_sync_waiters.is_empty()
         {
             for w in pending_sync_waiters.drain(..) {
