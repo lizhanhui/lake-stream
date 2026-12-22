@@ -4,6 +4,7 @@ members = [
     "components/snafu-virtstack-macro",
     "components/snafu-virtstack",
     "components/common",
+    "components/cloud-metadata",
     "components/rpc",
     "components/client",
     "components/server",

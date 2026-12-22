@@ -591,6 +591,19 @@ pub struct ExtentNodeConfig {
 
     /// Use `O_DIRECT` for the local journal (default: `true`; auto-falls back on `tmpfs`).
     pub journal_direct_io: bool,
+
+    /// Sustainable NIC bandwidth in bytes/s reported to StreamManager for
+    /// heterogeneous spot-instance scheduling (`0` = auto-detect from Linux
+    /// `/sys/class/net/*/speed`).
+    pub nic_bandwidth_bytes_per_sec: u64,
+
+    /// Optional explicit per-node sustainable write-ingest budget in bytes/s
+    /// for ScheduleController (`0` = derive from NIC bandwidth or SM default).
+    pub schedule_ingest_bytes_per_sec: u64,
+
+    /// Optional explicit per-node sustainable outbound budget in bytes/s
+    /// for ScheduleController (`0` = derive from NIC bandwidth or SM default).
+    pub schedule_outbound_bytes_per_sec: u64,
 }
 
 impl Default for ExtentNodeConfig {
@@ -644,6 +657,9 @@ impl Default for ExtentNodeConfig {
             journal_io_depth: 64,
             journal_max_batch_bytes: DEFAULT_JOURNAL_MAX_BATCH_BYTES,
             journal_direct_io: true,
+            nic_bandwidth_bytes_per_sec: 0,
+            schedule_ingest_bytes_per_sec: 0,
+            schedule_outbound_bytes_per_sec: 0,
         }
     }
 }

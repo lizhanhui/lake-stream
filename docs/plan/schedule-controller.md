@@ -12,7 +12,7 @@ A new EN is a reason to evaluate, not an instruction to seal. A busy but balance
 | --- | --- |
 | Default `off`; deliver a read-only `observe` mode first | Quantify benefit and transition cost under real traffic before granting mutation authority. |
 | Move one current replica to one non-member, retaining its role and the other replicas | A new EN can absorb primary or replication traffic. Bound the blast radius and preserve predictable routing. |
-| First execution cohort: full-width `S3` streams, RF ≥ 2, homogeneous ENs | Avoid changing Memory retention or introducing JournalS3 primary constraints in the first rollout. Evaluate all classes in shadow, clearly marking unsupported moves. |
+| First execution cohort: full-width `S3` streams, RF ≥ 2, heterogeneous or homogeneous ENs | Each EN reports memory, CPU, NIC bandwidth, and Disk/EBS journal availability so mixed Cloud Spot Instance SKUs are scored by capacity-weighted utilization. |
 | Rank by measured write work, not only stream counts | Equal numbers of streams can hide a hot primary. Missing measurements are not zero load. |
 | Reuse the epoch gate, quorum resolution, atomic metadata bump, activation and Phase 2 | Do not introduce another route publication, ACK, copy, or replica-consistency protocol. |
 | One cluster-wide scheduled move at a time initially | Prevent a joining node from absorbing a wave of new arena allocations and small sealed extents. |

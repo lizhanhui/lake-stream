@@ -482,6 +482,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cloud-metadata"
+version = "0.27.0"
+dependencies = [
+ "async-trait",
+ "futures-util",
+ "log",
+ "serde",
+ "serde_json",
+ "snafu",
+ "tokio",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -993,6 +1006,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "client",
+ "cloud-metadata",
  "common",
  "core_affinity",
  "crc32fast",
