@@ -361,8 +361,10 @@ pub struct Stream {
     /// Current epoch assigned by Stream Manager.
     epoch: AtomicU32,
 
-    /// Highest epoch fenced by an explicit SM seal (`u64::MAX` = none).
+    /// Per-stream monotonic accepted ingest counters for opt-in scheduling telemetry.
     pub(crate) schedule_bytes: AtomicU64,
+    pub(crate) schedule_ops: AtomicU64,
+    /// Highest epoch fenced by an explicit SM seal (`u64::MAX` = none).
     sealed_epoch: AtomicU64,
 
     /// Permanently set when this stream is deleted.
@@ -457,6 +459,7 @@ impl Stream {
             id,
             epoch: AtomicU32::new(0),
             schedule_bytes: AtomicU64::new(0),
+            schedule_ops: AtomicU64::new(0),
             sealed_epoch: AtomicU64::new(u64::MAX),
             deleted: Arc::new(AtomicBool::new(false)),
             view: Arc::new(ArcSwap::from_pointee(StreamView::initial())),

@@ -965,7 +965,7 @@ impl ExtentNodeStore {
         }
 
         self.metrics.record_primary_append(1, payload_len as u64);
-        self.record_schedule_bytes(stream, payload_len as u64);
+        self.record_schedule_ingest(stream, 1, payload_len as u64);
 
         if !needs_ack_queue {
             let ack = Frame::new(

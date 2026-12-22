@@ -185,12 +185,6 @@ impl MySqlMetadataBackend {
             .build()
         })?;
 
-        if let Some(g) = schedule {
-            if !g.matches(stream_id.0, expected_epoch.0, nodes) {
-                return Err(crate::metadata::schedule::invalid("membership mismatch"));
-            }
-            super::schedule::validate_commit(&mut tx, g).await?;
-        }
         let current_epoch = Epoch(stream_row.get::<i32, _>("epoch") as u32);
         let trim_offset = stream_row.get::<u64, _>("trim_offset");
         let mut effective_producer_state: Option<bytes::Bytes> = stream_row
@@ -226,6 +220,13 @@ impl MySqlMetadataBackend {
                 },
                 None,
             ));
+        }
+
+        if let Some(g) = schedule {
+            if !g.matches(stream_id.0, expected_epoch.0, nodes) {
+                return Err(crate::metadata::schedule::invalid("membership mismatch"));
+            }
+            super::schedule::validate_commit(&mut tx, g).await?;
         }
 
         if require_unready {

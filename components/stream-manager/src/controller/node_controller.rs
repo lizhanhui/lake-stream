@@ -80,6 +80,7 @@ impl NodeController {
         if draining_nodes.is_empty() {
             return Ok(0);
         }
+        ctx.note_backlog();
 
         let draining_mode_by_addr: HashMap<&str, IsolateMode> = draining_nodes
             .iter()

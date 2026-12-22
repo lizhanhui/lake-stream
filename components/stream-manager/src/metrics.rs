@@ -41,6 +41,60 @@ pub struct RocksDbMetricsSnapshot {
     pub estimated_keys: u64,
 }
 
+/// Bounded reason codes for `sm_schedule_skips_total{reason}` (§7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ScheduleSkipReason {
+    Warming = 0,
+    Stale = 1,
+    Busy = 2,
+    Recovery = 3,
+    Unsupported = 4,
+    Topology = 5,
+    Headroom = 6,
+    Cooldown = 7,
+    IndivisibleHotspot = 8,
+    NoGain = 9,
+    Paused = 10,
+}
+
+impl ScheduleSkipReason {
+    pub const COUNT: usize = 11;
+    pub const ALL: [(Self, &'static str); Self::COUNT] = [
+        (Self::Warming, "warming"),
+        (Self::Stale, "stale"),
+        (Self::Busy, "busy"),
+        (Self::Recovery, "recovery"),
+        (Self::Unsupported, "unsupported"),
+        (Self::Topology, "topology"),
+        (Self::Headroom, "headroom"),
+        (Self::Cooldown, "cooldown"),
+        (Self::IndivisibleHotspot, "indivisible_hotspot"),
+        (Self::NoGain, "no_gain"),
+        (Self::Paused, "paused"),
+    ];
+}
+
+/// Bounded outcome codes for `sm_schedule_attempts_total{result,role}` (§7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum ScheduleAttemptResult {
+    Activated = 0,
+    Fallback = 1,
+    Superseded = 2,
+    Error = 3,
+}
+
+impl ScheduleAttemptResult {
+    pub const COUNT: usize = 4;
+    pub const ALL: [(Self, &'static str); Self::COUNT] = [
+        (Self::Activated, "activated"),
+        (Self::Fallback, "fallback"),
+        (Self::Superseded, "superseded"),
+        (Self::Error, "error"),
+    ];
+}
+
 /// Lock-free monotonic counters, latency accumulators, and leadership state for `StreamManager`.
 pub struct StreamManagerMetrics {
     pub is_leader: AtomicBool,
@@ -50,6 +104,16 @@ pub struct StreamManagerMetrics {
     pub schedule_completed: AtomicU64,
     pub schedule_errors: AtomicU64,
     pub schedule_inflight: AtomicU64,
+    pub schedule_intent_age_seconds: AtomicU64,
+    /// Current pool max-min utilization spread in basis points (100 = 1 percentage point).
+    pub schedule_spread_bps: AtomicU64,
+    /// Fraction of alive nodes with fresh scheduler samples in basis points (10_000 = 100%).
+    pub schedule_observation_coverage_bps: AtomicU64,
+    pub schedule_move_duration_ms_sum: AtomicU64,
+    pub schedule_move_duration_ms_count: AtomicU64,
+    schedule_skips: [AtomicU64; ScheduleSkipReason::COUNT],
+    /// Indexed by `[result as usize * 2 + usize::from(is_secondary)]`.
+    schedule_attempt_outcomes: [AtomicU64; ScheduleAttemptResult::COUNT * 2],
     pub leadership_transitions_total: AtomicU64,
 
     pub proactive_failovers_ok_total: AtomicU64,
@@ -111,6 +175,13 @@ impl Default for StreamManagerMetrics {
             schedule_completed: Default::default(),
             schedule_errors: Default::default(),
             schedule_inflight: Default::default(),
+            schedule_intent_age_seconds: Default::default(),
+            schedule_spread_bps: Default::default(),
+            schedule_observation_coverage_bps: Default::default(),
+            schedule_move_duration_ms_sum: Default::default(),
+            schedule_move_duration_ms_count: Default::default(),
+            schedule_skips: std::array::from_fn(|_| AtomicU64::new(0)),
+            schedule_attempt_outcomes: std::array::from_fn(|_| AtomicU64::new(0)),
             leadership_transitions_total: AtomicU64::new(0),
             proactive_failovers_ok_total: AtomicU64::new(0),
             proactive_failovers_err_total: AtomicU64::new(0),
@@ -200,25 +271,132 @@ impl StreamManagerMetrics {
         *self.cached_rocksdb.lock()
     }
 
+    pub fn record_schedule_skip(&self, reason: ScheduleSkipReason) {
+        self.schedule_skips[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn schedule_skip_count(&self, reason: ScheduleSkipReason) -> u64 {
+        self.schedule_skips[reason as usize].load(Ordering::Relaxed)
+    }
+
+    pub fn record_schedule_attempt_outcome(
+        &self,
+        result: ScheduleAttemptResult,
+        role: u8,
+        duration_ms: Option<u64>,
+    ) {
+        let role_idx = usize::from(role != 0);
+        self.schedule_attempt_outcomes[result as usize * 2 + role_idx]
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(ms) = duration_ms {
+            self.schedule_move_duration_ms_sum
+                .fetch_add(ms, Ordering::Relaxed);
+            self.schedule_move_duration_ms_count
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Render metrics in Prometheus text exposition format (version 0.0.4).
     pub fn render_prometheus(&self, node_id: &str, inv: &ClusterInventorySnapshot) -> String {
         let escaped = escape_label_value(node_id);
         let base = format!("node_id=\"{escaped}\"");
         let mut out = String::with_capacity(4096);
-        for (name, counter) in [
-            ("evaluations_total", &self.schedule_evaluations),
-            ("proposals_total", &self.schedule_proposals),
-            ("attempts_total", &self.schedule_attempts),
-            ("completed_total", &self.schedule_completed),
-            ("errors_total", &self.schedule_errors),
-            ("inflight", &self.schedule_inflight),
-        ] {
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_evaluations_total Total ScheduleController evaluation ticks.\n\
+             # TYPE sm_schedule_evaluations_total counter\n\
+             sm_schedule_evaluations_total{{{base}}} {}",
+            self.schedule_evaluations.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_proposals_total Total rebalance moves proposed by ScheduleController.\n\
+             # TYPE sm_schedule_proposals_total counter\n\
+             sm_schedule_proposals_total{{{base}}} {}",
+            self.schedule_proposals.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_completed_total Total scheduled rebalance moves that matched desired placement and reached terminal Phase 2.\n\
+             # TYPE sm_schedule_completed_total counter\n\
+             sm_schedule_completed_total{{{base}}} {}",
+            self.schedule_completed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_errors_total Total ScheduleController reconciliation errors.\n\
+             # TYPE sm_schedule_errors_total counter\n\
+             sm_schedule_errors_total{{{base}}} {}",
+            self.schedule_errors.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_skips_total Total ScheduleController skips by bounded reason.\n\
+             # TYPE sm_schedule_skips_total counter"
+        );
+        for (reason, label) in ScheduleSkipReason::ALL {
             let _ = writeln!(
                 out,
-                "sm_schedule_{name}{{{base}}} {}",
-                counter.load(Ordering::Relaxed)
+                "sm_schedule_skips_total{{{base},reason=\"{label}\"}} {}",
+                self.schedule_skips[reason as usize].load(Ordering::Relaxed)
             );
         }
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_attempts_total Total scheduled rebalance attempt outcomes by result and role.\n\
+             # TYPE sm_schedule_attempts_total counter"
+        );
+        for (result, res_label) in ScheduleAttemptResult::ALL {
+            for (role_idx, role_label) in [(0usize, "primary"), (1usize, "secondary")] {
+                let _ = writeln!(
+                    out,
+                    "sm_schedule_attempts_total{{{base},result=\"{res_label}\",role=\"{role_label}\"}} {}",
+                    self.schedule_attempt_outcomes[result as usize * 2 + role_idx]
+                        .load(Ordering::Relaxed)
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_inflight Whether a durable ScheduledSealIntent is currently active (0 or 1).\n\
+             # TYPE sm_schedule_inflight gauge\n\
+             sm_schedule_inflight{{{base}}} {}",
+            self.schedule_inflight.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_intent_age_seconds Age in seconds of the active ScheduledSealIntent (0 when idle).\n\
+             # TYPE sm_schedule_intent_age_seconds gauge\n\
+             sm_schedule_intent_age_seconds{{{base}}} {}",
+            self.schedule_intent_age_seconds.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_spread Current utilization spread (max - min) across the comparison pool as a fraction of ingest budget.\n\
+             # TYPE sm_schedule_spread gauge\n\
+             sm_schedule_spread{{{base}}} {:.4}",
+            self.schedule_spread_bps.load(Ordering::Relaxed) as f64 / 10_000.0
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_observation_coverage Fraction of alive nodes with fresh scheduler load reports.\n\
+             # TYPE sm_schedule_observation_coverage gauge\n\
+             sm_schedule_observation_coverage{{{base}}} {:.4}",
+            self.schedule_observation_coverage_bps
+                .load(Ordering::Relaxed) as f64
+                / 10_000.0
+        );
+        let _ = writeln!(
+            out,
+            "# HELP sm_schedule_move_seconds_sum Cumulative duration in seconds of settled scheduled rebalance moves.\n\
+             # TYPE sm_schedule_move_seconds_sum counter\n\
+             sm_schedule_move_seconds_sum{{{base}}} {:.3}\n\
+             # HELP sm_schedule_move_seconds_count Total number of settled scheduled rebalance moves.\n\
+             # TYPE sm_schedule_move_seconds_count counter\n\
+             sm_schedule_move_seconds_count{{{base}}} {}",
+            self.schedule_move_duration_ms_sum.load(Ordering::Relaxed) as f64 / 1000.0,
+            self.schedule_move_duration_ms_count.load(Ordering::Relaxed)
+        );
 
         let is_leader = u64::from(self.is_leader.load(Ordering::Relaxed));
         let _ = writeln!(

@@ -132,12 +132,13 @@ CREATE TABLE epoch_transition_event (
 );
 
 CREATE TABLE stream_manager_leadership (
-    id          INT PRIMARY KEY DEFAULT 1,
-    node_id     VARCHAR(256) NOT NULL DEFAULT '',
-    peer_addr   VARCHAR(256) NOT NULL DEFAULT '',
-    generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    schedule_intent BLOB NULL,
-    lease_until DATETIME(3) NOT NULL DEFAULT '2000-01-01 00:00:00.000'
+    id                  INT PRIMARY KEY DEFAULT 1,
+    node_id             VARCHAR(256) NOT NULL DEFAULT '',
+    peer_addr           VARCHAR(256) NOT NULL DEFAULT '',
+    generation          BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    schedule_attempt_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    schedule_intent     BLOB NULL,
+    lease_until         DATETIME(3) NOT NULL DEFAULT '2000-01-01 00:00:00.000'
 );
 
 INSERT INTO stream_manager_leadership (id, node_id, peer_addr, lease_until)

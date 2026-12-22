@@ -159,6 +159,7 @@ impl StreamManagerStore {
                         node_id,
                         frame.payload.as_deref(),
                         metrics.available_memory_bytes,
+                        metrics.total_memory_bytes,
                     ),
                 )
             }
@@ -196,6 +197,7 @@ impl StreamManagerStore {
                 if let Some(addr) = self.node_addrs.lock().remove(node_id) {
                     self.arena_reports.lock().remove(&addr);
                 }
+                self.scheduler.forget(node_id);
                 self.controller_wake.notify_one();
                 info!("ExtentNode disconnected: node_id={node_id}");
                 Frame::new(VariableHeader::DisconnectAck { request_id }, None)
