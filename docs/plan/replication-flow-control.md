@@ -254,7 +254,7 @@ The following links refer to the primary EN sources. Each producer-facing reques
 
 A grouped reservation can overestimate actual bytes if some entries are invalid, duplicate, or move to a later extent. Its unused balance is returned. This favors a simple bound over perfect utilization. It can refuse a group when a smaller constituent operation would have fit. A rejected suffix is local to this group; the implementation is not a cross-connection Kafka retry scheduler.
 
-For JournalS3, sequence metadata belongs to each journal chunk, not the entire writer turn. `visit_journal_chunks` omits the vector for an unsequenced chunk and retains one positional slot per entry in a mixed chunk. Raw-batch admission and encoding use the same chunk boundaries; a coalesced single entry must fit a fresh chunk at exactly its standalone reserved size. See the [Astra regression report](../flow-control-issues-astra.md) for boundary examples.
+For JournalS3, sequence metadata belongs to each journal chunk, not the entire writer turn. `visit_journal_chunks` omits the vector for an unsequenced chunk and retains one positional slot per entry in a mixed chunk. Raw-batch admission and encoding use the same chunk boundaries; a coalesced single entry must fit a fresh chunk at exactly its standalone reserved size. See the [Astra regression report](../archive/flow-control-issues-astra.md) for boundary examples.
 
 ### 6.2 Initialization and extent ordering
 
@@ -569,7 +569,7 @@ Early matched release-mode store and shared-channel probes on AMD EPYC 9K65 (`ru
 | Q Senders: 1 (ns/frame) | 189.83 | 571.96 | 361.58 | +90.48% |
 | Q Senders: 4 (ns/frame) | 453.97 | 683.21 | 565.11 | +24.48% |
 
-Subsequent optimizations and [review fixes](../flow-control-issues-astra.md) target that overhead under the §3–§5 safety contract:
+Subsequent optimizations and [review fixes](../archive/flow-control-issues-astra.md) target that overhead under the §3–§5 safety contract:
 
 1. **Empty-target bypass & view borrowing (`6d7f4c3`, P0-A + P1-A):** Skipped admission setup when `!view.has_secondaries()` and borrowed `&*view` on the stable extent path instead of cloning `Arc<StreamView>`, cutting primary single-entry time by 6.0% (RF1), 1.8% (RF2) and 3.1% (RF3) versus `297cce0`.
 2. **Unified `WriteBatchGuard` (`6d7f4c3`, P0-B hardening):** Consolidated writer frame/byte ownership across collection and `writev` cancellation.

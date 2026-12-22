@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::{BufMut, Bytes, BytesMut};
 use smallvec::SmallVec;
 
+use crate::hasher::IdentityBuildHasher;
 use crate::types::{EntrySequence, ErrorCode};
 
 /// Maximum number of recent committed batches retained per `(stream, producer_id)`
@@ -28,7 +29,7 @@ const MAX_PREV_EPOCHS_PER_PRODUCER: usize = 64;
 #[derive(Default)]
 pub struct ProducerBatchOverlay {
     entries: SmallVec<[ProducerStateEntry; 4]>,
-    index: Option<HashMap<i64, usize>>,
+    index: Option<HashMap<i64, usize, IdentityBuildHasher>>,
 }
 
 impl ProducerBatchOverlay {
@@ -47,7 +48,8 @@ impl ProducerBatchOverlay {
 
     fn insert(&mut self, entry: ProducerStateEntry) {
         if self.entries.len() == Self::INDEX_THRESHOLD {
-            let mut index = HashMap::with_capacity(Self::INDEX_THRESHOLD * 2);
+            let mut index =
+                HashMap::with_capacity_and_hasher(Self::INDEX_THRESHOLD * 2, IdentityBuildHasher);
             index.extend(
                 self.entries
                     .iter()

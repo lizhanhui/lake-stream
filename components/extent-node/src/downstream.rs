@@ -93,7 +93,7 @@ impl DownstreamReceiver {
     /// Includes reserved, unpublished permits, unlike `Receiver::len()`.
     #[inline]
     fn occupied_frames(&self) -> usize {
-        self.rx.max_capacity() - self.rx.capacity()
+        self.rx.max_capacity().saturating_sub(self.rx.capacity())
     }
 
     fn observe_drain(&self, before: usize) {

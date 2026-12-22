@@ -135,3 +135,39 @@ Identified during flow-control hot-path performance review after `cf606be` and `
   - `handle_append`, `do_append_and_respond`, `do_append_raw_batch_and_respond`, `handle_append_batch_inner`, and `drain.rs` cloned `ReplicaInfo` (heap-allocating `replica_addrs: Vec<String>` + peer `String`s) even though Primary write paths only read `extent_id` and `replication_factor`.
   - `drain_single_append_run` rescanned `jobs[job_idx..]` inside `reserve_forward` even though `process_drained_append_batch` had just walked the same slice to form the coalesced run (`opt-flow-control.md` P1-B).
 - **Fix:** Add `Copy` `PrimaryWriteReplica { extent_id, replication_factor }` via `ReplicaInfo::write_replica()` for zero-allocation hot-path appends, and accumulate valid framed bytes during `drain.rs`'s existing run-formation loop so `reserve_forward` runs in O(1).
+
+---
+
+# Review Issues on `220a574`
+
+Reviewed commit `220a574` (`fix(extent-node): align journal sizing and preserve flow-control hysteresis`).
+
+---
+
+## Medium — Concurrency
+
+### 18. `Ticket::drop` returned Tokio permits before acquiring `pressure.lock()` (frame-side R2 race)
+- **Location:** `components/extent-node/src/downstream/admission.rs:193-208`
+- **Issue:** While `220a574` closed R2 for byte refunds via `try_release_healthy`, `Ticket::drop` still dropped `self.permits` before calling `release(...)`. On a shard with `occupied_frames == 1,024`, `bytes < 8 MiB`, and an expired `high_since` (`SLOW_PATH_BIT == 1`), returning the permit dropped `occupied_frames` to `1,023` (mid-range) before `pressure` was locked, allowing a concurrent `DownstreamSender::reserve` to observe mid-range occupancy, clear the expired timer, and admit data.
+- **Fix:** Check `try_release_healthy(self.bytes as u64)` first (healthy shards drop permits lock-free); on the slow path, acquire `pressure.lock()` via `release_locked` *before* releasing `self.permits`, sampling `prev_frames`, dropping permits while holding `pressure`, then sampling `cur_frames` and observing both sides atomically. Add regression test `expired_frame_grace_latches_on_unused_ticket_drop`.
+
+---
+
+## Low — Atomic Consistency, Defensiveness & Hygiene
+
+### 19. `DownstreamSender::reserve` slow path performed 4 atomic ops instead of `fetch_or` + single `store`
+- **Location:** `components/extent-node/src/downstream/admission.rs:263-296`
+- **Issue:** Unlike `release()`, the slow path in `reserve()` did `fetch_or(SLOW_PATH_BIT)`, a redundant `charged_bytes()` load, `fetch_add(req_bytes)`, and a separate `fetch_and(BYTES_MASK)`, doing 2 extra atomic RMWs and briefly exposing `SLOW_PATH_BIT == 1` to `snapshot()` even when `!needs_slow_path()`.
+- **Fix:** Read `cur_bytes` directly from `fetch_or(SLOW_PATH_BIT, AcqRel)` and publish `(new_bytes as u64) | gate` (or `(cur_bytes as u64) | gate` on rejection) with a single `store(..., Release)`.
+
+### 20. Unchecked arithmetic in `visit_journal_chunks` and `DownstreamReceiver::occupied_frames`
+- **Locations:** `components/extent-node/src/store/mod.rs:621,678`, `components/extent-node/src/downstream.rs:96`, `components/extent-node/src/downstream/admission.rs:201,205`
+- **Issue:** `span += entry_span`, `offset + u64::from(span) - 1`, and `max_capacity() - capacity()` used unchecked arithmetic, inconsistent with `DownstreamSender::occupied_frames` and prior `saturating_add`/`saturating_sub` usage.
+- **Fix:** Use `saturating_add` and `saturating_sub` consistently across all sites.
+
+### 21. `ProducerBatchOverlay::index` hasher & archive doc placement
+- **Locations:** `components/common/src/producer_state.rs:31`, `docs/flow-control-issues-astra.md`, `docs/plan/replication-flow-control.md`
+- **Issues:**
+  - `ProducerBatchOverlay::index` used default SipHash `HashMap<i64, usize>` instead of `common::hasher::IdentityBuildHasher` for integer `producer_id` keys.
+  - `docs/flow-control-issues-astra.md` sat in `docs/` root rather than `docs/archive/` alongside all other review reports.
+- **Fixes:** Use `HashMap<i64, usize, IdentityBuildHasher>` for `ProducerBatchOverlay::index` and move `docs/flow-control-issues-astra.md` to `docs/archive/flow-control-issues-astra.md`, updating relative links.

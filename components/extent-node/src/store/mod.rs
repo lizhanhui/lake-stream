@@ -618,7 +618,7 @@ impl ExtentNodeStore {
                     break;
                 }
                 sequenced = next_sequenced;
-                span += entry_span;
+                span = span.saturating_add(entry_span);
                 pos = end;
                 idx += 1;
             }
@@ -675,7 +675,7 @@ impl ExtentNodeStore {
                     epoch,
                     extent_id,
                     start_offset: offset,
-                    max_offset: offset + u64::from(span) - 1,
+                    max_offset: offset + u64::from(span).saturating_sub(1),
                     start_byte_pos: base_byte_pos + range.start as u64,
                     entry_count: count,
                     offset_span: span,

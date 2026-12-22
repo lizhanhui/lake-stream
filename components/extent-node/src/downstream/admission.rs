@@ -71,6 +71,7 @@ pub(super) struct ShardAccounting {
 }
 
 impl ShardAccounting {
+    #[cfg(test)]
     #[inline]
     pub(super) fn charged_bytes(&self) -> usize {
         (self.packed_bytes.load(Ordering::Acquire) & BYTES_MASK) as usize
@@ -140,6 +141,10 @@ impl ShardAccounting {
         if self.try_release_healthy(bytes as u64) {
             return;
         }
+        self.release_locked(bytes, frames);
+    }
+
+    fn release_locked(&self, bytes: usize, frames: impl FnOnce() -> (usize, usize)) {
         let mut pressure = self.pressure.lock();
         // Reassert the gate: another slow operation may have cleared it while
         // we waited. Neither fast reservations nor refunds can now intervene.
@@ -193,17 +198,22 @@ struct Ticket<'a> {
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
         let unused_frames = self.permits.len();
-        if unused_frames != 0 {
-            let prev_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
-            // Return unused Tokio channel permits before reading `cur_frames`.
-            for _ in &mut self.permits {}
-            self.usage.release(self.bytes, || {
-                (prev_frames, self.tx.max_capacity() - self.tx.capacity())
-            });
-        } else if self.bytes != 0 {
-            self.usage
-                .release_bytes(self.bytes, || self.tx.max_capacity() - self.tx.capacity());
+        if unused_frames == 0 && self.bytes == 0 {
+            return;
         }
+        if self.usage.try_release_healthy(self.bytes as u64) {
+            // Healthy shard: normal field drop releases `self.permits` lock-free.
+            return;
+        }
+        self.usage.release_locked(self.bytes, || {
+            let prev = self.tx.max_capacity().saturating_sub(self.tx.capacity());
+            // Return unused Tokio permits while holding `pressure` so a
+            // concurrent producer cannot observe mid-range occupancy and
+            // clear an expired frame-based grace interval.
+            for _ in &mut self.permits {}
+            let cur = self.tx.max_capacity().saturating_sub(self.tx.capacity());
+            (prev, cur)
+        });
     }
 }
 
@@ -261,10 +271,11 @@ impl DownstreamSender {
         // admission under `pressure`, blocking concurrent fast-path CAS via
         // `SLOW_PATH_BIT`.
         let mut pressure = self.usage.pressure.lock();
-        self.usage
+        let prev = self
+            .usage
             .packed_bytes
             .fetch_or(SLOW_PATH_BIT, Ordering::AcqRel);
-        let cur_bytes = self.usage.charged_bytes();
+        let cur_bytes = (prev & BYTES_MASK) as usize;
         let occupied_frames = self.occupied_frames();
         let prev_frames = occupied_frames.saturating_sub(frames);
         pressure.observe_if_needed(cur_bytes, prev_frames);
@@ -275,25 +286,27 @@ impl DownstreamSender {
             || (cur_bytes != 0 && bytes > self.max_bytes.saturating_sub(cur_bytes))
         {
             self.usage.denials.fetch_add(1, Ordering::Relaxed);
-            if !pressure.needs_slow_path() {
-                self.usage
-                    .packed_bytes
-                    .fetch_and(BYTES_MASK, Ordering::Release);
-            }
+            let gate = if pressure.needs_slow_path() {
+                SLOW_PATH_BIT
+            } else {
+                0
+            };
+            self.usage
+                .packed_bytes
+                .store((cur_bytes as u64) | gate, Ordering::Release);
             return Err(DownstreamSendError::Full);
         }
 
-        let prev = self
-            .usage
-            .packed_bytes
-            .fetch_add(req_bytes, Ordering::AcqRel);
-        let new_bytes = ((prev & BYTES_MASK) + req_bytes) as usize;
+        let new_bytes = cur_bytes + bytes;
         pressure.observe_if_needed(new_bytes, occupied_frames);
-        if !pressure.needs_slow_path() {
-            self.usage
-                .packed_bytes
-                .fetch_and(BYTES_MASK, Ordering::Release);
-        }
+        let gate = if pressure.needs_slow_path() {
+            SLOW_PATH_BIT
+        } else {
+            0
+        };
+        self.usage
+            .packed_bytes
+            .store((new_bytes as u64) | gate, Ordering::Release);
         Ok(Ticket {
             permits,
             usage: &self.usage,
@@ -426,6 +439,41 @@ mod tests {
         ));
         drop(remaining);
         assert!(tx.reserve(1, 64, false).is_ok());
+    }
+
+    #[test]
+    fn expired_frame_grace_latches_on_unused_ticket_drop() {
+        let (tx, mut rx) = DownstreamSender::test_channel(4096);
+        for _ in 0..BACKLOG_FRAMES - 1 {
+            tx.try_send(Frame::system_tick(StreamId(1), Epoch(1)))
+                .unwrap();
+        }
+        let unused = tx.reserve(1, charge(0), false).unwrap();
+        assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES);
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
+
+        // Dropping the unused ticket must observe 1,024 under `pressure` before
+        // returning its permit, latching throttling at mid-range (1,023).
+        drop(unused);
+        assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES - 1);
+        assert!(tx.usage.is_throttled_for_test());
+        assert!(matches!(
+            tx.reserve(1, charge(0), false),
+            Err(DownstreamSendError::Full)
+        ));
+
+        // Draining down to BACKLOG_FRAMES / 2 reopens admission.
+        let mut pending = Vec::new();
+        while tx.occupied_frames() > BACKLOG_FRAMES / 2 {
+            let need = tx.occupied_frames() - BACKLOG_FRAMES / 2;
+            let first = rx.try_recv_raw().unwrap();
+            let guard =
+                super::super::WriteBatchGuard::collect(&mut rx, first, &mut pending, need.min(256));
+            drop(guard);
+        }
+        assert!(!tx.usage.is_throttled_for_test());
+        assert!(tx.reserve(1, charge(0), false).is_ok());
     }
 
     #[test]
