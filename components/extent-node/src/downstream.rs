@@ -286,7 +286,8 @@ impl DownstreamPool {
             ..Default::default()
         };
         for handle in map.values() {
-            let usage = handle.tx.usage.lock();
+            let mut usage = handle.tx.usage.lock();
+            usage.refresh();
             stats.queued_bytes += usage.bytes as u64;
             stats.denials += usage.denials;
             stats.throttled_shards += u64::from(usage.throttled);
@@ -864,5 +865,38 @@ mod tests {
         drop(rx);
         assert_eq!(tx.usage.lock().frames, 0);
         assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
+    fn stats_refreshes_throttled_gauge_on_stalled_shard() {
+        let store = Arc::new(ExtentNodeStore::new());
+        let pool = DownstreamPool::with_conns_per_peer(store, 1);
+        let (tx, _rx) = DownstreamSender::test_channel(4096);
+        let mut writers = HashMap::new();
+        writers.insert(
+            ("127.0.0.1:19998".to_string(), 0),
+            WriterHandle { tx: tx.clone() },
+        );
+        pool.writers.store(Arc::new(writers));
+
+        // Occupy above BACKLOG_BYTES (8 MiB) and simulate elapsed grace with no
+        // further reserve/release activity.
+        let big = Frame::new(
+            VariableHeader::ForwardChecksum {
+                stream_id: StreamId(1),
+                extent_id: ExtentId(1),
+                epoch: Epoch(1),
+                checksum: 0,
+                committed_bytes: 8 * 1024 * 1024,
+            },
+            Some(bytes::Bytes::from(vec![0u8; 8 * 1024 * 1024])),
+        );
+        tx.try_send(big).unwrap();
+        assert_eq!(pool.stats().throttled_shards, 0);
+
+        tx.usage
+            .lock()
+            .set_high_since_for_test(std::time::Instant::now() - Duration::from_millis(20));
+        assert_eq!(pool.stats().throttled_shards, 1);
     }
 }

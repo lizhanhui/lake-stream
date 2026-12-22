@@ -2104,7 +2104,7 @@ async fn rf3_downstream_denial_preserves_offsets_sequences_and_init() {
         assert_eq!(err.error_code(), ErrorCode::ResourceExhausted as u16);
     }
     let responses = store
-        .handle_append_batch_inner(&[single(0), single(1)], None)
+        .handle_append_batch(&[single(0), single(1)], None)
         .await;
     assert_eq!(responses.len(), 2);
     assert!(
@@ -2265,7 +2265,7 @@ async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() 
     let (tx, mut rx) = DownstreamSender::channel(16, 304);
     stream.set_downstream_txs(vec![tx.clone()]);
 
-    let make_append = |request_id, seq, payload: &'static [u8]| {
+    let make_append = |request_id, payload: &'static [u8]| {
         Frame::new(
             VariableHeader::Append {
                 request_id,
@@ -2273,19 +2273,15 @@ async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() 
                 epoch,
                 offset_span: 1,
                 timestamp_ms: 0,
-                sequence: EntrySequence {
-                    producer_id: 77,
-                    producer_epoch: 0,
-                    base_sequence: seq,
-                },
+                sequence: EntrySequence::NONE,
             },
             Some(Bytes::from_static(payload)),
         )
     };
-    let f0 = make_append(10, 0, &[b'a'; 80]);
+    let f0 = make_append(10, &[b'a'; 80]);
     assert!(store.handle_frame(f0, None).await.is_none());
-    let f1 = make_append(11, 1, &[b'b'; 100]);
-    let f2 = make_append(12, 2, &[b'c'; 16]);
+    let f1 = make_append(11, &[b'b'; 100]);
+    let f2 = make_append(12, &[b'c'; 16]);
     let responses = store.handle_append_batch_inner(&[f1, f2], None).await;
     assert_eq!(responses.len(), 2);
     assert_eq!(responses[0].request_id(), 11);
@@ -2332,7 +2328,7 @@ async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() 
             sequences: vec![EntrySequence {
                 producer_id: 77,
                 producer_epoch: 0,
-                base_sequence: 1,
+                base_sequence: 0,
             }],
             payload: pack_test_batch_entries(&[(&[b'x'; 100], 0, 1)]),
             response_tx: Some(resp_tx.clone()),
@@ -2352,7 +2348,7 @@ async fn post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head() 
             sequences: vec![EntrySequence {
                 producer_id: 77,
                 producer_epoch: 0,
-                base_sequence: 2,
+                base_sequence: 1,
             }],
             payload: pack_test_batch_entries(&[(b"tiny", 0, 1)]),
             response_tx: Some(resp_tx),
@@ -2531,4 +2527,290 @@ async fn pipelined_sequenced_appends_and_retries_observe_previous_commit() {
         }
         assert_eq!(stream.max_offset(), Offset(9));
     }
+}
+
+#[tokio::test]
+async fn sequenced_handle_append_batch_denial_stops_later_frames() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(911);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 2);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 512;
+    config.policy.max_capacity = 512;
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    // 180B budget: f0 uses 80B (data), leaving 100B free.
+    // f1 (120B > 100B) is denied; f2 (16B, charge 64B <= 100B) would fit if
+    // `handle_append_batch` continued after `f1`'s denial.
+    let (tx, _rx) = DownstreamSender::channel(16, 180);
+    stream.set_downstream_txs(vec![tx]);
+
+    let make_seq = |request_id, seq, payload: &'static [u8]| {
+        Frame::new(
+            VariableHeader::Append {
+                request_id,
+                stream_id: sid,
+                epoch,
+                offset_span: 1,
+                timestamp_ms: 0,
+                sequence: EntrySequence {
+                    producer_id: 77,
+                    producer_epoch: 0,
+                    base_sequence: seq,
+                },
+            },
+            Some(Bytes::from_static(payload)),
+        )
+    };
+    assert!(
+        store
+            .handle_frame(make_seq(10, 0, &[b'a'; 80]), None)
+            .await
+            .is_none()
+    );
+
+    // Same producer: f2 must receive ResourceExhausted, not OutOfOrderSequence.
+    let same_prod = store
+        .handle_append_batch(
+            &[make_seq(11, 1, &[b'b'; 120]), make_seq(12, 2, &[b'c'; 16])],
+            None,
+        )
+        .await;
+    assert_eq!(same_prod.len(), 2);
+    assert_eq!(same_prod[0].request_id(), 11);
+    assert_eq!(
+        same_prod[0].error_code(),
+        ErrorCode::ResourceExhausted as u16
+    );
+    assert_eq!(same_prod[1].request_id(), 12);
+    assert_eq!(
+        same_prod[1].error_code(),
+        ErrorCode::ResourceExhausted as u16
+    );
+    assert_eq!(stream.max_offset(), Offset(1));
+
+    // Mixed sequenced head + smaller non-sequenced suffix: suffix must not overtake.
+    let non_seq = Frame::new(
+        VariableHeader::Append {
+            request_id: 14,
+            stream_id: sid,
+            epoch,
+            offset_span: 1,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(&[b'd'; 16])),
+    );
+    let mixed = store
+        .handle_append_batch(&[make_seq(13, 1, &[b'b'; 120]), non_seq], None)
+        .await;
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed[0].error_code(), ErrorCode::ResourceExhausted as u16);
+    assert_eq!(mixed[1].error_code(), ErrorCode::ResourceExhausted as u16);
+    assert_eq!(stream.max_offset(), Offset(1));
+}
+
+#[tokio::test]
+async fn coalesced_batch_reserve_forward_ignores_oversized_invalid_suffix() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(912);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 2);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 128;
+    config.policy.max_capacity = 128;
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    // 256B budget with 100B already queued -> 156B free.
+    // Valid head needs 64B (init) + 64B (framed 48B) = 128B <= 156B free.
+    // Invalid oversized suffix (200B > 128B max_cap) must not inflate reservation.
+    let (tx, _rx) = DownstreamSender::channel(16, 256);
+    tx.try_send(Frame::new(
+        VariableHeader::ForwardChecksum {
+            stream_id: sid,
+            extent_id: ExtentId(99),
+            epoch,
+            checksum: 0,
+            committed_bytes: 100,
+        },
+        Some(Bytes::from_static(&[0u8; 100])),
+    ))
+    .unwrap();
+    stream.set_downstream_txs(vec![tx]);
+
+    let valid = Frame::new(
+        VariableHeader::Append {
+            request_id: 10,
+            stream_id: sid,
+            epoch,
+            offset_span: 1,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(&[b'a'; 48])),
+    );
+    let oversized = Frame::new(
+        VariableHeader::Append {
+            request_id: 11,
+            stream_id: sid,
+            epoch,
+            offset_span: 1,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(&[b'b'; 200])),
+    );
+    let responses = store.handle_append_batch(&[valid, oversized], None).await;
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].request_id(), 11);
+    assert_eq!(responses[0].error_code(), ErrorCode::PayloadTooLarge as u16);
+    assert_eq!(stream.max_offset(), Offset(1));
+}
+
+#[tokio::test]
+async fn handle_append_batch_guards_offset_span_u32_overflow() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(913);
+    let epoch = Epoch(1);
+    let mut config = test_config(sid.0, 2);
+    config.epoch = epoch;
+    config.storage_class = StorageClass::Memory;
+    config.policy.min_capacity = 512;
+    config.policy.max_capacity = 512;
+    let reg = Frame::new(
+        VariableHeader::RegisterExtent {
+            request_id: 1,
+            extent_id: ExtentId(1),
+            role: 0,
+            start_offset: Offset(0),
+            config,
+            replica_addrs: vec!["peer-a".into()],
+            timestamp_floor_ms: 0,
+            trim_offset: 0,
+            producer_state: None,
+        },
+        None,
+    );
+    assert!(
+        !store
+            .handle_frame(reg, None)
+            .await
+            .unwrap()
+            .is_error_response()
+    );
+    let stream = store.streams.pin().get(&sid).unwrap().clone();
+    let (tx, mut rx) = DownstreamSender::test_channel(16);
+    stream.set_downstream_txs(vec![tx]);
+
+    let f0 = Frame::new(
+        VariableHeader::Append {
+            request_id: 10,
+            stream_id: sid,
+            epoch,
+            offset_span: u32::MAX,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(b"big-span")),
+    );
+    let f1 = Frame::new(
+        VariableHeader::Append {
+            request_id: 11,
+            stream_id: sid,
+            epoch,
+            offset_span: 1,
+            timestamp_ms: 0,
+            sequence: EntrySequence::NONE,
+        },
+        Some(Bytes::from_static(b"plus-one")),
+    );
+    assert!(store.handle_append_batch(&[f0, f1], None).await.is_empty());
+    assert_eq!(stream.max_offset(), Offset(u64::from(u32::MAX) + 1));
+
+    let fwd0 = rx.try_recv().unwrap().into_frame();
+    let checksum = rx.try_recv().unwrap().into_frame();
+    let init = rx.try_recv().unwrap().into_frame();
+    let fwd1 = rx.try_recv().unwrap().into_frame();
+    assert!(rx.try_recv().is_err());
+    assert!(matches!(
+        fwd0.variable_header,
+        VariableHeader::Forward {
+            extent_id: ExtentId(1),
+            offset: Offset(0),
+            offset_span: u32::MAX,
+            ..
+        }
+    ));
+    assert!(matches!(
+        checksum.variable_header,
+        VariableHeader::ForwardChecksum {
+            extent_id: ExtentId(1),
+            ..
+        }
+    ));
+    assert!(matches!(
+        init.variable_header,
+        VariableHeader::ForwardInitExtent {
+            extent_id: ExtentId(2),
+            ..
+        }
+    ));
+    assert!(matches!(
+        fwd1.variable_header,
+        VariableHeader::Forward {
+            extent_id: ExtentId(2),
+            offset,
+            offset_span: 1,
+            ..
+        } if offset == Offset(u64::from(u32::MAX))
+    ));
 }

@@ -9,12 +9,13 @@ use tokio::sync::mpsc::Sender;
 use super::AppendOutcome;
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
-use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::store::{AppendJob, ExtentNodeStore, StreamJob};
 use crate::stream::{OwnedLeaderGuard, SealOutcome, SealReason};
 
 impl ExtentNodeStore {
-    /// Optimized batch append: all frames share the same stream_id/epoch.
+    /// Optimized batch append: all frames share the same stream_id/epoch and
+    /// carry no producer sequence (sequenced appends run individually so
+    /// pipelined batches observe their predecessor's committed state).
     ///
     /// Amortizes map lookups, leader election, `StreamView` load (once per batch,
     /// 0 atomic RMWs), and `ForwardBatch` creation.
@@ -24,6 +25,16 @@ impl ExtentNodeStore {
         frames: &[Frame],
         response_tx: Option<&Sender<Frame>>,
     ) -> Vec<Frame> {
+        debug_assert!(frames.iter().all(|f| !matches!(
+            f.variable_header,
+            VariableHeader::Append { sequence, .. } if sequence.is_enabled()
+        )));
+        debug_assert!(
+            frames
+                .iter()
+                .try_fold(0u32, |acc, f| acc.checked_add(f.offset_span()))
+                .is_some()
+        );
         let received_at = self.metrics.latency.histograms_enabled().then(Instant::now);
         let stream_id = frames[0].stream_id();
 
@@ -35,13 +46,11 @@ impl ExtentNodeStore {
             timestamp_ms: u64,
             payload_len: usize,
             extent_id: ExtentId,
-            sequence: EntrySequence,
         }
         struct FailedFrame {
             request_id: u32,
             offset_span: u32,
             timestamp_ms: u64,
-            sequence: EntrySequence,
             payload: Bytes,
         }
 
@@ -183,29 +192,11 @@ impl ExtentNodeStore {
                 let ts_type = view.timestamp_type;
                 let trim_offset = view.trim_offset;
                 let mut log_append_ts = None;
-                let any_seq_enabled = frames.iter().any(|f| {
-                    matches!(
-                        f.variable_header,
-                        VariableHeader::Append { sequence, .. } if sequence.is_enabled()
-                    )
-                });
-                let now_ms = if any_seq_enabled { unix_now_ms() } else { 0 };
                 let is_standalone = replica.is_standalone();
                 let uses_journal = view.storage_class.uses_journal();
                 let needs_ack_queue = !is_standalone || uses_journal;
 
-                enum DeferredNonSuccess {
-                    Error(Box<Frame>),
-                    Duplicate {
-                        request_id: u32,
-                        extent_id: ExtentId,
-                        base_offset: u64,
-                        last_offset: u64,
-                        offset_span: u32,
-                        timestamp_ms: u64,
-                    },
-                }
-                let mut deferred_non_success: SmallVec<[DeferredNonSuccess; 4]> = SmallVec::new();
+                let mut deferred_errors: SmallVec<[Box<Frame>; 4]> = SmallVec::new();
                 let mut batch_arena_slice: Option<Bytes> = None;
                 let mut batch_total_span = 0u32;
                 let mut reservation = None;
@@ -223,28 +214,25 @@ impl ExtentNodeStore {
 
                     for (frame_idx, frame) in frames.iter().enumerate() {
                         let request_id = frame.request_id();
-                        let (offset_span, req_ts, sequence) = match frame.variable_header {
+                        let (offset_span, req_ts) = match frame.variable_header {
                             VariableHeader::Append {
                                 offset_span,
                                 timestamp_ms,
-                                sequence,
                                 ..
-                            } => (offset_span, timestamp_ms, sequence),
-                            _ => (1, 0, EntrySequence::NONE),
+                            } => (offset_span, timestamp_ms),
+                            _ => (1, 0),
                         };
                         let payload_bytes: &[u8] = frame.payload.as_deref().unwrap_or(&[]);
                         let payload_len = payload_bytes.len();
 
                         if offset_span == 0 {
-                            deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                Frame::append_ack_error(
-                                    request_id,
-                                    stream_id,
-                                    epoch,
-                                    ExtentId(0),
-                                    ErrorCode::InvalidRequest,
-                                    "Append requires offset_span >= 1",
-                                ),
+                            deferred_errors.push(Box::new(Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::InvalidRequest,
+                                "Append requires offset_span >= 1",
                             )));
                             continue;
                         }
@@ -254,66 +242,22 @@ impl ExtentNodeStore {
                                 request_id,
                                 offset_span,
                                 timestamp_ms: req_ts,
-                                sequence,
                                 payload: frame.payload.clone().unwrap_or_default(),
                             });
                             continue;
-                        }
-
-                        if sequence.is_enabled() {
-                            match stream.check_producer_sequence_with_state(
-                                state,
-                                sequence,
-                                offset_span,
-                                now_ms,
-                                self.producer_id_expiration_ms,
-                            ) {
-                                SequenceCheck::Reject { code, message } => {
-                                    deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                        Frame::append_ack_error_with_trim(
-                                            request_id,
-                                            stream_id,
-                                            epoch,
-                                            ExtentId(0),
-                                            code,
-                                            trim_offset,
-                                            &message,
-                                        ),
-                                    )));
-                                    continue;
-                                }
-                                SequenceCheck::Duplicate(meta) => {
-                                    self.metrics.record_idempotent_duplicate();
-                                    deferred_non_success.push(DeferredNonSuccess::Duplicate {
-                                        request_id,
-                                        extent_id: eid,
-                                        base_offset: meta.base_offset,
-                                        last_offset: meta.last_offset(),
-                                        offset_span: meta.offset_span,
-                                        timestamp_ms: meta.timestamp_ms,
-                                    });
-                                    continue;
-                                }
-                                SequenceCheck::NonIdempotent
-                                | SequenceCheck::AcceptNew
-                                | SequenceCheck::AcceptNext
-                                | SequenceCheck::AcceptEpochBump => {}
-                            }
                         }
 
                         if max_cap > 0
                             && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len)
                                 > max_cap
                         {
-                            deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                Frame::append_ack_error(
-                                    request_id,
-                                    stream_id,
-                                    epoch,
-                                    ExtentId(0),
-                                    ErrorCode::PayloadTooLarge,
-                                    "payload exceeds extent or RPC capacity",
-                                ),
+                            deferred_errors.push(Box::new(Frame::append_ack_error(
+                                request_id,
+                                stream_id,
+                                epoch,
+                                ExtentId(0),
+                                ErrorCode::PayloadTooLarge,
+                                "payload exceeds extent or RPC capacity",
                             )));
                             continue;
                         }
@@ -325,9 +269,16 @@ impl ExtentNodeStore {
                                 .get_or_insert_with(|| {
                                     let bytes: usize = frames[frame_idx..]
                                         .iter()
-                                        .map(|f| {
-                                            f.payload.as_ref().map_or(0, Bytes::len)
-                                                + crate::extent::ENTRY_HEADER_SIZE
+                                        .filter_map(|f| {
+                                            if f.offset_span() == 0 {
+                                                return None;
+                                            }
+                                            let framed = f
+                                                .payload
+                                                .as_ref()
+                                                .map_or(0, Bytes::len)
+                                                .saturating_add(crate::extent::ENTRY_HEADER_SIZE);
+                                            (max_cap == 0 || framed <= max_cap).then_some(framed)
                                         })
                                         .sum();
                                     view.reserve_forward(bytes)
@@ -336,30 +287,29 @@ impl ExtentNodeStore {
                         {
                             // The unaccepted suffix must not overtake its denied head.
                             for pending in &frames[frame_idx..] {
-                                deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                    Self::admission_error(stream, pending.request_id(), epoch),
+                                deferred_errors.push(Box::new(Self::admission_error(
+                                    stream,
+                                    pending.request_id(),
+                                    epoch,
                                 )));
                             }
                             break;
                         }
                         let frame_journal_res = if uses_journal {
-                            let raw_len = crate::extent::ENTRY_HEADER_SIZE + payload_len;
-                            let seq_cnt = usize::from(sequence.is_enabled());
-                            let single_enc = journal::JournalRecord::append_entries_encoded_len(
-                                raw_len, seq_cnt,
-                            );
+                            let raw_len =
+                                crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len);
+                            let single_enc =
+                                journal::JournalRecord::append_entries_encoded_len(raw_len, 0);
                             match self.reserve_journal_bytes(single_enc, single_enc) {
                                 Ok(r) => Some(r),
                                 Err((code, msg)) => {
-                                    deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                        Frame::append_ack_error(
-                                            request_id,
-                                            stream_id,
-                                            epoch,
-                                            ExtentId(0),
-                                            code,
-                                            &msg,
-                                        ),
+                                    deferred_errors.push(Box::new(Frame::append_ack_error(
+                                        request_id,
+                                        stream_id,
+                                        epoch,
+                                        ExtentId(0),
+                                        code,
+                                        &msg,
                                     )));
                                     continue;
                                 }
@@ -392,8 +342,7 @@ impl ExtentNodeStore {
                                 if ts_type == TimestampType::CreateTime {
                                     stream.raise_timestamp_floor(result.timestamp_ms);
                                 }
-                                batch_total_span =
-                                    batch_total_span.saturating_add(result.offset_span);
+                                batch_total_span += result.offset_span;
                                 entries.push(BatchEntry {
                                     request_id,
                                     offset: result.offset,
@@ -402,19 +351,16 @@ impl ExtentNodeStore {
                                     timestamp_ms: result.timestamp_ms,
                                     payload_len,
                                     extent_id: eid,
-                                    sequence,
                                 });
                             }
                             Err(StorageError::ExtentImmutable { extent_id, .. }) => {
-                                deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                    Frame::append_ack_error(
-                                        request_id,
-                                        stream_id,
-                                        epoch,
-                                        extent_id,
-                                        sealed_err_code,
-                                        sealed_err_msg,
-                                    ),
+                                deferred_errors.push(Box::new(Frame::append_ack_error(
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    extent_id,
+                                    sealed_err_code,
+                                    sealed_err_msg,
                                 )));
                             }
                             Err(StorageError::ExtentFull { .. }) => {
@@ -423,20 +369,17 @@ impl ExtentNodeStore {
                                     request_id,
                                     offset_span,
                                     timestamp_ms: req_ts,
-                                    sequence,
                                     payload: frame.payload.clone().unwrap_or_default(),
                                 });
                             }
                             Err(e) => {
-                                deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                    Frame::append_ack_error(
-                                        request_id,
-                                        stream_id,
-                                        epoch,
-                                        ExtentId(0),
-                                        e.wire_error_code(),
-                                        &e.to_string(),
-                                    ),
+                                deferred_errors.push(Box::new(Frame::append_ack_error(
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    ExtentId(0),
+                                    e.wire_error_code(),
+                                    &e.to_string(),
                                 )));
                             }
                         }
@@ -464,18 +407,12 @@ impl ExtentNodeStore {
                         );
                     }
 
-                    // Submit pre-reserved journal records BEFORE committing producer
-                    // sequences or enqueueing PendingAcks so failures fail closed cleanly.
+                    // Submit pre-reserved journal records BEFORE enqueueing PendingAcks
+                    // so failures fail closed cleanly.
                     if uses_journal && !entries.is_empty() {
                         let batch_extent_id = entries[0].extent_id;
                         let submit_res = if let Some(journal_res) = batch_journal_res.take() {
                             let mut j_recs = Vec::with_capacity(4);
-                            let j_seqs: Vec<EntrySequence> =
-                                if entries.iter().any(|e| e.sequence.is_enabled()) {
-                                    entries.iter().map(|e| e.sequence).collect()
-                                } else {
-                                    Vec::new()
-                                };
                             let raw_slice = batch_arena_slice.clone().unwrap_or_default();
                             self.push_chunked_journal_append_records(
                                 &mut j_recs,
@@ -486,7 +423,7 @@ impl ExtentNodeStore {
                                 entries[0].byte_pos,
                                 &raw_slice,
                                 entries.len() as u32,
-                                &j_seqs,
+                                &[],
                             )
                             .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
                         } else {
@@ -498,117 +435,25 @@ impl ExtentNodeStore {
                         if let Err((code, msg)) = submit_res {
                             journal_submit_failed = true;
                             for entry in &entries {
-                                deferred_non_success.push(DeferredNonSuccess::Error(Box::new(
-                                    Frame::append_ack_error(
-                                        entry.request_id,
-                                        stream_id,
-                                        epoch,
-                                        entry.extent_id,
-                                        code,
-                                        &msg,
-                                    ),
+                                deferred_errors.push(Box::new(Frame::append_ack_error(
+                                    entry.request_id,
+                                    stream_id,
+                                    epoch,
+                                    entry.extent_id,
+                                    code,
+                                    &msg,
                                 )));
-                            }
-                        }
-                    }
-
-                    if !journal_submit_failed {
-                        for entry in &entries {
-                            if entry.sequence.is_enabled() {
-                                stream.record_producer_committed_with_state(
-                                    state,
-                                    entry.sequence,
-                                    entry.offset.0,
-                                    entry.offset_span,
-                                    entry.timestamp_ms,
-                                    now_ms,
-                                    self.producer_id_expiration_ms,
-                                );
                             }
                         }
                     }
                     Ok(())
                 });
 
-                for item in deferred_non_success {
-                    match item {
-                        DeferredNonSuccess::Error(err) => {
-                            if let Some(tx) = response_tx {
-                                let _ = tx.try_send(*err);
-                            } else {
-                                responses.push(*err);
-                            }
-                        }
-                        DeferredNonSuccess::Duplicate {
-                            request_id,
-                            extent_id,
-                            base_offset,
-                            last_offset,
-                            offset_span,
-                            timestamp_ms,
-                        } => {
-                            let already_quorum = (!uses_journal && is_standalone)
-                                || stream.quorum_committed_offset(epoch, false).0 > last_offset;
-                            if already_quorum || response_tx.is_none() {
-                                let ack = Frame::new(
-                                    VariableHeader::AppendAck {
-                                        request_id,
-                                        stream_id,
-                                        epoch,
-                                        extent_id,
-                                        offset: Offset(base_offset),
-                                        offset_span,
-                                        timestamp_ms,
-                                        trim_offset,
-                                    },
-                                    None,
-                                );
-                                if let Some(tx) = response_tx {
-                                    let _ = tx.try_send(ack);
-                                } else {
-                                    responses.push(ack);
-                                }
-                                if let Some(rx_at) = received_at {
-                                    self.metrics.latency.record_standalone(
-                                        stream_id,
-                                        epoch,
-                                        rx_at.elapsed(),
-                                    );
-                                }
-                            } else if let Some(resp_tx) = response_tx {
-                                let aq = stream.init_ack_queue(
-                                    epoch,
-                                    replica.required_secondary_acks(),
-                                    self.replication_timeout,
-                                );
-                                let now = Instant::now();
-                                if let Some(rx_at) = received_at {
-                                    self.metrics.latency.record(
-                                        EnLatencyPhase::PrimaryAppendLocal,
-                                        stream_id,
-                                        epoch,
-                                        now.saturating_duration_since(rx_at),
-                                    );
-                                }
-                                aq.enqueue(PendingAck {
-                                    request_id,
-                                    stream_id,
-                                    response_tx: resp_tx.clone(),
-                                    assigned_offset: last_offset,
-                                    override_base_offset: Some(base_offset),
-                                    entry_count: 0,
-                                    offset_span,
-                                    timestamp_ms,
-                                    timestamp_type: ts_type,
-                                    trim_offset,
-                                    extent_id,
-                                    epoch,
-                                    created_at: now,
-                                    received_at,
-                                });
-                                aq.try_drain_quorum();
-                            }
-                        }
+                for err in deferred_errors {
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(*err);
+                    } else {
+                        responses.push(*err);
                     }
                 }
                 if let Err(e) = active_res {
@@ -705,11 +550,6 @@ impl ExtentNodeStore {
                         }
                         if view.has_secondaries() {
                             let batch_extent_id = entries[0].extent_id;
-                            let fwd_seqs = if entries.iter().any(|e| e.sequence.is_enabled()) {
-                                entries.iter().map(|e| e.sequence).collect()
-                            } else {
-                                Vec::new()
-                            };
                             let forward_batch = Frame::new(
                                 VariableHeader::ForwardBatch {
                                     stream_id,
@@ -719,7 +559,7 @@ impl ExtentNodeStore {
                                     start_byte_pos: entries[0].byte_pos,
                                     entry_count: entries.len() as u32,
                                     offset_span: batch_total_span,
-                                    sequences: fwd_seqs,
+                                    sequences: Vec::new(),
                                 },
                                 batch_arena_slice,
                             );
@@ -856,7 +696,7 @@ impl ExtentNodeStore {
                             epoch,
                             ff.offset_span,
                             ff.timestamp_ms,
-                            ff.sequence,
+                            EntrySequence::NONE,
                             ff.payload.clone(),
                             response_tx.cloned(),
                             received_at,

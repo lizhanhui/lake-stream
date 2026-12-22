@@ -951,3 +951,50 @@ async fn on_journal_fatal_error_fences_journals3_primary_and_wakes_resync() {
     engine.shutdown();
     let _ = std::fs::remove_file(&jpath);
 }
+
+#[tokio::test]
+async fn oversized_single_append_on_journal_s3_returns_payload_too_large_before_journal() {
+    let unique = format!(
+        "en-store-oversize-{}-{}.ring",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let jpath = std::env::temp_dir().join(unique);
+    let store = Arc::new(ExtentNodeStore::new());
+    let sink = Arc::new(ExtentNodeJournalSink::new(&store));
+    let jcfg = JournalConfig {
+        path: jpath.clone(),
+        size_bytes: 4 * 1024 * 1024,
+        io_depth: 8,
+        max_batch_bytes: 64 * 1024,
+        direct_io: true,
+        ..JournalConfig::default()
+    };
+    let (engine, _) = JournalEngine::open_and_replay(jcfg, sink).unwrap();
+    let engine = Arc::new(engine);
+    store.set_journal(Arc::clone(&engine));
+
+    register_journals3_primary(&store, 92, 1, 1, 1, 128).await;
+    // Shut down the journal after registration so `reserve_journal_bytes` would
+    // fail with an error other than PayloadTooLarge if invoked before `max_cap`.
+    engine.shutdown();
+
+    let oversized = Frame::new(
+        VariableHeader::Append {
+            request_id: 2,
+            stream_id: StreamId(92),
+            epoch: Epoch(1),
+            offset_span: 1,
+            timestamp_ms: 0,
+            sequence: common::types::EntrySequence::NONE,
+        },
+        Some(Bytes::from(vec![b'x'; 200])),
+    );
+    let err = store.handle_append(oversized, None).await.unwrap();
+    assert_eq!(err.error_code(), ErrorCode::PayloadTooLarge as u16);
+
+    let _ = std::fs::remove_file(&jpath);
+}

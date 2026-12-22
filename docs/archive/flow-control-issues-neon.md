@@ -48,3 +48,54 @@ Reviewed commits since `b7f38cc1e8d438035daa258741fad0d25741fec2`:
 - **Location:** `components/extent-node/src/metrics/prometheus.rs:281`
 - **Issue:** The `HELP` string still stated *"Replication frames dropped because DownstreamPool channel frame or byte budget was full."*, whereas after this change the counter only records failed terminal checksum fan-outs (`record_control_drop`), while normal backpressure denials are exported under `en_downstream_denials_total`.
 - **Fix:** Update the `HELP` text to *"Dropped downstream replication frames (e.g. failed terminal checksum fan-out)."*.
+
+---
+
+# Follow-Up Code Review Issues (`b7f38cc1..cf606be`)
+
+Reviewed commits since `b7f38cc1e8d438035daa258741fad0d25741fec2` through `cf606be` (adding `297cce0`, `6d7f4c3`, and `cf606be`).
+
+---
+
+## Medium — Correctness & Contract
+
+### 7. Sequenced `handle_append_batch` fallback breaks backpressure denial ordering
+- **Location:** `components/extent-node/src/store/mod.rs:1628-1645`, `components/extent-node/src/store/append.rs`
+- **Issue:** Routing batches containing `sequence.is_enabled()` `Append` frames through `for frame in frames { self.handle_append(...) }` lost `AppendOutcome::DownstreamDenied` propagation. When a head frame was denied with `ResourceExhausted`, subsequent frames in the same batch still executed: a smaller non-sequenced or different-producer suffix could overtake the denied head, and a consecutive batch from the same idempotent producer hit `check_producer_sequence_with_state` and failed with `OutOfOrderSequence` (Kafka 45) / `UnknownProducerId` (Kafka 59) instead of `ResourceExhausted`.
+- **Fix:** Add `handle_append_with_outcome` returning `(Option<Frame>, AppendOutcome)` (propagating `DownstreamDenied` across direct writes, `SealOutcome::DownstreamBusy`, and post-rollover retries). Track denied `StreamId`s in `handle_append_batch`'s fallback loop and immediately emit `admission_error` for remaining same-stream frames. Add regression test `sequenced_handle_append_batch_denial_stops_later_frames`.
+
+### 8. `do_append_and_respond_with_replica` reserves journal capacity before `max_cap` preflight check
+- **Location:** `components/extent-node/src/store/append.rs:721-764`
+- **Issue:** On `JournalS3`, `reserve_journal_bytes` ran before checking `ENTRY_HEADER_SIZE + payload_len > max_cap` (unlike `raw_batch.rs`, `append_batch_inner.rs`, and `drain.rs`). An intrinsically oversized single `Append` arriving while the journal ring was full or unconfigured returned retriable `ErrorCode::ResourceExhausted` instead of `ErrorCode::PayloadTooLarge`.
+- **Fix:** Move the `max_cap` check (with `saturating_add`) above `reserve_journal_bytes`. Add regression test `oversized_single_append_on_journal_s3_returns_payload_too_large_before_journal`.
+
+---
+
+## Low — Invariants, Cleanup & Observability
+
+### 9. Stale `rollover_floor` retained when post-rollover `AppendBatch` retry still hits `ExtentFull`
+- **Locations:** `components/extent-node/src/store/append.rs:459-475`, `components/extent-node/src/store/append/drain.rs:426-441`
+- **Issue:** `raw_batch.rs` sets `state.require_framed_append(eff_payload.len())` on `StorageError::ExtentFull`. If a post-rollover retry returned `AppendOutcome::ExtentFull` again, callers rejected the request with `PayloadTooLarge` without clearing `state.rollover_floor`.
+- **Fix:** Call `state.require_framed_append(0)` when rejecting a post-rollover `ExtentFull` retry with `PayloadTooLarge`.
+
+### 10. Coalesced `reserve_forward` upper-bound estimate includes invalid oversized entries
+- **Locations:** `components/extent-node/src/store/append/append_batch_inner.rs:325-336`, `components/extent-node/src/store/append/drain.rs:658-668`
+- **Issue:** Summing all remaining frames/jobs in the one-shot `reserve_forward` closure included trailing invalid entries exceeding `max_cap` (or `offset_span == 0`), which could falsely deny a valid head entry under tight shard byte budget or transiently inflate `usage.bytes`.
+- **Fix:** Exclude frames/jobs exceeding `max_cap` (or `offset_span == 0`) from the reservation byte estimate. Add regression test `coalesced_batch_reserve_forward_ignores_oversized_invalid_suffix`.
+
+### 11. Direct `handle_append_batch` callers lack an `offset_span` `u32` overflow guard
+- **Locations:** `components/extent-node/src/store/mod.rs:1628-1635`, `components/extent-node/src/store/append/append_batch_inner.rs:395`
+- **Issue:** Unlike `server/src/handler.rs` and `drain.rs`, `handle_append_batch` did not guard `frames` against `offset_span` sum exceeding `u32::MAX`, allowing `append_batch_inner` to emit a saturated `ForwardBatch.offset_span`.
+- **Fix:** Add `try_fold(0u32, |acc, frame| acc.checked_add(frame.offset_span())).is_none()` to `handle_append_batch`'s fallback condition and assert the invariant in `handle_append_batch_inner`. Add regression test `handle_append_batch_guards_offset_span_u32_overflow`.
+
+### 12. Unreachable producer-sequence dead code in `handle_append_batch_inner` and `drain_single_append_run`
+- **Locations:** `components/extent-node/src/store/append/append_batch_inner.rs`, `components/extent-node/src/store/append/drain.rs`
+- **Issue:** After `cf606be` excluded all `sequence.is_enabled()` frames/jobs from both coalesced paths, per-entry sequence checking, duplicate ACK handling, and sequence-vector forwarding inside both functions were unreachable dead code.
+- **Fix:** Remove the dead sequence branches in `handle_append_batch_inner` and `drain_single_append_run`, enforce `!sequence.is_enabled()` with `debug_assert!`, and update `post_rollover_batch_and_drain_denial_do_not_let_suffix_overtake_head` to exercise `handle_append_batch_inner` with non-sequenced frames.
+
+### 13. Minor observability & metrics issues
+- **Locations:** `components/extent-node/src/downstream.rs:289-297`, `components/extent-node/src/store/append/raw_batch.rs:322,545`
+- **Issues:**
+  - `DownstreamPool::stats()` read `usage.throttled` without calling `usage.refresh()`, so an idle stalled shard stayed unreported until the next `reserve()` or `release()`.
+  - `raw_batch.rs` incremented `idempotent_duplicates_total` before `try_write` on `PrefixDuplicate`, double-counting when the new suffix triggered an `ExtentFull` rollover retry.
+- **Fixes:** Call `usage.refresh()` in `DownstreamPool::stats()` (verified by `stats_refreshes_throttled_gauge_on_stalled_shard`) and move `record_idempotent_duplicate()` for `PrefixDuplicate` to post-commit alongside `record_primary_append`.

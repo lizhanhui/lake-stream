@@ -1633,11 +1633,51 @@ impl RequestHandler for ExtentNodeStore {
                     || frame.stream_id() != first.stream_id()
                     || frame.epoch() != first.epoch()
             })
+            || frames
+                .iter()
+                .try_fold(0u32, |acc, frame| acc.checked_add(frame.offset_span()))
+                .is_none()
         {
             let mut responses = Vec::new();
+            let mut denied_streams: smallvec::SmallVec<[StreamId; 2]> = smallvec::SmallVec::new();
             for frame in frames {
-                if let Some(response) = self.handle_append(frame.clone(), response_tx).await {
+                let sid = frame.stream_id();
+                if denied_streams.contains(&sid) {
+                    let err = {
+                        let guard = self.streams.pin();
+                        if let Some(stream) = guard.get(&sid) {
+                            let epoch = if frame.epoch() == Epoch(0) {
+                                stream.view().epoch
+                            } else {
+                                frame.epoch()
+                            };
+                            Self::admission_error(stream, frame.request_id(), epoch)
+                        } else {
+                            Frame::append_ack_error(
+                                frame.request_id(),
+                                sid,
+                                frame.epoch(),
+                                ExtentId(0),
+                                ErrorCode::ResourceExhausted,
+                                "downstream replication backpressure",
+                            )
+                        }
+                    };
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                    } else {
+                        responses.push(err);
+                    }
+                    continue;
+                }
+                let (resp, outcome) = self
+                    .handle_append_with_outcome(frame.clone(), response_tx)
+                    .await;
+                if let Some(response) = resp {
                     responses.push(response);
+                }
+                if outcome == append::AppendOutcome::DownstreamDenied {
+                    denied_streams.push(sid);
                 }
             }
             return responses;
