@@ -430,6 +430,10 @@ impl MySqlMetadataBackend {
                 .map(|row| row.get::<i64, _>("start_offset").max(0) as u64)
                 .unwrap_or(effective_end_offset)
                 .min(effective_end_offset);
+        let transition_actor = match schedule {
+            Some(g) => format!("schedule:{}", g.fence.intent.attempt_id),
+            None => "bump_epoch_and_seal_allocate".to_owned(),
+        };
         let inserted = Self::insert_transition_tx(
             &mut tx,
             stream_id,
@@ -443,7 +447,7 @@ impl MySqlMetadataBackend {
             Some(new_extent_id),
             initial_activation.as_activation_state(),
             super::Phase2State::Pending,
-            "bump_epoch_and_seal_allocate",
+            &transition_actor,
         )
         .await?;
 

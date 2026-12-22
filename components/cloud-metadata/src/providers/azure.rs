@@ -88,8 +88,39 @@ struct AzureStorageProfile {
 struct AzureDataDisk {
     #[serde(default)]
     name: String,
-    #[serde(default, rename = "diskSizeGB")]
-    disk_size_gb: Option<String>,
+    /// Azure IMDS returns `diskSizeGB` as a JSON number in newer API versions
+    /// and as a numeric string in older versions.
+    #[serde(
+        default,
+        rename = "diskSizeGB",
+        deserialize_with = "deserialize_opt_u64"
+    )]
+    disk_size_gb: Option<u64>,
+}
+
+fn deserialize_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => Ok(n.as_u64()),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected number or numeric string for diskSizeGB, got {other}"
+        ))),
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -191,8 +222,6 @@ impl CloudMetadataProvider for AzureProvider {
             .map(|d| {
                 let size_bytes = d
                     .disk_size_gb
-                    .as_deref()
-                    .and_then(|s| s.parse::<u64>().ok())
                     .map(|gb| gb.saturating_mul(1024 * 1024 * 1024));
                 DiskSpec {
                     name: d.name,

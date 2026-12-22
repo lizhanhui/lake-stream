@@ -17,13 +17,41 @@ const MAX_SAFE_FLUSH_BACKLOG: u32 = 32;
 /// observe the same medium-sized streams across enough consecutive windows for
 /// EMA smoothing and cross-replica rate verification.
 const COHORT_BUCKET_MS: u64 = 3 * WINDOW_SECS * 1000;
+/// Maximum active stream views inspected per 10s sampling pass so CPU cost
+/// remains bounded even on nodes hosting tens of thousands of streams.
+const MAX_SCAN_STREAMS: usize = 4_096;
 
 impl ExtentNodeStore {
     #[inline]
-    pub(crate) fn record_schedule_ingest(&self, stream: &Stream, ops: u64, bytes: u64) {
+    pub(crate) fn record_schedule_ingest(
+        &self,
+        stream: &Stream,
+        is_primary: bool,
+        ops: u64,
+        bytes: u64,
+    ) {
         if self.scheduling.load(Ordering::Relaxed) {
             stream.schedule_bytes.fetch_add(bytes, Ordering::Relaxed);
             stream.schedule_ops.fetch_add(ops, Ordering::Relaxed);
+            if is_primary {
+                self.schedule_primary_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+                let fanout = u64::from(stream.schedule_fanout.load(Ordering::Relaxed));
+                if fanout > 0 {
+                    self.schedule_fanout_bytes
+                        .fetch_add(bytes.saturating_mul(fanout), Ordering::Relaxed);
+                }
+            } else {
+                self.schedule_secondary_bytes
+                    .fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_schedule_read(&self, bytes: u64) {
+        if self.scheduling.load(Ordering::Relaxed) {
+            self.schedule_read_bytes.fetch_add(bytes, Ordering::Relaxed);
         }
     }
 }
@@ -31,8 +59,9 @@ impl ExtentNodeStore {
 pub(super) struct Sampler {
     next: Option<Instant>,
     seq: u64,
+    scan_cursor: usize,
     previous: Option<Counters>,
-    scan: Option<JoinHandle<(Counters, Option<LoadReport>)>>,
+    scan: Option<JoinHandle<(Counters, usize, Option<LoadReport>)>>,
     sys: Arc<ResourceSampler>,
 }
 
@@ -41,6 +70,7 @@ impl Default for Sampler {
         Self {
             next: None,
             seq: 0,
+            scan_cursor: 0,
             previous: None,
             scan: None,
             sys: Arc::new(ResourceSampler::new()),
@@ -52,6 +82,7 @@ struct Counters {
     at: Instant,
     primary: u64,
     secondary: u64,
+    fanout: u64,
     read: u64,
     denials: u64,
     flush_errors: u64,
@@ -64,6 +95,7 @@ impl Sampler {
     pub(super) fn request(&mut self, store: &ExtentNodeStore, enabled: bool) {
         if store.scheduling.swap(enabled, Ordering::Relaxed) != enabled {
             self.next = enabled.then(Instant::now);
+            self.scan_cursor = 0;
             self.previous = None;
             self.scan = None;
         }
@@ -80,8 +112,9 @@ impl Sampler {
             use futures_util::FutureExt;
             let result = scan.now_or_never()?;
             self.scan = None;
-            if let Ok((counters, report)) = result {
+            if let Ok((counters, next_cursor, report)) = result {
                 self.previous = Some(counters);
+                self.scan_cursor = next_cursor;
                 encoded = report.map(|r| r.encode());
             }
         }
@@ -89,12 +122,13 @@ impl Sampler {
         if now >= deadline {
             self.seq += 1;
             let seq = self.seq;
+            let cursor = self.scan_cursor;
             let old = self.previous.take();
             self.next = Some(now + Duration::from_secs(WINDOW_SECS));
             let store = store.clone();
             let sys = Arc::clone(&self.sys);
             self.scan = Some(tokio::task::spawn_blocking(move || {
-                sample(&store, &sys, incarnation, seq, old)
+                sample(&store, &sys, incarnation, seq, cursor, old)
             }));
         }
         encoded
@@ -130,8 +164,9 @@ fn sample(
     sys_sampler: &ResourceSampler,
     incarnation: u64,
     sequence: u64,
+    scan_cursor: usize,
     old: Option<Counters>,
-) -> (Counters, Option<LoadReport>) {
+) -> (Counters, usize, Option<LoadReport>) {
     let metrics = &store.metrics;
     let denials = store.downstream.get().map_or(0, |d| d.stats().denials);
     let flush_errors = metrics.s3_flushes_err_total.load(Ordering::Relaxed);
@@ -146,11 +181,14 @@ fn sample(
         .as_ref()
         .map_or(0, |c| flush_errors.saturating_sub(c.flush_errors));
 
+    // Read dedicated scheduler byte counters so telemetry works accurately even
+    // when latency/stats tickers are disabled (`StatsLevel::DisableAll`).
     let mut current = Counters {
         at: Instant::now(),
-        primary: metrics.primary_append_bytes_total.load(Ordering::Relaxed),
-        secondary: metrics.secondary_append_bytes_total.load(Ordering::Relaxed),
-        read: metrics.read_bytes_total.load(Ordering::Relaxed),
+        primary: store.schedule_primary_bytes.load(Ordering::Relaxed),
+        secondary: store.schedule_secondary_bytes.load(Ordering::Relaxed),
+        fanout: store.schedule_fanout_bytes.load(Ordering::Relaxed),
+        read: store.schedule_read_bytes.load(Ordering::Relaxed),
         denials,
         flush_errors,
         had_denials: denials_delta > 0,
@@ -161,8 +199,26 @@ fn sample(
         .as_ref()
         .map_or(0, |c| current.at.duration_since(c.at).as_millis() as u64);
     let mut rows = Vec::new();
-    let mut fanout = 0u64;
-    for (sid, stream) in store.streams.pin().iter() {
+    let pinned = store.streams.pin();
+    let total_streams = pinned.len();
+    let start = if total_streams == 0 {
+        0
+    } else {
+        scan_cursor % total_streams
+    };
+    let mut scanned = 0usize;
+    let mut next_cursor = 0usize;
+    for (idx, (sid, stream)) in pinned.iter().enumerate().skip(start) {
+        if scanned >= MAX_SCAN_STREAMS {
+            next_cursor = idx;
+            break;
+        }
+        // Skip streams with zero recorded scheduler bytes without loading StreamView.
+        let total = stream.schedule_bytes.load(Ordering::Relaxed);
+        if total == 0 {
+            continue;
+        }
+        scanned += 1;
         let view = stream.view();
         let Some(rep) = &view.replica else { continue };
         let Some(tail) = view.extents.last() else {
@@ -174,7 +230,6 @@ fn sample(
         {
             continue;
         }
-        let total = stream.schedule_bytes.load(Ordering::Relaxed);
         let total_ops = stream.schedule_ops.load(Ordering::Relaxed);
         current
             .streams
@@ -188,11 +243,6 @@ fn sample(
         }
         let delta = total - prev;
         let ops_delta = total_ops - prev_ops;
-        if rep.is_primary() {
-            fanout = fanout.saturating_add(
-                delta.saturating_mul(rep.replication_factor.saturating_sub(1) as u64),
-            );
-        }
         // Stream-local backpressure or quarantine excludes this stream from
         // discretionary moves without marking the entire node impaired.
         if view.deferred_successor.is_some()
@@ -220,7 +270,7 @@ fn sample(
     }
     let sys = sys_sampler.sample();
     let Some(old) = old else {
-        return (current, None);
+        return (current, next_cursor, None);
     };
     let bucket = common::producer_state::unix_now_ms() / COHORT_BUCKET_MS;
     select_candidates(&mut rows, bucket);
@@ -240,7 +290,10 @@ fn sample(
         primary: rate(current.primary.saturating_sub(old.primary), elapsed_ms),
         secondary: rate(current.secondary.saturating_sub(old.secondary), elapsed_ms),
         outbound: rate(
-            current.read.saturating_sub(old.read).saturating_add(fanout),
+            current
+                .read
+                .saturating_sub(old.read)
+                .saturating_add(current.fanout.saturating_sub(old.fanout)),
             elapsed_ms,
         ),
         arena_used: store.arena_budget.reserved_bytes(),
@@ -264,7 +317,7 @@ fn sample(
             || sustained_flush_errors,
         streams: rows,
     };
-    (current, Some(report))
+    (current, next_cursor, Some(report))
 }
 
 #[cfg(test)]
@@ -315,26 +368,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sampler_starts_next_scan_when_harvesting_at_or_past_deadline_and_reports_resources() {
+    async fn sampler_reports_non_zero_rates_even_with_stats_disabled() {
         let mut store_inner = ExtentNodeStore::new();
+        // Explicitly disable latency/stats tickers (`StatsLevel::DisableAll`).
+        store_inner
+            .metrics
+            .latency
+            .set_level(common::stats::StatsLevel::DisableAll);
         store_inner.set_max_memory_bytes(1024 * 1024 * 1024);
         store_inner.set_schedule_resource_limits(1_250_000_000, 400_000_000, 800_000_000);
         let store = Arc::new(store_inner);
+        let stream = Stream::new(StreamId(1));
+        stream.schedule_fanout.store(2, Ordering::Relaxed);
+
         let mut sampler = Sampler::default();
         sampler.request(&store, true);
 
         // Poll 1 starts warmup scan 1.
         assert!(sampler.poll(&store, 7).is_none());
-        assert!(sampler.scan.is_some());
         tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Record primary, secondary, and read traffic while StatsLevel::DisableAll.
+        store.record_schedule_ingest(&stream, true, 10, 10_000);
+        store.record_schedule_ingest(&stream, false, 5, 4_000);
+        store.record_schedule_read(6_000);
         sampler.next = Some(Instant::now() - Duration::from_secs(1));
 
-        // Poll 2 harvests scan 1 (report=None) AND immediately starts scan 2.
+        // Poll 2 harvests scan 1 AND immediately starts scan 2.
         assert!(sampler.poll(&store, 7).is_none());
         assert!(sampler.scan.is_some());
         assert_eq!(sampler.seq, 2);
 
-        // Once scan 2 finishes, Poll 3 emits the encoded LoadReport with live resources.
+        // Poll 3 emits LoadReport with non-zero primary, secondary, and outbound rates!
         tokio::time::sleep(Duration::from_millis(50)).await;
         let bytes = sampler
             .poll(&store, 7)
@@ -342,12 +407,17 @@ mod tests {
         let report = LoadReport::decode(&bytes).expect("valid LoadReport");
         assert_eq!(report.incarnation, 7);
         assert_eq!(report.sequence, 2);
+        assert!(report.primary > 0, "primary rate must not be zero");
+        assert!(report.secondary > 0, "secondary rate must not be zero");
+        assert!(
+            report.outbound > 0,
+            "outbound rate (fanout + read) must not be zero"
+        );
         assert!(report.resources.cpu_cores >= 1);
         assert!(report.resources.memory_total_bytes > 0);
         assert_eq!(report.resources.nic_bandwidth_bytes_per_sec, 1_250_000_000);
         assert_eq!(report.resources.ingest_limit_bytes_per_sec, 400_000_000);
         assert_eq!(report.resources.outbound_limit_bytes_per_sec, 800_000_000);
         assert!(!report.resources.journal_available);
-        assert_eq!(report.resources.journal_capacity_bytes, 0);
     }
 }

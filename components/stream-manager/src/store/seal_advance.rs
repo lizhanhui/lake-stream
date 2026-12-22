@@ -568,6 +568,22 @@ impl StreamManagerStore {
                 lost_unflushed_extents: 0,
             }
         } else {
+            // Final leadership & intent check immediately before sending Phase 1
+            // prepare so a stale leader cannot fence a healthy epoch after losing
+            // leadership during pre-prepare reads.
+            if let Some(f) = schedule {
+                let (term, intent) = self.store.schedule_state(&f.leader).await?;
+                if term != f.generation
+                    || !intent
+                        .as_ref()
+                        .is_some_and(|i| i.attempt_id == f.intent.attempt_id)
+                {
+                    return Err(InternalSnafu {
+                        message: "stale or inactive scheduling intent before prepare",
+                    }
+                    .build());
+                }
+            }
             self.resolve_committed_offset_with_replicas(
                 stream_id,
                 active.extent_id,

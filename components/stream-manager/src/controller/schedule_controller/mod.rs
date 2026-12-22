@@ -6,7 +6,7 @@ pub(crate) use planner::collisions;
 
 use crate::{
     metadata::{
-        NodeRow,
+        NodeRow, TransitionKind,
         schedule::{Fence, Intent, Member, next_attempt_id},
     },
     metrics::{ScheduleAttemptResult, ScheduleSkipReason},
@@ -37,6 +37,9 @@ const NODE_COOLDOWN: Duration = Duration::from_secs(120);
 const STREAM_COOLDOWN: Duration = Duration::from_secs(1_800);
 const MIN_EPOCH_AGE_MS: i64 = 600_000;
 const MAX_BACKOFF_SECS: u64 = 900;
+/// Short cap for retrying recovery of an already-claimed durable intent so a
+/// fenced stream is never delayed by the 15-minute elective backoff.
+const MAX_RECOVERY_BACKOFF_SECS: u64 = 30;
 const STUCK_INTENT_AGE_SECS: u64 = 300;
 const MAX_PLAN_CANDIDATES_PER_TICK: usize = 32;
 
@@ -55,6 +58,7 @@ pub(crate) struct ScheduleController {
 
 #[derive(Default)]
 struct History {
+    last_generation: Option<u64>,
     leader_since: Option<Instant>,
     members: Vec<Member>,
     stable_since: Option<Instant>,
@@ -68,6 +72,8 @@ struct History {
     misses: u8,
     backoff_until: Option<Instant>,
     backoff_shift: u32,
+    recovery_backoff_until: Option<Instant>,
+    recovery_backoff_shift: u32,
 }
 
 impl History {
@@ -88,6 +94,16 @@ impl History {
             .min(MAX_BACKOFF_SECS);
         self.backoff_shift = self.backoff_shift.saturating_add(1).min(10);
         self.backoff_until = Some(now + Duration::from_secs(delay_secs));
+
+        let recovery_delay_secs = 5u64
+            .saturating_mul(
+                1u64.checked_shl(self.recovery_backoff_shift.min(4))
+                    .unwrap_or(u64::MAX),
+            )
+            .min(MAX_RECOVERY_BACKOFF_SECS);
+        self.recovery_backoff_shift = self.recovery_backoff_shift.saturating_add(1).min(4);
+        self.recovery_backoff_until = Some(now + Duration::from_secs(recovery_delay_secs));
+
         self.last_start = Some(now);
         self.high = 0;
     }
@@ -95,6 +111,8 @@ impl History {
     fn record_settled(&mut self, matched: bool, stream_id: u32, now: Instant) {
         self.backoff_shift = 0;
         self.backoff_until = None;
+        self.recovery_backoff_shift = 0;
+        self.recovery_backoff_until = None;
         self.failures = if matched {
             0
         } else {
@@ -107,6 +125,10 @@ impl History {
 
     fn is_backing_off(&self, now: Instant) -> bool {
         self.backoff_until.is_some_and(|until| now < until)
+    }
+
+    fn is_recovery_backing_off(&self, now: Instant) -> bool {
+        self.recovery_backoff_until.is_some_and(|until| now < until)
     }
 
     fn eligible(
@@ -386,6 +408,17 @@ impl ScheduleController {
         }
 
         let (generation, intent) = sm.store.schedule_state(&leader).await?;
+        // Reset observation history & restart takeover cooldown if the durable
+        // leadership generation advanced (e.g., MySQL lease expired and was
+        // reacquired by the same SM, or Raft term bumped).
+        {
+            let mut state = self.state.lock();
+            if state.last_generation.is_some_and(|prev| prev != generation) {
+                self.samples.lock().clear();
+                *state = History::new_for_leader(now);
+            }
+            state.last_generation = Some(generation);
+        }
         let metrics = sm.metrics();
         metrics
             .schedule_inflight
@@ -405,7 +438,9 @@ impl ScheduleController {
                     age_secs
                 );
             }
-            if self.state.lock().is_backing_off(now) {
+            // Recovery of an already-claimed intent uses its own short bounded
+            // backoff (<= 30s) and is never blocked by the 15-min elective backoff.
+            if self.state.lock().is_recovery_backing_off(now) {
                 metrics.record_schedule_skip(ScheduleSkipReason::Cooldown);
                 return Ok(());
             }
@@ -670,12 +705,20 @@ impl ScheduleController {
             .into_iter()
             .map(|n| (n.addr, n.incarnation_id))
             .collect();
+        let expected_actor = format!("schedule:{}", fence.intent.attempt_id);
+        let events = sm
+            .store
+            .get_transition_events(sid, epoch, TransitionKind::Advance, 256)
+            .await?;
+        let committed_by_attempt = events
+            .iter()
+            .any(|ev| ev.actor.as_deref() == Some(expected_actor.as_str()));
         let exact_epoch = epoch.0 == fence.intent.epoch + 1;
-        let matched = exact_epoch
-            && replicas.len() == fence.intent.desired.len()
+        let membership_matched = replicas.len() == fence.intent.desired.len()
             && replicas.iter().zip(&fence.intent.desired).all(|(r, m)| {
                 r.node_addr == m.addr && alive_by_addr.get(&r.node_addr) == Some(&m.incarnation)
             });
+        let matched = exact_epoch && committed_by_attempt && membership_matched;
         if sm.store.set_schedule_intent(fence, true).await? {
             let metrics = sm.metrics();
             metrics.schedule_inflight.store(0, Ordering::Relaxed);
@@ -687,7 +730,7 @@ impl ScheduleController {
             let outcome = if matched {
                 metrics.schedule_completed.fetch_add(1, Ordering::Relaxed);
                 ScheduleAttemptResult::Activated
-            } else if !exact_epoch {
+            } else if !exact_epoch || !committed_by_attempt {
                 ScheduleAttemptResult::Superseded
             } else {
                 ScheduleAttemptResult::Fallback
@@ -942,6 +985,14 @@ mod tests {
         assert_eq!(h.failures, 2);
         assert!(h.is_backing_off(t0 + Duration::from_secs(29)));
         assert!(!h.is_backing_off(t0 + Duration::from_secs(30)));
+
+        // Recovery backoff stays short (<= 30s) even after repeated errors push
+        // elective backoff toward 15 minutes.
+        for i in 0..6u64 {
+            h.record_error(t0 + Duration::from_secs(100 + i));
+        }
+        assert!(h.is_backing_off(t0 + Duration::from_secs(500)));
+        assert!(!h.is_recovery_backing_off(t0 + Duration::from_secs(140)));
 
         let p2 = mk_pool(&[90, 80, 70, 0], 2, t0 + Duration::from_secs(1000));
         assert_eq!(

@@ -185,6 +185,7 @@ impl ExtentNodeStore {
         if let Some(Ok((base_offset, emitted_count, payload_bytes, wire_slice))) = in_memory_result
         {
             self.metrics.record_memory_read(payload_bytes);
+            self.record_schedule_read(payload_bytes);
             return Frame::new(
                 VariableHeader::ReadResp {
                     request_id: frame.request_id(),
@@ -275,6 +276,7 @@ impl ExtentNodeStore {
                 let emitted = &records[..emit_count];
                 let payload_bytes: u64 = emitted.iter().map(|r| r.payload.len() as u64).sum();
                 self.metrics.record_s3_read(payload_bytes);
+                self.record_schedule_read(payload_bytes);
 
                 let resp_base_offset = emitted.first().map_or(offset, |r| r.offset);
                 let mut payload = BytesMut::with_capacity(total_size);

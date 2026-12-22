@@ -59,8 +59,8 @@ struct GcpInstance {
     machine_type: String,
     #[serde(default)]
     zone: String,
-    #[serde(default)]
-    preempted: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_opt_bool")]
+    preempted: Option<bool>,
     #[serde(default)]
     scheduling: GcpScheduling,
     #[serde(default)]
@@ -72,10 +72,33 @@ struct GcpInstance {
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GcpScheduling {
-    #[serde(default)]
-    preemptible: Option<String>,
+    /// GCP recursive instance JSON returns `preemptible` as a boolean (and
+    /// some mock/older endpoints return `"TRUE"`/`"FALSE"` strings).
+    #[serde(default, deserialize_with = "deserialize_opt_bool")]
+    preemptible: Option<bool>,
     #[serde(default)]
     provisioning_model: Option<String>,
+}
+
+fn deserialize_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(b)) => Ok(Some(b)),
+        Some(serde_json::Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(Some(true)),
+            "false" | "" => Ok(Some(false)),
+            other => Err(serde::de::Error::custom(format!(
+                "expected boolean or TRUE/FALSE string, got '{other}'"
+            ))),
+        },
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "expected boolean or string, got {other}"
+        ))),
+    }
 }
 
 #[derive(Deserialize)]
@@ -152,25 +175,17 @@ impl CloudMetadataProvider for GcpProvider {
             .provisioning_model
             .as_deref()
             .is_some_and(|m| m.eq_ignore_ascii_case("SPOT"))
-            || inst
-                .scheduling
-                .preemptible
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("TRUE"));
+            || inst.scheduling.preemptible.unwrap_or(false);
         let pricing_model = if is_spot {
             PricingModel::Spot
         } else {
             PricingModel::OnDemand
         };
 
-        let spot_interruption = inst
-            .preempted
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("TRUE"))
-            .then(|| SpotInterruption {
-                action: "preempt".to_owned(),
-                termination_time: None,
-            });
+        let spot_interruption = inst.preempted.unwrap_or(false).then(|| SpotInterruption {
+            action: "preempt".to_owned(),
+            termination_time: None,
+        });
 
         let private_ip = inst
             .network_interfaces

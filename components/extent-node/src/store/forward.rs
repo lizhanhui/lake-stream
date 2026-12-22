@@ -315,7 +315,7 @@ impl ExtentNodeStore {
                 }
                 self.metrics
                     .record_secondary_append(1, payload_slice.len() as u64);
-                self.record_schedule_ingest(stream, 1, payload_slice.len() as u64);
+                self.record_schedule_ingest(stream, false, 1, payload_slice.len() as u64);
 
                 match res.checksum_status {
                     Some(true) => {
@@ -509,7 +509,7 @@ impl ExtentNodeStore {
                 }
                 self.metrics
                     .record_secondary_append(res.entry_count as u64, res.total_bytes);
-                self.record_schedule_ingest(stream, res.entry_count as u64, res.total_bytes);
+                self.record_schedule_ingest(stream, false, res.entry_count as u64, res.total_bytes);
 
                 match res.checksum_status {
                     Some(true) => {
@@ -700,7 +700,7 @@ impl ExtentNodeStore {
                 }
                 self.metrics
                     .record_secondary_append(res.entry_count as u64, res.total_bytes);
-                self.record_schedule_ingest(stream, res.entry_count as u64, res.total_bytes);
+                self.record_schedule_ingest(stream, false, res.entry_count as u64, res.total_bytes);
 
                 match res.checksum_status {
                     Some(true) => {

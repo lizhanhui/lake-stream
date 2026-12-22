@@ -364,6 +364,8 @@ pub struct Stream {
     /// Per-stream monotonic accepted ingest counters for opt-in scheduling telemetry.
     pub(crate) schedule_bytes: AtomicU64,
     pub(crate) schedule_ops: AtomicU64,
+    /// Replication fanout factor (`rf - 1` when Primary, `0` when Secondary).
+    pub(crate) schedule_fanout: AtomicU8,
     /// Highest epoch fenced by an explicit SM seal (`u64::MAX` = none).
     sealed_epoch: AtomicU64,
 
@@ -460,6 +462,7 @@ impl Stream {
             epoch: AtomicU32::new(0),
             schedule_bytes: AtomicU64::new(0),
             schedule_ops: AtomicU64::new(0),
+            schedule_fanout: AtomicU8::new(0),
             sealed_epoch: AtomicU64::new(u64::MAX),
             deleted: Arc::new(AtomicBool::new(false)),
             view: Arc::new(ArcSwap::from_pointee(StreamView::initial())),
@@ -563,6 +566,12 @@ impl Stream {
             .store(state.max_extent_capacity, Ordering::Release);
         self.timestamp_type
             .store(state.timestamp_type.as_u8(), Ordering::Release);
+        let fanout = state
+            .replica
+            .as_ref()
+            .filter(|r| r.is_primary())
+            .map_or(0, |r| r.replication_factor.saturating_sub(1));
+        self.schedule_fanout.store(fanout, Ordering::Relaxed);
         let old = self.view.rcu(|prev| {
             let ext_sealed = self.sealed_epoch.load(Ordering::Acquire);
             let merged_sealed = match (prev.sealed_epoch, ext_sealed) {

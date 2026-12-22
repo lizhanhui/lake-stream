@@ -1036,7 +1036,8 @@ fn dispatch_command(
             } else {
                 existing.is_none()
             };
-            if f.generation != term || same_epoch == cmd.clear() || !slot_matches {
+            let epoch_invalid = if cmd.clear() { same_epoch } else { !same_epoch };
+            if f.generation != term || epoch_invalid || !slot_matches {
                 return Ok(RaftResponse::Bool(false));
             }
             if cmd.clear() {
@@ -1675,9 +1676,11 @@ fn apply_bump_epoch_and_seal_allocate(
         ));
     }
 
+    let mut schedule_attempt_id: Option<u64> = None;
     if let Some(raw) = cmd.schedule_guard() {
         let g: crate::metadata::schedule::CommitGuard =
             serde_json::from_slice(raw.bytes()).map_err(|e| e.to_string())?;
+        schedule_attempt_id = Some(g.fence.intent.attempt_id);
         let marker: Option<Intent> = ctx
             .db
             .get_cf(cf(ctx.db, CF_SM_METADATA), super::SCHEDULE_KEY)
@@ -1815,6 +1818,10 @@ fn apply_bump_epoch_and_seal_allocate(
     } else {
         ActivationState::Pending
     };
+    let transition_actor = match schedule_attempt_id {
+        Some(attempt_id) => format!("schedule:{attempt_id}"),
+        None => "bump_epoch_and_seal_allocate".to_owned(),
+    };
     let inserted = ctx.insert_transition(
         sid,
         new_epoch,
@@ -1827,7 +1834,7 @@ fn apply_bump_epoch_and_seal_allocate(
         Some(new_extent_id),
         initial_activation,
         Phase2State::Pending,
-        "bump_epoch_and_seal_allocate",
+        &transition_actor,
     )?;
     let allocated = inserted.map(|rec| {
         Box::new(AllocatedTransitionWire {
