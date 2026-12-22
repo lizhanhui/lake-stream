@@ -33,14 +33,25 @@ struct PressureState {
 }
 
 impl PressureState {
+    /// `high_since` is the prior high observation until we observe an exit.
+    /// Tokio may already have returned slots before *any* observer gets here.
+    /// Settle the previous interval first, even for a mid-range sample. Once
+    /// latched, only a low sample can reopen the shard.
     fn observe(&mut self, now: Instant, bytes: usize, frames: usize) {
         if bytes <= BACKLOG_BYTES / 2 && frames <= BACKLOG_FRAMES / 2 {
-            self.high_since = None;
-            self.throttled = false;
+            *self = Self::default();
+            return;
+        }
+        if self.throttled {
+            return;
+        }
+        if let Some(start) = self.high_since
+            && now.saturating_duration_since(start) >= JITTER_GRACE
+        {
+            self.throttled = true;
         } else if bytes >= BACKLOG_BYTES || frames >= BACKLOG_FRAMES {
-            let start = *self.high_since.get_or_insert(now);
-            self.throttled |= now.saturating_duration_since(start) >= JITTER_GRACE;
-        } else if !self.throttled {
+            self.high_since.get_or_insert(now);
+        } else {
             self.high_since = None;
         }
     }
@@ -137,38 +148,30 @@ impl ShardAccounting {
     /// Frame-only drains, write completion and unused tickets share one pressure
     /// transition. Sample current occupancy under the lock, not before waiting.
     #[inline]
-    pub(super) fn release(&self, bytes: usize, frames: impl FnOnce() -> (usize, usize)) {
+    pub(super) fn release(&self, bytes: usize, frames: impl FnOnce() -> usize) {
         if self.try_release_healthy(bytes as u64) {
             return;
         }
         self.release_locked(bytes, frames);
     }
 
-    fn release_locked(&self, bytes: usize, frames: impl FnOnce() -> (usize, usize)) {
+    fn release_locked(&self, bytes: usize, frames: impl FnOnce() -> usize) {
         let mut pressure = self.pressure.lock();
         // Reassert the gate: another slow operation may have cleared it while
         // we waited. Neither fast reservations nor refunds can now intervene.
         let prev = self.packed_bytes.fetch_or(SLOW_PATH_BIT, Ordering::AcqRel);
         let before = prev & BYTES_MASK;
         let after = before - bytes as u64;
-        let (prev_frames, cur_frames) = frames();
-        let now = Instant::now();
-        pressure.observe(now, before as usize, prev_frames);
-        pressure.observe(now, after as usize, cur_frames);
+        // Sample only the current count. Replaying an old pre-drain count
+        // could resurrect an interval already settled by another observer.
+        let cur_frames = frames();
+        pressure.observe(Instant::now(), after as usize, cur_frames);
         let gate = if pressure.needs_slow_path() {
             SLOW_PATH_BIT
         } else {
             0
         };
         self.packed_bytes.store(after | gate, Ordering::Release);
-    }
-
-    #[inline]
-    pub(super) fn release_bytes(&self, bytes: usize, occupancy: impl FnOnce() -> usize) {
-        self.release(bytes, || {
-            let frames = occupancy();
-            (frames, frames)
-        });
     }
 
     #[cfg(test)]
@@ -206,13 +209,9 @@ impl Drop for Ticket<'_> {
             return;
         }
         self.usage.release_locked(self.bytes, || {
-            let prev = self.tx.max_capacity().saturating_sub(self.tx.capacity());
-            // Return unused Tokio permits while holding `pressure` so a
-            // concurrent producer cannot observe mid-range occupancy and
-            // clear an expired frame-based grace interval.
+            // Keep the tracked ticket refund and permit return in one transition.
             for _ in &mut self.permits {}
-            let cur = self.tx.max_capacity().saturating_sub(self.tx.capacity());
-            (prev, cur)
+            self.tx.max_capacity().saturating_sub(self.tx.capacity())
         });
     }
 }
@@ -370,6 +369,136 @@ mod tests {
     use common::types::{Epoch, StreamId};
 
     #[test]
+    fn first_mid_range_observation_settles_previous_frame_interval() {
+        let start = Instant::now();
+        for (elapsed, expired) in [
+            (JITTER_GRACE - Duration::from_nanos(1), false),
+            (JITTER_GRACE, true),
+            (JITTER_GRACE + Duration::from_nanos(1), true),
+        ] {
+            let mut pressure = PressureState::default();
+            pressure.observe(start, 0, BACKLOG_FRAMES);
+            pressure.observe(start + elapsed, 0, BACKLOG_FRAMES - 1);
+            assert_eq!(pressure.throttled, expired);
+            assert_eq!(pressure.needs_slow_path(), expired);
+            pressure.observe(start + 2 * JITTER_GRACE, 0, BACKLOG_FRAMES / 2 + 1);
+            assert_eq!(pressure.throttled, expired);
+            pressure.observe(start + 3 * JITTER_GRACE, 0, BACKLOG_FRAMES / 2);
+            assert!(!pressure.needs_slow_path());
+        }
+    }
+
+    async fn first_dequeue_with_observer(observe: impl FnOnce(&DownstreamSender)) {
+        use super::super::{MAX_WRITEV_BATCH, WriteBatchGuard};
+
+        let (tx, mut rx) = DownstreamSender::test_channel(4096);
+        for _ in 0..BACKLOG_FRAMES {
+            tx.try_send(Frame::system_tick(StreamId(1), Epoch(1)))
+                .unwrap();
+        }
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
+        let first = rx.recv_raw().await.unwrap();
+        assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES - 1);
+        // Force the other observer to run after Tokio returns the first slot
+        // but before the writer accounts for the batch. No scheduling race.
+        observe(&tx);
+        let mut pending = Vec::new();
+        let guard = WriteBatchGuard::collect(&mut rx, first, &mut pending, MAX_WRITEV_BATCH);
+        assert_eq!(tx.queued_bytes(), BACKLOG_FRAMES * charge(0));
+        drop(guard);
+        assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES - MAX_WRITEV_BATCH);
+        assert!(matches!(
+            tx.reserve(1, charge(0), false),
+            Err(DownstreamSendError::Full)
+        ));
+        let first = rx.recv_raw().await.unwrap();
+        drop(WriteBatchGuard::collect(
+            &mut rx,
+            first,
+            &mut pending,
+            MAX_WRITEV_BATCH,
+        ));
+        assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES / 2);
+        assert!(tx.reserve(1, charge(0), false).is_ok());
+        drop(rx);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn first_dequeue_cannot_let_producer_restart_expired_grace() {
+        first_dequeue_with_observer(|tx| {
+            assert!(matches!(
+                tx.reserve(1, charge(0), false),
+                Err(DownstreamSendError::Full)
+            ));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn first_dequeue_cannot_let_snapshot_erase_expired_grace() {
+        first_dequeue_with_observer(|tx| {
+            let (_, throttled, _, _) = tx.usage.snapshot(tx);
+            assert!(throttled);
+        })
+        .await;
+    }
+
+    #[test]
+    fn ticket_returns_permit_under_pressure_lock() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Wake, Waker};
+
+        // Tokio wakes a queued permit waiter synchronously on slot return.
+        // A nonblocking probe here distinguishes rollback inside the critical
+        // section from locking only after releasing the permit (220a574).
+        struct Probe {
+            usage: Arc<ShardAccounting>,
+            saw_lock: AtomicBool,
+        }
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                self.saw_lock
+                    .store(self.usage.pressure.try_lock().is_none(), Ordering::Release);
+            }
+        }
+
+        let (tx, _rx) = DownstreamSender::test_channel(BACKLOG_FRAMES);
+        let held = tx
+            .reserve(BACKLOG_FRAMES - 1, (BACKLOG_FRAMES - 1) * charge(0), false)
+            .unwrap();
+        let unused = tx.reserve(1, charge(0), false).unwrap();
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
+        let probe = Arc::new(Probe {
+            usage: tx.usage.clone(),
+            saw_lock: AtomicBool::new(false),
+        });
+        {
+            let waker = Waker::from(probe.clone());
+            let mut waiter = std::pin::pin!(tx.tx.reserve());
+            assert!(
+                waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(unused);
+            assert!(
+                probe.saw_lock.load(Ordering::Acquire),
+                "permit returned outside pressure lock or waiter not woken"
+            );
+        }
+        assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES - 1);
+        assert!(tx.usage.is_throttled_for_test());
+        drop(held);
+        assert_eq!(tx.occupied_frames(), 0);
+        assert_eq!(tx.queued_bytes(), 0);
+    }
+
+    #[test]
     fn jitter_resets_timer_and_recovery_requires_both_low_marks() {
         let start = Instant::now();
         let mut pressure = PressureState::default();
@@ -453,8 +582,8 @@ mod tests {
         tx.usage
             .set_high_since_for_test(Instant::now() - JITTER_GRACE);
 
-        // Dropping the unused ticket must observe 1,024 under `pressure` before
-        // returning its permit, latching throttling at mid-range (1,023).
+        // Dropping the unused ticket must settle the tracked high interval
+        // even though returning its permit leaves only 1,023 slots occupied.
         drop(unused);
         assert_eq!(tx.occupied_frames(), BACKLOG_FRAMES - 1);
         assert!(tx.usage.is_throttled_for_test());

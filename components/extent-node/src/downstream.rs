@@ -96,8 +96,8 @@ impl DownstreamReceiver {
         self.rx.max_capacity().saturating_sub(self.rx.capacity())
     }
 
-    fn observe_drain(&self, before: usize) {
-        self.usage.release(0, || (before, self.occupied_frames()));
+    fn observe_drain(&self) {
+        self.usage.release(0, || self.occupied_frames());
     }
 
     #[cfg(test)]
@@ -109,7 +109,7 @@ impl DownstreamReceiver {
     pub(crate) fn try_recv(&mut self) -> Result<TestReceivedFrame, mpsc::error::TryRecvError> {
         let item = self.rx.try_recv()?;
         let cur_frames = self.occupied_frames();
-        self.observe_drain(cur_frames + 1);
+        self.observe_drain();
         Ok(TestReceivedFrame {
             frame: Some(item.frame),
             bytes: item.bytes,
@@ -122,7 +122,7 @@ impl DownstreamReceiver {
     pub(crate) async fn recv(&mut self) -> Option<TestReceivedFrame> {
         let item = self.rx.recv().await?;
         let cur_frames = self.occupied_frames();
-        self.observe_drain(cur_frames + 1);
+        self.observe_drain();
         Some(TestReceivedFrame {
             frame: Some(item.frame),
             bytes: item.bytes,
@@ -136,13 +136,11 @@ impl Drop for DownstreamReceiver {
     fn drop(&mut self) {
         self.rx.close();
         let mut dropped_bytes = 0usize;
-        let prev_frames = self.occupied_frames();
         while let Ok(item) = self.rx.try_recv() {
             dropped_bytes += item.bytes;
         }
         if dropped_bytes != 0 {
-            self.usage
-                .release(dropped_bytes, || (prev_frames, self.occupied_frames()));
+            self.usage.release(dropped_bytes, || self.occupied_frames());
         }
     }
 }
@@ -166,7 +164,7 @@ impl TestReceivedFrame {
 impl Drop for TestReceivedFrame {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            self.usage.release_bytes(self.bytes, || self.cur_frames);
+            self.usage.release(self.bytes, || self.cur_frames);
         }
     }
 }
@@ -188,7 +186,6 @@ impl<'a> WriteBatchGuard<'a> {
         pending: &mut Vec<Frame>,
         limit: usize,
     ) -> Self {
-        let before = rx.occupied_frames() + 1;
         let mut batch = Self {
             rx,
             bytes: first.bytes,
@@ -201,7 +198,7 @@ impl<'a> WriteBatchGuard<'a> {
             batch.bytes += item.bytes;
             pending.push(item.frame);
         }
-        batch.rx.observe_drain(before);
+        batch.rx.observe_drain();
         batch
     }
 }
@@ -210,7 +207,7 @@ impl Drop for WriteBatchGuard<'_> {
     fn drop(&mut self) {
         self.rx
             .usage
-            .release_bytes(self.bytes, || self.rx.occupied_frames());
+            .release(self.bytes, || self.rx.occupied_frames());
     }
 }
 

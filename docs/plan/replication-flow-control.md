@@ -161,8 +161,9 @@ There is one continuous high interval for the OR condition. If the frame thresho
 | Open | Low or mid | Open, no timestamp | Allowed if hard capacity fits |
 | Open | High | Record `high_since = now` | Allowed if hard capacity fits |
 | Grace | High for less than 10 ms | Keep original timestamp | Allowed if hard capacity fits |
-| Grace | Below both high marks before 10 ms | Clear timestamp, return to open | Allowed if hard capacity fits |
-| Grace | High for at least 10 ms | Latch `throttled` | Refuse |
+| Grace | Mid before 10 ms | Clear timestamp, return to open | Allowed if hard capacity fits |
+| Grace | First observation at or after 10 ms is high or mid | Latch `throttled` | Refuse |
+| Grace | Low at any time | Clear timestamp, return to open | Allowed if hard capacity fits |
 | Throttled | High or mid | Stay throttled | Refuse |
 | Throttled | Low | Clear timestamp and latch | Allowed if hard capacity fits |
 
@@ -170,7 +171,9 @@ The low-water requirement applies **after** the latch trips. An unthrottled 9 ms
 
 ### 4.2 Event-driven clock
 
-`PressureState::observe_if_needed()` reads the monotonic clock when tracking a high interval or reaching a high mark. Slow reservations check pressure before admitting new data and after adding the charge. `ShardAccounting::release()` uses a CAS loop while healthy. If the pressure bit is set, it takes the pressure mutex **before** refunding bytes, reasserts the bit and observes the old and new occupancy with one timestamp. This ensures a first drain after 10 ms can latch pressure before falling to mid-range. The mutex never spans a socket write.
+`PressureState::observe_if_needed()` reads the monotonic clock when tracking a high interval or reaching a high mark. Slow reservations check pressure before admitting new data and after adding the charge. `ShardAccounting::release()` uses a CAS loop while healthy. A tracked refund takes the pressure mutex, reasserts the gate and evaluates the post-refund byte balance and current slot count before publishing the new balance. No blocking mutex spans an asynchronous receive or socket write.
+
+Tokio can restore a slot before the writer reports a drain. The first observer (writer, producer or metrics reader) uses `high_since` to settle the preceding interval even if the current sample is already mid-range. A mid-range observation before 10 ms cancels grace; at or after 10 ms it latches. A low sample clears both states immediately. This uses observation time: a physical drop just before the deadline first seen just after it is treated conservatively. Do not reconstruct a previous count by adding one to a later sample. See [Astra R6–R7](../archive/flow-control-issues-astra.md#follow-up-review-of-5a48fb4-parent-220a574) for both failing schedules.
 
 There is no timer that wakes exactly at 10 ms. An attempt that cannot obtain Tokio slots can fail without refreshing the clock. `DownstreamPool::stats()` calls `ShardAccounting::snapshot()`, which can refresh an existing grace interval and latch a stalled shard even without a new reservation. A scrape is an observation, not a periodic enforcement mechanism; short hard-cap denials may leave no sampled latch. Control reservations bypass the soft latch but not channel capacity or ordinary byte accounting.
 
@@ -398,6 +401,9 @@ Local library tests pass across the core crates (`common`, `rpc`, `client`, `ext
 | --- | --- |
 | `expired_grace_blocks_healthy_refund_until_pressure_is_observed` | The healthy CAS cannot debit a tracked shard before the slow path evaluates expired grace. |
 | `writer_counts_unpublished_permits_through_recovery` | One unpublished permit keeps 512 queued frames above the recovery boundary. |
+| `first_mid_range_observation_settles_previous_frame_interval` | The first mid-range sample latches at 10 ms, not one nanosecond earlier. |
+| `first_dequeue_cannot_let_producer_restart_expired_grace`, `first_dequeue_cannot_let_snapshot_erase_expired_grace` | Admission and metrics both honor elapsed grace between the first receive and batch collection. |
+| `ticket_returns_permit_under_pressure_lock` | A waiting Tokio permit observer sees the mutex held at rollback, not only after the ticket is dropped. |
 | `mixed_journal_chunks_preserve_standalone_limits_and_sequence_positions` | Exact-limit unsequenced entries and mixed sequence vectors survive grouping on both append paths. |
 | `jitter_resets_timer_and_recovery_requires_both_low_marks` | A short high interval does not accumulate with the next one; equality at the boundaries and dual low marks matter. |
 | `sustained_pressure_blocks_data_not_controls_and_refunds_on_drain` | Sustained high usage rejects data, control work can proceed with capacity, and release reopens the gate. |
