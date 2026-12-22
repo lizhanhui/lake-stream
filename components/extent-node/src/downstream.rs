@@ -71,6 +71,8 @@ pub(crate) struct QueuedFrame {
 pub(crate) struct DownstreamReceiver {
     rx: mpsc::Receiver<QueuedFrame>,
     usage: Arc<ShardAccounting>,
+    #[cfg(test)]
+    tx_weak: mpsc::WeakSender<QueuedFrame>,
 }
 
 impl DownstreamReceiver {
@@ -108,12 +110,11 @@ impl DownstreamReceiver {
     #[cfg(test)]
     pub(crate) fn try_recv(&mut self) -> Result<TestReceivedFrame, mpsc::error::TryRecvError> {
         let item = self.rx.try_recv()?;
-        let cur_frames = self.occupied_frames();
         self.observe_drain();
         Ok(TestReceivedFrame {
             frame: Some(item.frame),
             bytes: item.bytes,
-            cur_frames,
+            tx_weak: self.tx_weak.clone(),
             usage: Arc::clone(&self.usage),
         })
     }
@@ -121,12 +122,11 @@ impl DownstreamReceiver {
     #[cfg(test)]
     pub(crate) async fn recv(&mut self) -> Option<TestReceivedFrame> {
         let item = self.rx.recv().await?;
-        let cur_frames = self.occupied_frames();
         self.observe_drain();
         Some(TestReceivedFrame {
             frame: Some(item.frame),
             bytes: item.bytes,
-            cur_frames,
+            tx_weak: self.tx_weak.clone(),
             usage: Arc::clone(&self.usage),
         })
     }
@@ -149,7 +149,7 @@ impl Drop for DownstreamReceiver {
 pub(crate) struct TestReceivedFrame {
     pub(crate) frame: Option<Frame>,
     bytes: usize,
-    cur_frames: usize,
+    tx_weak: mpsc::WeakSender<QueuedFrame>,
     usage: Arc<ShardAccounting>,
 }
 
@@ -164,7 +164,11 @@ impl TestReceivedFrame {
 impl Drop for TestReceivedFrame {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            self.usage.release(self.bytes, || self.cur_frames);
+            self.usage.release(self.bytes, || {
+                self.tx_weak
+                    .upgrade()
+                    .map_or(0, |tx| tx.max_capacity().saturating_sub(tx.capacity()))
+            });
         }
     }
 }
@@ -229,6 +233,8 @@ pub(crate) struct DownstreamSender {
 impl DownstreamSender {
     pub(crate) fn channel(capacity: usize, max_bytes: usize) -> (Self, DownstreamReceiver) {
         let (tx, rx) = mpsc::channel(capacity);
+        #[cfg(test)]
+        let tx_weak = tx.downgrade();
         let usage = Arc::new(ShardAccounting::default());
         (
             Self {
@@ -236,7 +242,12 @@ impl DownstreamSender {
                 usage: Arc::clone(&usage),
                 max_bytes,
             },
-            DownstreamReceiver { rx, usage },
+            DownstreamReceiver {
+                rx,
+                usage,
+                #[cfg(test)]
+                tx_weak,
+            },
         )
     }
 

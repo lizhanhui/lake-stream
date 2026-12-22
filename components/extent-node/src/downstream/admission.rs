@@ -57,7 +57,7 @@ impl PressureState {
     }
 
     fn observe_if_needed(&mut self, bytes: usize, frames: usize) {
-        if self.high_since.is_some() || bytes >= BACKLOG_BYTES || frames >= BACKLOG_FRAMES {
+        if self.needs_slow_path() || bytes >= BACKLOG_BYTES || frames >= BACKLOG_FRAMES {
             self.observe(Instant::now(), bytes, frames);
         }
     }
@@ -165,7 +165,7 @@ impl ShardAccounting {
         // Sample only the current count. Replaying an old pre-drain count
         // could resurrect an interval already settled by another observer.
         let cur_frames = frames();
-        pressure.observe(Instant::now(), after as usize, cur_frames);
+        pressure.observe_if_needed(after as usize, cur_frames);
         let gate = if pressure.needs_slow_path() {
             SLOW_PATH_BIT
         } else {
