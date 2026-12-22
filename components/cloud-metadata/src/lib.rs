@@ -551,8 +551,8 @@ mod tests {
                         "name": "en-spot-1",
                         "machineType": "projects/123/machineTypes/n2-standard-8",
                         "zone": "projects/123/zones/us-central1-a",
-                        "preempted": "FALSE",
-                        "scheduling": {"preemptible": "TRUE", "provisioningModel": "SPOT"},
+                        "preempted": false,
+                        "scheduling": {"preemptible": true, "provisioningModel": "SPOT"},
                         "networkInterfaces": [{"ip": "10.128.0.2"}],
                         "disks": [
                             {"deviceName": "boot", "type": "PERSISTENT"},
@@ -604,7 +604,10 @@ mod tests {
                             "placementGroupId": "pg-az-1",
                             "priority": "Spot",
                             "storageProfile": {
-                                "dataDisks": [{"name": "journal-disk-0", "diskSizeGB": "128"}]
+                                "dataDisks": [
+                                    {"name": "journal-disk-0", "diskSizeGB": 128},
+                                    {"name": "journal-disk-1", "diskSizeGB": "256"}
+                                ]
                             }
                         },
                         "network": {
@@ -637,8 +640,9 @@ mod tests {
         assert_eq!(spec.availability_zone, "eastus-2");
         assert_eq!(spec.placement_group.as_deref(), Some("pg-az-1"));
         assert_eq!(spec.pricing_model, PricingModel::Spot);
-        assert_eq!(spec.disks.len(), 1);
+        assert_eq!(spec.disks.len(), 2);
         assert_eq!(spec.disks[0].size_bytes, Some(128 * 1024 * 1024 * 1024));
+        assert_eq!(spec.disks[1].size_bytes, Some(256 * 1024 * 1024 * 1024));
         assert!(spec.spot_interruption.is_some());
         handle.abort();
     }

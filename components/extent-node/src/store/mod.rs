@@ -109,6 +109,12 @@ pub struct ExtentNodeStore {
     pub(crate) last_snapshot_bytes: AtomicU64,
     /// Monotonic counters & gauges for OTLP / Prometheus resource metrics.
     pub(crate) scheduling: std::sync::atomic::AtomicBool,
+    /// Dedicated always-on scheduler byte counters (updated whenever `scheduling`
+    /// is enabled, independent of `StatsLevel::DisableAll`).
+    pub(crate) schedule_primary_bytes: AtomicU64,
+    pub(crate) schedule_secondary_bytes: AtomicU64,
+    pub(crate) schedule_fanout_bytes: AtomicU64,
+    pub(crate) schedule_read_bytes: AtomicU64,
     /// Sustainable NIC bandwidth in bytes/s (configured or auto-detected at startup).
     pub(crate) nic_bandwidth_bytes_per_sec: u64,
     /// Optional explicit per-node ingest budget (bytes/s) for ScheduleController.
@@ -275,6 +281,10 @@ impl ExtentNodeStore {
             last_snapshot_appends: AtomicU64::new(0),
             last_snapshot_bytes: AtomicU64::new(0),
             scheduling: Default::default(),
+            schedule_primary_bytes: AtomicU64::new(0),
+            schedule_secondary_bytes: AtomicU64::new(0),
+            schedule_fanout_bytes: AtomicU64::new(0),
+            schedule_read_bytes: AtomicU64::new(0),
             nic_bandwidth_bytes_per_sec: 0,
             schedule_ingest_bytes_per_sec: 0,
             schedule_outbound_bytes_per_sec: 0,

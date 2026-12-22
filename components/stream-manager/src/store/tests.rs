@@ -474,6 +474,15 @@ mod stream_gate_regressions {
         }
         assert!(meta.schedule_state("sm").await.unwrap().1.is_none());
         assert_eq!(meta.get_stream_epoch(sid).await.unwrap(), Epoch(2));
+        // Concurrent client seal won the CAS to Epoch(2), so even if placement
+        // coincided, this scheduled attempt must be classified as Superseded.
+        assert_eq!(sm.metrics().schedule_completed.load(Ordering::Relaxed), 0);
+        let prom = sm
+            .metrics()
+            .render_prometheus("sm", &crate::metadata::ClusterInventorySnapshot::default());
+        assert!(prom.contains(
+            "sm_schedule_attempts_total{node_id=\"sm\",result=\"superseded\",role=\"primary\"} 1"
+        ));
 
         // Case 2: Stream deleted while an intent is active -> reconcile clears
         // intent cleanly and resets inflight gauge to 0.

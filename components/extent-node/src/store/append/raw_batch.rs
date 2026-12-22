@@ -547,7 +547,7 @@ impl ExtentNodeStore {
             as u64;
         self.metrics
             .record_primary_append(eff_entry_count as u64, payload_bytes);
-        self.record_schedule_ingest(stream, eff_entry_count as u64, payload_bytes);
+        self.record_schedule_ingest(stream, true, eff_entry_count as u64, payload_bytes);
 
         let (ack_base_offset, ack_offset_span, ack_timestamp_ms, override_base) =
             match prefix_override {
