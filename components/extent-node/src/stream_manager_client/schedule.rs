@@ -1,7 +1,7 @@
 //! Scheduler samples are opt-in. Keep the scan off the heartbeat task and
 //! publish only completed samples; never queue scans behind an overloaded EN.
-use crate::{store::ExtentNodeStore, stream::Stream};
-use common::schedule::{LoadReport, MAX_SAMPLES, StreamLoad, WINDOW_SECS};
+use crate::{metrics::ResourceSampler, store::ExtentNodeStore, stream::Stream};
+use common::schedule::{LoadReport, MAX_SAMPLES, NodeResources, StreamLoad, WINDOW_SECS};
 use common::types::{ExtentState, StreamId};
 use std::{
     collections::HashMap,
@@ -28,12 +28,24 @@ impl ExtentNodeStore {
     }
 }
 
-#[derive(Default)]
 pub(super) struct Sampler {
     next: Option<Instant>,
     seq: u64,
     previous: Option<Counters>,
     scan: Option<JoinHandle<(Counters, Option<LoadReport>)>>,
+    sys: Arc<ResourceSampler>,
+}
+
+impl Default for Sampler {
+    fn default() -> Self {
+        Self {
+            next: None,
+            seq: 0,
+            previous: None,
+            scan: None,
+            sys: Arc::new(ResourceSampler::new()),
+        }
+    }
 }
 
 struct Counters {
@@ -80,8 +92,9 @@ impl Sampler {
             let old = self.previous.take();
             self.next = Some(now + Duration::from_secs(WINDOW_SECS));
             let store = store.clone();
+            let sys = Arc::clone(&self.sys);
             self.scan = Some(tokio::task::spawn_blocking(move || {
-                sample(&store, incarnation, seq, old)
+                sample(&store, &sys, incarnation, seq, old)
             }));
         }
         encoded
@@ -114,6 +127,7 @@ fn select_candidates(rows: &mut Vec<StreamLoad>, bucket: u64) {
 
 fn sample(
     store: &ExtentNodeStore,
+    sys_sampler: &ResourceSampler,
     incarnation: u64,
     sequence: u64,
     old: Option<Counters>,
@@ -204,12 +218,18 @@ fn sample(
             });
         }
     }
+    let sys = sys_sampler.sample();
     let Some(old) = old else {
         return (current, None);
     };
     let bucket = common::producer_state::unix_now_ms() / COHORT_BUCKET_MS;
     select_candidates(&mut rows, bucket);
 
+    let (journal_available, journal_capacity_bytes, journal_utilization_bps) =
+        store.journal_resource_status();
+    let cpu_utilization_bps = (sys.host_cpu_usage_ratio * 10_000.0)
+        .round()
+        .clamp(0.0, 10_000.0) as u16;
     let sustained_denials = denials_delta >= 5 || (denials_delta > 0 && old.had_denials);
     let sustained_flush_errors =
         flush_errors_delta >= 2 || (flush_errors_delta > 0 && old.had_flush_errors);
@@ -226,6 +246,18 @@ fn sample(
         arena_used: store.arena_budget.reserved_bytes(),
         arena_limit: store.arena_budget.max_bytes(),
         flush_backlog,
+        resources: NodeResources {
+            memory_total_bytes: sys.host_memory_total_bytes,
+            memory_available_bytes: sys.host_memory_available_bytes,
+            cpu_cores: sys.cpu_cores.min(u64::from(u16::MAX)) as u16,
+            cpu_utilization_bps,
+            nic_bandwidth_bytes_per_sec: store.nic_bandwidth_bytes_per_sec,
+            ingest_limit_bytes_per_sec: store.schedule_ingest_bytes_per_sec,
+            outbound_limit_bytes_per_sec: store.schedule_outbound_bytes_per_sec,
+            journal_available,
+            journal_capacity_bytes,
+            journal_utilization_bps,
+        },
         impaired: store.is_s3_impaired()
             || flush_backlog >= MAX_SAFE_FLUSH_BACKLOG
             || sustained_denials
@@ -252,8 +284,6 @@ mod tests {
             capacity: 100,
             age_secs: 600,
         };
-        // Node A has 120 streams (top 32 hot + 88 medium); Node B has 90 streams
-        // sharing the same top 32 hot + a subset of the medium streams.
         let mut node_a: Vec<_> = (1..=32)
             .map(|id| mk(id, 10_000 - u64::from(id)))
             .chain((33..=120).map(|id| mk(id, 100)))
@@ -269,8 +299,6 @@ mod tests {
         assert_eq!(node_a.len(), MAX_SAMPLES);
         assert_eq!(node_b.len(), MAX_SAMPLES);
 
-        // Every medium stream selected on the larger node that also exists on
-        // the smaller node MUST also be selected on the smaller node.
         let b_ids: std::collections::HashSet<u32> = node_b.iter().map(|r| r.stream).collect();
         let a_medium_shared: Vec<u32> = node_a[MAX_SAMPLES / 2..]
             .iter()
@@ -287,26 +315,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sampler_starts_next_scan_when_harvesting_at_or_past_deadline() {
-        let store = Arc::new(ExtentNodeStore::new());
+    async fn sampler_starts_next_scan_when_harvesting_at_or_past_deadline_and_reports_resources() {
+        let mut store_inner = ExtentNodeStore::new();
+        store_inner.set_max_memory_bytes(1024 * 1024 * 1024);
+        store_inner.set_schedule_resource_limits(1_250_000_000, 400_000_000, 800_000_000);
+        let store = Arc::new(store_inner);
         let mut sampler = Sampler::default();
         sampler.request(&store, true);
 
         // Poll 1 starts warmup scan 1.
         assert!(sampler.poll(&store, 7).is_none());
         assert!(sampler.scan.is_some());
-        // Wait for scan 1 to complete, then push deadline into the past to
-        // simulate a >= 10s heartbeat interval.
         tokio::time::sleep(Duration::from_millis(50)).await;
         sampler.next = Some(Instant::now() - Duration::from_secs(1));
 
-        // Poll 2 harvests scan 1 (report=None) AND immediately starts scan 2
-        // (moving scan 1's counters into scan 2 as `old`).
+        // Poll 2 harvests scan 1 (report=None) AND immediately starts scan 2.
         assert!(sampler.poll(&store, 7).is_none());
         assert!(sampler.scan.is_some());
         assert_eq!(sampler.seq, 2);
 
-        // Once scan 2 finishes, Poll 3 emits the encoded LoadReport for seq=2.
+        // Once scan 2 finishes, Poll 3 emits the encoded LoadReport with live resources.
         tokio::time::sleep(Duration::from_millis(50)).await;
         let bytes = sampler
             .poll(&store, 7)
@@ -314,5 +342,12 @@ mod tests {
         let report = LoadReport::decode(&bytes).expect("valid LoadReport");
         assert_eq!(report.incarnation, 7);
         assert_eq!(report.sequence, 2);
+        assert!(report.resources.cpu_cores >= 1);
+        assert!(report.resources.memory_total_bytes > 0);
+        assert_eq!(report.resources.nic_bandwidth_bytes_per_sec, 1_250_000_000);
+        assert_eq!(report.resources.ingest_limit_bytes_per_sec, 400_000_000);
+        assert_eq!(report.resources.outbound_limit_bytes_per_sec, 800_000_000);
+        assert!(!report.resources.journal_available);
+        assert_eq!(report.resources.journal_capacity_bytes, 0);
     }
 }

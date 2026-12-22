@@ -19,7 +19,9 @@ use common::{
     types::{Epoch, NodeState, StorageClass, StreamId},
 };
 use parking_lot::Mutex;
-use planner::{Candidate, Pool, Sample, variance_scaled};
+use planner::{
+    Candidate, Pool, Sample, utilization_extrema_ppm, validate_pool_budgets, variance_weighted_ppm2,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, atomic::Ordering},
@@ -37,6 +39,12 @@ const MIN_EPOCH_AGE_MS: i64 = 600_000;
 const MAX_BACKOFF_SECS: u64 = 900;
 const STUCK_INTENT_AGE_SECS: u64 = 300;
 const MAX_PLAN_CANDIDATES_PER_TICK: usize = 32;
+
+// Utilization thresholds in PPM (`1_000_000` = 100%, `10_000` = 1 percentage point).
+const START_SPREAD_PPM: u128 = 250_000;
+const START_PEAK_PPM: u128 = 600_000;
+const STOP_SPREAD_PPM: u128 = 120_000;
+const STOP_PEAK_PPM: u128 = 500_000;
 
 #[derive(Default)]
 pub(crate) struct ScheduleController {
@@ -104,7 +112,7 @@ impl History {
     fn eligible(
         &mut self,
         pool: &Pool,
-        budget: u64,
+        cfg: &ScheduleConfig,
         now: Instant,
     ) -> Result<(), ScheduleSkipReason> {
         let members = pool
@@ -126,17 +134,11 @@ impl History {
         }
         self.last_sequences = seq;
 
-        let min = pool.values().map(|(_, s)| s.ingest).min().unwrap_or(0);
-        let max = pool.values().map(|(_, s)| s.ingest).max().unwrap_or(0);
-        let spread = u128::from(max.saturating_sub(min)) * 100;
-        let budget_u128 = u128::from(budget);
+        let (_, max_u, spread_u) = utilization_extrema_ppm(pool, cfg);
 
-        if spread >= 25 * budget_u128 && u128::from(max) * 100 >= 60 * budget_u128 {
+        if spread_u >= START_SPREAD_PPM && max_u >= START_PEAK_PPM {
             self.high = self.high.saturating_add(1);
-        } else if self.high < 3
-            || spread <= 12 * budget_u128
-            || u128::from(max) * 100 < 50 * budget_u128
-        {
+        } else if self.high < 3 || spread_u <= STOP_SPREAD_PPM || max_u < STOP_PEAK_PPM {
             self.high = 0;
         }
 
@@ -165,16 +167,14 @@ impl History {
             return Err(ScheduleSkipReason::Cooldown);
         }
         if self.high < 3 {
-            return Err(
-                if spread <= 12 * budget_u128 || u128::from(max) * 100 < 50 * budget_u128 {
-                    ScheduleSkipReason::NoGain
-                } else {
-                    ScheduleSkipReason::Warming
-                },
-            );
+            return Err(if spread_u <= STOP_SPREAD_PPM || max_u < STOP_PEAK_PPM {
+                ScheduleSkipReason::NoGain
+            } else {
+                ScheduleSkipReason::Warming
+            });
         }
         if let Some(prior_v) = self.previous_variance.take() {
-            let current_v = variance_scaled(pool);
+            let current_v = variance_weighted_ppm2(pool, cfg);
             self.misses = if current_v >= prior_v {
                 self.misses.saturating_add(1)
             } else {
@@ -200,6 +200,10 @@ impl ScheduleController {
             return None;
         }
         if let Some(mut load) = raw.and_then(LoadReport::decode) {
+            if load.resources.memory_total_bytes == 0 && total > 0 {
+                load.resources.memory_total_bytes = total;
+                load.resources.memory_available_bytes = available;
+            }
             let low_mem =
                 available == 0 || (total > 0 && u128::from(available) * 10 < u128::from(total));
             load.impaired |= low_mem;
@@ -309,7 +313,14 @@ impl ScheduleController {
         let old: Vec<_> = replicas.into_iter().map(|r| r.node_addr).collect();
         let reserve = u64::from(ctx.stream.max_extent_capacity)
             * if ctx.stream.enable_extent_pool { 2 } else { 1 };
-        let next = match planner::placement(&self.config, pool, c, &old, reserve) {
+        let next = match planner::placement(
+            &self.config,
+            pool,
+            c,
+            &old,
+            reserve,
+            ctx.stream.storage_class.uses_journal(),
+        ) {
             Ok(nodes) => nodes,
             Err(reason) => return Ok(Err(reason)),
         };
@@ -420,9 +431,6 @@ impl ScheduleController {
             }
             let epoch = sm.store.get_stream_epoch(sid).await?;
             if epoch.0 == fence.intent.epoch {
-                // If another controller put this epoch into SealedOnly or
-                // unready state, wait for mandatory recovery to advance the
-                // epoch rather than error-looping.
                 if let Some(ctx) = sm.store.get_seal_context(sid, epoch).await?
                     && (!ctx.is_epoch_ready || !ctx.has_active_extent)
                 {
@@ -432,8 +440,6 @@ impl ScheduleController {
                 if !still_leader() {
                     return Ok(());
                 }
-                // A lost prepare response is indistinguishable from an unsent
-                // prepare. Finish exactly this epoch, even if now disabled.
                 if let Err(e) = sm.schedule_locked(&permit, &fence).await {
                     self.state.lock().record_error(now);
                     metrics.record_schedule_attempt_outcome(
@@ -479,23 +485,21 @@ impl ScheduleController {
             });
             return Ok(());
         };
+        if let Err(reason) = validate_pool_budgets(&pool, &self.config) {
+            self.state.lock().high = 0;
+            metrics.record_schedule_skip(reason);
+            return Ok(());
+        }
 
-        let min_rate = pool.values().map(|(_, s)| s.ingest).min().unwrap_or(0);
-        let max_rate = pool.values().map(|(_, s)| s.ingest).max().unwrap_or(0);
-        let spread_bps = if self.config.ingest_bytes_per_sec > 0 {
-            (u128::from(max_rate.saturating_sub(min_rate)) * 10_000
-                / u128::from(self.config.ingest_bytes_per_sec))
-            .min(u128::from(u64::MAX)) as u64
-        } else {
-            0
-        };
+        let (_, _, spread_u_ppm) = utilization_extrema_ppm(&pool, &self.config);
+        let spread_bps = (spread_u_ppm / 100).min(u128::from(u64::MAX)) as u64;
         metrics
             .schedule_spread_bps
             .store(spread_bps, Ordering::Relaxed);
 
         {
             let mut state = self.state.lock();
-            if let Err(reason) = state.eligible(&pool, self.config.ingest_bytes_per_sec, now) {
+            if let Err(reason) = state.eligible(&pool, &self.config, now) {
                 metrics.record_schedule_skip(reason);
                 return Ok(());
             }
@@ -614,7 +618,7 @@ impl ScheduleController {
                 state.last_nodes.insert(c.source, now);
                 state.last_nodes.insert(c.target, now);
                 state.last_streams.insert(fence.intent.stream, now);
-                state.previous_variance = Some(variance_scaled(&pool));
+                state.previous_variance = Some(variance_weighted_ppm2(&pool, &self.config));
             }
             if let Err(e) = sm.schedule_locked(&permit, &fence).await {
                 self.state.lock().record_error(Instant::now());
@@ -761,12 +765,21 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use common::schedule::NodeResources;
 
-    fn mk_pool(rates: &[u64], seq: u64, at: Instant) -> Pool {
-        rates
+    fn default_cfg() -> ScheduleConfig {
+        ScheduleConfig {
+            ingest_bytes_per_sec: 100,
+            outbound_bytes_per_sec: 100,
+            ..Default::default()
+        }
+    }
+
+    fn mk_pool_with_caps(entries: &[(u64, u64)], seq: u64, at: Instant) -> Pool {
+        entries
             .iter()
             .enumerate()
-            .map(|(i, &rate)| {
+            .map(|(i, &(rate, cap))| {
                 let addr = format!("n{i}:1");
                 let node = NodeRow {
                     node_id: addr.clone(),
@@ -785,6 +798,10 @@ mod tests {
                     elapsed_ms: 10_000,
                     primary: rate,
                     arena_limit: 1000,
+                    resources: NodeResources {
+                        nic_bandwidth_bytes_per_sec: cap,
+                        ..Default::default()
+                    },
                     ..Default::default()
                 };
                 let sample = Sample {
@@ -798,80 +815,109 @@ mod tests {
             .collect()
     }
 
+    fn mk_pool(rates: &[u64], seq: u64, at: Instant) -> Pool {
+        let entries: Vec<_> = rates.iter().map(|&r| (r, 0)).collect();
+        mk_pool_with_caps(&entries, seq, at)
+    }
+
     #[test]
     fn history_enforces_takeover_join_warmup_hysteresis_and_duplicate_sequences() {
+        let cfg = default_cfg();
         let t0 = Instant::now();
         let mut h = History::new_for_leader(t0);
 
-        // Window 1 at t0: still in 120s takeover cooldown.
         let p1 = mk_pool(&[90, 80, 70, 0], 1, t0);
-        assert_eq!(h.eligible(&p1, 100, t0), Err(ScheduleSkipReason::Warming));
+        assert_eq!(h.eligible(&p1, &cfg, t0), Err(ScheduleSkipReason::Warming));
 
-        // Duplicate sequence rejected as Stale.
         assert_eq!(
-            h.eligible(&p1, 100, t0 + Duration::from_secs(10)),
+            h.eligible(&p1, &cfg, t0 + Duration::from_secs(10)),
             Err(ScheduleSkipReason::Stale)
         );
 
-        // Window 2 at t0+60s: still in 120s takeover cooldown.
         let p2 = mk_pool(&[90, 80, 70, 0], 2, t0 + Duration::from_secs(60));
         assert_eq!(
-            h.eligible(&p2, 100, t0 + Duration::from_secs(60)),
+            h.eligible(&p2, &cfg, t0 + Duration::from_secs(60)),
             Err(ScheduleSkipReason::Warming)
         );
 
-        // Window 3 at t0+120s: takeover + join warmups satisfied and 3rd high window reached.
         let p3 = mk_pool(&[90, 80, 70, 0], 3, t0 + Duration::from_secs(120));
-        assert_eq!(h.eligible(&p3, 100, t0 + Duration::from_secs(120)), Ok(()));
+        assert_eq!(h.eligible(&p3, &cfg, t0 + Duration::from_secs(120)), Ok(()));
 
-        // Hysteresis: mid-range skew (55% peak, 20% spread) stays eligible once high >= 3.
         let p4 = mk_pool(&[55, 50, 45, 35], 4, t0 + Duration::from_secs(130));
-        assert_eq!(h.eligible(&p4, 100, t0 + Duration::from_secs(130)), Ok(()));
+        assert_eq!(h.eligible(&p4, &cfg, t0 + Duration::from_secs(130)), Ok(()));
 
-        // Stop threshold: spread <= 12pp resets high to 0.
         let p5 = mk_pool(&[60, 58, 55, 50], 5, t0 + Duration::from_secs(140));
         assert_eq!(
-            h.eligible(&p5, 100, t0 + Duration::from_secs(140)),
+            h.eligible(&p5, &cfg, t0 + Duration::from_secs(140)),
+            Err(ScheduleSkipReason::NoGain)
+        );
+    }
+
+    #[test]
+    fn history_evaluates_heterogeneous_spot_instance_utilization_and_variance() {
+        let cfg = ScheduleConfig::default();
+        let t0 = Instant::now();
+        let mut h = History::default();
+        // Mixed spot cluster: 400 MiB/s node at 300 (75%), 200 MiB/s node at 140 (70%),
+        // 100 MiB/s node at 0 (0%).
+        for seq in 1..=3 {
+            let t = t0 + Duration::from_secs(30 * seq);
+            let p = mk_pool_with_caps(&[(300, 400), (140, 200), (0, 100)], seq, t);
+            let res = h.eligible(&p, &cfg, t);
+            if seq < 3 {
+                assert!(res.is_err());
+            } else {
+                assert_eq!(res, Ok(()));
+                h.previous_variance = Some(variance_weighted_ppm2(&p, &cfg));
+                h.record_settled(true, 1, t);
+            }
+        }
+        // After moving 60 MiB/s from 400 MiB/s node to 100 MiB/s node:
+        // utilizations become (60%, 70%, 60%) -> spread = 10pp <= 12pp -> balanced!
+        let p_balanced = mk_pool_with_caps(
+            &[(240, 400), (140, 200), (60, 100)],
+            4,
+            t0 + Duration::from_secs(180),
+        );
+        assert!(variance_weighted_ppm2(&p_balanced, &cfg) < h.previous_variance.unwrap());
+        assert_eq!(
+            h.eligible(&p_balanced, &cfg, t0 + Duration::from_secs(180)),
             Err(ScheduleSkipReason::NoGain)
         );
     }
 
     #[test]
     fn history_does_not_false_pause_on_multi_node_scale_out_variance_improvement() {
+        let cfg = default_cfg();
         let t0 = Instant::now();
         let mut h = History::default();
-        // Prime 3 high windows past 60s join warmup on a 6-node (3 -> 6) scale-out.
         for seq in 1..=3 {
             let t = t0 + Duration::from_secs(30 * seq);
             let p = mk_pool(&[90, 90, 90, 0, 0, 0], seq, t);
-            let res = h.eligible(&p, 100, t);
+            let res = h.eligible(&p, &cfg, t);
             if seq < 3 {
                 assert!(res.is_err());
             } else {
                 assert_eq!(res, Ok(()));
-                h.previous_variance = Some(variance_scaled(&p));
+                h.previous_variance = Some(variance_weighted_ppm2(&p, &cfg));
                 h.record_settled(true, 1, t);
             }
         }
-        // Move 1 produced [58, 90, 90, 32, 0, 0]: max-min spread is STILL 90,
-        // but variance strictly dropped -> misses must stay 0!
         for i in 1..=3u64 {
             let t = t0 + Duration::from_secs(90 + 30 * i);
             let p = mk_pool(&[58, 90, 90, 32, 0, 0], 3 + i, t);
-            let res = h.eligible(&p, 100, t);
+            let res = h.eligible(&p, &cfg, t);
             if i == 3 {
                 assert_eq!(res, Ok(()));
                 assert_eq!(h.misses, 0);
-                h.previous_variance = Some(variance_scaled(&p));
+                h.previous_variance = Some(variance_weighted_ppm2(&p, &cfg));
                 h.record_settled(true, 2, t);
             }
         }
-        // Move 2 produced [58, 58, 90, 32, 32, 0]: max-min spread is STILL 90,
-        // variance strictly dropped again -> still eligible, NOT paused!
         for i in 1..=3u64 {
             let t = t0 + Duration::from_secs(180 + 30 * i);
             let p = mk_pool(&[58, 58, 90, 32, 32, 0], 6 + i, t);
-            let res = h.eligible(&p, 100, t);
+            let res = h.eligible(&p, &cfg, t);
             if i == 3 {
                 assert_eq!(res, Ok(()));
                 assert_eq!(h.misses, 0);
@@ -881,10 +927,11 @@ mod tests {
 
     #[test]
     fn history_backs_off_exponentially_and_pauses_after_two_failures() {
+        let cfg = default_cfg();
         let t0 = Instant::now();
         let mut h = History::default();
         let p1 = mk_pool(&[90, 80, 70, 0], 1, t0);
-        let _ = h.eligible(&p1, 100, t0);
+        let _ = h.eligible(&p1, &cfg, t0);
 
         h.record_error(t0);
         assert_eq!(h.failures, 1);
@@ -896,10 +943,9 @@ mod tests {
         assert!(h.is_backing_off(t0 + Duration::from_secs(29)));
         assert!(!h.is_backing_off(t0 + Duration::from_secs(30)));
 
-        // Even after backoff & warmup elapse, failures >= 2 keeps scheduler paused.
         let p2 = mk_pool(&[90, 80, 70, 0], 2, t0 + Duration::from_secs(1000));
         assert_eq!(
-            h.eligible(&p2, 100, t0 + Duration::from_secs(1000)),
+            h.eligible(&p2, &cfg, t0 + Duration::from_secs(1000)),
             Err(ScheduleSkipReason::Paused)
         );
     }

@@ -90,9 +90,56 @@ impl ExtentNode {
     /// 4. Spawn the accept loop.
     ///
     /// Returns an `ExtentNode` handle for lifecycle management.
-    pub async fn start(config: ExtentNodeConfig) -> Self {
+    pub async fn start(mut config: ExtentNodeConfig) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         let mut task_handles = Vec::new();
+
+        // Best-effort cloud IMDS detection (AWS/GCP/Azure/Aliyun/TencentCloud)
+        // to auto-populate topology and NIC bandwidth when not set explicitly.
+        if config.availability_zone.is_empty() || config.nic_bandwidth_bytes_per_sec == 0 {
+            let detector = cloud_metadata::MetadataDetector::with_timeouts(
+                Duration::from_millis(150),
+                Duration::from_millis(500),
+            );
+            if let Some(spec) = detector.detect().await {
+                info!(
+                    "detected cloud host spec: vendor={} instance_id={} type={} az={} pricing={:?} cpu={:?} mem={:?} nic_in={:?} nic_out={:?} disks={}",
+                    spec.vendor,
+                    spec.instance_id,
+                    spec.instance_type,
+                    spec.availability_zone,
+                    spec.pricing_model,
+                    spec.cpu_cores,
+                    spec.memory_total_bytes,
+                    spec.nic_ingress_bytes_per_sec,
+                    spec.nic_egress_bytes_per_sec,
+                    spec.disks.len(),
+                );
+                if config.availability_zone.is_empty() && !spec.availability_zone.is_empty() {
+                    config.availability_zone = spec.availability_zone.clone();
+                }
+                if config.placement_group.is_empty()
+                    && let Some(ref pg) = spec.placement_group
+                {
+                    config.placement_group = pg.clone();
+                }
+                if config.nic_bandwidth_bytes_per_sec == 0
+                    && let Some(bw) = spec.nic_bandwidth_bytes_per_sec()
+                {
+                    config.nic_bandwidth_bytes_per_sec = bw;
+                }
+                if config.schedule_ingest_bytes_per_sec == 0
+                    && let Some(ing) = spec.nic_ingress_bytes_per_sec
+                {
+                    config.schedule_ingest_bytes_per_sec = ing;
+                }
+                if config.schedule_outbound_bytes_per_sec == 0
+                    && let Some(eg) = spec.nic_egress_bytes_per_sec
+                {
+                    config.schedule_outbound_bytes_per_sec = eg;
+                }
+            }
+        }
 
         // Bind listener and resolve the OS-assigned address (especially when port 0 is used).
         let listener = TcpListener::bind(&config.listen_addr())
@@ -110,6 +157,16 @@ impl ExtentNode {
         let mut store_inner = ExtentNodeStore::new();
         store_inner.set_replication_timeout(Duration::from_millis(config.replication_timeout_ms));
         store_inner.set_max_memory_bytes(config.max_memory_bytes);
+        let nic_bw = if config.nic_bandwidth_bytes_per_sec > 0 {
+            config.nic_bandwidth_bytes_per_sec
+        } else {
+            cloud_metadata::local::detect_nic_bandwidth_bytes_per_sec().unwrap_or(0)
+        };
+        store_inner.set_schedule_resource_limits(
+            nic_bw,
+            config.schedule_ingest_bytes_per_sec,
+            config.schedule_outbound_bytes_per_sec,
+        );
         store_inner
             .set_idle_shrink_threshold(Duration::from_secs(config.idle_shrink_threshold_secs));
         store_inner.set_flush_interval(Duration::from_secs(config.flush_interval_secs));

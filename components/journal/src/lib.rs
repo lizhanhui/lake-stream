@@ -389,6 +389,12 @@ impl JournalEngine {
         &self.stats
     }
 
+    /// Usable ring-buffer data capacity in bytes.
+    #[inline]
+    pub fn capacity_bytes(&self) -> u64 {
+        self.ring_data_bytes
+    }
+
     /// Ring-buffer utilization ratio in `[0.0, 1.0]`.
     #[inline]
     pub fn utilization_ratio(&self) -> f64 {

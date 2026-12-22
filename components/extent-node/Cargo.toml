@@ -29,6 +29,7 @@ arc-swap = { workspace = true }
 parking_lot = { workspace = true }
 lru = { workspace = true }
 socket2 = "0.6"
+cloud-metadata = { path = "../cloud-metadata" }
 common = { path = "../common" }
 journal = { path = "../journal" }
 rpc = { path = "../rpc" }

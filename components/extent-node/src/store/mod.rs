@@ -109,6 +109,12 @@ pub struct ExtentNodeStore {
     pub(crate) last_snapshot_bytes: AtomicU64,
     /// Monotonic counters & gauges for OTLP / Prometheus resource metrics.
     pub(crate) scheduling: std::sync::atomic::AtomicBool,
+    /// Sustainable NIC bandwidth in bytes/s (configured or auto-detected at startup).
+    pub(crate) nic_bandwidth_bytes_per_sec: u64,
+    /// Optional explicit per-node ingest budget (bytes/s) for ScheduleController.
+    pub(crate) schedule_ingest_bytes_per_sec: u64,
+    /// Optional explicit per-node outbound budget (bytes/s) for ScheduleController.
+    pub(crate) schedule_outbound_bytes_per_sec: u64,
     pub(crate) metrics: ExtentNodeMetrics,
     /// Channel to send sealed extent flush requests to the S3 flusher task.
     /// None when S3 is not configured.
@@ -269,6 +275,9 @@ impl ExtentNodeStore {
             last_snapshot_appends: AtomicU64::new(0),
             last_snapshot_bytes: AtomicU64::new(0),
             scheduling: Default::default(),
+            nic_bandwidth_bytes_per_sec: 0,
+            schedule_ingest_bytes_per_sec: 0,
+            schedule_outbound_bytes_per_sec: 0,
             metrics: ExtentNodeMetrics::default(),
             flush_tx: None,
             s3_read_cache: S3ReadCache::default(),
@@ -477,6 +486,21 @@ impl ExtentNodeStore {
     #[inline]
     pub fn has_healthy_journal(&self) -> bool {
         self.journal.get().is_some_and(|j| !j.is_impaired())
+    }
+
+    /// Return `(journal_available, capacity_bytes, utilization_bps)` for live
+    /// scheduling resource reports.
+    pub(crate) fn journal_resource_status(&self) -> (bool, u64, u16) {
+        match self.journal.get() {
+            Some(j) if !j.is_impaired() => (
+                true,
+                j.capacity_bytes(),
+                (j.utilization_ratio() * 10_000.0)
+                    .round()
+                    .clamp(0.0, 10_000.0) as u16,
+            ),
+            _ => (false, 0, 0),
+        }
     }
 
     #[inline]
@@ -758,6 +782,18 @@ impl ExtentNodeStore {
     pub fn set_max_memory_bytes(&mut self, max_bytes: u64) {
         self.max_memory_bytes = max_bytes;
         self.arena_budget.set_max_bytes(max_bytes);
+    }
+
+    /// Configure reported NIC bandwidth and optional explicit scheduling budgets.
+    pub fn set_schedule_resource_limits(
+        &mut self,
+        nic_bandwidth_bytes_per_sec: u64,
+        ingest_bytes_per_sec: u64,
+        outbound_bytes_per_sec: u64,
+    ) {
+        self.nic_bandwidth_bytes_per_sec = nic_bandwidth_bytes_per_sec;
+        self.schedule_ingest_bytes_per_sec = ingest_bytes_per_sec;
+        self.schedule_outbound_bytes_per_sec = outbound_bytes_per_sec;
     }
 
     /// Configure the memory TTL for flushed S3 extents (`Duration::ZERO` = disabled).
