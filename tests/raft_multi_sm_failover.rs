@@ -31,9 +31,21 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::sleep;
 
-fn alloc_local_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
+/// Reserve `count` distinct localhost ports.
+///
+/// Listeners stay bound until the full set is chosen so the kernel cannot
+/// reassign a just-released ephemeral port to a later allocation. Dropping
+/// each probe immediately (bind `:0`, record, close) is racy: a 3-node Raft
+/// cluster needs nine ports, and a duplicate makes `StreamManager::start`
+/// panic with `AddrInUse`.
+fn alloc_local_ports(count: usize) -> Vec<u16> {
+    let listeners: Vec<StdTcpListener> = (0..count)
+        .map(|_| StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
+        .collect();
+    listeners
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect()
 }
 
 async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, String) {
@@ -117,9 +129,10 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
     let s3_dir = TempDir::new().unwrap();
     let object_store_url = format!("file://{}", s3_dir.path().display());
 
-    let rpc_ports = [alloc_local_port(), alloc_local_port(), alloc_local_port()];
-    let raft_ports = [alloc_local_port(), alloc_local_port(), alloc_local_port()];
-    let health_ports = [alloc_local_port(), alloc_local_port(), alloc_local_port()];
+    let reserved_ports = alloc_local_ports(9);
+    let rpc_ports = [reserved_ports[0], reserved_ports[1], reserved_ports[2]];
+    let raft_ports = [reserved_ports[3], reserved_ports[4], reserved_ports[5]];
+    let health_ports = [reserved_ports[6], reserved_ports[7], reserved_ports[8]];
 
     let peers: Vec<RaftPeerConfig> = (0..3)
         .map(|i| RaftPeerConfig {
