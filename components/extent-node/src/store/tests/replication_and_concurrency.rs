@@ -2814,3 +2814,137 @@ async fn handle_append_batch_guards_offset_span_u32_overflow() {
         } if offset == Offset(u64::from(u32::MAX))
     ));
 }
+
+#[tokio::test]
+async fn sequenced_appends_coalesce_into_single_forward_batch_with_in_turn_dedup() {
+    use crate::downstream::DownstreamSender;
+    use common::types::EntrySequence;
+    for queued in [false, true] {
+        let store = ExtentNodeStore::new();
+        let sid = StreamId(if queued { 915 } else { 914 });
+        let epoch = Epoch(1);
+        let mut config = test_config(sid.0, 2);
+        config.epoch = epoch;
+        config.storage_class = StorageClass::Memory;
+        config.policy.min_capacity = 4096;
+        config.policy.max_capacity = 4096;
+        let reg = Frame::new(
+            VariableHeader::RegisterExtent {
+                request_id: 1,
+                extent_id: ExtentId(1),
+                role: 0,
+                start_offset: Offset(0),
+                config,
+                replica_addrs: vec!["peer-a".into()],
+                timestamp_floor_ms: 0,
+                trim_offset: 0,
+                producer_state: None,
+            },
+            None,
+        );
+        assert!(
+            !store
+                .handle_frame(reg, None)
+                .await
+                .unwrap()
+                .is_error_response()
+        );
+        let stream = store.streams.pin().get(&sid).unwrap().clone();
+        let (fwd_tx, mut fwd_rx) = DownstreamSender::test_channel(16);
+        stream.set_downstream_txs(vec![fwd_tx]);
+        let (resp_tx, mut resp_rx) = mpsc::channel(8);
+
+        let mut frames = Vec::new();
+        for (id, base_sequence) in [0, 0, 3, 6].into_iter().enumerate() {
+            let sequence = EntrySequence {
+                producer_id: 555,
+                producer_epoch: 0,
+                base_sequence,
+            };
+            let payload = Bytes::from_static(b"kafka-batch");
+            if queued {
+                stream.in_flight().fetch_add(1, Ordering::Release);
+                stream
+                    .job_tx()
+                    .send(StreamJob::Append(AppendJob {
+                        request_id: id as u32,
+                        stream_id: sid,
+                        epoch,
+                        entry_count: 0,
+                        offset_span: 3,
+                        timestamp_ms: 0,
+                        sequence,
+                        sequences: vec![],
+                        payload,
+                        response_tx: Some(resp_tx.clone()),
+                        received_at: None,
+                    }))
+                    .unwrap();
+            } else {
+                frames.push(Frame::new(
+                    VariableHeader::Append {
+                        request_id: id as u32,
+                        stream_id: sid,
+                        epoch,
+                        offset_span: 3,
+                        timestamp_ms: 0,
+                        sequence,
+                    },
+                    Some(payload),
+                ));
+            }
+        }
+        if queued {
+            assert!(store.drain_follower_jobs(sid).await.is_empty());
+        } else {
+            assert!(
+                store
+                    .handle_append_batch(&frames, Some(&resp_tx))
+                    .await
+                    .is_empty()
+            );
+        }
+
+        // All 3 unique sequenced entries must coalesce into ONE ForwardBatch frame.
+        let fwd = fwd_rx.try_recv().unwrap().into_frame();
+        assert!(fwd_rx.try_recv().is_err());
+        match fwd.variable_header {
+            VariableHeader::ForwardBatch {
+                start_offset,
+                entry_count,
+                offset_span,
+                sequences,
+                ..
+            } => {
+                assert_eq!(start_offset, Offset(0));
+                assert_eq!(entry_count, 3);
+                assert_eq!(offset_span, 9);
+                let seq_bases: Vec<i32> = sequences.iter().map(|s| s.base_sequence).collect();
+                assert_eq!(seq_bases, vec![0, 3, 6]);
+            }
+            other => panic!("expected ForwardBatch, got {other:?}"),
+        }
+        assert_eq!(stream.max_offset(), Offset(9));
+
+        // Replicate watermark to satisfy quorum for all 4 ACKs (including in-turn dup).
+        let aq = stream.ack_queue().expect("ack_queue initialized");
+        let _ = aq.update_watermark(epoch, ExtentId(1), 0, 8);
+        let mut acks: Vec<(u32, Offset, u32)> = (0..4)
+            .map(|_| {
+                let ack = resp_rx.try_recv().expect("expected quorum ack");
+                assert!(!ack.is_error_response(), "{}", ack.error_message());
+                (ack.request_id(), ack.offset(), ack.offset_span())
+            })
+            .collect();
+        acks.sort_by_key(|(id, _, _)| *id);
+        assert_eq!(
+            acks,
+            vec![
+                (0, Offset(0), 3),
+                (1, Offset(0), 3),
+                (2, Offset(3), 3),
+                (3, Offset(6), 3),
+            ]
+        );
+    }
+}

@@ -15,6 +15,7 @@ use journal::{JournalError, JournalRecord, JournalReservation};
 use papaya::HashMap;
 use parking_lot::Mutex;
 use tokio::sync::Notify;
+pub(crate) use types::PrimaryWriteReplica;
 pub(crate) use types::{AppendJob, ForwardJob, StreamJob, StreamOps, UrgentHealEvent};
 pub use types::{ExtentUpdate, ReplicaInfo};
 
@@ -1622,14 +1623,14 @@ impl RequestHandler for ExtentNodeStore {
         if frames.is_empty() {
             return Vec::new();
         }
-        // Group publication advances producer state only at the end of the
-        // turn. Validate sequenced appends individually so a pipelined batch
-        // sees its predecessor's sequence and retries cannot append twice.
+        // Single, heterogeneous, or span-overflowing batches run per-frame.
+        // Same-stream/same-epoch `Append` frames (including sequenced
+        // idempotent Kafka batches) coalesce into one `ForwardBatch` via a
+        // per-turn speculative producer overlay in `handle_append_batch_inner`.
         let first = &frames[0];
         if frames.len() == 1
             || frames.iter().any(|frame| {
                 frame.opcode() != Opcode::Append
-                    || matches!(frame.variable_header, VariableHeader::Append { sequence, .. } if sequence.is_enabled())
                     || frame.stream_id() != first.stream_id()
                     || frame.epoch() != first.epoch()
             })

@@ -1,5 +1,12 @@
 //! Admission is per physical downstream shard, not per stream. A permit is not an ACK.
-use std::sync::Arc;
+//!
+//! Healthy traffic (`bytes < BACKLOG_BYTES`, `frames < BACKLOG_FRAMES`, and neither
+//! in grace nor throttled) runs completely lock-free on a single cache-line-aligned
+//! `AtomicU64` (`packed_bytes`) plus Tokio's lock-free `mpsc::Sender::capacity()`.
+//! Cold pressure transitions (`high_since`, `throttled`, and the idle oversize
+//! exception) serialize on a short `parking_lot::Mutex<PressureState>` gated by
+//! `SLOW_PATH_BIT` in `packed_bytes`.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -14,22 +21,23 @@ const JITTER_GRACE: Duration = Duration::from_millis(10);
 const BACKLOG_BYTES: usize = 8 * 1024 * 1024;
 const BACKLOG_FRAMES: usize = 1024;
 
+/// Bit 63 of `ShardAccounting::packed_bytes`: set iff `pressure.high_since.is_some()`
+/// or `pressure.throttled`, or while a slow-path thread is mutating pressure state.
+const SLOW_PATH_BIT: u64 = 1 << 63;
+const BYTES_MASK: u64 = !SLOW_PATH_BIT;
+
 #[derive(Debug, Default)]
-pub(super) struct Usage {
-    pub bytes: usize,
-    pub frames: usize,
+struct PressureState {
     high_since: Option<Instant>,
-    pub throttled: bool,
-    pub denials: u64,
-    pub dropped: u64,
+    throttled: bool,
 }
 
-impl Usage {
-    fn observe(&mut self, now: Instant) {
-        if self.bytes <= BACKLOG_BYTES / 2 && self.frames <= BACKLOG_FRAMES / 2 {
+impl PressureState {
+    fn observe(&mut self, now: Instant, bytes: usize, frames: usize) {
+        if bytes <= BACKLOG_BYTES / 2 && frames <= BACKLOG_FRAMES / 2 {
             self.high_since = None;
             self.throttled = false;
-        } else if self.bytes >= BACKLOG_BYTES || self.frames >= BACKLOG_FRAMES {
+        } else if bytes >= BACKLOG_BYTES || frames >= BACKLOG_FRAMES {
             let start = *self.high_since.get_or_insert(now);
             self.throttled |= now.saturating_duration_since(start) >= JITTER_GRACE;
         } else if !self.throttled {
@@ -37,23 +45,151 @@ impl Usage {
         }
     }
 
-    pub(super) fn refresh(&mut self) {
-        if self.high_since.is_some() || self.bytes >= BACKLOG_BYTES || self.frames >= BACKLOG_FRAMES
-        {
-            self.observe(Instant::now());
+    fn observe_if_needed(&mut self, bytes: usize, frames: usize) {
+        if self.high_since.is_some() || bytes >= BACKLOG_BYTES || frames >= BACKLOG_FRAMES {
+            self.observe(Instant::now(), bytes, frames);
         }
     }
 
-    pub(super) fn release(&mut self, frames: usize, bytes: usize) {
-        self.refresh();
-        self.frames -= frames;
-        self.bytes -= bytes;
-        self.refresh();
+    #[inline]
+    fn needs_slow_path(&self) -> bool {
+        self.high_since.is_some() || self.throttled
+    }
+}
+
+/// Cache-line-aligned per-shard admission state.
+///
+/// Healthy `reserve()` and `release_bytes()` touch only `packed_bytes` (no mutex,
+/// no `Instant::now()`). Pressure transitions serialize on `pressure`.
+#[repr(align(64))]
+#[derive(Debug, Default)]
+pub(super) struct ShardAccounting {
+    packed_bytes: AtomicU64,
+    denials: AtomicU64,
+    dropped: AtomicU64,
+    pressure: Mutex<PressureState>,
+}
+
+impl ShardAccounting {
+    #[inline]
+    pub(super) fn charged_bytes(&self) -> usize {
+        (self.packed_bytes.load(Ordering::Acquire) & BYTES_MASK) as usize
+    }
+
+    #[inline]
+    pub(super) fn denials(&self) -> u64 {
+        self.denials.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn record_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Snapshot `(charged_bytes, throttled, denials, dropped)`, refreshing an
+    /// elapsed grace timer if the shard is currently in slow-path tracking.
+    pub(super) fn snapshot(&self, occupied_frames: usize) -> (usize, bool, u64, u64) {
+        let raw = self.packed_bytes.load(Ordering::Acquire);
+        let bytes = (raw & BYTES_MASK) as usize;
+        let throttled = if (raw & SLOW_PATH_BIT) != 0
+            || bytes >= BACKLOG_BYTES
+            || occupied_frames >= BACKLOG_FRAMES
+        {
+            let mut pressure = self.pressure.lock();
+            let cur_bytes = self.charged_bytes();
+            pressure.observe_if_needed(cur_bytes, occupied_frames);
+            if !pressure.needs_slow_path() {
+                self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
+            }
+            pressure.throttled
+        } else {
+            false
+        };
+        (bytes, throttled, self.denials(), self.dropped())
+    }
+
+    /// Release charged bytes after a `writev` batch or ticket/receiver drop.
+    ///
+    /// Healthy fast path: one atomic `fetch_sub`, zero mutex acquisitions.
+    pub(super) fn release_bytes(&self, bytes: usize, cur_frames: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let prev = self.packed_bytes.fetch_sub(bytes as u64, Ordering::AcqRel);
+        if (prev & SLOW_PATH_BIT) == 0 {
+            return;
+        }
+        let prev_bytes = (prev & BYTES_MASK) as usize;
+        let mut pressure = self.pressure.lock();
+        let cur_bytes = self.charged_bytes();
+        let now = Instant::now();
+        // Observe pre-release occupancy first so an expired grace latches before
+        // subtracting drops bytes below the high mark.
+        pressure.observe(now, prev_bytes, cur_frames);
+        pressure.observe(now, cur_bytes, cur_frames);
+        if !pressure.needs_slow_path() {
+            self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
+        }
+    }
+
+    /// Release both bytes and frames when dropping unused permits or unread items.
+    pub(super) fn release_bytes_with_frames(
+        &self,
+        bytes: usize,
+        prev_frames: usize,
+        cur_frames: usize,
+    ) {
+        let prev = if bytes != 0 {
+            self.packed_bytes.fetch_sub(bytes as u64, Ordering::AcqRel)
+        } else {
+            self.packed_bytes.load(Ordering::Acquire)
+        };
+        if (prev & SLOW_PATH_BIT) == 0 {
+            return;
+        }
+        let prev_bytes = (prev & BYTES_MASK) as usize;
+        let mut pressure = self.pressure.lock();
+        let cur_bytes = self.charged_bytes();
+        let now = Instant::now();
+        pressure.observe(now, prev_bytes, prev_frames);
+        pressure.observe(now, cur_bytes, cur_frames);
+        if !pressure.needs_slow_path() {
+            self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
+        }
+    }
+
+    /// Observe a frame-count drop (e.g. after writer batch extraction) only when
+    /// the shard is actively tracking pressure (`SLOW_PATH_BIT == 1`).
+    #[inline]
+    pub(super) fn on_frames_drained(&self, prev_frames: usize, cur_frames: usize) {
+        if (self.packed_bytes.load(Ordering::Acquire) & SLOW_PATH_BIT) == 0 {
+            return;
+        }
+        let mut pressure = self.pressure.lock();
+        let cur_bytes = self.charged_bytes();
+        let now = Instant::now();
+        pressure.observe(now, cur_bytes, prev_frames);
+        pressure.observe(now, cur_bytes, cur_frames);
+        if !pressure.needs_slow_path() {
+            self.packed_bytes.fetch_and(BYTES_MASK, Ordering::Release);
+        }
     }
 
     #[cfg(test)]
-    pub(super) fn set_high_since_for_test(&mut self, at: Instant) {
-        self.high_since = Some(at);
+    pub(super) fn set_high_since_for_test(&self, at: Instant) {
+        let mut pressure = self.pressure.lock();
+        pressure.high_since = Some(at);
+        self.packed_bytes.fetch_or(SLOW_PATH_BIT, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_throttled_for_test(&self) -> bool {
+        self.pressure.lock().throttled
     }
 }
 
@@ -63,14 +199,24 @@ pub(crate) fn charge(len: usize) -> usize {
 
 struct Ticket<'a> {
     permits: mpsc::PermitIterator<'a, QueuedFrame>,
-    usage: &'a Arc<Mutex<Usage>>,
+    usage: &'a ShardAccounting,
+    tx: &'a mpsc::Sender<QueuedFrame>,
     bytes: usize,
 }
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        if self.bytes != 0 || self.permits.len() != 0 {
-            self.usage.lock().release(self.permits.len(), self.bytes);
+        let unused_frames = self.permits.len();
+        if unused_frames != 0 {
+            let prev_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
+            // Return unused Tokio channel permits before reading `cur_frames`.
+            for _ in &mut self.permits {}
+            let cur_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
+            self.usage
+                .release_bytes_with_frames(self.bytes, prev_frames, cur_frames);
+        } else if self.bytes != 0 {
+            let cur_frames = self.tx.max_capacity().saturating_sub(self.tx.capacity());
+            self.usage.release_bytes(self.bytes, cur_frames);
         }
     }
 }
@@ -83,28 +229,88 @@ impl DownstreamSender {
         control: bool,
     ) -> Result<Ticket<'_>, DownstreamSendError> {
         let permits = self.tx.try_reserve_many(frames).map_err(|err| {
-            self.usage.lock().denials += 1;
+            self.usage.denials.fetch_add(1, Ordering::Relaxed);
             match err {
                 mpsc::error::TrySendError::Full(_) => DownstreamSendError::Full,
                 mpsc::error::TrySendError::Closed(_) => DownstreamSendError::Closed,
             }
         })?;
-        let mut usage = self.usage.lock();
-        usage.refresh();
+
+        // Tokio has already deducted `frames` from `tx.capacity()`.
+        let occupied_frames = self.occupied_frames();
+        let req_bytes = bytes as u64;
+        // Fast path requires strictly below BACKLOG_BYTES and within max_bytes.
+        let fast_limit = (BACKLOG_BYTES as u64).min((self.max_bytes as u64).saturating_add(1));
+
+        if occupied_frames < BACKLOG_FRAMES && req_bytes < fast_limit {
+            let mut cur = self.usage.packed_bytes.load(Ordering::Acquire);
+            loop {
+                if (cur & SLOW_PATH_BIT) != 0 {
+                    break;
+                }
+                let next = cur.saturating_add(req_bytes);
+                if next >= fast_limit {
+                    break;
+                }
+                match self.usage.packed_bytes.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        return Ok(Ticket {
+                            permits,
+                            usage: &self.usage,
+                            tx: &self.tx,
+                            bytes,
+                        });
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+
+        // Slow path: serialize pressure checks, grace timing, and idle-oversize
+        // admission under `pressure`, blocking concurrent fast-path CAS via
+        // `SLOW_PATH_BIT`.
+        let mut pressure = self.usage.pressure.lock();
+        self.usage
+            .packed_bytes
+            .fetch_or(SLOW_PATH_BIT, Ordering::AcqRel);
+        let cur_bytes = self.usage.charged_bytes();
+        let prev_frames = occupied_frames.saturating_sub(frames);
+        pressure.observe_if_needed(cur_bytes, prev_frames);
+
         // A valid indivisible append (including its init) can exceed the byte
         // budget only on an empty shard. Frame limits always apply.
-        if (!control && usage.throttled)
-            || (usage.bytes != 0 && bytes > self.max_bytes.saturating_sub(usage.bytes))
+        if (!control && pressure.throttled)
+            || (cur_bytes != 0 && bytes > self.max_bytes.saturating_sub(cur_bytes))
         {
-            usage.denials += 1;
+            self.usage.denials.fetch_add(1, Ordering::Relaxed);
+            if !pressure.needs_slow_path() {
+                self.usage
+                    .packed_bytes
+                    .fetch_and(BYTES_MASK, Ordering::Release);
+            }
             return Err(DownstreamSendError::Full);
         }
-        usage.bytes += bytes;
-        usage.frames += frames;
-        usage.refresh();
+
+        let prev = self
+            .usage
+            .packed_bytes
+            .fetch_add(req_bytes, Ordering::AcqRel);
+        let new_bytes = ((prev & BYTES_MASK) + req_bytes) as usize;
+        pressure.observe_if_needed(new_bytes, occupied_frames);
+        if !pressure.needs_slow_path() {
+            self.usage
+                .packed_bytes
+                .fetch_and(BYTES_MASK, Ordering::Release);
+        }
         Ok(Ticket {
             permits,
             usage: &self.usage,
+            tx: &self.tx,
             bytes,
         })
     }
@@ -137,20 +343,23 @@ impl<'a> Fanout<'a> {
         let n = self.tickets.len();
         for (index, ticket) in self.tickets.iter_mut().enumerate() {
             let permit = ticket.permits.next().expect("missing forward slot");
-            ticket.bytes = ticket
+            let next_bytes = ticket
                 .bytes
                 .checked_sub(bytes)
                 .expect("missing forward bytes");
             let frame = if index + 1 == n {
-                frame.take()
+                frame.take().expect("missing frame")
             } else {
-                frame.clone()
+                frame.clone().expect("missing frame")
             };
-            permit.send(QueuedFrame {
-                frame,
-                bytes,
-                usage: Arc::clone(ticket.usage),
-            });
+            if ticket.tx.is_closed() {
+                // Receiver already dropped; keep `bytes` on the ticket so Drop
+                // refunds it cleanly instead of leaking into a closed channel.
+                drop(permit);
+                continue;
+            }
+            ticket.bytes = next_bytes;
+            permit.send(QueuedFrame { frame, bytes });
         }
     }
 }
@@ -163,27 +372,27 @@ mod tests {
     #[test]
     fn jitter_resets_timer_and_recovery_requires_both_low_marks() {
         let start = Instant::now();
-        let mut usage = Usage {
-            bytes: BACKLOG_BYTES,
-            ..Default::default()
-        };
-        usage.observe(start);
-        usage.observe(start + JITTER_GRACE / 2);
-        assert!(!usage.throttled);
-        usage.bytes -= 1;
-        usage.observe(start + JITTER_GRACE / 2);
-        usage.frames = BACKLOG_FRAMES;
-        usage.observe(start + JITTER_GRACE);
-        assert!(!usage.throttled);
-        usage.observe(start + 2 * JITTER_GRACE);
-        assert!(usage.throttled);
-        usage.frames = BACKLOG_FRAMES / 2;
-        usage.observe(start + 3 * JITTER_GRACE);
-        assert!(usage.throttled);
-        usage.bytes = BACKLOG_BYTES / 2;
-        usage.observe(start + 4 * JITTER_GRACE);
-        assert!(!usage.throttled);
-        assert!(usage.high_since.is_none());
+        let mut pressure = PressureState::default();
+        let mut bytes = BACKLOG_BYTES;
+        let mut frames = 0;
+
+        pressure.observe(start, bytes, frames);
+        pressure.observe(start + JITTER_GRACE / 2, bytes, frames);
+        assert!(!pressure.throttled);
+        bytes -= 1;
+        pressure.observe(start + JITTER_GRACE / 2, bytes, frames);
+        frames = BACKLOG_FRAMES;
+        pressure.observe(start + JITTER_GRACE, bytes, frames);
+        assert!(!pressure.throttled);
+        pressure.observe(start + 2 * JITTER_GRACE, bytes, frames);
+        assert!(pressure.throttled);
+        frames = BACKLOG_FRAMES / 2;
+        pressure.observe(start + 3 * JITTER_GRACE, bytes, frames);
+        assert!(pressure.throttled);
+        bytes = BACKLOG_BYTES / 2;
+        pressure.observe(start + 4 * JITTER_GRACE, bytes, frames);
+        assert!(!pressure.throttled);
+        assert!(pressure.high_since.is_none());
     }
 
     #[test]
@@ -195,19 +404,23 @@ mod tests {
         }
         // The first release after grace expires latches pressure even though
         // the batch takes occupancy below the high mark. Only 512 reopens it.
-        tx.usage.lock().high_since = Some(Instant::now() - JITTER_GRACE);
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
         for (batch, remaining) in [(256, 768), (255, 513), (1, 512)] {
+            let prev_frames = tx.occupied_frames();
             let mut writer = super::super::WriteBatchGuard::new(&tx.usage);
             for _ in 0..batch {
-                writer.take(rx.try_recv().unwrap());
+                writer.take(rx.try_recv_raw().unwrap());
             }
-            writer.release_frames();
-            assert_eq!(tx.usage.lock().frames, remaining);
+            let cur_frames = tx.occupied_frames();
+            tx.usage.on_frames_drained(prev_frames, cur_frames);
+            assert_eq!(cur_frames, remaining);
             assert_eq!(tx.queued_bytes(), (remaining + batch) * charge(0));
             assert_eq!(tx.reserve(1, charge(0), false).is_ok(), remaining == 512);
+            writer.finish(tx.occupied_frames());
         }
         drop(rx);
-        assert_eq!(tx.usage.lock().frames, 0);
+        assert_eq!(tx.occupied_frames(), 0);
         assert_eq!(tx.queued_bytes(), 0);
     }
 
@@ -215,14 +428,15 @@ mod tests {
     fn sustained_pressure_blocks_data_not_controls_and_refunds_on_drain() {
         let (tx, _rx) = DownstreamSender::test_channel(4096);
         let first = tx.reserve(1, BACKLOG_BYTES, false).unwrap();
-        tx.usage.lock().high_since = Some(Instant::now() - JITTER_GRACE);
+        tx.usage
+            .set_high_since_for_test(Instant::now() - JITTER_GRACE);
         assert!(matches!(
             tx.reserve(1, 64, false),
             Err(DownstreamSendError::Full)
         ));
         let control = tx.reserve(1, 64, true).unwrap();
         drop(first);
-        assert!(!tx.usage.lock().throttled);
+        assert!(!tx.usage.is_throttled_for_test());
         assert!(tx.reserve(1, 64, false).is_ok());
         drop(control);
         assert_eq!(tx.queued_bytes(), 0);
@@ -244,11 +458,10 @@ mod tests {
         drop(reservation);
         assert_eq!(peers[0].queued_bytes(), 64);
         let mut writer = super::super::WriteBatchGuard::new(&peers[0].usage);
-        writer.take(rx.try_recv().unwrap());
-        writer.release_frames();
+        writer.take(rx.try_recv_raw().unwrap());
         assert_eq!(peers[0].tx.capacity(), 2);
         assert!(peers[0].reserve(1, 128, false).is_err());
-        drop(writer);
+        writer.finish(peers[0].occupied_frames());
         assert_eq!(peers[0].queued_bytes(), 0);
         drop(other);
         assert!(matches!(
@@ -256,6 +469,51 @@ mod tests {
             Err(DownstreamSendError::Closed)
         ));
         assert_eq!(peers[0].tx.capacity(), 2);
+    }
+
+    #[test]
+    fn healthy_fast_path_stays_lock_free_and_reconciles_under_concurrency() {
+        let (tx, mut rx) = DownstreamSender::test_channel(4096);
+        let threads = 4;
+        let per_thread = 1024;
+        let barrier = std::sync::Barrier::new(threads + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for _ in 0..per_thread {
+                        loop {
+                            if tx
+                                .try_send(Frame::system_tick(StreamId(1), Epoch(1)))
+                                .is_ok()
+                            {
+                                break;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+            barrier.wait();
+            let mut received = 0usize;
+            while received < threads * per_thread {
+                let mut guard = super::super::WriteBatchGuard::new(&tx.usage);
+                while let Ok(item) = rx.try_recv_raw() {
+                    guard.take(item);
+                    received += 1;
+                    if received.is_multiple_of(64) {
+                        break;
+                    }
+                }
+                guard.finish(tx.occupied_frames());
+            }
+        });
+        assert_eq!(tx.queued_bytes(), 0);
+        assert_eq!(tx.occupied_frames(), 0);
+        assert_eq!(
+            tx.usage.packed_bytes.load(Ordering::Acquire) & SLOW_PATH_BIT,
+            0
+        );
     }
 }
 

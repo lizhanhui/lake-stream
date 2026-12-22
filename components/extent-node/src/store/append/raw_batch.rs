@@ -11,7 +11,7 @@ use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
 use crate::store::ExtentNodeStore;
-use crate::store::types::ReplicaInfo;
+use crate::store::PrimaryWriteReplica;
 use crate::stream::{Stream, StreamWriterState};
 
 impl ExtentNodeStore {
@@ -51,7 +51,7 @@ impl ExtentNodeStore {
             }
             return (Some(err), AppendOutcome::Completed);
         }
-        let Some(replica) = view.primary_replica_at(epoch).cloned() else {
+        let Some(replica) = view.primary_replica_at(epoch).map(|r| r.write_replica()) else {
             let err = Frame::append_ack_error(
                 request_id,
                 stream_id,
@@ -70,7 +70,7 @@ impl ExtentNodeStore {
         self.do_append_raw_batch_and_respond_with_replica(
             stream,
             state,
-            &replica,
+            replica,
             request_id,
             stream_id,
             epoch,
@@ -89,7 +89,7 @@ impl ExtentNodeStore {
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
-        replica: &ReplicaInfo,
+        replica: PrimaryWriteReplica,
         request_id: u32,
         stream_id: StreamId,
         epoch: Epoch,

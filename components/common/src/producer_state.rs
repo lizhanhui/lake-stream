@@ -22,6 +22,126 @@ pub const MAX_PRODUCERS_PER_STREAM: usize = 65_536;
 /// Maximum uncommitted prior-epoch rollback windows retained per producer (`IDP-001`).
 const MAX_PREV_EPOCHS_PER_PRODUCER: usize = 64;
 
+/// Speculative per-turn producer sequence overlay for coalescing pipelined
+/// single-entry `Append`s into one `ForwardBatch` without mutating
+/// [`ProducerStateTable`] until local write and journal submission succeed.
+#[derive(Default)]
+pub struct ProducerBatchOverlay {
+    entries: SmallVec<[(i64, ProducerStateEntry); 4]>,
+}
+
+impl ProducerBatchOverlay {
+    pub fn check_entry(
+        &self,
+        table: &ProducerStateTable,
+        seq: EntrySequence,
+        offset_span: u32,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) -> SequenceCheck {
+        if !seq.is_enabled() {
+            return SequenceCheck::NonIdempotent;
+        }
+        let existing = self
+            .entries
+            .iter()
+            .find(|(pid, _)| *pid == seq.producer_id)
+            .map(|(_, entry)| entry)
+            .or_else(|| table.entries.get(&seq.producer_id));
+        ProducerStateTable::check_against_entry(existing, seq, offset_span, now_ms, expiration_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_speculative(
+        &mut self,
+        table: &ProducerStateTable,
+        seq: EntrySequence,
+        base_offset: u64,
+        offset_span: u32,
+        timestamp_ms: u64,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        if !seq.is_enabled() || seq.producer_epoch < 0 || seq.base_sequence < 0 || offset_span == 0
+        {
+            return;
+        }
+        let last_seq = increment_sequence(seq.base_sequence, (offset_span - 1) as i32);
+        let meta = ProducerBatchMeta {
+            producer_epoch: seq.producer_epoch,
+            first_seq: seq.base_sequence,
+            last_seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+        };
+        if let Some((_, entry)) = self
+            .entries
+            .iter_mut()
+            .find(|(pid, _)| *pid == seq.producer_id)
+        {
+            Self::apply_meta(entry, seq, meta, last_seq, now_ms, expiration_ms);
+            return;
+        }
+        if let Some(existing) = table.entries.get(&seq.producer_id) {
+            let mut cloned = existing.clone();
+            Self::apply_meta(&mut cloned, seq, meta, last_seq, now_ms, expiration_ms);
+            self.entries.push((seq.producer_id, cloned));
+            return;
+        }
+        let mut batches = SmallVec::new();
+        batches.push(meta);
+        self.entries.push((
+            seq.producer_id,
+            ProducerStateEntry {
+                producer_id: seq.producer_id,
+                producer_epoch: seq.producer_epoch,
+                batches,
+                prev_epochs: Vec::new(),
+                last_updated_ms: now_ms,
+            },
+        ));
+    }
+
+    fn apply_meta(
+        entry: &mut ProducerStateEntry,
+        seq: EntrySequence,
+        meta: ProducerBatchMeta,
+        last_seq: i32,
+        now_ms: u64,
+        expiration_ms: u64,
+    ) {
+        if expiration_ms > 0 && now_ms.saturating_sub(entry.last_updated_ms) > expiration_ms {
+            entry.producer_epoch = seq.producer_epoch;
+            entry.batches.clear();
+            entry.prev_epochs.clear();
+            entry.push_batch(meta, now_ms);
+            return;
+        }
+        if seq.producer_epoch > entry.producer_epoch {
+            let prev_epoch = entry.producer_epoch;
+            let prev_batches = std::mem::take(&mut entry.batches);
+            if !prev_batches.is_empty() {
+                if entry.prev_epochs.len() >= MAX_PREV_EPOCHS_PER_PRODUCER {
+                    entry.prev_epochs.remove(1);
+                }
+                entry.prev_epochs.push((prev_epoch, prev_batches));
+            }
+            entry.producer_epoch = seq.producer_epoch;
+            entry.push_batch(meta, now_ms);
+        } else if seq.producer_epoch == entry.producer_epoch {
+            if entry
+                .find_duplicate(seq.producer_epoch, seq.base_sequence, last_seq)
+                .is_some()
+            {
+                entry.last_updated_ms = now_ms;
+                return;
+            }
+            entry.push_batch(meta, now_ms);
+        }
+    }
+}
+
 /// Binary snapshot magic (`"LSPS"` = Lake Stream Producer State).
 const SNAPSHOT_MAGIC: &[u8; 4] = b"LSPS";
 const SNAPSHOT_VERSION: u8 = 1;

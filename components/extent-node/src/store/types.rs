@@ -114,6 +114,35 @@ impl ReplicaInfo {
     pub fn required_secondary_acks(&self) -> u32 {
         (self.replication_factor as u32) / 2
     }
+
+    /// Zero-allocation `Copy` summary for hot-path Primary append handlers
+    /// (avoids cloning `replica_addrs: Vec<String>` on every single append).
+    #[inline]
+    pub(crate) const fn write_replica(&self) -> PrimaryWriteReplica {
+        PrimaryWriteReplica {
+            extent_id: self.extent_id,
+            replication_factor: self.replication_factor,
+        }
+    }
+}
+
+/// Stack-copied subset of [`ReplicaInfo`] needed by hot-path Primary appends.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PrimaryWriteReplica {
+    pub extent_id: ExtentId,
+    pub replication_factor: u8,
+}
+
+impl PrimaryWriteReplica {
+    #[inline]
+    pub const fn is_standalone(self) -> bool {
+        self.replication_factor <= 1
+    }
+
+    #[inline]
+    pub const fn required_secondary_acks(self) -> u32 {
+        (self.replication_factor as u32) / 2
+    }
 }
 
 // ── Pipelined group commit types ─────────────────────────────────────────────

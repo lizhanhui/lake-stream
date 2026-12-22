@@ -146,7 +146,7 @@ The admission unit is a new append, a coalesced forwarding group, or the new suf
 
 [DownstreamPool](../../components/extent-node/src/downstream.rs) maps a stream to `stream_id % conns_per_peer` separately for each secondary address. The default is four connections per peer, with a minimum of one. For four shards, streams 1 and 5 share shard 1 if they target the same peer. `get_or_create_sender()` creates the writer lazily and registration caches sender handles in the stream view. Clones share the same `Usage` and channel; there is no separate budget per handle.
 
-[Admission](../../components/extent-node/src/downstream/admission.rs) stores `bytes`, `frames`, `high_since`, `throttled`, `denials` and `dropped` under a short `parking_lot::Mutex`. Define:
+[Admission](../../components/extent-node/src/downstream/admission.rs) stores charged bytes and a slow-path bit in one cache-line-aligned `AtomicU64` (`ShardAccounting::packed_bytes`, bits `0..62` = bytes, bit `63` = `SLOW_PATH_BIT`), keeps monotonic `denials` and `dropped` counters in relaxed `AtomicU64`s, derives exact occupied frames lock-free from Tokio's `mpsc::Sender::capacity()`, and guards `high_since` and `throttled` under a cold-path `parking_lot::Mutex<PressureState>` entered only when pressure is active or an operation crosses a threshold. Define:
 
 ```text
 high = bytes >= 8 MiB OR  frames >= 1,024
@@ -214,10 +214,10 @@ stream owner: validate role, sequence, payload and new suffix
 ```
 
 1. `Fanout::reserve()` visits current targets. Each `DownstreamSender::reserve()` first calls `try_reserve_many(frames)`. This either owns the requested channel slots immediately or reports `Full` / `Closed`. No sender waits while retaining a permit on a different shard.
-2. After obtaining slots, take the accounting lock, refresh pressure and check the byte limit and soft latch. On rejection the local permit iterator returns the slots and the denying shard increments `denials`. On acceptance the sender adds the planned counts and returns a `Ticket` containing its slot iterator, remaining byte balance and shared usage reference.
+2. On the **healthy fast path** (`occupied_frames < 1,024`, `SLOW_PATH_BIT == 0`, and `bytes + req_bytes < min(8 MiB, max_bytes + 1)`), `DownstreamSender::reserve()` updates `packed_bytes` with a single lock-free CAS — zero mutex locks and zero `Instant::now()` calls. Otherwise it acquires `pressure` mutex, sets `SLOW_PATH_BIT` (preventing concurrent fast-path CAS from bypassing the check), refreshes the clock, verifies the byte limit and soft latch, and adds the charge before returning a `Ticket`. On rejection the local permit iterator returns the slots and the denying shard increments `denials`.
 3. A `Fanout` stores its tickets in `SmallVec<[Ticket; 2]>`, covering ordinary RF=3 inline. If a later target fails, dropping the partially built fan-out refunds all earlier tickets. Other streams may briefly see a provisional charge. The all-or-none property is about **publishing new data on a capacity miss**, not making all counters change at the same instant.
 4. Only after a successful reservation does the writer proceed with the protected mutation. Existing storage validation and journal reservations may also fail. Dropping a ticket refunds the balance, not already published work. There is no new way to undo a write after the commit point.
-5. `Fanout::send()` consumes a reserved slot and the actual frame charge per target. It clones the frame for all but the final target and moves the original to that target. There is no second fallible capacity check. A missing slot or insufficient byte balance violates an internal assertion; it is not a routine backpressure response. Keep the estimator and emitted frames in sync.
+5. `Fanout::send()` consumes a reserved slot and the actual frame charge per target. It clones the frame for all but the final target and moves the original to that target into an `Arc`-free `QueuedFrame { frame, bytes }` (zero per-frame refcount RMWs on the accounting cache line). There is no second fallible capacity check. A missing slot or insufficient byte balance violates an internal assertion; it is not a routine backpressure response. Keep the estimator and emitted frames in sync.
 
 ### 5.2 Bookkeeping across the socket boundary
 
@@ -225,9 +225,9 @@ Each frame costs `max(payload_length, 64)` bytes. This is an accounting weight, 
 
 | Owner | Frame accounting | Byte accounting | Release event |
 | --- | --- | --- | --- |
-| Unpublished ticket | Slots held by Tokio permits, tracked in `Usage.frames` | Estimated total | Drop releases unused slots and unused byte balance, including an overestimate. |
-| `QueuedFrame` | One slot per published frame | Actual payload weight | Dropping before extraction refunds both; successful extraction transfers the byte obligation. |
-| Socket writer | Dequeue returns channel space; `WriteBatchGuard::release_frames()` settles the tracked count before socket I/O | `WriteBatchGuard` holds the accumulated bytes for up to 256 frames | After the vectored write finishes, errors or is cancelled, dropping the guard refunds bytes. |
+| Unpublished ticket | Slots held by Tokio permits (`max_capacity - capacity`) | Estimated total in `packed_bytes` | Drop returns unused Tokio permits and releases unused byte balance, including an overestimate. |
+| `QueuedFrame` | One Tokio channel slot per published frame | Actual payload weight (no `Arc` or `Drop` per frame) | Dequeue immediately restores the Tokio channel slot; `DownstreamReceiver::drop` drains and refunds any unread items in one bulk pass. |
+| Socket writer | Tokio restores slots on `recv_raw`/`try_recv_raw`; `on_frames_drained()` touches `pressure` only if `SLOW_PATH_BIT == 1` | `WriteBatchGuard` holds the accumulated bytes for up to 256 frames | After the vectored write finishes, errors or is cancelled, `finish()` / `Drop` refunds bytes with one `fetch_sub` (lock-free when healthy). |
 | TCP / secondary | No shard slot | No queue charge after writer release | Only a validated watermark can advance replica ACK progress. |
 
 At a stable observation point, charged bytes equal outstanding ticket balances plus queued payload weights plus writer-held weights. The accounting lock does not span the network. Slot reservation and usage bookkeeping are separate steps, so a sampled frame gauge need not exactly equal physical channel occupancy during a concurrent operation. A low frame count with a high byte count can be normal while a large `writev` is in progress.
@@ -246,9 +246,9 @@ The following links refer to the primary EN sources. Each producer-facing reques
 
 | Path | Plan and reserve | Mutation and failure boundary |
 | --- | --- | --- |
-| [Single append](../../components/extent-node/src/store/append.rs) | Check role, span, sequence, journal needs and maximum extent size. Reserve for the payload and any first-init control. | Reservation precedes the data timestamp and local write. A miss returns an error, not `ExtentFull`. A genuine extent-full result follows the rollover path and estimates again. |
-| [Grouped incoming frames](../../components/extent-node/src/store/append/append_batch_inner.rs) | At the first eligible new entry, estimate the remaining framed payload (`payload + ENTRY_HEADER_SIZE` per entry) for one `ForwardBatch`. | Keep one reservation for the writer turn. Reject the unaccepted suffix together on denial so later requests in that group do not overtake the refused head. Reuse neither its timestamp nor its sequence as if accepted. |
-| [Drained follower jobs](../../components/extent-node/src/store/append/drain.rs) | Coalesce eligible same-epoch single appends within existing job-count and wire-size bounds. Charge the remaining run once. | Same denied-suffix rule. Follower response ownership and drain completion are unchanged. A rejected run must not strand the stream's `in_flight` ownership. |
+| [Single append](../../components/extent-node/src/store/append.rs) | Check role (`Copy` `PrimaryWriteReplica`), span, sequence, maximum extent/RPC size (`max_cap` before journal), and journal needs. Skip admission on empty target lists; otherwise reserve for the payload and any first-init control. | Reservation precedes the data timestamp and local write. A miss returns an error, not `ExtentFull`. A genuine extent-full result follows the rollover path and estimates again. |
+| [Grouped incoming frames](../../components/extent-node/src/store/append/append_batch_inner.rs) | Coalesces same-stream/same-epoch `Append`s — including sequenced idempotent Kafka batches via a per-turn `ProducerBatchOverlay`. At the first eligible new entry, estimate remaining valid framed payload (`<= max_cap`) for one `ForwardBatch`. | Keep one reservation for the writer turn and preserve FIFO response ordering across committed entries, in-turn duplicates, and errors. Reject the unaccepted suffix together on denial so later requests do not overtake the refused head. |
+| [Drained follower jobs](../../components/extent-node/src/store/append/drain.rs) | Coalesces eligible same-epoch single appends (including sequenced jobs via `ProducerBatchOverlay`) within existing job-count, wire-size, and `offset_span` bounds, accumulating valid framed bytes in one pass during run formation. | Same denied-suffix rule and FIFO response ordering. Follower response ownership and drain completion are unchanged. A rejected run must not strand the stream's `in_flight` ownership. |
 | [Raw append batch](../../components/extent-node/src/store/append/raw_batch.rs) | Validate framing and entry sizes. Plan producer sequences. For a contiguous duplicate prefix, charge only `eff_payload` and forward the corresponding sequence suffix. | Reserve before `append_entries_batch_prevalidated()`. Preserve response offsets for accepted duplicates. A fully duplicate request does not need fresh downstream capacity. |
 | [Autonomous rollover](../../components/extent-node/src/store/append/rollover.rs) | Reserve the checksum and any required first init before changing extent state. Control work bypasses the soft gate only. | `SealOutcome::DownstreamBusy` means no seal happened for this attempt. Do not dispatch it as a completed seal or confuse it with `SealedOnly`. |
 
@@ -531,3 +531,53 @@ There is no runtime gate-disable switch at this revision. Roll back by deploying
 - Does any sequence divergence remain when forced handoffs are isolated from queue pressure? If so, repair the first divergent producer-state or retry decision separately.
 
 The policy is intentionally narrow: **let a short burst drain, refuse work that cannot be replicated in order, and keep quorum completion independent of local capacity accounting.**
+
+---
+
+## 13. Performance model, historical baselines and local probe methodology
+
+This section consolidates the durable findings, optimization history and reproducible local probe protocol previously tracked in `opt-flow-control.md`.
+
+### 13.1 Four clocks, four different questions
+
+Never add or conflate per-entry, per-request and per-frame numbers across different timed regions:
+
+| Measurement | Timed region | Unit | What it does not establish |
+| --- | --- | --- | --- |
+| Primary append (`P`) | Request execution through return from the handler or grouped writer, including reservation and enqueue when replicated | ns per logical test entry | Time until a remote replica persists or acknowledges the data |
+| Local completion (`C`) | Same start, through local receiver drains, simulated cumulative watermarks and response collection | ns per logical test entry | Client latency, network RTT, or time spent waiting for a real secondary |
+| Active read (`R`) | Build the request, process it, validate count, consume the response object | ns per read request | Full payload scan, wire throughput, cold-object latency or mixed-load p99 |
+| Shared shard (`Q`) | Concurrent producers and one spinning consumer completing a fixed frame count on one channel | elapsed ns per completed frame (inverse aggregate rate) | Per-thread CPU time, lock wait in isolation or cluster throughput |
+
+### 13.2 Historical local baselines and optimization progression
+
+Early matched release-mode store and shared-channel probes on AMD EPYC 9K65 (`rustc 1.100.1`, 12 paired rounds in Series C) quantified the cost of the original mutex-per-frame implementation (`c524c90`) relative to pre-admission best-effort forwarding (`2542596`, historical reference only — unsafe because it could drop individual forwards on capacity failure):
+
+| Case | `2542596` (pre-admission) | `c524c90` (initial mutex) | `297cce0` (batched frame release) | Remaining gap (`297cce0` vs. `2542596`) |
+| --- | ---: | ---: | ---: | ---: |
+| P Single RF1 (ns/entry) | 688.23 | 719.60 | 714.06 | +3.75% |
+| P Single RF2 (ns/entry) | 784.28 | 848.16 | 838.40 | +6.90% |
+| P Single RF3 (ns/entry) | 869.43 | 939.04 | 926.93 | +6.61% |
+| C Single RF3 (ns/entry) | 1220.04 | 1320.73 | 1270.84 | +4.16% |
+| C Raw ×16 RF=3 (ns/entry) | 329.18 | 327.75 | 329.40 | +0.07% |
+| C Grouped ×16 RF=3 (ns/entry) | 564.10 | 567.21 | 570.66 | +1.16% |
+| Q Senders: 1 (ns/frame) | 189.83 | 571.96 | 361.58 | +90.48% |
+| Q Senders: 4 (ns/frame) | 453.97 | 683.21 | 565.11 | +24.48% |
+
+Subsequent optimizations addressed every major source of that overhead while preserving the exact §3–§5 safety contract:
+
+1. **Empty-target bypass & view borrowing (`6d7f4c3`, P0-A + P1-A):** Skipped admission setup when `!view.has_secondaries()` and borrowed `&*view` on the stable extent path instead of cloning `Arc<StreamView>`, cutting primary single-entry time by 6.0% (RF1), 1.8% (RF2) and 3.1% (RF3) versus `297cce0`.
+2. **Unified `WriteBatchGuard` (`6d7f4c3`, P0-B hardening):** Consolidated writer frame/byte ownership across collection and `writev` cancellation.
+3. **Lock-free healthy fast path & Tokio `capacity()` frame tracking (`admission.rs`, `downstream.rs`):** Replaced duplicate `Usage.frames` tracking with Tokio's lock-free `tx.max_capacity() - tx.capacity()` (also eliminating the §8.3 deferred-release boundary skew) and packed `bytes` + `SLOW_PATH_BIT` into one cache-line-aligned `AtomicU64`. Healthy reserve/release perform zero mutex locks and zero `Instant::now()` calls, while threshold crossings, grace timing, throttling and idle-oversize admission remain serialized under `Mutex<PressureState>`.
+4. **`Arc`-free `QueuedFrame` (`downstream.rs`):** Moved `Arc<ShardAccounting>` from per-frame `QueuedFrame` onto `DownstreamReceiver`, eliminating up to 512 cross-core refcount RMWs per 256-frame `writev` batch on the shared accounting cache line.
+5. **EN-side coalescing of pipelined sequenced `Append`s (`store/mod.rs`, `append_batch_inner.rs`, `drain.rs`):** Added `ProducerBatchOverlay` (`SmallVec<[(i64, ProducerStateEntry); 4]>`) so pipelined idempotent Kafka `RecordBatch`es coalesce into one `ForwardBatch`, one `Fanout::reserve` and one chunked journal batch while preserving strict FIFO response order and safe in-turn duplicate handling on journal failure.
+6. **Zero-alloc `PrimaryWriteReplica` & single-pass drain estimation (`store/types.rs`, `drain.rs`, P1-B):** Replaced per-append `ReplicaInfo::clone()` (`Vec<String>`) with a `Copy` `(ExtentId, replication_factor)` summary and accumulated valid framed bytes during `drain.rs`'s existing run-formation loop.
+
+Read-path note: active reads execute zero admission operations (`Fanout::reserve`, `ShardAccounting` or `Mutex<PressureState>` are never touched by `handle_read`). Earlier Series A/B/C read swings (+10% in A, ~1% in B, −6% to −10% in C) were build/layout sensitive rather than admission overhead; keep Fetch latency as an independent distributed gate.
+
+### 13.3 Reconstructing the local probes
+
+1. **Build:** Compile isolated candidate/reference trees with `cargo test --release --locked --lib -p extent-node --no-run`, pin both store binaries to the same logical CPU (rotating across CPUs), and alternate execution order across paired trials.
+2. **Store fixture (`P`, `C`, `R`):** Register stream 903, epoch 1, extent 1, primary role, start offset 0, Memory, fixed 64 MiB capacity, pooling disabled, `RF − 1` downstream test channels (`4,096` slots, 32 MiB budget), 1 KiB shared payload, 128 warm-up blocks + 640 measured blocks of 64 entries (`40,960` measured entries). Drain receivers with `WriteBatchGuard` / `try_recv_raw()` (up to 256 items), advance synthetic peer watermarks to `cumulative_entries − 1`, collect responses, and assert final offset `49,152`.
+3. **Shared-channel fixture (`Q`):** One `4,096`-slot channel, `W = 1` or `4` producers and one receiver started on a barrier completing `262,144` synthetic 1 KiB frames, pacing every 32 sends while `i × W >= released + 512`, dividing total elapsed time by `262,144`.
+4. **Qualification:** Treat local probes as regression screens only; always confirm distributed throughput, p99, queue peaks and fault recovery under the §10–§11 controls.

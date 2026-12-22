@@ -99,3 +99,39 @@ Reviewed commits since `b7f38cc1e8d438035daa258741fad0d25741fec2` through `cf606
   - `DownstreamPool::stats()` read `usage.throttled` without calling `usage.refresh()`, so an idle stalled shard stayed unreported until the next `reserve()` or `release()`.
   - `raw_batch.rs` incremented `idempotent_duplicates_total` before `try_write` on `PrefixDuplicate`, double-counting when the new suffix triggered an `ExtentFull` rollover retry.
 - **Fixes:** Call `usage.refresh()` in `DownstreamPool::stats()` (verified by `stats_refreshes_throttled_gauge_on_stalled_shard`) and move `record_idempotent_duplicate()` for `PrefixDuplicate` to post-commit alongside `record_primary_append`.
+
+---
+
+# Performance Optimization Issues (`52181fa+`)
+
+Identified during flow-control hot-path performance review after `cf606be` and `acc52e0`.
+
+---
+
+## High — Throughput & Contention Overhead
+
+### 14. Default idempotent Kafka `Append` bursts bypassed EN-side `ForwardBatch` coalescing
+- **Locations:** `components/extent-node/src/store/mod.rs:1628-1635`, `components/extent-node/src/store/append/append_batch_inner.rs`, `components/extent-node/src/store/append/drain.rs`
+- **Issue:** After `cf606be` removed client-side auto-coalescing and routed single Kafka `RecordBatch`es as `VariableHeader::Append { sequence }`, excluding `sequence.is_enabled()` frames from `handle_append_batch_inner` and `drain_single_append_run` forced every pipelined idempotent Kafka `Produce` batch through 1× `handle_append` → 1× `Fanout::reserve` → 1× `Forward` → 1× `Watermark`, multiplying flow-control admissions and frame occupancy (`BACKLOG_FRAMES = 1,024`) by up to 16–64×.
+- **Fix:** Add `ProducerBatchOverlay` (`SmallVec<[(i64, ProducerStateEntry); 4]>`) in `components/common/src/producer_state.rs` and re-enable sequenced `Append` coalescing in `handle_append_batch_inner` and `drain_single_append_run` with strict FIFO response merging and fail-closed in-turn duplicate handling on journal error. Add regression test `sequenced_appends_coalesce_into_single_forward_batch_with_in_turn_dedup`.
+
+### 15. Per-frame `Arc<Mutex<Usage>>` clone/drop in `QueuedFrame` caused cache-line bouncing
+- **Locations:** `components/extent-node/src/downstream.rs:64-109`, `components/extent-node/src/downstream/admission.rs:144-149`
+- **Issue:** Every `QueuedFrame` embedded `usage: Arc<Mutex<Usage>>`, causing `Fanout::send` (`Arc::clone`) and `WriteBatchGuard::take` (`Arc::drop`) to execute up to 512 cross-core atomic RMWs per 256-frame `writev` batch on the same 64-byte cache line as `Mutex<Usage>`.
+- **Fix:** Introduce `DownstreamReceiver` owning `Arc<ShardAccounting>` (draining unread frames in one bulk release on `Drop`) and shrink `QueuedFrame` to `{ frame: Frame, bytes: usize }` with no `Arc`, no `Option`, and no `Drop` implementation.
+
+### 16. Healthy-path `reserve()` and `downstream_writer_task` acquired `Mutex<Usage>` on every operation
+- **Locations:** `components/extent-node/src/downstream/admission.rs`, `components/extent-node/src/downstream.rs`
+- **Issue:** Even on completely healthy, unthrottled shards (`bytes < 8 MiB`, `frames < 1,024`), every `DownstreamSender::reserve()` locked `Mutex<Usage>` and every `writev` batch locked it twice (`release_frames()` + `WriteBatchGuard::drop`), driving the +90.5% / +24.5% shared-channel contention overhead in Series C.
+- **Fix:** Derive exact occupied frames lock-free from Tokio's `tx.max_capacity() - tx.capacity()` (removing duplicate `Usage.frames` and `WriteBatchGuard::release_frames()`) and pack `bytes` + `SLOW_PATH_BIT` into one cache-line-aligned `AtomicU64` (`ShardAccounting::packed_bytes`). Healthy `reserve()` and `release_bytes()` run lock-free with zero mutexes and zero `Instant::now()` calls, while grace/throttle/idle-oversize transitions serialize under `Mutex<PressureState>`. Add concurrency regression test `healthy_fast_path_stays_lock_free_and_reconciles_under_concurrency`.
+
+---
+
+## Medium — Adjacent Hot-Path Allocations & Scans
+
+### 17. Per-append `ReplicaInfo::clone()` (`Vec<String>`) and redundant drain byte scan
+- **Locations:** `components/extent-node/src/store/types.rs`, `components/extent-node/src/store/append.rs`, `components/extent-node/src/store/append/raw_batch.rs`, `components/extent-node/src/store/append/drain.rs`
+- **Issue:**
+  - `handle_append`, `do_append_and_respond`, `do_append_raw_batch_and_respond`, `handle_append_batch_inner`, and `drain.rs` cloned `ReplicaInfo` (heap-allocating `replica_addrs: Vec<String>` + peer `String`s) even though Primary write paths only read `extent_id` and `replication_factor`.
+  - `drain_single_append_run` rescanned `jobs[job_idx..]` inside `reserve_forward` even though `process_drained_append_batch` had just walked the same slice to form the coalesced run (`opt-flow-control.md` P1-B).
+- **Fix:** Add `Copy` `PrimaryWriteReplica { extent_id, replication_factor }` via `ReplicaInfo::write_replica()` for zero-allocation hot-path appends, and accumulate valid framed bytes during `drain.rs`'s existing run-formation loop so `reserve_forward` runs in O(1).
