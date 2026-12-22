@@ -319,7 +319,6 @@ impl ExtentNodeStore {
                         }
                         return (Some(err), AppendOutcome::Completed);
                     }
-                    self.metrics.record_idempotent_duplicate();
                     let split_byte = byte_offsets[skip_count];
                     eff_payload = eff_payload.slice(split_byte..);
                     eff_sequences = &sequences[skip_count..];
@@ -539,6 +538,9 @@ impl ExtentNodeStore {
             );
         }
 
+        if prefix_override.is_some() {
+            self.metrics.record_idempotent_duplicate();
+        }
         let payload_bytes = eff_payload
             .len()
             .saturating_sub(crate::extent::ENTRY_HEADER_SIZE * eff_entry_count as usize)

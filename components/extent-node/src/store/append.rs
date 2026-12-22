@@ -22,7 +22,7 @@ use crate::stream::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AppendOutcome {
+pub(crate) enum AppendOutcome {
     /// Request handled (accepted, queued for ACK, or returned an immediate error).
     Completed,
     /// Active extent had insufficient room; caller should roll over and retry.
@@ -33,7 +33,7 @@ pub(super) enum AppendOutcome {
 }
 
 impl ExtentNodeStore {
-    fn admission_failure(stream: &Stream) -> (ErrorCode, &'static str) {
+    pub(super) fn admission_failure(stream: &Stream) -> (ErrorCode, &'static str) {
         // A TCP reconnect retains its channel. A dead writer does not: retrying
         // the same cached sender cannot recover until registration replaces it.
         if stream.view().downstream_txs.iter().any(|tx| tx.is_closed()) {
@@ -46,7 +46,7 @@ impl ExtentNodeStore {
         }
     }
 
-    fn admission_error(stream: &Stream, request_id: u32, epoch: Epoch) -> Frame {
+    pub(super) fn admission_error(stream: &Stream, request_id: u32, epoch: Epoch) -> Frame {
         let (code, message) = Self::admission_failure(stream);
         Frame::append_ack_error(request_id, stream.id, epoch, ExtentId(0), code, message)
     }
@@ -57,6 +57,14 @@ impl ExtentNodeStore {
         frame: Frame,
         response_tx: Option<&Sender<Frame>>,
     ) -> Option<Frame> {
+        self.handle_append_with_outcome(frame, response_tx).await.0
+    }
+
+    pub(super) async fn handle_append_with_outcome(
+        &self,
+        frame: Frame,
+        response_tx: Option<&Sender<Frame>>,
+    ) -> (Option<Frame>, AppendOutcome) {
         let received_at = self.metrics.latency.histograms_enabled().then(Instant::now);
         let stream_id = frame.stream_id();
         let client_epoch = frame.epoch();
@@ -86,7 +94,7 @@ impl ExtentNodeStore {
         let (
             epoch,
             own_result,
-            extent_full,
+            own_outcome,
             is_tick,
             tick_seal_reason,
             payload,
@@ -97,48 +105,60 @@ impl ExtentNodeStore {
             let stream = match guard.get(&stream_id) {
                 Some(s) => s,
                 None => {
-                    return Some(Frame::error_from_request(
-                        &frame,
-                        ErrorCode::UnknownStream,
-                        &format!("stream {} not found", stream_id),
-                        ExtentId(0),
-                    ));
+                    return (
+                        Some(Frame::error_from_request(
+                            &frame,
+                            ErrorCode::UnknownStream,
+                            &format!("stream {} not found", stream_id),
+                            ExtentId(0),
+                        )),
+                        AppendOutcome::Completed,
+                    );
                 }
             };
 
             let pre_view = stream.view();
             let epoch = pre_view.epoch;
             if client_epoch != Epoch(0) && client_epoch != epoch {
-                return Some(Frame::error_from_request(
-                    &frame,
-                    ErrorCode::EpochStale,
-                    &format!("epoch stale: client={}, current={}", client_epoch, epoch),
-                    ExtentId(0),
-                ));
+                return (
+                    Some(Frame::error_from_request(
+                        &frame,
+                        ErrorCode::EpochStale,
+                        &format!("epoch stale: client={}, current={}", client_epoch, epoch),
+                        ExtentId(0),
+                    )),
+                    AppendOutcome::Completed,
+                );
             }
             if pre_view.is_epoch_sealed(epoch) {
                 let extent_id = pre_view
                     .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)
                     .unwrap_or(ExtentId(0));
-                return Some(Frame::error_from_request(
-                    &frame,
-                    ErrorCode::EpochSealed,
-                    "epoch is sealed",
-                    extent_id,
-                ));
+                return (
+                    Some(Frame::error_from_request(
+                        &frame,
+                        ErrorCode::EpochSealed,
+                        "epoch is sealed",
+                        extent_id,
+                    )),
+                    AppendOutcome::Completed,
+                );
             }
             if pre_view.primary_replica_at(epoch).is_none() {
                 let extent_id = pre_view
                     .replica
                     .as_ref()
                     .map_or(ExtentId(0), |ri| ri.extent_id);
-                return Some(Frame::error_from_request(
-                    &frame,
-                    ErrorCode::NotPrimary,
-                    "this extent node is not the stream primary",
-                    extent_id,
-                ));
+                return (
+                    Some(Frame::error_from_request(
+                        &frame,
+                        ErrorCode::NotPrimary,
+                        "this extent node is not the stream primary",
+                        extent_id,
+                    )),
+                    AppendOutcome::Completed,
+                );
             }
             drop(pre_view);
 
@@ -146,7 +166,7 @@ impl ExtentNodeStore {
             let mut leader = if is_tick {
                 match stream.try_acquire_leader_if_idle() {
                     Some(g) => g,
-                    None => return None,
+                    None => return (None, AppendOutcome::Completed),
                 }
             } else {
                 match stream.try_acquire_leader(1) {
@@ -167,7 +187,7 @@ impl ExtentNodeStore {
                             received_at,
                         };
                         let _ = stream.job_tx().send(StreamJob::Append(job));
-                        return None;
+                        return (None, AppendOutcome::Completed);
                     }
                 }
             };
@@ -194,7 +214,7 @@ impl ExtentNodeStore {
                 (
                     epoch,
                     err,
-                    false,
+                    AppendOutcome::Completed,
                     is_tick,
                     None,
                     Bytes::new(),
@@ -219,7 +239,7 @@ impl ExtentNodeStore {
                         (
                             epoch,
                             None,
-                            false,
+                            AppendOutcome::Completed,
                             true,
                             tick_reason,
                             Bytes::new(),
@@ -228,11 +248,20 @@ impl ExtentNodeStore {
                         )
                     } else {
                         let owned = leader.finish();
-                        (epoch, None, false, true, None, Bytes::new(), 0, owned)
+                        (
+                            epoch,
+                            None,
+                            AppendOutcome::Completed,
+                            true,
+                            None,
+                            Bytes::new(),
+                            0,
+                            owned,
+                        )
                     }
                 } else {
                     let request_id = frame.request_id();
-                    let (own_result, extent_full, retry_payload) = if batch_entry_count > 0 {
+                    let (own_result, own_outcome, retry_payload) = if batch_entry_count > 0 {
                         let payload = frame.payload.unwrap_or_default();
                         let (res, outcome) = leader.with_state_mut(|state| {
                             self.do_append_raw_batch_and_respond_with_replica(
@@ -250,7 +279,7 @@ impl ExtentNodeStore {
                             )
                         });
                         let full = outcome == AppendOutcome::ExtentFull;
-                        (res, full, if full { payload } else { Bytes::new() })
+                        (res, outcome, if full { payload } else { Bytes::new() })
                     } else {
                         let (res, outcome) = leader.with_state_mut(|state| {
                             self.do_append_and_respond_with_replica(
@@ -271,7 +300,7 @@ impl ExtentNodeStore {
                         let full = outcome == AppendOutcome::ExtentFull;
                         (
                             res,
-                            full,
+                            outcome,
                             if full {
                                 frame.payload.unwrap_or_default()
                             } else {
@@ -279,12 +308,12 @@ impl ExtentNodeStore {
                             },
                         )
                     };
-                    if extent_full {
+                    if own_outcome == AppendOutcome::ExtentFull {
                         let owned = leader.into_owned();
                         (
                             epoch,
                             own_result,
-                            true,
+                            own_outcome,
                             false,
                             None,
                             retry_payload,
@@ -296,7 +325,7 @@ impl ExtentNodeStore {
                         (
                             epoch,
                             own_result,
-                            false,
+                            own_outcome,
                             false,
                             None,
                             Bytes::new(),
@@ -332,7 +361,7 @@ impl ExtentNodeStore {
                 (
                     epoch,
                     err,
-                    false,
+                    AppendOutcome::Completed,
                     is_tick,
                     None,
                     Bytes::new(),
@@ -346,7 +375,9 @@ impl ExtentNodeStore {
         // ── System tick path ──
         if is_tick {
             if let Some(reason) = tick_seal_reason {
-                let mut leader = leader_opt?;
+                let Some(mut leader) = leader_opt else {
+                    return (None, AppendOutcome::Completed);
+                };
                 let stream = std::sync::Arc::clone(leader.stream());
                 let outcome = leader
                     .with_state_mut(|state| self.seal_and_create_on_stream(&stream, state, reason));
@@ -373,12 +404,14 @@ impl ExtentNodeStore {
                     self.dispatch_seal_outcome(stream_id, outcome);
                 }
             }
-            return None;
+            return (None, AppendOutcome::Completed);
         }
 
         // ── Extent-full path: seal+create, retry, then drain ──
-        if extent_full {
-            let mut leader = leader_opt?;
+        if own_outcome == AppendOutcome::ExtentFull {
+            let Some(mut leader) = leader_opt else {
+                return (None, AppendOutcome::Completed);
+            };
             let stream = std::sync::Arc::clone(leader.stream());
             let seal_outcome = leader.with_state_mut(|state| {
                 if batch_entry_count == 0 {
@@ -401,17 +434,20 @@ impl ExtentNodeStore {
                     }
                 }
                 self.dispatch_seal_outcome(stream_id, &seal_outcome);
-                let (err_code, err_msg) = if matches!(seal_outcome, SealOutcome::SealedOnly { .. })
-                {
-                    self.sealed_only_append_error()
-                } else if matches!(seal_outcome, SealOutcome::DownstreamBusy) {
-                    Self::admission_failure(&stream)
-                } else {
-                    (
-                        ErrorCode::EpochSealed,
-                        "extent full: eviction blocked, seal required",
-                    )
-                };
+                let (err_code, err_msg, final_outcome) =
+                    if matches!(seal_outcome, SealOutcome::SealedOnly { .. }) {
+                        let (c, m) = self.sealed_only_append_error();
+                        (c, m, AppendOutcome::Completed)
+                    } else if matches!(seal_outcome, SealOutcome::DownstreamBusy) {
+                        let (c, m) = Self::admission_failure(&stream);
+                        (c, m, AppendOutcome::DownstreamDenied)
+                    } else {
+                        (
+                            ErrorCode::EpochSealed,
+                            "extent full: eviction blocked, seal required",
+                            AppendOutcome::Completed,
+                        )
+                    };
                 let err = Frame::append_ack_error(
                     request_id,
                     stream_id,
@@ -422,12 +458,12 @@ impl ExtentNodeStore {
                 );
                 if let Some(tx) = response_tx {
                     let _ = tx.try_send(err);
-                    return None;
+                    return (None, final_outcome);
                 }
-                return Some(err);
+                return (Some(err), final_outcome);
             }
 
-            let retry_result = leader.with_state_mut(|state| {
+            let (retry_result, retry_outcome) = leader.with_state_mut(|state| {
                 let (mut res, retry_outcome) = if batch_entry_count > 0 {
                     self.do_append_raw_batch_and_respond(
                         &stream,
@@ -457,6 +493,7 @@ impl ExtentNodeStore {
                     )
                 };
                 if retry_outcome == AppendOutcome::ExtentFull {
+                    state.require_framed_append(0);
                     let err = Frame::append_ack_error(
                         request_id,
                         stream_id,
@@ -471,8 +508,9 @@ impl ExtentNodeStore {
                     } else {
                         res = Some(err);
                     }
+                    return (res, AppendOutcome::Completed);
                 }
-                res
+                (res, retry_outcome)
             });
 
             if leader.release_own_slots() {
@@ -482,7 +520,7 @@ impl ExtentNodeStore {
                 }
             }
             self.dispatch_seal_outcome(stream_id, &seal_outcome);
-            return retry_result;
+            return (retry_result, retry_outcome);
         }
 
         // ── Normal path: drain followers if any arrived ──
@@ -490,7 +528,7 @@ impl ExtentNodeStore {
             self.finish_and_drain(stream_id, leader);
         }
 
-        own_result
+        (own_result, own_outcome)
     }
 
     fn finish_and_drain(&self, stream_id: StreamId, leader: OwnedLeaderGuard) {
@@ -718,11 +756,29 @@ impl ExtentNodeStore {
 
         let payload_slice: &[u8] = payload.map_or(&[], Bytes::as_ref);
         let payload_len = payload_slice.len();
+        let framed_len = crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len);
+        let max_cap =
+            (view.max_extent_capacity as usize).min(common::types::max_framed_append_bytes(0));
+        if max_cap > 0 && framed_len > max_cap {
+            let err = Frame::append_ack_error(
+                request_id,
+                stream_id,
+                epoch,
+                ExtentId(0),
+                ErrorCode::PayloadTooLarge,
+                "payload exceeds extent or RPC capacity",
+            );
+            if let Some(tx) = response_tx {
+                let _ = tx.try_send(err);
+                return (None, AppendOutcome::Completed);
+            }
+            return (Some(err), AppendOutcome::Completed);
+        }
         let uses_journal = view.storage_class.uses_journal();
         let journal_reservation = if uses_journal {
-            let raw_len = crate::extent::ENTRY_HEADER_SIZE + payload_len;
             let seq_cnt = usize::from(sequence.is_enabled());
-            let single_enc = journal::JournalRecord::append_entries_encoded_len(raw_len, seq_cnt);
+            let single_enc =
+                journal::JournalRecord::append_entries_encoded_len(framed_len, seq_cnt);
             match self.reserve_journal_bytes(single_enc, single_enc) {
                 Ok(r) => Some(r),
                 Err((code, msg)) => {
@@ -744,23 +800,6 @@ impl ExtentNodeStore {
         } else {
             None
         };
-        let max_cap =
-            (view.max_extent_capacity as usize).min(common::types::max_framed_append_bytes(0));
-        if max_cap > 0 && crate::extent::ENTRY_HEADER_SIZE.saturating_add(payload_len) > max_cap {
-            let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
-                ExtentId(0),
-                ErrorCode::PayloadTooLarge,
-                "payload exceeds extent or RPC capacity",
-            );
-            if let Some(tx) = response_tx {
-                let _ = tx.try_send(err);
-                return (None, AppendOutcome::Completed);
-            }
-            return (Some(err), AppendOutcome::Completed);
-        }
         // The writer owns this target set for the whole turn. A resumed
         // successor changes publication metadata, not the reserved channels.
         let mut permits = if view.has_secondaries() {

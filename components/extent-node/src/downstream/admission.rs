@@ -37,7 +37,7 @@ impl Usage {
         }
     }
 
-    fn refresh(&mut self) {
+    pub(super) fn refresh(&mut self) {
         if self.high_since.is_some() || self.bytes >= BACKLOG_BYTES || self.frames >= BACKLOG_FRAMES
         {
             self.observe(Instant::now());
@@ -49,6 +49,11 @@ impl Usage {
         self.frames -= frames;
         self.bytes -= bytes;
         self.refresh();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_high_since_for_test(&mut self, at: Instant) {
+        self.high_since = Some(at);
     }
 }
 
