@@ -68,6 +68,8 @@ pub struct BrokerContext {
     pub bindings: Arc<BindingStore>,
     pub atg: Arc<AdaptiveTrieGeneralization>,
     pub log_manager: Arc<PartitionLogManager>,
+    /// Local only. Do not use as a cluster-wide authority.
+    pub kv: Option<Arc<broker_kv::BrokerKvStore>>,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,
     pub coordinator: Arc<GroupCoordinator>,
@@ -154,6 +156,23 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
+        let kv = if let Some(local) = &config.local_kv {
+            match broker_kv::BrokerKvStore::start(local, &config.cluster_id, cluster_client.clone())
+                .await
+            {
+                Ok(kv) => Some(Arc::new(kv)),
+                Err(e) => {
+                    mesh.stop().await;
+                    registry.stop().await;
+                    return Err(crate::errors::InternalSnafu {
+                        message: format!("cannot start broker KV: {e}"),
+                    }
+                    .build());
+                }
+            }
+        } else {
+            None
+        };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
         let publish_router = Arc::new(PublishRouter::new(
@@ -187,6 +206,7 @@ impl BrokerContext {
             bindings,
             atg,
             log_manager,
+            kv,
             sub_router,
             publish_router,
             coordinator,
@@ -222,6 +242,11 @@ impl BrokerContext {
             let _ = h.await;
         }
         self.coordinator.stop().await;
+        if let Some(kv) = &self.kv
+            && let Err(e) = kv.close().await
+        {
+            warn!("failed to close broker KV: {e}");
+        }
         self.mesh.stop().await;
         self.registry.stop().await;
     }

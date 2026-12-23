@@ -307,6 +307,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "base64 0.23.1",
+ "broker-kv",
  "bytes",
  "client",
  "common",
@@ -331,6 +332,25 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "urlencoding",
+ "uuid",
+]
+
+[[package]]
+name = "broker-kv"
+version = "0.28.0"
+dependencies = [
+ "bytes",
+ "client",
+ "common",
+ "object_store",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "slatedb-wal",
+ "snafu",
+ "tempfile",
+ "tokio",
+ "url",
  "uuid",
 ]
 

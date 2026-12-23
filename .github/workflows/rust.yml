@@ -77,8 +77,8 @@ jobs:
       run: cargo build --locked --verbose
     - name: Run tests
       run: cargo test --locked --verbose
-    - name: Run SlateDB WAL regressions
-      run: cargo test --locked -p slatedb-wal
+    - name: Run SlateDB WAL and broker KV regressions
+      run: cargo test --locked -p slatedb-wal -p broker-kv
     - name: Run Benchmarks
       env:
         RUST_LOG: "warn"
