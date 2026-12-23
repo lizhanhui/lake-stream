@@ -154,6 +154,9 @@ async fn drain(
                 // retirement every predecessor is known durable, so retry one
                 // explicit sequence rejection with exactly the original identity.
                 if wal.config.max_in_flight > 1 && is_sequence_rejection(&result) {
+                    // Drain any remaining requests from the same disrupted
+                    // pipeline before issuing new RPCs ahead of them.
+                    blocked = true;
                     let frames = group.iter().map(|i| i.bytes.clone()).collect();
                     log.append(group[0].id, epoch, base, frames, None).await?;
                 } else {
