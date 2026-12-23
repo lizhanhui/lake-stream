@@ -26,14 +26,14 @@ pub fn encode(value: &Bytes, revision: u64, expiry: Option<u64>) -> Bytes {
 pub fn decode(mut b: Bytes, now: u64) -> Result<Option<Record>> {
     if b.len() < VALUE_HEADER || b.get_u8() != 1 {
         return Err(Error::Corrupt {
-            reason: "unknown or truncated value",
+            reason: "unknown or truncated value".into(),
         });
     }
     let revision = b.get_u64();
     let expiry = b.get_u64();
     if revision == 0 {
         return Err(Error::Corrupt {
-            reason: "zero revision",
+            reason: "zero revision".into(),
         });
     }
     if expiry != 0 && expiry <= now {

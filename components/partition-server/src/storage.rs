@@ -147,7 +147,7 @@ impl PartitionStore {
                     .map_err(storage_error)?;
                 let binding: Binding =
                     serde_json::from_slice(&raw).map_err(|_| Error::Corrupt {
-                        reason: "invalid partition binding",
+                        reason: "invalid partition binding".into(),
                     })?;
                 if binding != config.binding(cluster, binding.stream_id) {
                     return Err(invalid("partition binding mismatch"));

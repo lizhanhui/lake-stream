@@ -8,12 +8,15 @@ description = "Internal broker client for the partition layer"
 publish = false
 
 [dependencies]
+tokio.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+uuid.workspace = true
+async-trait.workspace = true
 partition-api = { path = "../partition-api" }
 
 [dev-dependencies]
 partition-server = { path = "../partition-server" }
 client = { path = "../client" }
 common = { path = "../common" }
-tokio = { workspace = true }
 url = { workspace = true }
-uuid = { workspace = true }

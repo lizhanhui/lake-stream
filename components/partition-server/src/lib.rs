@@ -1,4 +1,6 @@
-//! One externally isolated range per store. Multi-range hosting and leases follow in M2–M3.
+//! Fixed, externally isolated range owners. No automatic takeover.
+mod host;
+pub use host::{HostConfig, HostedRange, PartitionServer};
 mod codec;
 mod storage;
 mod store;

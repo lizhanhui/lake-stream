@@ -1,5 +1,8 @@
 //! Shared contract for partition clients and serving engines. No storage dependencies.
+pub mod control;
 mod model;
+pub mod rpc;
+use serde::{Deserialize, Serialize};
 pub mod ordered;
 #[cfg(test)]
 mod tests;
@@ -8,10 +11,21 @@ pub use model::*;
 use snafu::Snafu;
 use uuid::Uuid;
 
-#[derive(Debug, Snafu)]
+#[derive(Debug, Snafu, Serialize, Deserialize)]
 pub enum Error {
+    #[snafu(display("partition owner unavailable"))]
+    Unavailable,
+    #[snafu(display("stale partition assignment"))]
+    StaleRoute,
+    #[snafu(display("partition request deadline exceeded"))]
+    Deadline,
+    #[snafu(display("partition server busy"))]
+    Overloaded,
+    #[snafu(display("write outcome unknown; retry with the original request ID"))]
+    UnknownOutcome,
+
     #[snafu(display("invalid KV operation: {reason}"))]
-    Invalid { reason: &'static str },
+    Invalid { reason: String },
     #[snafu(display("key outside partition {partition:?}"))]
     WrongPartition { partition: PartitionId },
     #[snafu(display("batch spans multiple logical partition keys"))]
@@ -25,28 +39,30 @@ pub enum Error {
     #[snafu(display("partition is closed or requires recovery"))]
     Closed,
     #[snafu(display("invalid persisted KV record: {reason}"))]
-    Corrupt { reason: &'static str },
+    Corrupt { reason: String },
     #[snafu(display("KV storage error: {message}"))]
     Storage { message: String },
 }
 pub type Result<T> = std::result::Result<T, Error>;
 pub fn invalid(reason: &'static str) -> Error {
-    Error::Invalid { reason }
+    Error::Invalid {
+        reason: reason.into(),
+    }
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub value: Bytes,
     pub revision: u64,
     /// Absolute Unix milliseconds. None means no expiry.
     pub expires_at_ms: Option<u64>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum Condition {
     Any,
     Absent,
     Revision(u64),
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mutation {
     pub key: Key,
     pub condition: Condition,
@@ -83,7 +99,7 @@ impl Mutation {
 
 /// Predicates operate on partition keys within one namespace. The server clips them to
 /// its own range. Rows selects a row prefix within one atomic group.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scan {
     Prefix {
         namespace: u16,
@@ -100,27 +116,37 @@ pub enum Scan {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Query {
     pub table: TableId,
     pub scan: Scan,
 }
 
 /// A continuation is meaningful only to the instance that created it.
-#[derive(Debug, Clone)]
-pub struct Cursor {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum Cursor {
+    Local(LocalCursor),
+    Routed {
+        assignment: Assignment,
+        query: Query,
+        read_time: u64,
+        local: Option<Box<LocalCursor>>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalCursor {
     pub instance: Uuid,
     pub revision: u64,
     pub query: Query,
     pub resume: Bytes,
     pub read_time: u64,
 }
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Page {
     pub rows: Vec<(Key, Record)>,
     pub next: Option<Cursor>,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PageLimit {
     pub items: usize,
     pub bytes: usize,

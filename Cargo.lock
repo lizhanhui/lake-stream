@@ -340,10 +340,13 @@ dependencies = [
 name = "broker-kv"
 version = "0.28.0"
 dependencies = [
+ "async-trait",
  "client",
  "common",
  "partition-api",
  "partition-server",
+ "serde",
+ "serde_json",
  "tokio",
  "url",
  "uuid",
@@ -2998,8 +3001,12 @@ version = "0.28.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "hmac",
  "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "snafu",
+ "tokio",
  "uuid",
 ]
 

@@ -26,7 +26,7 @@ use std::{sync::Arc, time::Duration};
 async fn store() -> PartitionStore {
     open_range(full()).await
 }
-async fn open_range(range: RangePartition) -> PartitionStore {
+pub(super) async fn open_range(range: RangePartition) -> PartitionStore {
     let db = Db::builder("tests", Arc::new(InMemory::new()))
         .with_settings(Settings {
             compactor_options: None,

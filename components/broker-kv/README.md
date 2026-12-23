@@ -1,10 +1,47 @@
-# Broker KV — M1.5 local partition client
+# Broker KV — fixed-range partition client
 
-Internal storage only. `BrokerContext::kv` is absent unless `[local_kv]` is configured.
-There is no KV listener, remote routing or automatic takeover. This milestone does not move
-MQTT, Kafka or SQL state. See the [partition layer plan](../../docs/plan/partition-layer.md).
+`BrokerContext::kv` is absent by default. Choose either `[partition]` (distributed) or `[local_kv]`
+(single range). There is no public KV API, automatic takeover or protocol state migration.
+See the [partition layer plan](../../docs/plan/partition-layer.md).
 
-## Provision one range
+## Distributed mode
+
+Use a dedicated [Partition Manager](../partition-manager/README.md) with either metadata backend.
+Bootstrap the complete table, register each fixed PS identity and assign each range to it. PM's
+`binding` is the dedicated object-store URL, not the path to the binding JSON. Leave the initial
+assignments pending. The broker loads all selected ranges, reports readiness, then checks every
+published assignment before enabling dispatch. On partial creation, reconcile the affected ranges
+and set each successfully created range to `open` before retrying.
+
+```toml
+[partition]
+managers = { cluster = "pm-dev", endpoints = ["127.0.0.1:7900"] }
+timeout_ms = 5000
+rpc_key_env = "LAKE_PS_RPC_KEY"
+
+[partition.host]
+server = { id = 1, incarnation = "25e7732c-fabb-4c17-bec7-867aad6a34cf", endpoint = "127.0.0.1:7921" }
+listen = "127.0.0.1:7921"
+partitions = [{ id = 1, mode = "create" }, { id = 3, mode = "create" }]
+replication_factor = 3
+max_in_flight = 1
+keepalive_ms = 86400000
+concurrency = 8
+```
+
+Omit `[partition.host]` on a client-only broker. Supply the same cluster-specific random secret
+(at least 32 bytes) via the named environment variable to every participant. PS frames use
+HMAC-SHA256, not encryption. Keep both PM and PS on a trusted private network. PM control RPCs
+are unauthenticated. Use synchronized clocks for deadlines and expiry. An incarnation is pinned
+in this fixed-owner deployment, **not** a fencing mechanism. Never run two processes for one
+assignment. Prove the prior writer is isolated before any controlled reopen.
+
+A warm request goes directly to the owner, locally or by internal TCP. A stale route triggers one
+map refresh. An ambiguous remote write gets at most one retry with the same operation UUID;
+`UnknownOutcome` must be retried with that UUID and input. `Overloaded`, `Deadline` and
+`Unavailable` are errors, not missing data. An unreachable owner cannot be replaced by a replica.
+
+## Provision one local range
 
 Use a unique prefix and a fresh, canonical, nonzero UUID. Append this section to the broker TOML
 on **one externally isolated owner only**. The example is for a disposable local deployment.
@@ -37,7 +74,7 @@ stream, binding and manifest before proceeding. Never discard the prefix of a li
 
 The [WAL requirements](../slatedb-wal/README.md) apply. Configure keepalive well below the node
 producer expiry. Do not start competing brokers with the same binding. After an unclean cluster
-restart resolve outstanding stream epochs before reopening. No SQL ownership directory exists yet.
+restart resolve outstanding stream epochs before reopening.
 
 ## Contract
 
@@ -55,18 +92,18 @@ restart resolve outstanding stream epochs before reopening. No SQL ownership dir
   preserves order and duplicates. An empty value is distinct from a deletion. All reads select
   durable rows only. TTLs use absolute Unix milliseconds and are filtered at read time.
 - `Scan::Prefix` and `Scan::Range` select partition keys in a namespace. `Scan::Rows` selects a
-  row prefix within one group. `scan` returns full decoded keys and records for the local
-  intersection, not a whole-table view. Disjoint ranges return `WrongPartition`. Follow
-  `next` until absent, even on an empty page. Cursors fix the read time, range and instance. Any
-  intervening mutation or reopen invalidates the cursor. Restart from the beginning on `StaleCursor`.
+  row prefix within one group. Distributed scans visit one intersecting range per page in order;
+  local mode only scans its own range. Follow `next` even on an empty page. Pages share one expiry
+  read time, not a global snapshot. An assignment mismatch or a mutation or reopen invalidating
+  an active local cursor requires restarting on `StaleCursor`.
 - Limits: 16 KiB each for partition and row keys, 1,024 mutations or read keys, a 1 MiB encoded WAL frame
   including metadata, 4 MiB of multi-get value bytes, 1,024 rows and 4 MiB per scan page. Preflight
   rejects an oversized batch before SlateDB can close the writer. Increase the page budget if the
   first row will not fit.
 
-M1.5 deliberately serializes commands. Receipts, expired values, object history and WAL ranges have
+Each store serializes commands. Receipts, expired values, object history and WAL ranges have
 no reclamation policy yet. Bound the experiment and monitor storage. This is not a production HA
-configuration. M2 adds routing; M3 must enforce writer exclusion before any multi-owner deployment.
+configuration. M3 must enforce writer exclusion before automatic owner changes.
 
 ## Verification
 
@@ -85,3 +122,22 @@ exits without closing, checks for unexpected SSTs and restarts the extent nodes.
 cluster, range and generation bindings, reopens under the correct binding, verifies all values,
 retries old IDs and validates the next revision. This is a process-kill simulation, not a hardware
 power cut or a multi-broker failover test.
+
+### Two-broker verification
+
+Build the release SM and extent nodes as above. Point `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`,
+`MYSQL_PASSWORD` and `MYSQL_DATABASE` at a disposable broker schema. The harness generates a
+per-run PS key and starts a separate single-voter Raft PM. Run from the workspace root:
+
+```sh
+cargo build --locked -p partition-manager
+cargo build --locked -p broker-core --example partition_probe
+PM_BINARY=target/debug/partition-manager python3 components/slatedb-wal/tests/local_cluster.py \
+  --rf 3 --partition-probe target/debug/examples/partition_probe
+```
+
+The two broker contexts run in one process with separate PS listeners, three real WAL-backed
+ranges and a dedicated PM process. The probe refreshes stale routes, stops PM, verifies warm
+local and remote reads and writes, walks ordered pages across owners, drops a committed CAS
+reply and checks that the retry returns the same revision. It then stops one broker and checks
+that its range becomes unavailable while the other broker's ranges still work.

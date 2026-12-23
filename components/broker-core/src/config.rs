@@ -40,7 +40,9 @@ pub struct BoundBrokerPorts {
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct BrokerConfig {
-    /// Optional single-owner local range. No remote routing yet.
+    /// Optional distributed client and embedded partition server.
+    pub partition: Option<crate::partition::PartitionConfig>,
+    /// Isolated single-range development mode (mutually exclusive with partition).
     pub local_kv: Option<partition_server::LocalConfig>,
     /// Positive integer broker ID (`0` = auto-allocate on startup).
     pub broker_id: i32,
@@ -198,6 +200,7 @@ impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
             local_kv: None,
+            partition: None,
             broker_id: 0,
             cluster_id: "lake-stream-cluster".to_string(),
             bind_ip: "0.0.0.0".to_string(),
