@@ -35,8 +35,12 @@ remove the header, preventing reopen.
   Unlike the initial plan, each writer opens with an empty fence file. Data frames each encode
   one SlateDB sequence and all its rows, with generation, epoch, ID, timestamps, tags and CRC32.
   Reject frames over 1 MiB; configure the native journal and RPC limits for framing overhead.
-- A 16 MiB, 4,096-slot FIFO groups up to five entries per RPC, with one RPC outstanding. ACKs
-  must cover the expected range. Failed requests close the writer without advancing the prefix.
+- A 16 MiB, 4,096-slot FIFO groups entries into RPCs. `Config::max_in_flight` sets a runtime
+  RPC limit from 1 (default) to 5. The producer retains five **sequenced entries**, not five
+  arbitrary groups: all outstanding requests combined may use at most five entries. A group of
+  three leaves two credits. FIFO enqueue permits the next send, never a durability notification.
+  Only contiguous, validated ACKs return credits and advance the durable prefix. A failed request
+  closes the writer without reporting later successes; those writes can still appear on recovery.
   Producer ID 1 is reserved on this private stream. Epoch 0 creates the header. The SlateDB writer
   epoch becomes a checked signed 16-bit producer epoch. Sequence 0 fences; data starts at 1.
   Reopen before signed 32-bit sequence exhaustion. Migrate before epoch 32,768. The native retry
@@ -92,3 +96,29 @@ from `Db::write` submission through `await_durable`. No broker, remote network o
 
 These are smoke measurements, not production SLOs. The p99.9 estimate has very few samples.
 RF2 `S3` and `Memory` also completed 100 benchmark-only writes each; these are weaker ACKs.
+
+## Pipelining experiment
+
+Set `config.max_in_flight = 5` to overlap RPCs on a shard. The default stays at 1. To reproduce
+one case after building the probe, run `python3 components/slatedb-wal/tests/local_cluster.py
+--rf 3 --depth 5 --in-flight 5 --samples 4000`. `--depth` is the number of independent application
+writes (each awaits durability); `--in-flight` limits native RPCs per WAL. An RPC may carry multiple
+writes. These are limits, not measurements of simultaneous requests. The seed phase uses depth 16.
+
+One local release run per cell, RF3 JournalS3, 4,000 sequentially numbered 1 KiB values per case,
+closed-loop load, latency from submission to successful durability wait:
+
+| Application depth | RPC limit | writes/s | p50 ms | p99 ms |
+|---:|---:|---:|---:|---:|
+| 1 | 1 | 1299.8 | 0.716 | 1.461 |
+| 1 | 5 | 1275.2 | 0.734 | 1.464 |
+| 5 | 1 | 4110.0 | 1.250 | 2.268 |
+| 5 | 2 | 4246.3 | 1.032 | 2.580 |
+| 5 | 5 | 6388.8 | 0.735 | 1.364 |
+| 16 | 1 | 6329.8 | 2.349 | 4.787 |
+| 16 | 5 | 6274.0 | 2.348 | 5.365 |
+
+At depth 5, overlap reduced waiting behind an earlier journal sync. At depth 1 there was no such
+wait. At depth 16, full groups can already use the entire retry window. Do not assume that a higher
+RPC limit always reduces tail latency. With five allowed RPCs the RF3 restart scenario also checked
+retry deduplication, stale epoch rejection, 128 recovered two-key batches and a post-restart write.

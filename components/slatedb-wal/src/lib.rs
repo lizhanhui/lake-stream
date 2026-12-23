@@ -39,6 +39,8 @@ pub struct Config {
     pub storage_class: StorageClass,
     /// Explicit opt-in: S3 and Memory ACKs do not guarantee power-loss safety.
     pub allow_volatile: bool,
+    /// Outstanding native RPC limit (1..=5); not part of the persisted binding.
+    pub max_in_flight: usize,
 }
 impl Config {
     pub fn new(name: impl Into<String>, generation: u128) -> Self {
@@ -48,9 +50,13 @@ impl Config {
             replication_factor: 3,
             storage_class: StorageClass::JournalS3,
             allow_volatile: false,
+            max_in_flight: 1,
         }
     }
     fn validate(&self) -> Result<()> {
+        if !(1..=common::producer_state::NUM_BATCHES_TO_RETAIN).contains(&self.max_in_flight) {
+            return Err(invalid("max_in_flight outside producer retry window"));
+        }
         if self.name.is_empty()
             || self.name.len() > 1024
             || self.generation == 0
@@ -69,8 +75,14 @@ impl Config {
 trait Log: Send + Sync {
     async fn tail(&self) -> Result<u64>;
     async fn page(&self, start: u64, count: u32) -> Result<Vec<StreamRecord>>;
-    async fn append(&self, start: u64, epoch: i16, sequence: i32, frames: Vec<Bytes>)
-    -> Result<()>;
+    async fn append(
+        &self,
+        start: u64,
+        epoch: i16,
+        sequence: i32,
+        frames: Vec<Bytes>,
+        enqueued: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()>;
     async fn trim_offset(&self) -> Result<u64>;
 }
 
@@ -121,6 +133,7 @@ impl Log for Native {
         epoch: i16,
         sequence: i32,
         frames: Vec<Bytes>,
+        enqueued: Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Result<()> {
         let items: Vec<_> = frames
             .into_iter()
@@ -138,7 +151,7 @@ impl Log for Native {
             .collect();
         let ack = self
             .client
-            .append_entries(self.id, &items, None)
+            .append_entries(self.id, &items, enqueued)
             .await
             .map_err(|err| match err {
                 common::errors::StorageError::InvalidProducerEpoch { .. } => WalError::Fenced,
@@ -191,7 +204,7 @@ impl LakeWal {
             return Err(invalid("not a fresh stream"));
         }
         wal.log
-            .append(0, 0, 0, vec![codec::header(&wal.config, id.0)])
+            .append(0, 0, 0, vec![codec::header(&wal.config, id.0)], None)
             .await?;
         wal.verify().await?;
         Ok(wal)
@@ -256,6 +269,7 @@ impl WriterInit for LakeWal {
                 token,
                 0,
                 vec![codec::fence(self.config.generation, epoch, next)],
+                None,
             )
             .await?;
         manifest.refresh().await?;

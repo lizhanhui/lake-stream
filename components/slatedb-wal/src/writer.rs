@@ -114,21 +114,62 @@ async fn drain(
     events: &Observer,
     notify: &watch::Sender<WalStatus>,
 ) -> Result<()> {
+    use common::producer_state::NUM_BATCHES_TO_RETAIN as WINDOW;
+    use futures_util::{StreamExt, stream::FuturesOrdered};
+    use tokio::sync::oneshot;
+
+    let mut requests = FuturesOrdered::new();
+    let mut gate: Option<oneshot::Receiver<()>> = None;
     let mut sequence = 1i32;
+    let mut outstanding = 0;
     let mut pending = None;
+    let mut closed = false;
+    let mut blocked = false;
+    let log = &wal.log;
     loop {
-        let first = match pending.take() {
-            Some(i) => i,
-            None => match rx.recv().await {
-                Some(i) => i,
-                None => return Ok(()),
-            },
+        if closed && requests.is_empty() {
+            return Ok(());
+        }
+        let can_send = !closed
+            && !blocked
+            && gate.is_none()
+            && requests.len() < wal.config.max_in_flight
+            && outstanding < WINDOW;
+        let first = tokio::select! {
+            biased;
+            // Only ordered completions return retry credits. A later ACK must
+            // neither advance durability nor evict an unresolved earlier entry.
+            Some(result) = requests.next(), if !requests.is_empty() => {
+                let (group, size): (Vec<Item>, usize) = result?;
+                outstanding -= group.len();
+                let last = group.last().unwrap();
+                publish(events, notify, |s| {
+                    s.last_flushed_wal_id = last.id;
+                    s.last_flushed_seq = Some(last.seq);
+                    s.estimated_bytes -= size;
+                    s.buffered_wal_entries_count -= group.len();
+                });
+                if requests.is_empty() {
+                    gate = None;
+                    blocked = false;
+                }
+                continue;
+            }
+            sent = async { gate.as_mut().unwrap().await }, if gate.is_some() => {
+                // A dropped signal (e.g. a connection retry) is not proof
+                // of enqueue. Drain requests already issued before resuming.
+                blocked = sent.is_err();
+                gate=None;
+                continue;
+            }
+            item = async { match pending.take() {Some(i)=>Some(i),None=>rx.recv().await} }, if can_send => {
+                let Some(item) = item else {closed=true;continue};
+                item
+            }
         };
         let mut size = first.bytes.len();
         let mut group = vec![first];
-        // Stay inside the native five-entry retry history. Do not add a linger
-        // timer on the sparse path, or allow a later RPC past an unknown result.
-        while group.len() < 5 {
+        while outstanding + group.len() < WINDOW {
             let Ok(next) = rx.try_recv() else { break };
             if size + next.bytes.len() > codec::MAX_FRAME {
                 pending = Some(next);
@@ -137,18 +178,22 @@ async fn drain(
             size += next.bytes.len();
             group.push(next);
         }
-        let next = sequence
+        let base = sequence;
+        sequence = sequence
             .checked_add(group.len() as i32)
             .ok_or_else(|| invalid("producer sequence exhausted; reopen writer"))?;
-        let frames = group.iter().map(|i| i.bytes.clone()).collect();
-        wal.log.append(group[0].id, epoch, sequence, frames).await?;
-        sequence = next;
-        let last = group.last().unwrap();
-        publish(events, notify, |s| {
-            s.last_flushed_wal_id = last.id;
-            s.last_flushed_seq = Some(last.seq);
-            s.estimated_bytes -= size;
-            s.buffered_wal_entries_count -= group.len();
+        outstanding += group.len();
+        let signal = if wal.config.max_in_flight > 1 {
+            let (tx, rx) = oneshot::channel();
+            gate = Some(rx);
+            Some(tx)
+        } else {
+            None
+        };
+        requests.push_back(async move {
+            let frames = group.iter().map(|i| i.bytes.clone()).collect();
+            log.append(group[0].id, epoch, base, frames, signal).await?;
+            Ok::<_, WalError>((group, size))
         });
     }
 }

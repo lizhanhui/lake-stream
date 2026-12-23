@@ -39,6 +39,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         _ => return Err("unknown class".into()),
     };
     cfg.allow_volatile = mode == "bench";
+    let in_flight = env::var("WAL_IN_FLIGHT")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
+    cfg.max_in_flight = in_flight;
     let client = Arc::new(ClusterClient::new(vec![addr.clone()]));
     let sm = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await?;
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -104,29 +108,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         let mut samples = Vec::with_capacity(count);
         let begin = Instant::now();
-        let mut pending = Vec::new();
-        let depth = if mode == "seed" { 16 } else { 1 };
-        for i in 0..count {
-            let mut batch = WriteBatch::new();
-            let value = vec![i as u8; size];
-            batch.put(format!("{i}/0").as_bytes(), &value);
-            if mode == "seed" {
-                batch.put(format!("{i}/1").as_bytes(), &value);
-            }
-            let t = Instant::now();
-            pending.push((t, db.write(batch).await?));
-            if pending.len() == depth || i + 1 == count {
-                for (started, handle) in pending.drain(..) {
-                    handle.await_durable().await?;
-                    samples.push(started.elapsed().as_nanos());
+        let depth = if mode == "seed" {
+            16
+        } else {
+            env::var("WAL_DEPTH")
+                .unwrap_or_else(|_| "1".into())
+                .parse::<usize>()?
+        };
+        assert!(depth > 0);
+        use futures_util::{StreamExt, stream};
+        let mut writes = stream::iter(0..count)
+            .map(|i| {
+                let db = &db;
+                async move {
+                    let mut batch = WriteBatch::new();
+                    let value = vec![i as u8; size];
+                    batch.put(format!("{i}/0").as_bytes(), &value);
+                    if mode == "seed" {
+                        batch.put(format!("{i}/1").as_bytes(), &value);
+                    }
+                    let t = Instant::now();
+                    db.write(batch).await?.await_durable().await?;
+                    Ok::<_, slatedb::Error>(t.elapsed().as_nanos())
                 }
-            }
+            })
+            .buffer_unordered(depth);
+        while let Some(elapsed) = writes.next().await {
+            samples.push(elapsed?);
         }
+        drop(writes);
         let elapsed = begin.elapsed();
         samples.sort_unstable();
         let pct = |p: usize| samples[(count * p).div_ceil(1000) - 1] as f64 / 1000.;
         println!(
-            "{mode} rf={rf} class={class} count={count} bytes={size} ops/s={:.1} durable_us p50={:.1} p95={:.1} p99={:.1} p99.9={:.1}",
+            "{mode} rf={rf} class={class} count={count} depth={depth} in_flight={in_flight} bytes={size} ops/s={:.1} durable_us p50={:.1} p95={:.1} p99={:.1} p99.9={:.1}",
             count as f64 / elapsed.as_secs_f64(),
             pct(500),
             pct(950),
