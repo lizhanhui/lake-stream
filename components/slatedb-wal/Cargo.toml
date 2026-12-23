@@ -1,0 +1,18 @@
+[package]
+name = "slatedb-wal"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+description = "A native Lake Stream write-ahead log for SlateDB"
+publish = false
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+client = { path = "../client" }
+common = { path = "../common" }
+crc32fast = { workspace = true }
+parking_lot = { workspace = true }
+slatedb = { git = "https://github.com/slatedb/slatedb.git", rev = "786e8ee3b64aece68d8a5ce76ad7f7bf7225687f", default-features = false }
+tokio = { workspace = true }

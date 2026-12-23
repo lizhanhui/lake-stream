@@ -5,6 +5,7 @@ members = [
     "components/snafu-virtstack",
     "components/common",
     "components/cloud-metadata",
+    "components/slatedb-wal",
     "components/rpc",
     "components/client",
     "components/server",

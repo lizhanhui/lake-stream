@@ -1,0 +1,284 @@
+//! Single-writer SlateDB WAL backed by a dedicated Lake Stream stream.
+//!
+//! This adapter requires external ownership serialization. Producer epochs are
+//! a second line of defense, not a replacement for a cross-store lease.
+mod codec;
+mod replay;
+mod writer;
+pub use replay::unreferenced_through;
+pub use slatedb;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use client::AppendEntryInput;
+pub use client::ClusterClient;
+use common::types::{EntrySequence, ExtentPolicy, Offset, StreamRecord, TimestampType};
+pub use common::types::{StorageClass, StreamId};
+use slatedb::wal::{WalError, WriterInit, WriterInitResult, WriterManifest};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub type Result<T> = std::result::Result<T, WalError>;
+fn invalid(s: &str) -> WalError {
+    WalError::DataError(Arc::new(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        s.to_owned(),
+    )))
+}
+fn unavailable(e: impl std::error::Error + Send + Sync + 'static) -> WalError {
+    WalError::Unavailable(Arc::new(e))
+}
+
+/// Keep this binding with the database. Generate a fresh nonzero generation
+/// for every new database. Do not infer the stream identity from its name.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub name: String,
+    pub generation: u128,
+    pub replication_factor: u8,
+    pub storage_class: StorageClass,
+    /// Explicit opt-in: S3 and Memory ACKs do not guarantee power-loss safety.
+    pub allow_volatile: bool,
+}
+impl Config {
+    pub fn new(name: impl Into<String>, generation: u128) -> Self {
+        Self {
+            name: name.into(),
+            generation,
+            replication_factor: 3,
+            storage_class: StorageClass::JournalS3,
+            allow_volatile: false,
+        }
+    }
+    fn validate(&self) -> Result<()> {
+        if self.name.is_empty()
+            || self.name.len() > 1024
+            || self.generation == 0
+            || self.replication_factor == 0
+        {
+            return Err(invalid("invalid stream name, generation or RF"));
+        }
+        if !self.storage_class.uses_journal() && !self.allow_volatile {
+            return Err(invalid("non-journal storage requires allow_volatile"));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+trait Log: Send + Sync {
+    async fn tail(&self) -> Result<u64>;
+    async fn page(&self, start: u64, count: u32) -> Result<Vec<StreamRecord>>;
+    async fn append(&self, start: u64, epoch: i16, sequence: i32, frames: Vec<Bytes>)
+    -> Result<()>;
+    async fn trim_offset(&self) -> Result<u64>;
+}
+
+struct Native {
+    client: Arc<ClusterClient>,
+    id: StreamId,
+}
+#[async_trait]
+impl Log for Native {
+    async fn tail(&self) -> Result<u64> {
+        // ClusterClient::query_primary_offset can fall back to SM metadata.
+        // Never use that fallback to delimit recovery on a mutable extent.
+        let (_, _, addr) = self
+            .client
+            .wait_stream_ready(self.id, Duration::from_secs(15))
+            .await
+            .map_err(unavailable)?;
+        let en = self
+            .client
+            .get_extent_node_client(&addr)
+            .await
+            .map_err(unavailable)?;
+        Ok(en
+            .query_primary_offset(self.id)
+            .await
+            .map_err(unavailable)?
+            .0)
+    }
+    async fn page(&self, start: u64, count: u32) -> Result<Vec<StreamRecord>> {
+        let info = self
+            .client
+            .seek_extent(self.id, Offset(start))
+            .await
+            .map_err(unavailable)?;
+        let (rows, high, _, _) = self
+            .client
+            .read_extent_bounded(self.id, &info, Offset(start), count, 4 << 20)
+            .await
+            .map_err(unavailable)?;
+        if rows.iter().any(|r| r.offset.0 >= high.0) {
+            return Err(invalid("read exceeded committed watermark"));
+        }
+        Ok(rows)
+    }
+    async fn append(
+        &self,
+        start: u64,
+        epoch: i16,
+        sequence: i32,
+        frames: Vec<Bytes>,
+    ) -> Result<()> {
+        let items: Vec<_> = frames
+            .into_iter()
+            .enumerate()
+            .map(|(i, payload)| AppendEntryInput {
+                payload,
+                offset_span: 1,
+                timestamp_ms: 0,
+                sequence: Some(EntrySequence {
+                    producer_id: 1,
+                    producer_epoch: epoch,
+                    base_sequence: sequence + i as i32,
+                }),
+            })
+            .collect();
+        let ack = self
+            .client
+            .append_entries(self.id, &items, None)
+            .await
+            .map_err(|err| match err {
+                common::errors::StorageError::InvalidProducerEpoch { .. } => WalError::Fenced,
+                other => unavailable(other),
+            })?;
+        if ack.base_offset.0 != start
+            || ack.entry_count as usize != items.len()
+            || ack.offset_span != ack.entry_count
+            || ack.trim_offset != 0
+        {
+            return Err(invalid("unexpected ACK offset, span or retention floor"));
+        }
+        Ok(())
+    }
+    async fn trim_offset(&self) -> Result<u64> {
+        self.client
+            .stream_trim_offset(self.id)
+            .await
+            .map_err(unavailable)
+    }
+}
+
+/// Clone for the independent reader and GC hooks. Use exactly one writer.
+#[derive(Clone)]
+pub struct LakeWal {
+    log: Arc<dyn Log>,
+    config: Config,
+    id: StreamId,
+}
+impl LakeWal {
+    /// Provision once. Persist the returned stream ID alongside the Config.
+    pub async fn create(client: Arc<ClusterClient>, config: Config) -> Result<Self> {
+        config.validate()?;
+        let id = client
+            .create_stream(
+                &config.name,
+                config.replication_factor,
+                config.storage_class,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+            )
+            .await
+            .map_err(unavailable)?;
+        let wal = Self {
+            log: Arc::new(Native { client, id }),
+            id,
+            config,
+        };
+        if wal.log.tail().await? != 0 {
+            return Err(invalid("not a fresh stream"));
+        }
+        wal.log
+            .append(0, 0, 0, vec![codec::header(&wal.config, id.0)])
+            .await?;
+        wal.verify().await?;
+        Ok(wal)
+    }
+    pub fn stream_id(&self) -> StreamId {
+        self.id
+    }
+    /// Resolve without creating or adopting a replacement stream.
+    pub async fn open(client: Arc<ClusterClient>, config: Config, id: StreamId) -> Result<Self> {
+        config.validate()?;
+        if client
+            .describe_stream_by_name(&config.name)
+            .await
+            .map_err(unavailable)?
+            != id
+        {
+            return Err(invalid("stream identity changed"));
+        }
+        let wal = Self {
+            log: Arc::new(Native { client, id }),
+            config,
+            id,
+        };
+        wal.verify().await?;
+        Ok(wal)
+    }
+    async fn verify(&self) -> Result<()> {
+        if self.log.trim_offset().await? != 0 {
+            return Err(WalError::WalTruncated(0));
+        }
+        let header = self.log.page(0, 1).await?;
+        if !matches!(&header[..],[r] if r.offset.0==0 && r.offset_span==1 && r.payload==codec::header(&self.config,self.id.0))
+        {
+            return Err(invalid("missing or mismatched stream header"));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl WriterInit for LakeWal {
+    async fn fence_and_init(&self, manifest: &mut WriterManifest) -> Result<WriterInitResult> {
+        let epoch = manifest.epoch();
+        let token = i16::try_from(epoch).map_err(|_| invalid("producer epoch exhausted"))?;
+        if token == 0 {
+            return Err(invalid("zero writer epoch"));
+        }
+        self.verify().await?;
+        let next = self.log.tail().await?;
+        let state = manifest.manifest();
+        if next <= state.replay_after_wal_id() || next < state.next_wal_sst_id() {
+            return Err(WalError::WalTruncated(next));
+        }
+        let end = next
+            .checked_add(1)
+            .ok_or_else(|| invalid("WAL exhausted"))?;
+        // Empty file, like SlateDB's own fence. This also bumps the native
+        // producer epoch before the first user batch. Do not truncate epochs.
+        self.log
+            .append(
+                next,
+                token,
+                0,
+                vec![codec::fence(self.config.generation, epoch, next)],
+            )
+            .await?;
+        manifest.refresh().await?;
+        if manifest.epoch() != epoch || self.log.tail().await? != end {
+            return Err(WalError::Fenced);
+        }
+        let replay = replay::Cursor::new(
+            self.clone(),
+            state.replay_after_wal_id() + 1,
+            Some(end),
+            epoch,
+        );
+        Ok(WriterInitResult {
+            replay_iterator: Box::new(replay),
+            wal_writer: Box::new(writer::Writer::new(
+                self.clone(),
+                token,
+                next,
+                state.last_l0_seq(),
+            )),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;
