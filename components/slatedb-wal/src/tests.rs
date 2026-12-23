@@ -12,10 +12,12 @@ use tokio::sync::Notify;
 struct Fake {
     entries: Mutex<Vec<Bytes>>,
     gate: Option<Notify>,
+    gate_third: Option<Notify>,
     fail: bool,
     drop_signal: bool,
     race_fence: bool,
     reject_second: bool,
+    stale_primary_tail: Option<u64>,
     attempts: Mutex<Vec<Attempt>>,
     started: Notify,
 }
@@ -145,6 +147,23 @@ impl Log for Fake {
     async fn tail(&self) -> Result<u64> {
         Ok(self.entries.lock().len() as u64)
     }
+    async fn poll_tail(&self, primary: &mut Option<String>) -> Result<u64> {
+        if let Some(stale) = self.stale_primary_tail {
+            return match primary.as_deref() {
+                None if self.attempts.lock().is_empty() => {
+                    self.attempts.lock().push((0, 0, 0, vec![]));
+                    *primary = Some("stale".into());
+                    Ok(stale)
+                }
+                Some("stale") => Ok(stale),
+                _ => {
+                    *primary = Some("fresh".into());
+                    self.tail().await
+                }
+            };
+        }
+        self.tail().await
+    }
     async fn page(&self, start: u64, count: u32) -> Result<Vec<StreamRecord>> {
         Ok(self
             .entries
@@ -192,6 +211,11 @@ impl Log for Fake {
         }
         if let Some(g) = &self.gate
             && start == 1
+        {
+            g.notified().await;
+        }
+        if let Some(g) = &self.gate_third
+            && start == 3
         {
             g.notified().await;
         }
@@ -513,6 +537,67 @@ async fn pipeline_holds_credits_and_durability_behind_first_ack() {
             writer.close().await.unwrap();
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_tailer_refreshes_stale_primary_route_after_idle_polls() {
+    let (wal, log) = fixture(Fake {
+        stale_primary_tail: Some(1),
+        ..Default::default()
+    });
+    log.entries
+        .lock()
+        .push(codec::encode(7, 1, 1, &[row(1)]).unwrap());
+    let mut cursor = wal.iterator((1..).into()).await.unwrap();
+    let item = tokio::time::timeout(Duration::from_secs(5), cursor.next())
+        .await
+        .expect("tailer must refresh stale route")
+        .unwrap()
+        .unwrap();
+    assert_eq!(item.last_consumed_wal_file_id, 1);
+    assert_eq!(item.rows, vec![row(1)]);
+}
+
+#[tokio::test]
+async fn sequence_rejection_drains_remaining_pipeline_before_sending_next() {
+    let (mut wal, log) = fixture(Fake {
+        gate: Some(Notify::new()),
+        gate_third: Some(Notify::new()),
+        reject_second: true,
+        ..Default::default()
+    });
+    wal.config.max_in_flight = 3;
+    let mut writer = writer::Writer::new(wal, 1, 0, 0);
+    for i in 1..=3 {
+        writer.append(&[row(i)]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), log.started.notified())
+            .await
+            .unwrap();
+    }
+    // Pipeline is full (3/3), so R4 queues in rx behind R1..R3.
+    writer.append(&[row(4)]).await.unwrap();
+    let mut barrier = writer.flush().await.unwrap().completion;
+    // Release R1 so R2 retries and retires while R3 stays in flight.
+    log.gate.as_ref().unwrap().notify_one();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while writer.status().unwrap().last_flushed_wal_id < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !log.attempts.lock().iter().any(|a| a.0 == 4),
+        "must not dispatch R4 while R3 is still draining"
+    );
+    log.gate_third.as_ref().unwrap().notify_one();
+    tokio::time::timeout(Duration::from_secs(1), &mut barrier)
+        .await
+        .unwrap()
+        .unwrap();
+    writer.close().await.unwrap();
+    assert_eq!(log.tail().await.unwrap(), 5);
 }
 
 #[test]

@@ -21,9 +21,12 @@ The original findings below describe the reviewed revisions. The fixes are in
 | 7 | Cache the primary address per tailing cursor. Refresh on failure. Recovery still resolves the active primary afresh. |
 | 8 | Documented the fatal append error and size budget. Callers must validate before submission. |
 | 9–10 | Added race, retry, dropped-signal, terminal flush and range regressions; expanded macro formatting. |
+| 11 | Drop the cached tailer primary route after 50 consecutive idle polls (~1 s) so an asymmetrically partitioned old primary cannot stall a live tailer. |
+| 12 | Set `blocked = true` on a pipelined `OutOfOrderSequence` retry so remaining in-flight requests drain before dispatching new RPCs. |
 
-Verification: 15 Rust tests passed, including a simulated append between tail observation and
-fencing followed by another reopen. Strict Clippy passed. With five in-flight RPCs, RF1/2/3
+Verification: 17 Rust tests passed, including a simulated append between tail observation and
+fencing followed by another reopen, stale-primary idle route refresh, and pipeline drain after
+sequence rejection. Strict Clippy and `rustfmt --check` passed. With five in-flight RPCs, RF1/2/3
 `JournalS3` recovered all 384 acknowledged two-key batches after extent-process kills with disks
 intact. This is not a physical power cut or a proof of automatic cross-store fencing.
 
@@ -151,3 +154,15 @@ intact. This is not a physical power cut or a proof of automatic cross-store fen
 
 - **Locations:** `components/slatedb-wal/src/writer.rs:162, 165-166`, `components/slatedb-wal/src/lib.rs:239`
 - **Detail:** `rustfmt` skips macro bodies (`tokio::select!`, `matches!`), leaving compact spacing (`gate=None;`, `{Some(i)=>Some(i),None=>rx.recv().await}`, `matches!(&header[..],[r] if ...)`).
+
+### 11. Asymmetric partition can stall cached primary route on unbounded tailers (`cc7fc2b` follow-up)
+
+- **Locations:** `components/slatedb-wal/src/lib.rs:122-147` (`Native::poll_tail`), `components/slatedb-wal/src/replay.rs:31-53` (`Cursor::next`)
+- **Detail:** `Native::poll_tail` caches `*primary` until `query_primary_offset` returns an error. If the old primary is partitioned from StreamManager (never receiving `Seal`) while remaining reachable from a live unbounded tailer, `en.query_primary_offset` continues returning `Ok(old_high)` (`!stream.is_epoch_sealed(cur_epoch)`) and the tailer stalls instead of discovering the new primary.
+- **Fix:** Track consecutive idle polls in `Cursor` and clear `self.primary = None` after `IDLE_ROUTE_REFRESH_POLLS` (50 polls / ~1 s at 20 ms) without offset progress so the next `poll_tail` refreshes via StreamManager. Does not affect recovery or `DbReader` (which use bounded ranges / `tail()`).
+
+### 12. Pipelined `OutOfOrderSequence` retry can dispatch new RPCs ahead of still-retrying successors (`cc7fc2b` follow-up)
+
+- **Location:** `components/slatedb-wal/src/writer.rs:151-174` (`drain`)
+- **Detail:** When `is_sequence_rejection(&result)` triggers an ordered retry for a failed request while later requests from the same disrupted pipeline are still pending inside `requests`, `blocked` remained `false`. Once the retried request retired (`requests.len() < max_in_flight` and `outstanding < WINDOW`), `drain` could dispatch a fresh request ahead of still-retrying successors, causing avoidable cascading `OutOfOrderSequence` rejections.
+- **Fix:** Set `blocked = true` inside the `is_sequence_rejection(&result)` branch so `drain` finishes retiring the remaining in-flight pipeline before issuing new RPCs; `if requests.is_empty()` already clears `blocked = false` immediately when the pipeline drains.

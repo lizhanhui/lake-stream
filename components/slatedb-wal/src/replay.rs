@@ -4,6 +4,9 @@ use common::types::StreamRecord;
 use slatedb::wal::{WalError, WalFileRange, WalGc, WalIterator, WalReader, WalRows};
 use std::{collections::VecDeque, ops::Bound, time::Duration};
 
+const TAIL_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const IDLE_ROUTE_REFRESH_POLLS: u32 = 50;
+
 pub(crate) struct Cursor {
     wal: LakeWal,
     next: u64,
@@ -13,6 +16,7 @@ pub(crate) struct Cursor {
     seq: u64,
     page: VecDeque<StreamRecord>,
     primary: Option<String>,
+    idle_polls: u32,
 }
 impl Cursor {
     pub(crate) fn new(wal: LakeWal, next: u64, end: Option<u64>, max_epoch: u64) -> Self {
@@ -25,6 +29,7 @@ impl Cursor {
             seq: 0,
             page: VecDeque::new(),
             primary: None,
+            idle_polls: 0,
         }
     }
 }
@@ -40,9 +45,17 @@ impl WalIterator for Cursor {
                 None => self.wal.log.poll_tail(&mut self.primary).await?,
             };
             if self.next >= high {
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                self.idle_polls += 1;
+                if self.idle_polls >= IDLE_ROUTE_REFRESH_POLLS {
+                    // Periodically drop the cached route so an asymmetrically
+                    // partitioned old primary cannot stall a live tailer.
+                    self.primary = None;
+                    self.idle_polls = 0;
+                }
+                tokio::time::sleep(TAIL_POLL_INTERVAL).await;
                 continue;
             }
+            self.idle_polls = 0;
             let count = (high - self.next).min(128) as u32;
             let page = self.wal.log.page(self.next, count).await?;
             if page.is_empty() {
