@@ -12,6 +12,7 @@ use std::sync::Arc;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 struct State {
+    reserved: u64,
     status: WalStatus,
     listeners: Vec<WalStatusListener>,
 }
@@ -49,7 +50,6 @@ pub(crate) struct Writer {
     bytes: Arc<Semaphore>,
     generation: u128,
     epoch: i16,
-    reserved: u64,
     last_seq: u64,
 }
 impl Writer {
@@ -64,6 +64,7 @@ impl Writer {
         let (notify, progress) = watch::channel(status.clone());
         let observer = Observer(Arc::new(Mutex::new(State {
             status,
+            reserved: fence,
             listeners: vec![],
         })));
         let (tx, mut rx) = mpsc::channel(4096);
@@ -83,7 +84,6 @@ impl Writer {
             bytes: Arc::new(Semaphore::new(16 << 20)),
             generation,
             epoch,
-            reserved: fence,
             last_seq: seq,
         }
     }
@@ -177,9 +177,9 @@ async fn drain(
                 continue;
             }
             sent = async { gate.as_mut().unwrap().await }, if gate.is_some() => {
-                // A dropped signal (e.g. a connection retry) is not proof
-                // of enqueue. Drain requests already issued before resuming.
-                blocked = sent.is_err();
+                // A successful late enqueue cannot cancel a retry drain.
+                // Only retirement of the last outstanding RPC clears it.
+                blocked |= sent.is_err();
                 gate = None;
                 continue;
             }
@@ -194,6 +194,26 @@ async fn drain(
                     continue;
                 };
                 item
+            }
+            // No pending group or in-flight RPC; a ready user write or close wins.
+            _ = tokio::time::sleep(wal.config.producer_keepalive), if requests.is_empty() => {
+                let id = {
+                    let mut state = events.0.lock();
+                    // Admission may have raced the timer after rx.recv() was polled.
+                    if rx.is_closed() || state.reserved != state.status.last_flushed_wal_id {
+                        continue;
+                    }
+                    state.reserved = state.reserved.checked_add(1)
+                        .ok_or_else(|| invalid("WAL exhausted"))?;
+                    state.reserved
+                };
+                let next = sequence.checked_add(1)
+                    .ok_or_else(|| invalid("producer sequence exhausted; reopen writer"))?;
+                let empty = codec::fence(wal.config.generation, epoch as u64);
+                log.append(id, epoch, sequence, vec![empty], None).await?;
+                sequence = next;
+                publish(events, notify, |s| s.last_flushed_wal_id = id);
+                continue;
             }
         };
         let mut size = first.bytes.len();
@@ -230,11 +250,15 @@ async fn drain(
 #[async_trait]
 impl WalWriter for Writer {
     async fn append(&mut self, rows: &[RowEntry]) -> Result<()> {
-        let id = self
+        // A keepalive can reserve a position while we wait for queue capacity.
+        let predicted = self
+            .observer
+            .0
+            .lock()
             .reserved
             .checked_add(1)
             .ok_or_else(|| invalid("WAL exhausted"))?;
-        let bytes = codec::encode(self.generation, self.epoch as u64, id, rows)?;
+        let mut bytes = codec::encode(self.generation, self.epoch as u64, predicted, rows)?;
         let seq = rows[0].seq;
         if seq <= self.last_seq {
             return Err(invalid("non-increasing batch sequence"));
@@ -259,9 +283,16 @@ impl WalWriter for Writer {
         if let Some(e) = &state.status.closed_reason {
             return Err(e.clone());
         }
+        let id = state
+            .reserved
+            .checked_add(1)
+            .ok_or_else(|| invalid("WAL exhausted"))?;
+        if id != predicted {
+            bytes = codec::encode(self.generation, self.epoch as u64, id, rows)?;
+        }
         state.status.estimated_bytes += bytes.len();
         state.status.buffered_wal_entries_count += 1;
-        self.reserved = id;
+        state.reserved = id;
         self.last_seq = seq;
         slot.send(Item {
             id,
@@ -272,10 +303,13 @@ impl WalWriter for Writer {
         Ok(())
     }
     async fn flush(&mut self) -> Result<WalFlushResult> {
-        if let Some(reason) = &self.observer.0.lock().status.closed_reason {
-            return Err(reason.clone());
-        }
-        let wal_id = self.reserved;
+        let wal_id = {
+            let state = self.observer.0.lock();
+            if let Some(reason) = &state.status.closed_reason {
+                return Err(reason.clone());
+            }
+            state.reserved
+        };
         let mut progress = self.progress.clone();
         let completion = Box::pin(async move {
             loop {

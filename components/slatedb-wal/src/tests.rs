@@ -8,10 +8,52 @@ use slatedb::{
 };
 use tokio::sync::Notify;
 
+#[tokio::test(start_paused = true)]
+async fn idle_record_serializes_with_data_and_flush_without_advancing_user_seq() {
+    let (mut wal, log) = fixture(Fake {
+        gate: Some(Notify::new()),
+        ..Default::default()
+    });
+    wal.config.producer_keepalive = Duration::from_secs(1);
+    let mut writer = writer::Writer::new(wal.clone(), 3, 0, 0);
+    tokio::time::timeout(Duration::from_secs(2), log.started.notified())
+        .await
+        .unwrap();
+    let heartbeat = writer.flush().await.unwrap();
+    assert_eq!(heartbeat.wal_id, 1);
+    assert_eq!(writer.status().unwrap().last_flushed_seq, None);
+    writer.append(&[row(7)]).await.unwrap();
+    let data = writer.flush().await.unwrap();
+    assert_eq!(data.wal_id, 2);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert_eq!(log.attempts.lock().len(), 1);
+    log.gate.as_ref().unwrap().notify_one();
+    heartbeat.completion.await.unwrap();
+    data.completion.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let status = writer.status().unwrap();
+    assert_eq!(status.last_flushed_wal_id, 3);
+    assert_eq!(status.last_flushed_seq, Some(7));
+    writer.close().await.unwrap();
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let attempts: Vec<_> = log
+        .attempts
+        .lock()
+        .iter()
+        .map(|a| (a.0, a.1, a.2))
+        .collect();
+    assert_eq!(attempts, [(1, 3, 1), (2, 3, 2), (3, 3, 3)]);
+    let mut replay = wal.iterator((1..4).into()).await.unwrap();
+    assert!(replay.next().await.unwrap().unwrap().rows.is_empty());
+    assert_eq!(replay.next().await.unwrap().unwrap().rows, [row(7)]);
+    assert!(replay.next().await.unwrap().unwrap().rows.is_empty());
+}
+
 #[derive(Default)]
 struct Fake {
     entries: Mutex<Vec<Bytes>>,
     gate: Option<Notify>,
+    enqueue_third: Option<Notify>,
     gate_third: Option<Notify>,
     fail: bool,
     drop_signal: bool,
@@ -194,6 +236,11 @@ impl Log for Fake {
             attempts.len()
         };
         self.started.notify_one();
+        if let Some(g) = &self.enqueue_third
+            && start == 3
+        {
+            g.notified().await;
+        }
         if let Some(signal) = enqueued
             && !self.drop_signal
         {
@@ -558,10 +605,20 @@ async fn live_tailer_refreshes_stale_primary_route_after_idle_polls() {
     assert_eq!(item.rows, vec![row(1)]);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sequence_rejection_drains_remaining_pipeline_before_sending_next() {
+    check_retry_drain(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_enqueue_does_not_cancel_retry_drain() {
+    check_retry_drain(true).await;
+}
+
+async fn check_retry_drain(delay_enqueue: bool) {
     let (mut wal, log) = fixture(Fake {
         gate: Some(Notify::new()),
+        enqueue_third: delay_enqueue.then(Notify::new),
         gate_third: Some(Notify::new()),
         reject_second: true,
         ..Default::default()
@@ -586,7 +643,12 @@ async fn sequence_rejection_drains_remaining_pipeline_before_sending_next() {
     })
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // Release only the enqueue signal after R2 retires. R3 still lacks an ACK.
+    if let Some(enqueue) = &log.enqueue_third {
+        enqueue.notify_one();
+    }
+    // With paused time the timer fires only once runnable tasks have yielded.
+    tokio::time::sleep(Duration::from_millis(1)).await;
     assert!(
         !log.attempts.lock().iter().any(|a| a.0 == 4),
         "must not dispatch R4 while R3 is still draining"

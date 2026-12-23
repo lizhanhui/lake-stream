@@ -59,6 +59,7 @@ s3_namespace="wal-test"
 flush_interval_secs=600
 heartbeat_interval_ms=1000
 replication_timeout_ms=3000
+producer_id_expiration_ms=1000
 journal_path="{root}/journal-{i}"
 journal_size_bytes=67108864
 journal_io_depth=16

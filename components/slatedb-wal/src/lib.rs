@@ -52,6 +52,9 @@ pub struct Config {
     /// With pipelining, client retries can reorder on failover. Sequence
     /// rejections are retried once in order; a persistent error closes the WAL.
     pub max_in_flight: usize,
+    /// Refresh this WAL producer with an empty record after this much idle time.
+    /// Choose an interval well below the smallest node expiry. Default: 24 hours.
+    pub producer_keepalive: Duration,
 }
 impl Config {
     pub fn new(name: impl Into<String>, generation: u128) -> Self {
@@ -62,9 +65,13 @@ impl Config {
             storage_class: StorageClass::JournalS3,
             allow_volatile: false,
             max_in_flight: 1,
+            producer_keepalive: Duration::from_secs(24 * 60 * 60),
         }
     }
     fn validate(&self) -> Result<()> {
+        if self.producer_keepalive.is_zero() {
+            return Err(invalid("producer keepalive must be positive"));
+        }
         if !(1..=common::producer_state::NUM_BATCHES_TO_RETAIN).contains(&self.max_in_flight) {
             return Err(invalid("max_in_flight outside producer retry window"));
         }
