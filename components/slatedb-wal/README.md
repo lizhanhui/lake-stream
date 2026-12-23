@@ -14,6 +14,20 @@ Use `Config::new(name, nonzero_generation)` with a unique 128-bit generation. Se
 replicated RAM only. Never select them for a power-loss guarantee. `Memory` eviction can also
 remove the header, preventing reopen.
 
+**Shared extent nodes:** keep the normal node-wide producer expiry. Only the WAL stream must be
+exclusive. Set `Config::producer_keepalive` well below the shortest expiry on any eligible node,
+including replacements. The default is 24 hours against Lake Stream's seven-day default. Allow
+margin for scheduler pauses, network delays and failover. The native client cannot discover this
+setting. An idle writer appends one 52-byte empty frame per interval, plus transport and storage
+overhead. It uses the same producer ID and epoch, consumes a producer sequence and WAL position,
+and does not advance the SlateDB user sequence. Active traffic suppresses keepalives.
+
+A long suspension or state loss can still cause `UnknownProducerId`. This is **not** proof that
+prior attempts were absent. The writer fails closed: isolate the old owner, reopen the same WAL
+under a new manifest epoch and reconcile unknown results before retrying. Never replay requests
+under a fresh producer ID or reset sequences in the current epoch. Neither preserves deduplication
+and fencing across the change.
+
 1. Create an `Arc<ClusterClient>` and call `LakeWal::create(client, config)` once. Persist the
    exact config, returned `stream_id()`, cluster and SlateDB database path as one binding before
    accepting requests. Recover partial provisioning explicitly; never replace a missing stream.
