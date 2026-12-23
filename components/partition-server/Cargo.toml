@@ -1,0 +1,24 @@
+[package]
+name = "partition-server"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+description = "Local SlateDB range partition executor"
+publish = false
+
+[dependencies]
+partition-api = { path = "../partition-api" }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+object_store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+slatedb-wal = { path = "../slatedb-wal" }
+tokio = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

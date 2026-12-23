@@ -69,7 +69,8 @@ pub struct BrokerContext {
     pub atg: Arc<AdaptiveTrieGeneralization>,
     pub log_manager: Arc<PartitionLogManager>,
     /// Local only. Do not use as a cluster-wide authority.
-    pub kv: Option<Arc<broker_kv::BrokerKvStore>>,
+    pub kv: Option<broker_kv::PartitionClient>,
+    local_partition: Option<Arc<partition_server::PartitionStore>>,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,
     pub coordinator: Arc<GroupCoordinator>,
@@ -156,9 +157,13 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
-        let kv = if let Some(local) = &config.local_kv {
-            match broker_kv::BrokerKvStore::start(local, &config.cluster_id, cluster_client.clone())
-                .await
+        let local_partition = if let Some(local) = &config.local_kv {
+            match partition_server::PartitionStore::start(
+                local,
+                &config.cluster_id,
+                cluster_client.clone(),
+            )
+            .await
             {
                 Ok(kv) => Some(Arc::new(kv)),
                 Err(e) => {
@@ -206,7 +211,10 @@ impl BrokerContext {
             bindings,
             atg,
             log_manager,
-            kv,
+            kv: local_partition
+                .as_ref()
+                .map(|store| broker_kv::PartitionClient::local(store.clone())),
+            local_partition,
             sub_router,
             publish_router,
             coordinator,
@@ -242,7 +250,7 @@ impl BrokerContext {
             let _ = h.await;
         }
         self.coordinator.stop().await;
-        if let Some(kv) = &self.kv
+        if let Some(kv) = &self.local_partition
             && let Err(e) = kv.close().await
         {
             warn!("failed to close broker KV: {e}");

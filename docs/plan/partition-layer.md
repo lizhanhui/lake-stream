@@ -8,8 +8,8 @@ MQTT retained messages are the first consumer. M6 and M7 are follow-up work, not
 An independent Partition Manager (PM) assigns ordered ranges to Partition Servers (PSs). A PS
 initially runs inside a broker and hosts multiple SlateDB instances, one per RangePartition.
 The broker is the front end. Sections 6–10 specify the target design, not features already shipped.
-M1 supplies the local engine. Its fixed hash routing and physical-shard transaction boundary
-are prototype choices, superseded by M1.5. Sizing and performance budgets still need validation.
+M1 supplies the local engine. M1.5 defines ordered ranges and logical transaction groups.
+Sizing and performance budgets still need validation.
 
 See the [WAL design](slatedb-wal.md) and [current adapter contract](../../components/slatedb-wal/README.md).
 This plan supersedes the earlier SQL shadow and migration proposal for this development branch.
@@ -115,8 +115,8 @@ reopen before L0 publication preserves acknowledged operations without replaying
 
 - Introduce `partition-api` and the ordered tuple codec. Move the M1 executor, codecs and binding
   lifecycle into `partition-server` as `PartitionStore`. Keep `broker-kv` as the internal client.
-- Replace hash-modulo admission with range membership. Scope conditional batches and receipts to
-  one logical partition key. Create fresh development generations; reject incompatible bindings.
+- Validate range membership and scope conditional batches and receipts to one logical partition
+  key. Verify the cluster, generation and range against the stored binding before opening the WAL.
 
 **Exit:** test ordered binary keys, exact boundaries, cross-group rejection even within a range,
 receipt isolation, revision continuity, and replay of the new format.
@@ -484,6 +484,10 @@ sharing only after reference tracking and cleanup are specified.
 | Topic filter spans a boundary or an owner moves between pages | Include the exact parent where required. Return complete results according to the scan contract or explicitly invalidate the cursor. |
 | Same command traces on MySQL and Raft | Equivalent map revisions, ownership decisions, conflict results and recoverable transition outcomes. |
 
-**Next implementation unit:** M1.5. Establish the ordered key and assignment types first, then
-move the existing local engine behind `PartitionStore`. Do not build RPCs around the M1 modulo
-routing contract or add PM state to the broker database.
+**M1.5 implementation:** [ordered partition API](../../components/partition-api/src/lib.rs),
+[local engine](../../components/partition-server/src/store.rs) and
+[broker client and recovery instructions](../../components/broker-kv/README.md). The client serves
+one externally isolated local range.
+
+**Next implementation unit:** M2.1 — independent Partition Manager and SQL backend. Keep PM
+state out of broker SQL and do not enable automatic ownership transfer at this stage.

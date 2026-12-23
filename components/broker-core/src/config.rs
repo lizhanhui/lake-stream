@@ -40,8 +40,8 @@ pub struct BoundBrokerPorts {
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct BrokerConfig {
-    /// Optional single-owner internal KV shard. No remote routing yet.
-    pub local_kv: Option<broker_kv::LocalConfig>,
+    /// Optional single-owner local range. No remote routing yet.
+    pub local_kv: Option<partition_server::LocalConfig>,
     /// Positive integer broker ID (`0` = auto-allocate on startup).
     pub broker_id: i32,
     /// Logical cluster identifier advertised in Kafka `MetadataResponse`.
@@ -462,8 +462,7 @@ mod tests {
             mode = "open"
             object_store_url = "file:///data/kv/shard-0"
             generation = "031e68b6-5fcd-4489-b1f0-7da08bc6a1c1"
-            shard_id = 0
-            shard_count = 1
+            range = { id = 17, table = 11, lower = { namespace = 1, key = [0, 255] } }
             replication_factor = 3
             max_in_flight = 1
             keepalive_ms = 86400000
@@ -471,8 +470,10 @@ mod tests {
         )
         .unwrap();
         let kv = cfg.local_kv.unwrap();
-        assert!(matches!(kv.mode, broker_kv::OpenMode::Open));
+        assert!(matches!(kv.mode, partition_server::OpenMode::Open));
         assert_eq!(kv.replication_factor, 3);
+        assert_eq!(kv.range.lower.unwrap().key.as_ref(), &[0, 255]);
+        assert!(kv.range.upper.is_none());
     }
 
     #[test]

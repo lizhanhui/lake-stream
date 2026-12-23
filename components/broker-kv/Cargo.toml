@@ -4,22 +4,16 @@ version = { workspace = true }
 edition = { workspace = true }
 rust-version = { workspace = true }
 license = { workspace = true }
-description = "Internal broker state on a single externally owned SlateDB shard"
+description = "Internal broker client for the partition layer"
 publish = false
 
 [dependencies]
-bytes = { workspace = true }
-object_store = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
-slatedb-wal = { path = "../slatedb-wal" }
-snafu = { workspace = true }
+partition-api = { path = "../partition-api" }
+
+[dev-dependencies]
+partition-server = { path = "../partition-server" }
+client = { path = "../client" }
+common = { path = "../common" }
 tokio = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true }
-
-[dev-dependencies]
-client = { path = "../client" }
-common = { path = "../common" }
-tempfile = { workspace = true }

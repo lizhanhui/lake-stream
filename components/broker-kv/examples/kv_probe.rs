@@ -1,7 +1,10 @@
 //! Run only via the disposable cluster harness; this probe seals a test stream.
-use broker_kv::{BrokerKvStore, Condition, Key, LocalConfig, Mutation, OpenMode};
+use broker_kv::{
+    Condition, Key, Mutation, PartitionClient, PartitionId, PartitionKey, RangePartition, TableId,
+};
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{Epoch, NodeState};
+use partition_server::{LocalConfig, OpenMode, PartitionStore};
 use std::{
     env, fs,
     path::PathBuf,
@@ -13,12 +16,12 @@ use uuid::Uuid;
 fn batch(i: u64) -> [Mutation; 2] {
     [
         Mutation::put(
-            Key::new(1, "route", format!("key/{i}")),
+            Key::new(TableId(11), 1, format!("key/{i}"), "value"),
             format!("value-{i}"),
         )
         .when(Condition::Absent),
         Mutation::put(
-            Key::new(2, "route", format!("key/{i}")),
+            Key::new(TableId(11), 1, format!("key/{i}"), "pair"),
             format!("pair-{i}"),
         ),
     ]
@@ -49,8 +52,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         object_store_url: url::Url::from_directory_path(&dir).unwrap().to_string(),
         generation,
-        shard_id: 0,
-        shard_count: 1,
+        range: RangePartition {
+            id: PartitionId(17),
+            table: TableId(11),
+            lower: Some(PartitionKey::new(1, "key/")),
+            upper: Some(PartitionKey::new(1, "key0")),
+        },
         replication_factor: rf.parse()?,
         max_in_flight: 5,
         keepalive_ms: 200,
@@ -69,19 +76,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!(Instant::now() < deadline, "extent nodes did not start");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let name = format!("broker-kv-0-{}", cfg.generation);
+    let name = cfg.stream_name();
     if recover {
         let stream = client.describe_stream_by_name(&name).await?;
         let epoch = Epoch(fs::read_to_string(dir.join("epoch"))?.parse()?);
         sm.seal(stream, epoch).await?;
+        let mut changed = cfg.clone();
+        changed.range.upper = None;
+        assert!(matches!(
+            PartitionStore::start(&changed, "kv-test", client.clone()).await,
+            Err(broker_kv::Error::Invalid { .. })
+        ));
+        changed = cfg.clone();
+        changed.generation = Uuid::new_v4().to_string();
+        assert!(matches!(
+            PartitionStore::start(&changed, "kv-test", client.clone()).await,
+            Err(broker_kv::Error::Invalid { .. })
+        ));
         assert!(
-            BrokerKvStore::start(&cfg, "other-cluster", client.clone())
+            PartitionStore::start(&cfg, "other-cluster", client.clone())
                 .await
                 .is_err()
         );
     }
-    let db = BrokerKvStore::start(&cfg, "kv-test", client.clone()).await?;
-    let key = Key::new(1, "route", "key/1");
+    let store = Arc::new(PartitionStore::start(&cfg, "kv-test", client.clone()).await?);
+    let db = PartitionClient::local(store.clone());
+    let key = Key::new(TableId(11), 1, "key/1", "value");
     if !recover {
         let stream = client.describe_stream_by_name(&name).await?;
         let (_, epoch, _) = client
@@ -89,10 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?;
         fs::write(dir.join("epoch"), epoch.0.to_string())?;
         for i in 1..=128 {
-            assert_eq!(
-                db.write_batch(Uuid::from_u128(i.into()), &batch(i)).await?,
-                i
-            );
+            assert_eq!(db.write_batch(Uuid::from_u128(1), &batch(i)).await?, i);
         }
         assert_eq!(
             db.compare_and_set(Uuid::from_u128(129), key, 1, "newer".into())
@@ -114,14 +131,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         assert_eq!(records[0].as_ref().unwrap().value, value);
         assert_eq!(records[1].as_ref().unwrap().value, format!("pair-{i}"));
-        assert_eq!(
-            db.write_batch(Uuid::from_u128(i.into()), &batch(i)).await?,
-            i
-        );
+        assert_eq!(db.write_batch(Uuid::from_u128(1), &batch(i)).await?, i);
     }
     assert_eq!(db.get(&key).await?.unwrap().value, "newer");
     assert_eq!(db.delete_if_version(Uuid::new_v4(), key, 129).await?, 130);
-    db.close().await?;
+    store.close().await?;
     println!("RF{rf}: recovered paired records, original retry results and monotonic revision 130");
     Ok(())
 }

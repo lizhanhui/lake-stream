@@ -1,46 +1,18 @@
-use super::{Condition, Error, Key, Mutation, Record, Result, invalid};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use partition_api::*;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use uuid::Uuid;
 
 // Separate record types so user scans never expose revisions or retry receipts.
-pub const REVISION: &[u8] = b"\x01R";
+pub const REVISION: &[u8] = &[ordered::VERSION, b'R'];
 const VALUE_HEADER: usize = 17;
 const FRAME_HEADER: usize = 52;
 const ROW_OVERHEAD: usize = 26;
 pub const MAX_KEYS: usize = 1024;
-pub const MAX_KEY_BYTES: usize = 16 * 1024;
-
-pub fn physical(namespace: u16, key: &[u8]) -> Bytes {
-    let mut b = BytesMut::with_capacity(4 + key.len());
-    b.extend_from_slice(b"\x01D");
-    b.put_u16(namespace);
-    b.extend_from_slice(key);
-    b.freeze()
-}
-
-pub fn key_bytes(key: &Key, shard: u32, count: u32) -> Result<Bytes> {
-    if key.key.is_empty() || key.key.len() > MAX_KEY_BYTES || key.route.len() > MAX_KEY_BYTES {
-        return Err(invalid("invalid key length"));
-    }
-    let expected = key.shard(count)?;
-    if expected != shard {
-        return Err(Error::WrongShard {
-            expected,
-            local: shard,
-        });
-    }
-    Ok(physical(key.namespace, &key.key))
-}
-
-pub fn successor(mut b: Vec<u8>) -> Bytes {
-    // The fixed version byte guarantees a finite upper bound, including for ff prefixes.
-    while b.last() == Some(&255) {
-        b.pop();
-    }
-    *b.last_mut().unwrap() += 1;
-    b.into()
+pub fn key_bytes(key: &Key, range: &RangePartition) -> Result<Bytes> {
+    range.check(key)?;
+    ordered::encode(key)
 }
 
 pub fn encode(value: &Bytes, revision: u64, expiry: Option<u64>) -> Bytes {
@@ -74,23 +46,29 @@ pub fn decode(mut b: Bytes, now: u64) -> Result<Option<Record>> {
     }))
 }
 
-pub fn receipt_key(id: Uuid) -> Bytes {
-    let mut b = BytesMut::from(&b"\x01I"[..]);
-    b.extend_from_slice(id.as_bytes());
-    b.freeze()
+pub struct Prepared {
+    pub keys: Vec<Bytes>,
+    pub receipt: Bytes,
+    pub digest: [u8; 32],
 }
 
 /// Preflight every row (including both metadata rows) before entering SlateDB.
-pub fn prepare(ops: &[Mutation], shard: u32, count: u32) -> Result<(Vec<Bytes>, [u8; 32])> {
+pub fn prepare(id: Uuid, ops: &[Mutation], range: &RangePartition) -> Result<Prepared> {
     if ops.is_empty() || ops.len() > MAX_KEYS {
         return Err(invalid("invalid batch size"));
     }
-    let mut budget = FRAME_HEADER + ROW_OVERHEAD * 2 + REVISION.len() + 8 + 18 + 40;
+    let first = &ops[0].key;
+    if ops.iter().any(|op| !first.same_group(&op.key)) {
+        return Err(Error::MixedGroups);
+    }
+    range.check(first)?;
+    let receipt = ordered::receipt(first, id)?;
+    let mut budget = FRAME_HEADER + ROW_OVERHEAD * 2 + REVISION.len() + 8 + receipt.len() + 40;
     let mut hash = Sha256::new();
     let mut seen = HashSet::new();
     let mut keys = Vec::with_capacity(ops.len());
     for op in ops {
-        let key = key_bytes(&op.key, shard, count)?;
+        let key = ordered::encode(&op.key)?;
         if !seen.insert(key.clone()) {
             return Err(invalid("duplicate key in batch"));
         }
@@ -107,10 +85,8 @@ pub fn prepare(ops: &[Mutation], shard: u32, count: u32) -> Result<(Vec<Bytes>, 
         if budget > slatedb_wal::MAX_FRAME_BYTES {
             return Err(invalid("batch exceeds WAL limit"));
         }
-        for field in [&key, &op.key.route] {
-            hash.update((field.len() as u64).to_be_bytes());
-            hash.update(field);
-        }
+        hash.update((key.len() as u64).to_be_bytes());
+        hash.update(&key);
         match op.condition {
             Condition::Any => hash.update([0]),
             Condition::Absent => hash.update([1]),
@@ -126,5 +102,9 @@ pub fn prepare(ops: &[Mutation], shard: u32, count: u32) -> Result<(Vec<Bytes>, 
         }
         keys.push(key);
     }
-    Ok((keys, hash.finalize().into()))
+    Ok(Prepared {
+        keys,
+        receipt,
+        digest: hash.finalize().into(),
+    })
 }

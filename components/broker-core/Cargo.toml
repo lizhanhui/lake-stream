@@ -34,6 +34,7 @@ urlencoding = { workspace = true }
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
 broker-kv = { path = "../broker-kv" }
+partition-server = { path = "../partition-server" }
 client = { path = "../client" }
 
 [features]
