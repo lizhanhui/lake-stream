@@ -12,6 +12,7 @@ pub(crate) struct Cursor {
     epoch: u64,
     seq: u64,
     page: VecDeque<StreamRecord>,
+    primary: Option<String>,
 }
 impl Cursor {
     pub(crate) fn new(wal: LakeWal, next: u64, end: Option<u64>, max_epoch: u64) -> Self {
@@ -23,6 +24,7 @@ impl Cursor {
             epoch: 0,
             seq: 0,
             page: VecDeque::new(),
+            primary: None,
         }
     }
 }
@@ -35,7 +37,7 @@ impl WalIterator for Cursor {
         while self.page.is_empty() {
             let high = match self.end {
                 Some(e) => e,
-                None => self.wal.log.tail().await?,
+                None => self.wal.log.poll_tail(&mut self.primary).await?,
             };
             if self.next >= high {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -137,7 +139,12 @@ impl WalGc for LakeWal {
             let required = match range.1 {
                 Bound::Included(x) => x,
                 Bound::Excluded(x) => x.saturating_sub(1),
-                Bound::Unbounded => continue,
+                // The latest manifest protects the compaction boundary even
+                // when its successor does not exist yet.
+                Bound::Unbounded => match range.0 {
+                    Bound::Included(x) | Bound::Excluded(x) => x,
+                    Bound::Unbounded => 0,
+                },
             };
             if required >= high {
                 return Err(WalError::WalTruncated(high));

@@ -66,13 +66,15 @@ impl Writer {
             status,
             listeners: vec![],
         })));
-        let (tx, rx) = mpsc::channel(4096);
+        let (tx, mut rx) = mpsc::channel(4096);
         let generation = wal.config.generation;
         let events = observer.clone();
         tokio::spawn(async move {
-            let result = drain(wal, epoch, rx, &events, &notify).await;
+            let result = drain(wal, epoch, &mut rx, &events, &notify).await;
             let reason = result.err().unwrap_or(WalError::Closed);
+            // Publish before waking senders blocked on slots or byte permits.
             publish(&events, &notify, |s| s.closed_reason = Some(reason));
+            drop(rx);
         });
         Self {
             observer,
@@ -107,10 +109,17 @@ fn publish(
     notify.send_replace(status);
 }
 
+fn is_sequence_rejection(result: &Result<u64>) -> bool {
+    use common::errors::StorageError;
+    matches!(result, Err(WalError::Unavailable(e)) if matches!(
+        e.downcast_ref::<StorageError>(), Some(StorageError::OutOfOrderSequence { .. })
+    ))
+}
+
 async fn drain(
     wal: LakeWal,
     epoch: i16,
-    mut rx: mpsc::Receiver<Item>,
+    rx: &mut mpsc::Receiver<Item>,
     events: &Observer,
     notify: &watch::Sender<WalStatus>,
 ) -> Result<()> {
@@ -139,8 +148,17 @@ async fn drain(
             biased;
             // Only ordered completions return retry credits. A later ACK must
             // neither advance durability nor evict an unresolved earlier entry.
-            Some(result) = requests.next(), if !requests.is_empty() => {
-                let (group, size): (Vec<Item>, usize) = result?;
+            Some(completion) = requests.next(), if !requests.is_empty() => {
+                let (group, size, base, result): (Vec<Item>, usize, i32, Result<u64>) = completion;
+                // Independent client retries can reorder after reconnect. At
+                // retirement every predecessor is known durable, so retry one
+                // explicit sequence rejection with exactly the original identity.
+                if wal.config.max_in_flight > 1 && is_sequence_rejection(&result) {
+                    let frames = group.iter().map(|i| i.bytes.clone()).collect();
+                    log.append(group[0].id, epoch, base, frames, None).await?;
+                } else {
+                    result?;
+                }
                 outstanding -= group.len();
                 let last = group.last().unwrap();
                 publish(events, notify, |s| {
@@ -159,11 +177,19 @@ async fn drain(
                 // A dropped signal (e.g. a connection retry) is not proof
                 // of enqueue. Drain requests already issued before resuming.
                 blocked = sent.is_err();
-                gate=None;
+                gate = None;
                 continue;
             }
-            item = async { match pending.take() {Some(i)=>Some(i),None=>rx.recv().await} }, if can_send => {
-                let Some(item) = item else {closed=true;continue};
+            item = async {
+                match pending.take() {
+                    Some(item) => Some(item),
+                    None => rx.recv().await,
+                }
+            }, if can_send => {
+                let Some(item) = item else {
+                    closed = true;
+                    continue;
+                };
                 item
             }
         };
@@ -192,8 +218,8 @@ async fn drain(
         };
         requests.push_back(async move {
             let frames = group.iter().map(|i| i.bytes.clone()).collect();
-            log.append(group[0].id, epoch, base, frames, signal).await?;
-            Ok::<_, WalError>((group, size))
+            let result = log.append(group[0].id, epoch, base, frames, signal).await;
+            (group, size, base, result)
         });
     }
 }
@@ -243,6 +269,9 @@ impl WalWriter for Writer {
         Ok(())
     }
     async fn flush(&mut self) -> Result<WalFlushResult> {
+        if let Some(reason) = &self.observer.0.lock().status.closed_reason {
+            return Err(reason.clone());
+        }
         let wal_id = self.reserved;
         let mut progress = self.progress.clone();
         let completion = Box::pin(async move {

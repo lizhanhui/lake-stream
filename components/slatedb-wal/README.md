@@ -34,7 +34,17 @@ remove the header, preventing reopen.
 - Offset 0 is a permanent binding, not a WAL file. Positive stream offsets equal WAL file IDs.
   Unlike the initial plan, each writer opens with an empty fence file. Data frames each encode
   one SlateDB sequence and all its rows, with generation, epoch, ID, timestamps, tags and CRC32.
-  Reject frames over 1 MiB; configure the native journal and RPC limits for framing overhead.
+  **Validate batch sizes before `Db::write`.** An oversized frame fails `WalWriter::append` and
+  terminates the current SlateDB instance, not just the offending write. Reopen after resolving
+  outstanding writes. For a conservative estimate, allow 52 bytes per frame plus 26 bytes per row
+  and all key/value bytes. Stay within `MAX_FRAME_BYTES` (1 MiB) and the native RPC/journal limits.
+- Empty fences use the offset assigned by Lake Stream. The decoder accepts earlier empty fences
+  with stale lower-bound positions, but data positions must match exactly. **Upgrade every reader
+  before the first new writer opens.** Older readers reject the zero position in new fences.
+- With pipelining, client retries can arrive out of order after a disconnect or primary change.
+  For an explicit `OutOfOrderSequence`, the adapter retries the identical request once after
+  all predecessors succeed. Repeated rejection, fencing or an unresolved error closes the writer.
+  No later success can advance durability across that failure. Reconcile outcomes before retrying.
 - A 16 MiB, 4,096-slot FIFO groups entries into RPCs. `Config::max_in_flight` sets a runtime
   RPC limit from 1 (default) to 5. The producer retains five **sequenced entries**, not five
   arbitrary groups: all outstanding requests combined may use at most five entries. A group of
