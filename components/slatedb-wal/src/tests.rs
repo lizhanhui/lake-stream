@@ -35,16 +35,38 @@ impl Log for Fake {
             })
             .collect())
     }
-    async fn append(&self, start: u64, _: i16, _: i32, frames: Vec<Bytes>) -> Result<()> {
-        if let Some(g) = &self.gate {
+    async fn append(
+        &self,
+        start: u64,
+        _: i16,
+        _: i32,
+        frames: Vec<Bytes>,
+        enqueued: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> Result<()> {
+        if let Some(signal) = enqueued {
+            let _ = signal.send(());
+        }
+        if let Some(g) = &self.gate
+            && start == 1
+        {
             g.notified().await;
         }
-        if self.fail {
+        if self.fail && start == 1 {
             return Err(WalError::Fenced);
         }
         let mut e = self.entries.lock();
-        assert_eq!(e.len() as u64, start);
-        e.extend(frames);
+        if self.gate.is_some() {
+            // Model a delayed ACK for the first RPC. Later RPCs can
+            // complete first; retain their assigned offsets, not ACK order.
+            let end = start as usize + frames.len();
+            if e.len() < end {
+                e.resize(end, Bytes::new());
+            }
+            e[start as usize..end].clone_from_slice(&frames);
+        } else {
+            assert_eq!(e.len() as u64, start);
+            e.extend(frames);
+        }
         Ok(())
     }
     async fn trim_offset(&self) -> Result<u64> {
@@ -277,4 +299,67 @@ async fn changed_binding_and_missing_checkpoint_fail_closed() {
     wal.config.replication_factor = 3;
     wal.config.generation += 1;
     assert!(wal.verify().await.is_err());
+}
+
+#[tokio::test]
+async fn pipeline_holds_credits_and_durability_behind_first_ack() {
+    for fail in [false, true] {
+        let (mut wal, log) = fixture(Fake {
+            gate: Some(Notify::new()),
+            fail,
+            ..Default::default()
+        });
+        wal.config.max_in_flight = 5;
+        let mut writer = writer::Writer::new(wal, 1, 0, 0);
+        // Queue one at a time so the first five entries occupy five RPCs.
+        for i in 1..=5 {
+            writer.append(&[row(i)]).await.unwrap();
+            tokio::task::yield_now().await;
+            if i > 1 {
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    while log.tail().await.unwrap() != i + 1 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("later RPC must complete before the first ACK");
+            }
+        }
+        writer.append(&[row(6)]).await.unwrap();
+        let mut flush = writer.flush().await.unwrap().completion;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), &mut flush)
+                .await
+                .is_err()
+        );
+        assert_eq!(writer.status().unwrap().last_flushed_wal_id, 0);
+        assert_eq!(
+            log.tail().await.unwrap(),
+            6,
+            "sixth entry must not evict the first"
+        );
+        log.gate.as_ref().unwrap().notify_one();
+        let result = tokio::time::timeout(Duration::from_secs(1), flush)
+            .await
+            .unwrap();
+        if fail {
+            assert!(matches!(result, Err(WalError::Fenced)));
+            assert_eq!(writer.status().unwrap_err().last_flushed_wal_id, 0);
+            assert_eq!(log.tail().await.unwrap(), 6);
+            assert!(writer.close().await.is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(writer.status().unwrap().last_flushed_seq, Some(6));
+            writer.close().await.unwrap();
+        }
+    }
+}
+
+#[test]
+fn reject_invalid_pipeline_limits() {
+    let mut config = Config::new("pipeline", 123);
+    for n in [0, 6] {
+        config.max_in_flight = n;
+        assert!(config.validate().is_err());
+    }
 }

@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--probe', type=Path, default=Path('target/release/examples/wal_probe'))
     parser.add_argument('--rf', type=int, choices=[1, 2, 3], default=3)
     parser.add_argument('--samples', type=int, default=2000)
+    parser.add_argument("--depth", type=int, default=1)
+    parser.add_argument("--in-flight", type=int, choices=range(1, 6), default=1)
     parser.add_argument('--bench-only', action='store_true')
     parser.add_argument('--storage-class', choices=['journal_s3', 's3', 'memory'], default='journal_s3')
     args = parser.parse_args()
@@ -67,6 +69,8 @@ journal_io_depth=16
             subprocess.run([args.probe.resolve(), mode, address,
                             root / ('bench' if mode == 'bench' else 'crash'),
                             str(args.rf), args.storage_class, str(count), '1024'],
+                           env=dict(os.environ, WAL_DEPTH=str(args.depth),
+                                    WAL_IN_FLIGHT=str(args.in_flight)),
                            check=True, timeout=120)
 
         try:

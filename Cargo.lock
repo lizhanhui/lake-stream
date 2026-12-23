@@ -4184,6 +4184,7 @@ dependencies = [
  "client",
  "common",
  "crc32fast",
+ "futures-util",
  "parking_lot 0.13.0",
  "slatedb",
  "tokio",
