@@ -1,0 +1,94 @@
+# SlateDB WAL on Lake Stream
+
+`slatedb-wal` is a Lake Stream workspace member. It uses the native Rust client and the same
+idempotent producer machinery as Kafka, without the broker or Kafka wire protocol. SlateDB is
+pinned to the Git revision exposing its custom WAL traits. Use the `slatedb_wal::slatedb`
+re-export to avoid mixing types from different builds. See the [design review](../../docs/plan/slatedb-wal.md).
+
+## Use and deployment requirements
+
+**One externally serialized writer, one dedicated stream per fresh database generation.**
+Use `Config::new(name, nonzero_generation)` with a unique 128-bit generation. Set
+`replication_factor` and `storage_class` before provisioning. Default: RF3 `JournalS3`.
+`S3` and `Memory` require `allow_volatile = true`: a successful wait in those modes can mean
+replicated RAM only. Never select them for a power-loss guarantee. `Memory` eviction can also
+remove the header, preventing reopen.
+
+1. Create an `Arc<ClusterClient>` and call `LakeWal::create(client, config)` once. Persist the
+   exact config, returned `stream_id()`, cluster and SlateDB database path as one binding before
+   accepting requests. Recover partial provisioning explicitly; never replace a missing stream.
+2. After isolating the prior owner and resolving any interrupted Lake Stream epoch, use
+   `LakeWal::open(client, config, id)` on restart. This verifies the name, numeric ID, generation,
+   declared RF and class against the original stream header. It does not independently attest
+   current physical replica placement. Protect the binding from administrative changes.
+3. Install `Db::builder(path, store).with_wal_writer(Box::new(wal.clone()))`. Keep WAL enabled.
+   Supply `Arc::new(wal.clone())` to `with_wal_reader` on independent readers and `with_wal_gc`
+   on the GC builder. Use the same backend on every open. Clone and deletion via `WalAdmin` are
+   unsupported; do not let default object-store WAL tools manage the database.
+4. Await `WriteHandle::await_durable()` before reporting success. On an unknown outcome, recover
+   before issuing new work. Application retries across sessions still need operation IDs. Close
+   cleanly when possible. See [the runnable example](examples/wal_probe.rs).
+
+## Format and safety limits
+
+- Offset 0 is a permanent binding, not a WAL file. Positive stream offsets equal WAL file IDs.
+  Unlike the initial plan, each writer opens with an empty fence file. Data frames each encode
+  one SlateDB sequence and all its rows, with generation, epoch, ID, timestamps, tags and CRC32.
+  Reject frames over 1 MiB; configure the native journal and RPC limits for framing overhead.
+- A 16 MiB, 4,096-slot FIFO groups up to five entries per RPC, with one RPC outstanding. ACKs
+  must cover the expected range. Failed requests close the writer without advancing the prefix.
+  Producer ID 1 is reserved on this private stream. Epoch 0 creates the header. The SlateDB writer
+  epoch becomes a checked signed 16-bit producer epoch. Sequence 0 fences; data starts at 1.
+  Reopen before signed 32-bit sequence exhaustion. Migrate before epoch 32,768. The native retry
+  window is finite and producer state can expire. Epoch checks do not fence the manifest and WAL
+  atomically. Do not enable automatic writer takeover or allow alternate producers.
+- Recovery snapshots an active primary's committed tail, appends the fence and verifies the new
+  tail. It streams complete frames from `replay_after_wal_id + 1` through the fence. Reads are
+  primary-bounded on mutable extents. Gaps, foreign frames and sequence regressions fail closed.
+- Retention is deliberately **retain all**. Set SM `metadata_retention_secs = 0` and disable bucket
+  expiry. `WalGc` checks the header and bounded references but never deletes history, including in
+  dry runs. `unreferenced_through` is an advisory floor, not deletion authority. The native client
+  lacks conditional prefix trim. Monitor growth and stop before exhausting capacity. Local journal
+  ring reuse after extent upload is independent of logical WAL retention.
+
+## Verification
+
+Run from the repository root with `flatc` on PATH. The local harness needs Linux journal support,
+Python 3, temporary disk space and the two release server binaries. It creates isolated loopback
+processes, a single-node Raft SM, temporary journal files and a filesystem object store.
+
+```sh
+cargo test --locked -p slatedb-wal
+cargo build --release --locked --bin stream-manager --bin extent-node
+cargo build --release --locked -p slatedb-wal --example wal_probe
+for rf in 1 2 3; do
+  python3 components/slatedb-wal/tests/local_cluster.py --rf "$rf" --samples 2000
+done
+```
+
+Use `--bench-only --storage-class s3` or `memory` to test weaker modes. For non-default Cargo
+target directories override `--probe` and `--servers`. The harness intentionally kills only its
+own extent-node processes. The `recover` probe explicitly seals the old epoch. Run it only on
+these disposable streams, never against an existing shared database.
+
+## Observed local results (2026-12-23)
+
+One release-mode run per RF, all processes on one host. The seed process submitted groups of 16
+writes and awaited all 128 two-key batches. Retrying the last five entries returned their original
+positions. An older producer epoch was rejected. Neither changed the tail. The writer exited without
+closing while the extent was mutable. The harness checked that there were no local SlateDB SSTs,
+killed all extent-node processes, preserved their journals and restarted them. All 384 acknowledged
+batches across the three runs were recovered and all three new writers obtained a post-restart ACK.
+This simulation keeps SM running. It does not test a physical power cut or destroyed disks.
+
+The separate timing phase used 2,000 sequential one-key writes per RF, each with a 1 KiB value,
+from `Db::write` submission through `await_durable`. No broker, remote network or external S3.
+
+| JournalS3 RF | writes/s | p50 ms | p95 ms | p99 ms | p99.9 ms |
+|---|---:|---:|---:|---:|---:|
+| 1 | 1299.1 | 0.720 | 1.040 | 1.350 | 5.761 |
+| 2 | 1263.1 | 0.734 | 1.063 | 1.629 | 7.004 |
+| 3 | 1264.6 | 0.727 | 1.082 | 1.802 | 7.128 |
+
+These are smoke measurements, not production SLOs. The p99.9 estimate has very few samples.
+RF2 `S3` and `Memory` also completed 100 benchmark-only writes each; these are weaker ACKs.
