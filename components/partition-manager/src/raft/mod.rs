@@ -1,0 +1,121 @@
+mod log;
+mod network;
+mod state;
+use crate::{Command, Outcome, Result, View};
+use openraft::{SnapshotPolicy, async_runtime::WatchReceiver, raft::ReadPolicy};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use tokio::{net::TcpListener, task::JoinHandle};
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    pub id: u64,
+    pub addr: String,
+}
+impl std::fmt::Display for Peer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}@{}", self.id, self.addr)
+    }
+}
+openraft::declare_raft_types!(pub C:
+    D=Command, R=Outcome, NodeId=u64, Node=Peer,
+    LeaderId=openraft::impls::leader_id_std::LeaderId<u64,u64>,
+);
+type Node = openraft::Raft<C, state::Machine>;
+pub struct Store {
+    node: Node,
+    machine: state::Machine,
+    listener: JoinHandle<()>,
+}
+impl Store {
+    pub async fn start(
+        cluster: String,
+        id: u64,
+        peers: Vec<Peer>,
+        dir: PathBuf,
+        bootstrap: bool,
+    ) -> Result<Self> {
+        let mut members = BTreeMap::new();
+        let mut addresses = std::collections::BTreeSet::new();
+        for peer in peers {
+            if peer.id == 0
+                || !addresses.insert(peer.addr.clone())
+                || members.insert(peer.id, peer).is_some()
+            {
+                return Err("invalid PM peers".into());
+            }
+        }
+        let local = members.get(&id).ok_or("PM node absent from peer list")?;
+        if bootstrap && members.keys().next() != Some(&id) {
+            return Err("only the smallest voter ID can bootstrap".into());
+        }
+        let socket = TcpListener::bind(&local.addr).await?;
+        let db = log::Disk(Arc::new(rocksdb::DB::open_default(dir)?));
+        let identity = (cluster.clone(), id, members.clone());
+        match db.read::<(String, u64, BTreeMap<u64, Peer>)>(b"pm_identity")? {
+            Some(prior) if prior != identity => {
+                return Err("PM directory belongs to a different group or voter".into());
+            }
+            Some(_) => (),
+            None => {
+                if db.0.iterator(rocksdb::IteratorMode::Start).next().is_some() {
+                    return Err("unrecognized PM directory".into());
+                }
+                db.put(b"pm_identity", &identity).await?;
+            }
+        }
+        let cfg = openraft::Config {
+            cluster_name: format!("lake-pm-{cluster}"),
+            heartbeat_interval: 100,
+            election_timeout_min: 350,
+            election_timeout_max: 700,
+            snapshot_policy: SnapshotPolicy::LogsSinceLast(128),
+            max_in_snapshot_log_to_keep: 16,
+            max_payload_entries: 8,
+            enable_pre_vote: Some(true),
+            ..Default::default()
+        }
+        .validate()?;
+        let machine = state::Machine::new(db.clone());
+        let node = Node::new(
+            id,
+            Arc::new(cfg),
+            network::Network(cluster.clone()),
+            db,
+            machine.clone(),
+        )
+        .await?;
+        let listener = tokio::spawn(network::listen(socket, node.clone(), cluster, id));
+        let store = Self {
+            node,
+            machine,
+            listener,
+        };
+        if bootstrap && !store.node.is_initialized().await? {
+            store.node.initialize(members).await?;
+        }
+        Ok(store)
+    }
+    pub async fn view(&self) -> Result<View> {
+        let term = self.node.metrics().borrow_watched().current_term;
+        self.node.ensure_linearizable(ReadPolicy::ReadIndex).await?;
+        let catalog = self.machine.image()?.catalog;
+        if term != self.node.metrics().borrow_watched().current_term {
+            return Err("PM term changed".into());
+        }
+        Ok(View { term, catalog })
+    }
+    pub async fn execute(&self, cmd: Command) -> Result<Outcome> {
+        Ok(self.node.client_write(cmd).await?.data)
+    }
+    pub async fn stop(&self) -> Result<()> {
+        self.listener.abort();
+        self.node.shutdown().await?;
+        Ok(())
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.listener.abort();
+    }
+}

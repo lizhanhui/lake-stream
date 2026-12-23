@@ -121,14 +121,16 @@ reopen before L0 publication preserves acknowledged operations without replaying
 **Exit:** test ordered binary keys, exact boundaries, cross-group rejection even within a range,
 receipt isolation, revision continuity, and replay of the new format.
 
-### M2.1 — Partition Manager and SQL backend
+### M2.1 — Partition Manager with MySQL and OpenRaft + RocksDB
 
 - Build the independent PM binary, backend-neutral commands, PS registration, map snapshots and
-  conditional assignments. Implement MySQL/OceanBase first in the PM's own initial V1 schema.
-- Bootstrap one table with explicit static ranges. Keep pending assignments out of serving routes.
+  conditional assignments. Choose either a dedicated initial V1 MySQL schema or a separate PM
+  OpenRaft group with its own peers, RocksDB log, state machine and snapshots. No dual writes.
+- Bootstrap explicit static ranges and keep pending assignments out of serving routes.
 
-**Exit:** two PM candidates select one controller. Map updates reject gaps, overlaps and stale
-terms. A new leader can resume a partially completed operation from durable state.
+**Exit:** run the same command history on both backends. Reject gaps, overlaps, stale terms and
+conflicting requests. Recover an unfinished assignment across leader loss. Verify Raft snapshot
+installation and replay preserve assignment epochs, retry outcomes and map revisions.
 
 ### M2.2 — Multi-partition PS and internal client
 
@@ -145,14 +147,6 @@ terms. A new leader can resume a partially completed operation from durable stat
 **Exit:** two brokers see the same acknowledged state through local and remote paths. Dropped
 replies, duplicated requests, stale routes, overload and unavailable owners have explicit outcomes.
 Use fixed owners and at least two ranges. Verify warm calls bypass PM. No automated takeover yet.
-
-### M2.3 — Independent OpenRaft and RocksDB backend
-
-- Implement the same PM commands using a separate Raft group, log, state machine, peer set,
-  snapshot directory and RocksDB domain. No shared SM log or cross-backend dual writes.
-
-**Exit:** run the same assignment and recovery histories against both PM backends. Verify leader
-changes, snapshot installation and replay do not resurrect old grants or regress map revisions.
 
 ### M3 — Ownership, transfer and recovery
 
@@ -252,7 +246,7 @@ limits. Passing M5 is not proof of unlimited retention, automatic takeover or ha
 
 ## 5. Implementation order and deferred work
 
-Deliver M1, M1.5, M2.1–M2.3, then M3–M5. Capture the SQL reference workload before removing retained SQL.
+Deliver M1, M1.5, M2.1–M2.2, then M3–M5. Capture the SQL reference workload before removing retained SQL.
 Before M2, settle RPC framing and shard sizing. Before M3, review ownership transitions and the
 specific mechanism that excludes the old writer. Before M4, review the retained command state
 machine, wildcard scan semantics and large-object lifetime. These decisions do not expand scope.
@@ -489,5 +483,10 @@ sharing only after reference tracking and cleanup are specified.
 [broker client and recovery instructions](../../components/broker-kv/README.md). The client serves
 one externally isolated local range.
 
-**Next implementation unit:** M2.1 — independent Partition Manager and SQL backend. Keep PM
-state out of broker SQL and do not enable automatic ownership transfer at this stage.
+**M2.1 implementation:** [Partition Manager](../../components/partition-manager/README.md) selects
+MySQL or an independent OpenRaft + RocksDB group. For static assignments the logical metadata
+records in section 8 share one bounded, atomically persisted catalog. A PM leader change does not
+change the serving PS. The PM does not yet issue PS leases or move assigned ranges.
+
+**Next implementation unit:** M2.2 — multi-partition PS and internal client. Use fixed owners;
+keep automatic transfer disabled until M3 establishes cross-store exclusion.

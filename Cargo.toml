@@ -13,6 +13,7 @@ members = [
     "components/extent-node",
     "components/stream-manager",
     "components/partition-api",
+    "components/partition-manager",
     "components/partition-server",
     "components/broker-kv",
     "components/broker-core",
