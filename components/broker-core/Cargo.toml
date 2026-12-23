@@ -33,6 +33,7 @@ uuid = { workspace = true }
 urlencoding = { workspace = true }
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
+broker-kv = { path = "../broker-kv" }
 client = { path = "../client" }
 
 [features]

@@ -40,6 +40,8 @@ pub struct BoundBrokerPorts {
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct BrokerConfig {
+    /// Optional single-owner internal KV shard. No remote routing yet.
+    pub local_kv: Option<broker_kv::LocalConfig>,
     /// Positive integer broker ID (`0` = auto-allocate on startup).
     pub broker_id: i32,
     /// Logical cluster identifier advertised in Kafka `MetadataResponse`.
@@ -195,6 +197,7 @@ pub struct BrokerConfig {
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
+            local_kv: None,
             broker_id: 0,
             cluster_id: "lake-stream-cluster".to_string(),
             bind_ip: "0.0.0.0".to_string(),
@@ -449,6 +452,28 @@ impl fmt::Debug for BrokerConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_kv_requires_explicit_configuration() {
+        assert!(BrokerConfig::default().local_kv.is_none());
+        let cfg: BrokerConfig = toml::from_str(
+            r#"
+            [local_kv]
+            mode = "open"
+            object_store_url = "file:///data/kv/shard-0"
+            generation = "031e68b6-5fcd-4489-b1f0-7da08bc6a1c1"
+            shard_id = 0
+            shard_count = 1
+            replication_factor = 3
+            max_in_flight = 1
+            keepalive_ms = 86400000
+        "#,
+        )
+        .unwrap();
+        let kv = cfg.local_kv.unwrap();
+        assert!(matches!(kv.mode, broker_kv::OpenMode::Open));
+        assert_eq!(kv.replication_factor, 3);
+    }
 
     #[test]
     fn debug_redacts_secrets() {

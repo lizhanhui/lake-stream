@@ -12,6 +12,7 @@ members = [
     "components/journal",
     "components/extent-node",
     "components/stream-manager",
+    "components/broker-kv",
     "components/broker-core",
     "components/protocol-kafka",
     "components/protocol-mqtt",

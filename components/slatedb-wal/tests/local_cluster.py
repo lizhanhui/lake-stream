@@ -25,7 +25,10 @@ def main():
     parser.add_argument("--in-flight", type=int, choices=range(1, 6), default=1)
     parser.add_argument('--bench-only', action='store_true')
     parser.add_argument('--storage-class', choices=['journal_s3', 's3', 'memory'], default='journal_s3')
+    parser.add_argument("--kv-probe", type=Path, help="run broker KV recovery instead of WAL benchmarks")
     args = parser.parse_args()
+    if args.kv_probe and args.bench_only:
+        parser.error("--kv-probe requires the restart scenario")
     if not args.bench_only and args.storage_class != 'journal_s3':
         parser.error('power-loss simulation requires journal_s3')
     with tempfile.TemporaryDirectory(prefix='wal-test-') as tmp:
@@ -67,6 +70,10 @@ journal_io_depth=16
 
         def probe(mode, count):
             assert all(proc.poll() is None for proc in children)
+            if args.kv_probe:
+                subprocess.run([args.kv_probe.resolve(), mode, address, root / "crash", str(args.rf)],
+                               check=True, timeout=120)
+                return
             env = dict(os.environ, WAL_DEPTH=str(args.depth),
                        WAL_IN_FLIGHT=str(args.in_flight),
                        WAL_KEEPALIVE_MS='200')
@@ -96,7 +103,7 @@ rpc_addr="{address}"
             time.sleep(2)
             if not args.bench_only:
                 probe('seed', 128)
-                if any((root / 'crash' / 'db').rglob('*.sst')):
+                if any((root / "crash").rglob('*.sst')):
                     raise RuntimeError('unexpected local SST before crash')
                 for en in ens:
                     en.kill()
@@ -106,7 +113,8 @@ rpc_addr="{address}"
                 nodes()
                 time.sleep(3)
                 probe('recover', 128)
-            probe('bench', args.samples)
+            if not args.kv_probe:
+                probe("bench", args.samples)
         except Exception:
             for path in root.glob('*.log'):
                 print(path.name, '\n'.join(path.read_text(errors='replace').splitlines()[-5:]))
