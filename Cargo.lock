@@ -320,6 +320,7 @@ dependencies = [
  "mysql_async",
  "papaya",
  "parking_lot 0.13.0",
+ "partition-server",
  "quanta",
  "refinery",
  "serde",
@@ -339,16 +340,10 @@ dependencies = [
 name = "broker-kv"
 version = "0.28.0"
 dependencies = [
- "bytes",
  "client",
  "common",
- "object_store",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "slatedb-wal",
- "snafu",
- "tempfile",
+ "partition-api",
+ "partition-server",
  "tokio",
  "url",
  "uuid",
@@ -2995,6 +2990,35 @@ dependencies = [
  "redox_syscall 0.9.5",
  "smallvec",
  "windows-link 0.2.1",
+]
+
+[[package]]
+name = "partition-api"
+version = "0.28.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "serde",
+ "snafu",
+ "uuid",
+]
+
+[[package]]
+name = "partition-server"
+version = "0.28.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "object_store",
+ "partition-api",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "slatedb-wal",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
 ]
 
 [[package]]

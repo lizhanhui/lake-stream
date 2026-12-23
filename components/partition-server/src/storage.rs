@@ -1,5 +1,6 @@
-use super::{BrokerKvStore, Error, Result, invalid, storage_error};
+use super::{Error, PartitionStore, Result, invalid, storage_error};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
+use partition_api::{RangePartition, ordered};
 use serde::{Deserialize, Serialize};
 use slatedb_wal::{
     ClusterClient, Config, LakeWal, StreamId,
@@ -15,50 +16,50 @@ pub enum OpenMode {
     Open,
 }
 
-/// Single-owner settings. The configured object prefix belongs to one shard only.
+/// Single-owner settings. The configured object prefix belongs to one range only.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalConfig {
     pub mode: OpenMode,
     pub object_store_url: String,
     pub generation: String,
-    pub shard_id: u32,
-    pub shard_count: u32,
+    pub range: RangePartition,
     pub replication_factor: u8,
     pub max_in_flight: usize,
     pub keepalive_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Binding {
     version: u8,
     cluster: String,
     generation: String,
-    shard_id: u32,
-    shard_count: u32,
+    range: RangePartition,
     replication_factor: u8,
     stream_id: u32,
 }
 
 impl LocalConfig {
+    pub fn stream_name(&self) -> String {
+        format!("partition-{}-{}", self.range.id.0, self.generation)
+    }
+
     fn wal_config(&self, cluster: &str) -> Result<Config> {
+        self.range.validate()?;
         if cluster.is_empty()
-            || self.shard_id >= self.shard_count
             || self.replication_factor == 0
             || !(1..=5).contains(&self.max_in_flight)
             || self.keepalive_ms == 0
         {
-            return Err(invalid("invalid cluster, shard or WAL parameters"));
+            return Err(invalid("invalid cluster or WAL parameters"));
         }
         let generation =
             Uuid::parse_str(&self.generation).map_err(|_| invalid("generation must be a UUID"))?;
         if generation.is_nil() || generation.to_string() != self.generation {
             return Err(invalid("use a nonzero canonical UUID"));
         }
-        let mut wal = Config::new(
-            format!("broker-kv-{}-{generation}", self.shard_id),
-            generation.as_u128(),
-        );
+        let mut wal = Config::new(self.stream_name(), generation.as_u128());
         wal.replication_factor = self.replication_factor;
         wal.max_in_flight = self.max_in_flight;
         wal.producer_keepalive = Duration::from_millis(self.keepalive_ms);
@@ -66,18 +67,17 @@ impl LocalConfig {
     }
     fn binding(&self, cluster: &str, id: u32) -> Binding {
         Binding {
-            version: 1,
+            version: ordered::VERSION,
             cluster: cluster.to_owned(),
             generation: self.generation.clone(),
-            shard_id: self.shard_id,
-            shard_count: self.shard_count,
+            range: self.range.clone(),
             replication_factor: self.replication_factor,
             stream_id: id,
         }
     }
 }
 
-impl BrokerKvStore {
+impl PartitionStore {
     /// The caller must isolate prior owners before either provisioning or reopening.
     pub async fn start(
         config: &LocalConfig,
@@ -102,7 +102,7 @@ impl BrokerKvStore {
             return Err(invalid("a dedicated object prefix is required"));
         }
         let store: Arc<dyn ObjectStore> = store.into();
-        let root = prefix.join("broker-kv-v1");
+        let root = prefix.join("partition");
         let binding_path = root.clone().join("binding.json");
         let db_path = root.clone().join("db");
         let admin = AdminBuilder::new(db_path.clone(), store.clone()).build();
@@ -147,10 +147,10 @@ impl BrokerKvStore {
                     .map_err(storage_error)?;
                 let binding: Binding =
                     serde_json::from_slice(&raw).map_err(|_| Error::Corrupt {
-                        reason: "invalid shard binding",
+                        reason: "invalid partition binding",
                     })?;
                 if binding != config.binding(cluster, binding.stream_id) {
-                    return Err(invalid("shard binding mismatch"));
+                    return Err(invalid("partition binding mismatch"));
                 }
                 LakeWal::open(client, wal_config, StreamId(binding.stream_id))
                     .await
@@ -168,7 +168,7 @@ impl BrokerKvStore {
             .build()
             .await
             .map_err(storage_error)?;
-        Self::from_db(db, config.shard_id, config.shard_count).await
+        Self::from_db(db, config.range.clone()).await
     }
 }
 async fn put_new(store: &Arc<dyn ObjectStore>, key: &Path, binding: &Binding) -> Result<()> {

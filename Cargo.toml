@@ -12,6 +12,8 @@ members = [
     "components/journal",
     "components/extent-node",
     "components/stream-manager",
+    "components/partition-api",
+    "components/partition-server",
     "components/broker-kv",
     "components/broker-core",
     "components/protocol-kafka",
