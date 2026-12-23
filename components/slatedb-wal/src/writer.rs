@@ -197,18 +197,22 @@ async fn drain(
             }
             // No pending group or in-flight RPC; a ready user write or close wins.
             _ = tokio::time::sleep(wal.config.producer_keepalive), if requests.is_empty() => {
-                let id = {
+                let (id, next) = {
                     let mut state = events.0.lock();
                     // Admission may have raced the timer after rx.recv() was polled.
                     if rx.is_closed() || state.reserved != state.status.last_flushed_wal_id {
                         continue;
                     }
-                    state.reserved = state.reserved.checked_add(1)
+                    let id = state
+                        .reserved
+                        .checked_add(1)
                         .ok_or_else(|| invalid("WAL exhausted"))?;
-                    state.reserved
+                    let next = sequence
+                        .checked_add(1)
+                        .ok_or_else(|| invalid("producer sequence exhausted; reopen writer"))?;
+                    state.reserved = id;
+                    (id, next)
                 };
-                let next = sequence.checked_add(1)
-                    .ok_or_else(|| invalid("producer sequence exhausted; reopen writer"))?;
                 let empty = codec::fence(wal.config.generation, epoch as u64);
                 log.append(id, epoch, sequence, vec![empty], None).await?;
                 sequence = next;
