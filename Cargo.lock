@@ -3004,6 +3004,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "partition-manager"
+version = "0.28.0"
+dependencies = [
+ "futures-util",
+ "openraft",
+ "partition-api",
+ "rocksdb",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "sqlx",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+ "uuid",
+]
+
+[[package]]
 name = "partition-server"
 version = "0.28.0"
 dependencies = [

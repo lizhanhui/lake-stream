@@ -1,0 +1,23 @@
+[package]
+name = "partition-manager"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+partition-api = { path = "../partition-api" }
+openraft.workspace = true
+rocksdb.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+futures-util.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

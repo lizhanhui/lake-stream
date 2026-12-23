@@ -98,7 +98,7 @@ impl RangePartition {
 }
 
 /// Routing identity, not a lease. A move changes the owner and epoch, not the binding.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Assignment {
     pub range: RangePartition,
     pub generation: Uuid,
