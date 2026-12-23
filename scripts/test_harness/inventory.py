@@ -72,6 +72,7 @@ class HostSpec:
     nic: str = "eth0"
     availability_zone: str = ""
     placement_group: str = ""
+    cloud_vendor: str = ""
     work_dir: str = "/tmp/lake-stream-harness"
     node_id: str = ""
     raft_node_id: int = 0
@@ -198,6 +199,7 @@ class ClusterInventory:
     driver_host: str
     default_backend: str = "mysql"
     cargo_target_dir: str = ""
+    cloud_vendor: str = ""
     source_path: str = ""
 
     def stream_managers(self) -> list[HostSpec]:
@@ -454,6 +456,7 @@ def parse_inventory_dict(
     default_work_dir = str(cluster_tbl.get("work_dir", "/tmp/lake-stream-harness"))
     default_nic = str(cluster_tbl.get("default_nic", "eth0"))
     default_blade_bin = str(cluster_tbl.get("blade_bin", "blade"))
+    default_cloud_vendor = str(cluster_tbl.get("cloud_vendor", "")).strip()
 
     hosts: list[HostSpec] = []
     next_raft_id = 1
@@ -486,6 +489,7 @@ def parse_inventory_dict(
                 nic=str(entry.get("nic", default_nic)),
                 availability_zone=str(entry.get("availability_zone", "")),
                 placement_group=str(entry.get("placement_group", "")),
+                cloud_vendor=str(entry.get("cloud_vendor", default_cloud_vendor)).strip(),
                 work_dir=str(entry.get("work_dir", default_work_dir)),
                 node_id=str(entry.get("node_id", "")),
                 raft_node_id=raft_id,
@@ -553,6 +557,7 @@ def parse_inventory_dict(
         driver_host=driver_host,
         default_backend=str(cluster_tbl.get("default_backend", "mysql")),
         cargo_target_dir=str(cluster_tbl.get("cargo_target_dir", "")),
+        cloud_vendor=default_cloud_vendor,
         source_path=source_path,
     )
     inv.validate()

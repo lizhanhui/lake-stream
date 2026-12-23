@@ -245,6 +245,7 @@ def render_extent_node_toml(
         f"node_id = {_toml_str(host.effective_node_id)}",
         f"availability_zone = {_toml_str(host.availability_zone)}",
         f"placement_group = {_toml_str(host.placement_group)}",
+        f"cloud_vendor = {_toml_str(host.cloud_vendor or inv.cloud_vendor)}",
         'bind_ip = "0.0.0.0"',
         f"port = {host.en_port}",
         f"advertise_ip = {_toml_str(host.advertise_ip)}",

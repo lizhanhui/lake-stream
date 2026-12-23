@@ -163,6 +163,7 @@ class InventoryAndConfigTests(unittest.TestCase):
         )
         parsed_en = tomllib.loads(en_toml)
         self.assertEqual(parsed_en["node_id"], "en-tx1")
+        self.assertEqual(parsed_en["cloud_vendor"], "")
         self.assertEqual(len(parsed_en["stream_manager_addrs"]), 3)
         self.assertEqual(parsed_en["s3_namespace"], "ns-run1-a1")
         self.assertNotIn("journal_path", parsed_en)
