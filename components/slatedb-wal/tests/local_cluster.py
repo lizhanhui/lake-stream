@@ -26,7 +26,10 @@ def main():
     parser.add_argument('--bench-only', action='store_true')
     parser.add_argument('--storage-class', choices=['journal_s3', 's3', 'memory'], default='journal_s3')
     parser.add_argument("--kv-probe", type=Path, help="run broker KV recovery instead of WAL benchmarks")
+    parser.add_argument("--partition-probe", type=Path, help="exercise two brokers and a disposable PM")
     args = parser.parse_args()
+    if args.partition_probe and (args.bench_only or args.kv_probe):
+        parser.error("--partition-probe is a standalone scenario")
     if args.kv_probe and args.bench_only:
         parser.error("--kv-probe requires the restart scenario")
     if not args.bench_only and args.storage_class != 'journal_s3':
@@ -101,6 +104,12 @@ rpc_addr="{address}"
             time.sleep(2)
             ens = nodes()
             time.sleep(2)
+            if args.partition_probe:
+                import secrets
+                subprocess.run([args.partition_probe.resolve(), address, root, str(args.rf)],
+                               env=dict(os.environ, PS_TEST_KEY=secrets.token_hex(32)),
+                               check=True, timeout=120)
+                return
             if not args.bench_only:
                 probe('seed', 128)
                 if any((root / "crash").rglob('*.sst')):

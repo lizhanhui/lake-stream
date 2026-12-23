@@ -38,7 +38,7 @@ enum Backend {
     Mysql(mysql::Store),
     Raft(raft::Store),
 }
-pub struct Manager(Backend);
+pub struct Manager(Backend, String);
 impl Manager {
     pub async fn start(config: Config) -> Result<Self> {
         let cluster = match &config {
@@ -47,34 +47,38 @@ impl Manager {
         if cluster.is_empty() || cluster.len() > 128 {
             return Err("invalid PM cluster name".into());
         }
-        Ok(Self(match config {
-            Config::Mysql {
-                cluster,
-                url_env,
-                lease_ms,
-            } => {
-                if !(500..=60000).contains(&lease_ms) {
-                    return Err("lease_ms must be 500..60000".into());
-                }
-                Backend::Mysql(
-                    mysql::Store::start(
-                        cluster,
-                        &std::env::var(url_env)?,
-                        Duration::from_millis(lease_ms),
+        let name = cluster.clone();
+        Ok(Self(
+            match config {
+                Config::Mysql {
+                    cluster,
+                    url_env,
+                    lease_ms,
+                } => {
+                    if !(500..=60000).contains(&lease_ms) {
+                        return Err("lease_ms must be 500..60000".into());
+                    }
+                    Backend::Mysql(
+                        mysql::Store::start(
+                            cluster,
+                            &std::env::var(url_env)?,
+                            Duration::from_millis(lease_ms),
+                        )
+                        .await?,
                     )
-                    .await?,
-                )
-            }
-            Config::Raft {
-                cluster,
-                node_id,
-                peers,
-                data_dir,
-                bootstrap,
-            } => Backend::Raft(
-                raft::Store::start(cluster, node_id, peers, data_dir, bootstrap).await?,
-            ),
-        }))
+                }
+                Config::Raft {
+                    cluster,
+                    node_id,
+                    peers,
+                    data_dir,
+                    bootstrap,
+                } => Backend::Raft(
+                    raft::Store::start(cluster, node_id, peers, data_dir, bootstrap).await?,
+                ),
+            },
+            name,
+        ))
     }
     pub async fn view(&self) -> Result<View> {
         match &self.0 {
@@ -101,12 +105,15 @@ impl Manager {
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
+    Directory { cluster: String },
+    Publish { cluster: String, command: Command },
     View,
     Map,
     Execute(Command),
 }
 #[derive(Serialize, Deserialize)]
 pub enum Reply {
+    Directory(Directory),
     View(View),
     Map(PartitionMap),
     Outcome(Outcome),
@@ -128,6 +135,9 @@ pub async fn serve(socket: tokio::net::TcpListener, pm: std::sync::Arc<Manager>)
                         Request::View=>pm.view().await.map(Reply::View),
                         Request::Map=>pm.view().await.map(|v|Reply::Map(v.catalog.map)),
                         Request::Execute(cmd)=>pm.execute(cmd).await.map(Reply::Outcome),
+                        Request::Directory{cluster} if cluster==pm.1=>pm.view().await.map(|v|Reply::Directory(Directory{term:v.term,map:v.catalog.map,pending:v.catalog.pending})),
+                        Request::Publish{cluster,command} if cluster==pm.1 && matches!(command.change,Change::Ready{..})=>pm.execute(command).await.map(Reply::Outcome),
+                        _=>Ok(Reply::Unavailable),
                     }.unwrap_or(Reply::Unavailable);
                     wire::send(&mut io,&reply,4*1024*1024).await
                 }));

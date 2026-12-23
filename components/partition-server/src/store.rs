@@ -46,7 +46,7 @@ impl PartitionStore {
             other => {
                 let _ = db.close().await;
                 return Err(other.err().unwrap_or(Error::Corrupt {
-                    reason: "invalid revision",
+                    reason: "invalid revision".into(),
                 }));
             }
         };
@@ -91,23 +91,7 @@ impl Partition for PartitionStore {
         self.get_at(&key, now_ms()?).await
     }
     async fn multi_get(&self, keys: &[Key]) -> Result<Vec<Option<Record>>> {
-        if keys.len() > codec::MAX_KEYS {
-            return Err(invalid("too many keys"));
-        }
-        let _guard = self.lock().await?;
-        let now = now_ms()?;
-        let mut result = Vec::with_capacity(keys.len());
-        let mut bytes = 0;
-        for key in keys {
-            let k = codec::key_bytes(key, &self.range)?;
-            let record = self.get_at(&k, now).await?;
-            bytes += record.as_ref().map_or(0, |r| r.value.len());
-            if bytes > 4 * 1024 * 1024 {
-                return Err(invalid("multi-get response exceeds 4 MiB"));
-            }
-            result.push(record);
-        }
-        Ok(result)
+        self.multi_get_at(keys, now_ms()?).await
     }
     /// Request IDs are unique within a logical group. Retry the same mutations in the same order.
     async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> Result<u64> {
@@ -126,7 +110,7 @@ impl Partition for PartitionStore {
         if let Some(mut saved) = read(&self.db, &receipt).await? {
             if saved.len() != 40 {
                 return Err(Error::Corrupt {
-                    reason: "invalid request receipt",
+                    reason: "invalid request receipt".into(),
                 });
             }
             if saved.split_to(32).as_ref() != digest {
@@ -181,6 +165,40 @@ impl Partition for PartitionStore {
     }
 
     async fn scan(&self, query: Query, limit: PageLimit, cursor: Option<Cursor>) -> Result<Page> {
+        let local = match cursor {
+            None => None,
+            Some(Cursor::Local(c)) => Some(c),
+            _ => return Err(Error::StaleCursor),
+        };
+        self.scan_at(query, limit, local, now_ms()?).await
+    }
+}
+impl PartitionStore {
+    pub(crate) async fn multi_get_at(&self, keys: &[Key], now: u64) -> Result<Vec<Option<Record>>> {
+        if keys.len() > codec::MAX_KEYS {
+            return Err(invalid("too many keys"));
+        }
+        let _guard = self.lock().await?;
+        let mut result = Vec::with_capacity(keys.len());
+        let mut bytes = 0;
+        for key in keys {
+            let k = codec::key_bytes(key, &self.range)?;
+            let record = self.get_at(&k, now).await?;
+            bytes += record.as_ref().map_or(0, |r| r.value.len());
+            if bytes > 4 * 1024 * 1024 {
+                return Err(invalid("multi-get response exceeds 4 MiB"));
+            }
+            result.push(record);
+        }
+        Ok(result)
+    }
+    pub(crate) async fn scan_at(
+        &self,
+        query: Query,
+        limit: PageLimit,
+        cursor: Option<LocalCursor>,
+        read_time: u64,
+    ) -> Result<Page> {
         let span = ordered::bounds(&query, &self.range)?;
         if !(1..=codec::MAX_KEYS).contains(&limit.items)
             || !(1..=4 * 1024 * 1024).contains(&limit.bytes)
@@ -198,12 +216,12 @@ impl Partition for PartitionStore {
                 c
             }
             Some(_) => return Err(Error::StaleCursor),
-            None => Cursor {
+            None => LocalCursor {
                 instance: self.instance,
                 revision: state.revision,
                 resume: span.start,
                 query,
-                read_time: now_ms()?,
+                read_time,
             },
         };
         let opts = ScanOptions {
@@ -232,7 +250,7 @@ impl Partition for PartitionStore {
                     pos.resume = kv.key;
                     return Ok(Page {
                         rows,
-                        next: Some(pos),
+                        next: Some(Cursor::Local(pos)),
                     });
                 }
                 remaining -= cost;
@@ -244,7 +262,7 @@ impl Partition for PartitionStore {
         }
         Ok(Page {
             rows,
-            next: (pos.resume < span.end).then_some(pos),
+            next: (pos.resume < span.end).then_some(Cursor::Local(pos)),
         })
     }
 }

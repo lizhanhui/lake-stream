@@ -62,10 +62,13 @@ synchronous write batch. Authoritative views require a successful `ReadIndex` ba
 ## Control protocol
 
 One length-prefixed JSON request and response per TCP connection (unsigned 32-bit big-endian
-length). The [request and reply types](src/lib.rs) and [command types](src/model.rs) are internal.
+length). The [request and reply types](src/lib.rs) and [command types](../partition-api/src/control.rs) are internal.
 `View` returns the controller term and full catalog for reconciliation; `Map` returns the current
 layout and only published routes. On `Unavailable` or an ambiguous connection failure, try another
 configured PM candidate. No automatic forwarding. Read the current term before proposing work.
+Brokers use `Directory` to read the term, map and provisional assignments for the named PM cluster.
+`Publish` accepts only a matching cluster and a `Ready` command. Both use the same leader checks
+as administrative requests. See [broker configuration](../broker-kv/README.md).
 
 1. `Bootstrap` installs a table's complete ordered half-open range cover with explicit storage
    generations and unique binding prefixes. Missing outer infinities, gaps and overlaps fail.

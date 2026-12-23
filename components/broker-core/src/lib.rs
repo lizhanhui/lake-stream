@@ -9,6 +9,7 @@ pub mod errors;
 pub mod mesh;
 pub mod metadata;
 pub mod metrics;
+pub mod partition;
 pub mod producer;
 pub mod publish;
 pub mod record_batch;
@@ -68,9 +69,9 @@ pub struct BrokerContext {
     pub bindings: Arc<BindingStore>,
     pub atg: Arc<AdaptiveTrieGeneralization>,
     pub log_manager: Arc<PartitionLogManager>,
-    /// Local only. Do not use as a cluster-wide authority.
+    /// Internal client; configured for a single local range or PM routing.
     pub kv: Option<broker_kv::PartitionClient>,
-    local_partition: Option<Arc<partition_server::PartitionStore>>,
+    local_partition: Option<partition::Engine>,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,
     pub coordinator: Arc<GroupCoordinator>,
@@ -157,26 +158,16 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
-        let local_partition = if let Some(local) = &config.local_kv {
-            match partition_server::PartitionStore::start(
-                local,
-                &config.cluster_id,
-                cluster_client.clone(),
-            )
-            .await
-            {
-                Ok(kv) => Some(Arc::new(kv)),
-                Err(e) => {
-                    mesh.stop().await;
-                    registry.stop().await;
-                    return Err(crate::errors::InternalSnafu {
-                        message: format!("cannot start broker KV: {e}"),
-                    }
-                    .build());
+        let (kv, local_partition) = match partition::start(&config, cluster_client.clone()).await {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                mesh.stop().await;
+                registry.stop().await;
+                return Err(crate::errors::InternalSnafu {
+                    message: format!("cannot start broker KV: {e}"),
                 }
+                .build());
             }
-        } else {
-            None
         };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
@@ -211,9 +202,7 @@ impl BrokerContext {
             bindings,
             atg,
             log_manager,
-            kv: local_partition
-                .as_ref()
-                .map(|store| broker_kv::PartitionClient::local(store.clone())),
+            kv,
             local_partition,
             sub_router,
             publish_router,

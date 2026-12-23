@@ -51,7 +51,7 @@ pub fn encode(key: &Key) -> Result<Bytes> {
 
 pub fn decode(mut raw: Bytes) -> Result<Key> {
     let malformed = || Error::Corrupt {
-        reason: "invalid ordered data key",
+        reason: "invalid ordered data key".into(),
     };
     if raw.len() < 10 || raw.get_u8() != VERSION || raw.get_u8() != DATA {
         return Err(malformed());

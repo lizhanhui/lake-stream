@@ -36,7 +36,7 @@ impl PartitionKey {
 }
 
 /// The atomic group is (table, partition). Row bytes include the adapter's row kind.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Key {
     pub table: TableId,
     pub partition: PartitionKey,

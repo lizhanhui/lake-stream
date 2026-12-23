@@ -488,5 +488,10 @@ MySQL or an independent OpenRaft + RocksDB group. For static assignments the log
 records in section 8 share one bounded, atomically persisted catalog. A PM leader change does not
 change the serving PS. The PM does not yet issue PS leases or move assigned ranges.
 
-**Next implementation unit:** M2.2 — multi-partition PS and internal client. Use fixed owners;
-keep automatic transfer disabled until M3 establishes cross-store exclusion.
+**M2.2 implementation:** [broker wiring](../../components/broker-core/src/partition.rs),
+[range host](../../components/partition-server/src/host.rs) and
+[cached client](../../components/broker-kv/src/router.rs). Assignments are fixed and externally
+isolated. Distributed scans visit one intersecting range per page. The PM is not on the warm path.
+
+**Next implementation unit:** M3 — ownership, transfer and recovery. Do not enable automatic
+transfer until cross-store exclusion has been demonstrated.
