@@ -43,8 +43,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "1".into())
         .parse::<usize>()?;
     cfg.max_in_flight = in_flight;
-    if mode == "recover" {
-        cfg.producer_keepalive = Duration::from_millis(200);
+    if let Ok(ms) = env::var("WAL_KEEPALIVE_MS") {
+        cfg.producer_keepalive = Duration::from_millis(ms.parse()?);
     }
     let client = Arc::new(ClusterClient::new(vec![addr.clone()]));
     let sm = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await?;
@@ -107,48 +107,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await?
             .await_durable()
             .await?;
-        // Same producer ID on a business stream: only this WAL should stay live.
-        let business = client
-            .create_stream(
-                &format!("business-{generation}"),
-                rf.parse()?,
-                StorageClass::JournalS3,
-                common::types::TimestampType::LogAppendTime,
-                common::types::ExtentPolicy::default(),
-            )
-            .await?;
-        client
-            .wait_stream_ready(business, Duration::from_secs(10))
-            .await?;
-        let business_entry = |base_sequence| client::AppendEntryInput {
-            payload: bytes::Bytes::from_static(b"ordinary"),
-            offset_span: 1,
-            timestamp_ms: 0,
-            sequence: Some(common::types::EntrySequence {
-                producer_id: 1,
-                producer_epoch: 1,
-                base_sequence,
-            }),
-        };
-        client
-            .append_entries(business, &[business_entry(0)], None)
-            .await?;
-        let before = client.query_primary_offset(id).await?;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(client.query_primary_offset(id).await? > before);
-        assert!(matches!(
+        if let Ok(idle_ms) = env::var("WAL_IDLE_CHECK_MS") {
+            let idle_ms = idle_ms.parse::<u64>()?;
+            // Same producer ID on a business stream: only this WAL should stay live.
+            let business = client
+                .create_stream(
+                    &format!("business-{generation}"),
+                    rf.parse()?,
+                    StorageClass::JournalS3,
+                    common::types::TimestampType::LogAppendTime,
+                    common::types::ExtentPolicy::default(),
+                )
+                .await?;
             client
-                .append_entries(business, &[business_entry(1)], None)
-                .await,
-            Err(common::errors::StorageError::UnknownProducerId { .. })
-        ));
-        db.put(b"after-idle", b"active")
-            .await?
-            .await_durable()
-            .await?;
-        println!(
-            "recovered {count} acknowledged two-key batches; post-idle WAL ACK ok; ordinary producer expired"
-        );
+                .wait_stream_ready(business, Duration::from_secs(10))
+                .await?;
+            let business_entry = |base_sequence| client::AppendEntryInput {
+                payload: bytes::Bytes::from_static(b"ordinary"),
+                offset_span: 1,
+                timestamp_ms: 0,
+                sequence: Some(common::types::EntrySequence {
+                    producer_id: 1,
+                    producer_epoch: 1,
+                    base_sequence,
+                }),
+            };
+            client
+                .append_entries(business, &[business_entry(0)], None)
+                .await?;
+            let before = client.query_primary_offset(id).await?;
+            tokio::time::sleep(Duration::from_millis(idle_ms)).await;
+            assert!(client.query_primary_offset(id).await? > before);
+            assert!(matches!(
+                client
+                    .append_entries(business, &[business_entry(1)], None)
+                    .await,
+                Err(common::errors::StorageError::UnknownProducerId { .. })
+            ));
+            db.put(b"after-idle", b"active")
+                .await?
+                .await_durable()
+                .await?;
+            println!(
+                "recovered {count} acknowledged two-key batches; post-idle WAL ACK ok; ordinary producer expired"
+            );
+        } else {
+            println!("recovered {count} acknowledged two-key batches; post-restart ACK ok");
+        }
     } else {
         let mut samples = Vec::with_capacity(count);
         let begin = Instant::now();

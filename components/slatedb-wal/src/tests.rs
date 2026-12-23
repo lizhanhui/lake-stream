@@ -669,4 +669,9 @@ fn reject_invalid_pipeline_limits() {
         config.max_in_flight = n;
         assert!(config.validate().is_err());
     }
+    config.max_in_flight = 1;
+    config.producer_keepalive = Duration::ZERO;
+    assert!(config.validate().is_err());
+    config.producer_keepalive = Duration::from_millis(1);
+    config.validate().unwrap();
 }

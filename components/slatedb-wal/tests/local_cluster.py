@@ -67,11 +67,15 @@ journal_io_depth=16
 
         def probe(mode, count):
             assert all(proc.poll() is None for proc in children)
+            env = dict(os.environ, WAL_DEPTH=str(args.depth),
+                       WAL_IN_FLIGHT=str(args.in_flight),
+                       WAL_KEEPALIVE_MS='200')
+            if mode == 'recover':
+                env['WAL_IDLE_CHECK_MS'] = '1500'
             subprocess.run([args.probe.resolve(), mode, address,
                             root / ('bench' if mode == 'bench' else 'crash'),
                             str(args.rf), args.storage_class, str(count), '1024'],
-                           env=dict(os.environ, WAL_DEPTH=str(args.depth),
-                                    WAL_IN_FLIGHT=str(args.in_flight)),
+                           env=env,
                            check=True, timeout=120)
 
         try:

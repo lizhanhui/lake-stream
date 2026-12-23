@@ -9,7 +9,7 @@
 ## Follow-up verification
 
 The original findings below describe the reviewed revisions. The fixes are in
-[`components/slatedb-wal`](../components/slatedb-wal/README.md).
+[`components/slatedb-wal`](../../components/slatedb-wal/README.md).
 
 | Finding | Resolution |
 |---|---|
@@ -23,10 +23,13 @@ The original findings below describe the reviewed revisions. The fixes are in
 | 9–10 | Added race, retry, dropped-signal, terminal flush and range regressions; expanded macro formatting. |
 | 11 | Drop the cached tailer primary route after 50 consecutive idle polls (~1 s) so an asymmetrically partitioned old primary cannot stall a live tailer. |
 | 12 | Set `blocked = true` on a pipelined `OutOfOrderSequence` retry so remaining in-flight requests drain before dispatching new RPCs. |
+| 13 | Pass `WAL_KEEPALIVE_MS=200` for all `local_cluster.py` probe modes and gate the 1.5 s business-stream expiry check on `WAL_IDLE_CHECK_MS`. |
+| 14 | Added unit test coverage for `Config::validate()` rejecting `producer_keepalive == Duration::ZERO`. |
+| 15 | Validate `sequence.checked_add(1)` before mutating `state.reserved` in the keepalive branch. |
 
-Verification: 17 Rust tests passed, including a simulated append between tail observation and
-fencing followed by another reopen, stale-primary idle route refresh, and pipeline drain after
-sequence rejection. Strict Clippy and `rustfmt --check` passed. With five in-flight RPCs, RF1/2/3
+Verification: 19 Rust tests passed, including racing-fence reopen, stale-primary idle route
+refresh, pipeline drain across early and late enqueue signals, idle keepalive serialization, and
+config validation. Strict Clippy and `rustfmt --check` passed. With five in-flight RPCs, RF1/2/3
 `JournalS3` recovered all 384 acknowledged two-key batches after extent-process kills with disks
 intact. This is not a physical power cut or a proof of automatic cross-store fencing.
 
@@ -166,3 +169,21 @@ intact. This is not a physical power cut or a proof of automatic cross-store fen
 - **Location:** `components/slatedb-wal/src/writer.rs:151-174` (`drain`)
 - **Detail:** When `is_sequence_rejection(&result)` triggers an ordered retry for a failed request while later requests from the same disrupted pipeline are still pending inside `requests`, `blocked` remained `false`. Once the retried request retired (`requests.len() < max_in_flight` and `outstanding < WINDOW`), `drain` could dispatch a fresh request ahead of still-retrying successors, causing avoidable cascading `OutOfOrderSequence` rejections.
 - **Fix:** Set `blocked = true` inside the `is_sequence_rejection(&result)` branch so `drain` finishes retiring the remaining in-flight pipeline before issuing new RPCs; `if requests.is_empty()` already clears `blocked = false` immediately when the pipeline drains.
+
+### 13. Test harness expiry coupling (`76a4239` follow-up)
+
+- **Locations:** `components/slatedb-wal/tests/local_cluster.py:62, 68-75`, `components/slatedb-wal/examples/wal_probe.rs:46-48, 110-150`
+- **Detail:** `local_cluster.py` sets `producer_id_expiration_ms=1000` for all phases (`seed`, `recover`, `bench`), while `wal_probe` lowered `producer_keepalive` to 200 ms only in `recover` (leaving `seed` and `bench` on the 24-hour default). In addition, `wal_probe recover` unconditionally asserted `UnknownProducerId` on a `business-*` stream after 1.5 s, failing if invoked manually against a default 7-day cluster.
+- **Fix:** Read `WAL_KEEPALIVE_MS` across all probe modes and gate the business-stream expiry check on `WAL_IDLE_CHECK_MS`. Have `local_cluster.py` pass `WAL_KEEPALIVE_MS=200` to every probe and `WAL_IDLE_CHECK_MS=1500` to `recover`.
+
+### 14. Missing validation unit test for zero `producer_keepalive` (`76a4239` follow-up)
+
+- **Locations:** `components/slatedb-wal/src/lib.rs:72-74`, `components/slatedb-wal/src/tests.rs`
+- **Detail:** `Config::validate()` rejects `producer_keepalive.is_zero()`, but no unit test exercised that branch.
+- **Fix:** Extend `reject_invalid_pipeline_limits` to verify `Duration::ZERO` is rejected and a positive keepalive passes validation.
+
+### 15. Keepalive checks sequence overflow after mutating `state.reserved` (`76a4239` follow-up)
+
+- **Location:** `components/slatedb-wal/src/writer.rs:199-216` (`drain`)
+- **Detail:** The idle keepalive branch incremented `state.reserved` before checking `sequence.checked_add(1)`. Although benign because `drain` immediately fails and publishes `closed_reason = Some(DataError)`, checking both overflows before mutating `state.reserved` keeps the failure state cleaner.
+- **Fix:** Validate both `state.reserved.checked_add(1)` and `sequence.checked_add(1)` before updating `state.reserved`.
