@@ -2,17 +2,26 @@
 //!
 //! This adapter requires external ownership serialization. Producer epochs are
 //! a second line of defense, not a replacement for a cross-store lease.
+//!
+//! Check batch sizes before submitting writes. An encoded frame larger than
+//! [`MAX_FRAME_BYTES`] fails `WalWriter::append` and shuts down the current
+//! SlateDB instance, not just the offending operation. Budget 52 bytes plus
+//! 26 bytes per row and all key and value bytes (both timestamps present).
 mod codec;
 mod replay;
 mod writer;
 pub use replay::unreferenced_through;
 pub use slatedb;
+/// Maximum encoded WAL batch size including framing and CRC.
+pub const MAX_FRAME_BYTES: usize = codec::MAX_FRAME;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use client::AppendEntryInput;
 pub use client::ClusterClient;
-use common::types::{EntrySequence, ExtentPolicy, Offset, StreamRecord, TimestampType};
+use common::types::{
+    EntrySequence, ExtentPolicy, ExtentState, Offset, StreamRecord, TimestampType,
+};
 pub use common::types::{StorageClass, StreamId};
 use slatedb::wal::{WalError, WriterInit, WriterInitResult, WriterManifest};
 use std::sync::Arc;
@@ -40,6 +49,8 @@ pub struct Config {
     /// Explicit opt-in: S3 and Memory ACKs do not guarantee power-loss safety.
     pub allow_volatile: bool,
     /// Outstanding native RPC limit (1..=5); not part of the persisted binding.
+    /// With pipelining, client retries can reorder on failover. Sequence
+    /// rejections are retried once in order; a persistent error closes the WAL.
     pub max_in_flight: usize,
 }
 impl Config {
@@ -74,6 +85,9 @@ impl Config {
 #[async_trait]
 trait Log: Send + Sync {
     async fn tail(&self) -> Result<u64>;
+    async fn poll_tail(&self, _primary: &mut Option<String>) -> Result<u64> {
+        self.tail().await
+    }
     async fn page(&self, start: u64, count: u32) -> Result<Vec<StreamRecord>>;
     async fn append(
         &self,
@@ -82,8 +96,18 @@ trait Log: Send + Sync {
         sequence: i32,
         frames: Vec<Bytes>,
         enqueued: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> Result<()>;
+    ) -> Result<u64>;
     async fn trim_offset(&self) -> Result<u64>;
+}
+
+fn read_limit(state: ExtentState, end: u64, high: Offset) -> Result<u64> {
+    match state {
+        ExtentState::Mutable => Ok(high.0),
+        // A cold read can be served by a node whose local watermark lags
+        // the immutable extent's authoritative exclusive end.
+        ExtentState::Immutable | ExtentState::Flushed => Ok(end),
+        ExtentState::Unspecified => Err(invalid("unknown extent state")),
+    }
 }
 
 struct Native {
@@ -93,8 +117,17 @@ struct Native {
 #[async_trait]
 impl Log for Native {
     async fn tail(&self) -> Result<u64> {
-        // ClusterClient::query_primary_offset can fall back to SM metadata.
-        // Never use that fallback to delimit recovery on a mutable extent.
+        self.poll_tail(&mut None).await
+    }
+    async fn poll_tail(&self, primary: &mut Option<String>) -> Result<u64> {
+        // Cache the route only for a live tailer. Recovery must resolve it
+        // afresh, and must never fall back to a potentially stale SM offset.
+        if let Some(addr) = primary.as_deref()
+            && let Ok(en) = self.client.get_extent_node_client(addr).await
+            && let Ok(high) = en.query_primary_offset(self.id).await
+        {
+            return Ok(high.0);
+        }
         let (_, _, addr) = self
             .client
             .wait_stream_ready(self.id, Duration::from_secs(15))
@@ -105,11 +138,12 @@ impl Log for Native {
             .get_extent_node_client(&addr)
             .await
             .map_err(unavailable)?;
-        Ok(en
+        let high = en
             .query_primary_offset(self.id)
             .await
-            .map_err(unavailable)?
-            .0)
+            .map_err(unavailable)?;
+        *primary = Some(addr);
+        Ok(high.0)
     }
     async fn page(&self, start: u64, count: u32) -> Result<Vec<StreamRecord>> {
         let info = self
@@ -122,7 +156,11 @@ impl Log for Native {
             .read_extent_bounded(self.id, &info, Offset(start), count, 4 << 20)
             .await
             .map_err(unavailable)?;
-        if rows.iter().any(|r| r.offset.0 >= high.0) {
+        let limit = read_limit(info.state, info.end_offset, high)?;
+        if rows
+            .iter()
+            .any(|r| r.offset.0 >= limit || r.offset_span != 1)
+        {
             return Err(invalid("read exceeded committed watermark"));
         }
         Ok(rows)
@@ -134,7 +172,7 @@ impl Log for Native {
         sequence: i32,
         frames: Vec<Bytes>,
         enqueued: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let items: Vec<_> = frames
             .into_iter()
             .enumerate()
@@ -157,14 +195,17 @@ impl Log for Native {
                 common::errors::StorageError::InvalidProducerEpoch { .. } => WalError::Fenced,
                 other => unavailable(other),
             })?;
-        if ack.base_offset.0 != start
+        // Only a writer fence may move forward relative to the observed tail.
+        let fence = epoch > 0 && sequence == 0;
+        if ack.base_offset.0 < start
+            || (!fence && ack.base_offset.0 != start)
             || ack.entry_count as usize != items.len()
             || ack.offset_span != ack.entry_count
             || ack.trim_offset != 0
         {
             return Err(invalid("unexpected ACK offset, span or retention floor"));
         }
-        Ok(())
+        Ok(ack.base_offset.0)
     }
     async fn trim_offset(&self) -> Result<u64> {
         self.client
@@ -236,8 +277,11 @@ impl LakeWal {
             return Err(WalError::WalTruncated(0));
         }
         let header = self.log.page(0, 1).await?;
-        if !matches!(&header[..],[r] if r.offset.0==0 && r.offset_span==1 && r.payload==codec::header(&self.config,self.id.0))
-        {
+        if !matches!(
+            &header[..],
+            [r] if r.offset.0 == 0 && r.offset_span == 1
+                && r.payload == codec::header(&self.config, self.id.0)
+        ) {
             return Err(invalid("missing or mismatched stream header"));
         }
         Ok(())
@@ -258,20 +302,21 @@ impl WriterInit for LakeWal {
         if next <= state.replay_after_wal_id() || next < state.next_wal_sst_id() {
             return Err(WalError::WalTruncated(next));
         }
-        let end = next
-            .checked_add(1)
-            .ok_or_else(|| invalid("WAL exhausted"))?;
-        // Empty file, like SlateDB's own fence. This also bumps the native
-        // producer epoch before the first user batch. Do not truncate epochs.
-        self.log
+        // The old producer may still commit before the server accepts our
+        // epoch bump. Include that suffix in replay, not just the initial tail.
+        let fence_id = self
+            .log
             .append(
                 next,
                 token,
                 0,
-                vec![codec::fence(self.config.generation, epoch, next)],
+                vec![codec::fence(self.config.generation, epoch)],
                 None,
             )
             .await?;
+        let end = fence_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("WAL exhausted"))?;
         manifest.refresh().await?;
         if manifest.epoch() != epoch || self.log.tail().await? != end {
             return Err(WalError::Fenced);
@@ -287,7 +332,7 @@ impl WriterInit for LakeWal {
             wal_writer: Box::new(writer::Writer::new(
                 self.clone(),
                 token,
-                next,
+                fence_id,
                 state.last_l0_seq(),
             )),
         })

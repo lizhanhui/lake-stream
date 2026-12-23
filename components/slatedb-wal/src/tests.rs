@@ -13,6 +13,132 @@ struct Fake {
     entries: Mutex<Vec<Bytes>>,
     gate: Option<Notify>,
     fail: bool,
+    drop_signal: bool,
+    race_fence: bool,
+    reject_second: bool,
+    attempts: Mutex<Vec<Attempt>>,
+    started: Notify,
+}
+type Attempt = (u64, i16, i32, Vec<Bytes>);
+
+#[tokio::test]
+async fn racing_fence_replays_intervening_append_and_survives_reopen() {
+    let (wal, log) = fixture(Fake {
+        race_fence: true,
+        ..Default::default()
+    });
+    let store = Arc::new(InMemory::new());
+    let open = || {
+        Db::builder("race", store.clone())
+            .with_settings(Settings {
+                compactor_options: None,
+                garbage_collector_options: None,
+                ..Default::default()
+            })
+            .with_wal_writer(Box::new(wal.clone()))
+            .build()
+    };
+    let first = open().await.unwrap();
+    first
+        .close_with_options(CloseOptions::default().with_flush_type(None))
+        .await
+        .unwrap();
+    let second = open().await.unwrap();
+    assert_eq!(second.get(b"key").await.unwrap().unwrap(), "prior");
+    second
+        .put(b"later", b"after")
+        .await
+        .unwrap()
+        .await_durable()
+        .await
+        .unwrap();
+    assert_eq!(log.tail().await.unwrap(), 5); // header, fence, old data, fence, new data
+    second
+        .close_with_options(CloseOptions::default().with_flush_type(None))
+        .await
+        .unwrap();
+    let third = open().await.unwrap();
+    assert_eq!(third.get(b"key").await.unwrap().unwrap(), "prior");
+    assert_eq!(third.get(b"later").await.unwrap().unwrap(), "after");
+    third.close().await.unwrap();
+}
+
+#[test]
+fn legacy_fence_accepts_stale_prediction_only_for_empty_frames() {
+    let mut legacy = codec::fence(7, 2).to_vec();
+    legacy[28..36].copy_from_slice(&10u64.to_be_bytes());
+    let checksum = crc32fast::hash(&legacy[..48]);
+    legacy[48..].copy_from_slice(&checksum.to_be_bytes());
+    let bytes = Bytes::from(legacy);
+    assert!(codec::decode(bytes.clone(), 7, 11).unwrap().rows.is_empty());
+    assert!(codec::decode(bytes, 7, 9).is_err());
+    assert!(codec::decode(codec::encode(7, 2, 10, &[row(1)]).unwrap(), 7, 11).is_err());
+}
+
+#[test]
+fn cold_read_limit_uses_sealed_end_not_replica_progress() {
+    assert_eq!(
+        read_limit(ExtentState::Mutable, 80, Offset(40)).unwrap(),
+        40
+    );
+    for state in [ExtentState::Immutable, ExtentState::Flushed] {
+        assert_eq!(read_limit(state, 80, Offset(40)).unwrap(), 80);
+        assert_eq!(read_limit(state, 80, Offset(120)).unwrap(), 80);
+    }
+}
+
+#[tokio::test]
+async fn gc_validates_latest_manifest_even_without_checkpoints() {
+    use std::ops::Bound::*;
+    let (wal, _) = fixture(Fake::default());
+    wal.collect(vec![(0..).into()], Duration::ZERO, true)
+        .await
+        .unwrap();
+    for start in [Included(1), Excluded(1)] {
+        let result = wal
+            .collect(vec![WalFileRange(start, Unbounded)], Duration::ZERO, false)
+            .await;
+        assert!(matches!(result, Err(WalError::WalTruncated(1))));
+    }
+}
+
+#[tokio::test]
+async fn dropped_signal_drains_then_resumes_and_retry_waits_for_predecessor() {
+    for drop_signal in [true, false] {
+        let (mut wal, log) = fixture(Fake {
+            drop_signal,
+            reject_second: !drop_signal,
+            gate: Some(Notify::new()),
+            ..Default::default()
+        });
+        wal.config.max_in_flight = 5;
+        let mut writer = writer::Writer::new(wal, 1, 0, 0);
+        writer.append(&[row(1)]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), log.started.notified())
+            .await
+            .unwrap();
+        writer.append(&[row(2)]).await.unwrap();
+        let mut barrier = writer.flush().await.unwrap().completion;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut barrier)
+                .await
+                .is_err()
+        );
+        assert_eq!(log.attempts.lock().len(), if drop_signal { 1 } else { 2 });
+        log.gate.as_ref().unwrap().notify_one();
+        tokio::time::timeout(Duration::from_secs(1), barrier)
+            .await
+            .unwrap()
+            .unwrap();
+        writer.close().await.unwrap();
+        let calls = log.attempts.lock();
+        if drop_signal {
+            assert_eq!(calls.len(), 2);
+        } else {
+            assert_eq!(calls.len(), 3);
+            assert_eq!(calls[1], calls[2]);
+        }
+    }
 }
 #[async_trait]
 impl Log for Fake {
@@ -38,13 +164,31 @@ impl Log for Fake {
     async fn append(
         &self,
         start: u64,
-        _: i16,
-        _: i32,
+        epoch: i16,
+        sequence: i32,
         frames: Vec<Bytes>,
         enqueued: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> Result<()> {
-        if let Some(signal) = enqueued {
+    ) -> Result<u64> {
+        let attempt = {
+            let mut attempts = self.attempts.lock();
+            attempts.push((start, epoch, sequence, frames.clone()));
+            attempts.len()
+        };
+        self.started.notify_one();
+        if let Some(signal) = enqueued
+            && !self.drop_signal
+        {
             let _ = signal.send(());
+        }
+        if self.reject_second && attempt == 2 {
+            return Err(unavailable(
+                common::errors::OutOfOrderSequenceSnafu {
+                    stream_id: StreamId(1),
+                    trim_offset: 0u64,
+                    message: "reordered retry".to_string(),
+                }
+                .build(),
+            ));
         }
         if let Some(g) = &self.gate
             && start == 1
@@ -55,6 +199,14 @@ impl Log for Fake {
             return Err(WalError::Fenced);
         }
         let mut e = self.entries.lock();
+        if self.race_fence && epoch == 2 && sequence == 0 {
+            assert_eq!(e.len() as u64, start);
+            let mut prior = row(1);
+            prior.value = ValueDeletable::Value("prior".into());
+            e.push(codec::encode(7, 1, start, &[prior])?);
+            e.extend(frames);
+            return Ok(start + 1);
+        }
         if self.gate.is_some() {
             // Model a delayed ACK for the first RPC. Later RPCs can
             // complete first; retain their assigned offsets, not ACK order.
@@ -67,7 +219,7 @@ impl Log for Fake {
             assert_eq!(e.len() as u64, start);
             e.extend(frames);
         }
-        Ok(())
+        Ok(start)
     }
     async fn trim_offset(&self) -> Result<u64> {
         Ok(0)
@@ -156,9 +308,12 @@ async fn ack_gates_observer_and_flush() {
     assert_eq!(writer.status().unwrap().last_flushed_wal_id, 0);
     log.gate.as_ref().unwrap().notify_one();
     barrier.completion.await.unwrap();
-    assert!(matches!(rx.recv().await,Some(WalEvent::WalFlushed(s)) if s.last_flushed_seq==Some(4)));
+    assert!(
+        matches!(rx.recv().await, Some(WalEvent::WalFlushed(s)) if s.last_flushed_seq == Some(4))
+    );
     writer.close().await.unwrap();
     assert!(matches!(rx.recv().await, Some(WalEvent::WalClosed(_))));
+    assert!(matches!(writer.flush().await, Err(WalError::Closed)));
 }
 
 #[tokio::test]
@@ -174,6 +329,11 @@ async fn failed_rpc_does_not_advance() {
         Err(WalError::Fenced)
     ));
     assert_eq!(writer.status().unwrap_err().last_flushed_wal_id, 0);
+    assert!(matches!(writer.flush().await, Err(WalError::Fenced)));
+    assert!(matches!(
+        writer.append(&[row(2)]).await,
+        Err(WalError::Fenced)
+    ));
     assert!(writer.close().await.is_err());
 }
 #[tokio::test]

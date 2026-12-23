@@ -30,8 +30,9 @@ fn envelope(generation: u128, epoch: u64, id: u64, seq: u64) -> BytesMut {
     b
 }
 
-pub(crate) fn fence(generation: u128, epoch: u64, id: u64) -> Bytes {
-    let mut b = envelope(generation, epoch, id, 0);
+pub(crate) fn fence(generation: u128, epoch: u64) -> Bytes {
+    // Only the server knows the position at which an epoch change commits.
+    let mut b = envelope(generation, epoch, 0, 0);
     b.put_u32(0);
     finish(b)
 }
@@ -93,11 +94,15 @@ pub(crate) fn decode(mut b: Bytes, generation: u128, id: u64) -> Result<Frame> {
         return Err(invalid("wrong WAL generation, version or checksum"));
     }
     let epoch = b.get_u64();
-    if epoch == 0 || b.get_u64() != id {
-        return Err(invalid("wrong WAL epoch or position"));
-    }
+    let position = b.get_u64();
     let seq = b.get_u64();
     let count = b.get_u32() as usize;
+    // Legacy empty fences carry a lower-bound prediction, possibly stale.
+    // Data frames must always match the assigned position exactly.
+    let fence = count == 0 && seq == 0;
+    if epoch == 0 || position > id || (!fence && position != id) {
+        return Err(invalid("wrong WAL epoch or position"));
+    }
     if (count == 0) != (seq == 0) || count > b.len() / 10 {
         return Err(invalid("invalid row count"));
     }

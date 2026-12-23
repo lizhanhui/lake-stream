@@ -6,6 +6,27 @@
 
 ---
 
+## Follow-up verification
+
+The original findings below describe the reviewed revisions. The fixes are in
+[`components/slatedb-wal`](../components/slatedb-wal/README.md).
+
+| Finding | Resolution |
+|---|---|
+| 1 | Use the server-assigned fence offset for the replay limit and next writer. Accept legacy empty fences with stale predictions; keep data positions strict. Upgrade readers first. |
+| 2 | Validate active reads against the primary watermark and immutable/flushed reads against the recorded extent end. |
+| 3–4 | Publish the terminal reason before dropping the receiver. Reject new flushes on closed or failed writers immediately. |
+| 5 | Retry one explicit pipelined sequence rejection at ordered retirement with unchanged identity and payload. Persistent errors fail closed. |
+| 6 | Check the latest manifest boundary even when the upper bound is unbounded. No deletion enabled. |
+| 7 | Cache the primary address per tailing cursor. Refresh on failure. Recovery still resolves the active primary afresh. |
+| 8 | Documented the fatal append error and size budget. Callers must validate before submission. |
+| 9–10 | Added race, retry, dropped-signal, terminal flush and range regressions; expanded macro formatting. |
+
+Verification: 15 Rust tests passed, including a simulated append between tail observation and
+fencing followed by another reopen. Strict Clippy passed. With five in-flight RPCs, RF1/2/3
+`JournalS3` recovered all 384 acknowledged two-key batches after extent-process kills with disks
+intact. This is not a physical power cut or a proof of automatic cross-store fencing.
+
 ## High
 
 ### 1. Racing `fence_and_init` can permanently brick the WAL stream
