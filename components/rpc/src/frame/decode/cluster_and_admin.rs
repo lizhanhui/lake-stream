@@ -709,6 +709,41 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
                 error_code: from_fb_error_code(m.error_code())?,
             }
         }
+        fb::Message::FenceWalWriterRequest => {
+            let m = meta
+                .message_as_fence_wal_writer_request()
+                .ok_or_else(missing)?;
+            VariableHeader::FenceWalWriterRequest {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
+                writer_token: m.writer_token(),
+                expected_min_committed_end: m.expected_min_committed_end(),
+            }
+        }
+        fb::Message::FenceWalWriterResp => {
+            let m = meta
+                .message_as_fence_wal_writer_resp()
+                .ok_or_else(missing)?;
+            VariableHeader::FenceWalWriterResp {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
+                previous_epoch: Epoch(m.previous_epoch()),
+                sealed_epoch: Epoch(m.sealed_epoch()),
+                committed_end: m.committed_end(),
+                writer_token: m.writer_token(),
+                primary_addr: m.primary_addr().unwrap_or_default().to_string(),
+            }
+        }
+        fb::Message::FenceWalWriterRespError => {
+            let m = meta
+                .message_as_fence_wal_writer_resp_error()
+                .ok_or_else(missing)?;
+            VariableHeader::FenceWalWriterRespError {
+                request_id: m.request_id(),
+                stream_id: StreamId(m.stream_id()),
+                error_code: from_fb_error_code(m.error_code())?,
+            }
+        }
         other => {
             return Err(common::errors::InvalidFrameSnafu {
                 message: format!("unknown or missing FlatBuffers message type: {}", other.0),

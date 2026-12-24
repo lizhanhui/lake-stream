@@ -217,16 +217,17 @@ impl StreamManagerStore {
         replicas: &[(String, u8)],
         preloaded_bootstrap: Option<crate::metadata::EpochBootstrap>,
     ) -> Result<(), StorageError> {
+        let bootstrap = match preloaded_bootstrap {
+            Some(b) => b,
+            None => {
+                self.store
+                    .get_stream_epoch_bootstrap(config.stream_id)
+                    .await?
+            }
+        };
+        let writer_token = bootstrap.writer_token;
         let (timestamp_floor_ms, trim_offset, producer_state) = if start_offset > 0 {
-            let (ts_floor, trim, ps) = match preloaded_bootstrap {
-                Some(b) => (b.timestamp_floor_ms, b.trim_offset, b.producer_state),
-                None => {
-                    self.store
-                        .get_stream_epoch_bootstrap(config.stream_id)
-                        .await?
-                }
-            };
-            let clamped_ps = match ps.as_deref() {
+            let clamped_ps = match bootstrap.producer_state.as_deref() {
                 Some(b) if !b.is_empty() => {
                     common::producer_state::truncate_producer_state_blob(b, start_offset).map_err(
                         |e| {
@@ -242,7 +243,11 @@ impl StreamManagerStore {
                 }
                 _ => None,
             };
-            (ts_floor, trim, clamped_ps)
+            (
+                bootstrap.timestamp_floor_ms,
+                bootstrap.trim_offset,
+                clamped_ps,
+            )
         } else {
             (0, 0, None)
         };
@@ -282,7 +287,8 @@ impl StreamManagerStore {
                                         producer_state,
                                     },
                                     None,
-                                ),
+                                )
+                                .with_writer_token(writer_token),
                             )
                             .await
                             .map_err(|e| {

@@ -215,6 +215,7 @@ impl MySqlMetadataBackend {
         storage_class: StorageClass,
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
+        writer_token: u64,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "acquire connection",
@@ -224,7 +225,7 @@ impl MySqlMetadataBackend {
         })?;
 
         let result = sqlx::query(
-            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch, writer_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
         )
         .bind(name)
         .bind(replication_factor)
@@ -235,6 +236,7 @@ impl MySqlMetadataBackend {
         .bind(u8::from(policy.enable_extent_pool))
         .bind(storage_class.as_u8())
         .bind(timestamp_type.as_u8())
+        .bind(writer_token)
         .execute(&mut *tx)
         .await
         .map_err(|err| {
@@ -311,7 +313,7 @@ impl MySqlMetadataBackend {
         })?;
 
         let stream_row = sqlx::query(
-            "SELECT epoch, trim_offset, producer_state FROM stream WHERE stream_id = ? FOR UPDATE",
+            "SELECT epoch, trim_offset, producer_state, writer_token FROM stream WHERE stream_id = ? FOR UPDATE",
         )
         .bind(stream_id.0)
         .fetch_optional(&mut *tx)
@@ -432,6 +434,7 @@ impl MySqlMetadataBackend {
             .build()
         })?;
 
+        let writer_token = stream_row.get::<u64, _>("writer_token");
         tx.commit().await.context(DatabaseSnafu {
             message: "allocate_initial_extent commit",
         })?;
@@ -445,6 +448,7 @@ impl MySqlMetadataBackend {
                     timestamp_floor_ms: 0,
                     trim_offset,
                     producer_state,
+                    writer_token,
                 },
             }),
         })
@@ -514,7 +518,7 @@ impl MySqlMetadataBackend {
     /// Get a stream by ID.
     pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset FROM stream WHERE stream_id = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset, writer_token, wal_data_loss, last_fenced_prev_epoch, last_fenced_sealed_epoch, last_fenced_committed_end FROM stream WHERE stream_id = ?",
         )
         .bind(id.0 as i64)
         .fetch_optional(&self.pool)
@@ -535,13 +539,18 @@ impl MySqlMetadataBackend {
             timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
                 .unwrap_or(TimestampType::LogAppendTime),
             trim_offset: r.get::<u64, _>("trim_offset"),
+            writer_token: r.get::<u64, _>("writer_token"),
+            wal_data_loss: r.get::<u8, _>("wal_data_loss") != 0,
+            last_fenced_prev_epoch: r.get::<u32, _>("last_fenced_prev_epoch"),
+            last_fenced_sealed_epoch: r.get::<u32, _>("last_fenced_sealed_epoch"),
+            last_fenced_committed_end: r.get::<u64, _>("last_fenced_committed_end"),
         }))
     }
 
     /// Get a stream by name.
     pub async fn get_stream_by_name(&self, name: &str) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset FROM stream WHERE stream_name = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset, writer_token, wal_data_loss, last_fenced_prev_epoch, last_fenced_sealed_epoch, last_fenced_committed_end FROM stream WHERE stream_name = ?",
         )
         .bind(name)
         .fetch_optional(&self.pool)
@@ -564,6 +573,11 @@ impl MySqlMetadataBackend {
             timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
                 .unwrap_or(TimestampType::LogAppendTime),
             trim_offset: r.get::<u64, _>("trim_offset"),
+            writer_token: r.get::<u64, _>("writer_token"),
+            wal_data_loss: r.get::<u8, _>("wal_data_loss") != 0,
+            last_fenced_prev_epoch: r.get::<u32, _>("last_fenced_prev_epoch"),
+            last_fenced_sealed_epoch: r.get::<u32, _>("last_fenced_sealed_epoch"),
+            last_fenced_committed_end: r.get::<u64, _>("last_fenced_committed_end"),
         }))
     }
 

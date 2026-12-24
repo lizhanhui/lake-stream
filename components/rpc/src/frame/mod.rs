@@ -45,6 +45,8 @@ pub struct Frame {
     pub payload: Option<Bytes>,
     /// Human-readable error detail carried in `FrameMetadata.error_message` on `*Error` responses.
     pub error_message: Option<String>,
+    /// Optional managed-WAL writer token (`0` for unmanaged streams, `>= 1` for managed WAL streams).
+    pub writer_token: u64,
 }
 
 impl Default for Frame {
@@ -58,6 +60,7 @@ impl Default for Frame {
             variable_header: VariableHeader::ConnectAck { request_id: 0 },
             payload: None,
             error_message: None,
+            writer_token: 0,
         }
     }
 }
@@ -75,7 +78,20 @@ impl Frame {
             variable_header,
             payload,
             error_message: None,
+            writer_token: 0,
         }
+    }
+
+    /// Attach a managed-WAL writer token (`>= 1`) to this frame.
+    pub fn with_writer_token(mut self, writer_token: u64) -> Self {
+        self.writer_token = writer_token;
+        self
+    }
+
+    /// Return the managed-WAL writer token carried on this frame (`0` if unmanaged).
+    #[inline]
+    pub fn writer_token(&self) -> u64 {
+        self.writer_token
     }
 
     /// Create an error response frame carrying `message` in FlatBuffers `FrameMetadata.error_message`.
@@ -90,6 +106,7 @@ impl Frame {
             variable_header,
             payload: None,
             error_message: (!message.is_empty()).then(|| message.to_string()),
+            writer_token: 0,
         }
     }
 
@@ -121,6 +138,7 @@ impl Frame {
             },
             payload: None,
             error_message: None,
+            writer_token: 0,
         }
     }
 
@@ -203,6 +221,9 @@ impl Frame {
             | VariableHeader::RepairStream { request_id, .. }
             | VariableHeader::RepairStreamResp { request_id, .. }
             | VariableHeader::RepairStreamRespError { request_id, .. }
+            | VariableHeader::FenceWalWriterRequest { request_id, .. }
+            | VariableHeader::FenceWalWriterResp { request_id, .. }
+            | VariableHeader::FenceWalWriterRespError { request_id, .. }
             | VariableHeader::FlushExtent { request_id, .. }
             | VariableHeader::FlushExtentResp { request_id, .. }
             | VariableHeader::FlushExtentRespError { request_id, .. }
@@ -238,6 +259,9 @@ impl Frame {
             | VariableHeader::SealStreamManagerRequest { stream_id, .. }
             | VariableHeader::SealStreamManagerResp { stream_id, .. }
             | VariableHeader::SealStreamManagerRespError { stream_id, .. }
+            | VariableHeader::FenceWalWriterRequest { stream_id, .. }
+            | VariableHeader::FenceWalWriterResp { stream_id, .. }
+            | VariableHeader::FenceWalWriterRespError { stream_id, .. }
             | VariableHeader::SealExtentNodePrepare { stream_id, .. }
             | VariableHeader::SealExtentNodeResp { stream_id, .. }
             | VariableHeader::SealExtentNodeRespError { stream_id, .. }
@@ -473,6 +497,7 @@ impl Frame {
             | VariableHeader::DeleteStreamRespError { error_code, .. }
             | VariableHeader::DescribeTransitionsRespError { error_code, .. }
             | VariableHeader::RepairStreamRespError { error_code, .. }
+            | VariableHeader::FenceWalWriterRespError { error_code, .. }
             | VariableHeader::FlushExtentRespError { error_code, .. }
             | VariableHeader::UpdateExtentError { error_code, .. } => *error_code as u16,
             _ => 0,
@@ -513,6 +538,7 @@ impl Frame {
             | VariableHeader::DeleteStreamRespError { .. }
             | VariableHeader::DescribeTransitionsRespError { .. }
             | VariableHeader::RepairStreamRespError { .. }
+            | VariableHeader::FenceWalWriterRespError { .. }
             | VariableHeader::FlushExtentRespError { .. }
             | VariableHeader::UpdateExtentError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
@@ -540,6 +566,7 @@ impl Frame {
             | VariableHeader::DeleteStreamResp { .. }
             | VariableHeader::DescribeTransitionsResp { .. }
             | VariableHeader::RepairStreamResp { .. }
+            | VariableHeader::FenceWalWriterResp { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──

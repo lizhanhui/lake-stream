@@ -1,4 +1,5 @@
-//! Independent control plane for static partition maps. Never grants storage leases.
+//! Independent control plane for partition maps and opt-in automatic PS failover.
+pub mod controller;
 pub mod errors;
 mod model;
 mod mysql;
@@ -10,14 +11,15 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 mod wire;
 pub use common::config::{
-    MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig, RaftPeerConfig,
-    RocksDbConfig,
+    FailoverConfig, MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig,
+    RaftPeerConfig, RocksDbConfig,
 };
+pub use controller::{FailoverMetricsSnapshot, LivenessTracker};
 pub use errors::*;
 pub use model::*;
 pub use raft::Peer;
 use serde::{Deserialize, Serialize};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct View {
@@ -29,19 +31,27 @@ enum Backend {
     Mysql(mysql::Store),
     Raft(raft::Store),
 }
-struct Local {
+pub(crate) struct Local {
     peer: Peer,
     cluster: String,
     backend: Backend,
+    liveness: Arc<controller::LivenessTracker>,
 }
 
 pub struct PartitionManager {
     local: Arc<Local>,
     router: PmRequestRouter,
+    metrics: Arc<controller::FailoverMetrics>,
     listener: tokio::task::JoinHandle<()>,
+    reconciler_stop: tokio::sync::watch::Sender<bool>,
+    reconciler: Option<tokio::task::JoinHandle<()>>,
 }
 impl Drop for PartitionManager {
     fn drop(&mut self) {
+        let _ = self.reconciler_stop.send(true);
+        if let Some(task) = &self.reconciler {
+            task.abort();
+        }
         self.listener.abort();
     }
 }
@@ -118,17 +128,37 @@ impl PartitionManager {
                 (Backend::Raft(store), peer, socket)
             }
         };
+        let liveness = Arc::new(controller::LivenessTracker::default());
+        let metrics = Arc::new(controller::FailoverMetrics::default());
         let local = Arc::new(Local {
             backend,
             cluster,
             peer,
+            liveness: liveness.clone(),
         });
         let listener = tokio::spawn(router::listen(socket, Arc::downgrade(&local)));
+        let (reconciler_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let reconciler = config.failover.enabled.then(|| {
+            controller::spawn_reconciler(
+                local.clone(),
+                liveness,
+                metrics.clone(),
+                config.failover,
+                stop_rx,
+            )
+        });
         Ok(Self {
             local,
             router: PmRequestRouter::default(),
+            metrics,
             listener,
+            reconciler_stop,
+            reconciler,
         })
+    }
+    /// Snapshot of automatic PS failover controller counters and active blocked reasons.
+    pub fn failover_metrics(&self) -> FailoverMetricsSnapshot {
+        self.metrics.snapshot()
     }
     /// Local-only operations for leadership probes and backend tests. RPCs go through the router.
     pub async fn view(&self) -> Result<View> {
@@ -138,6 +168,10 @@ impl PartitionManager {
         self.local.execute(command).await
     }
     pub async fn stop(&self) -> Result<()> {
+        let _ = self.reconciler_stop.send(true);
+        if let Some(task) = &self.reconciler {
+            task.abort();
+        }
         self.listener.abort();
         self.local.stop().await
     }
@@ -188,16 +222,27 @@ impl Local {
                     pending: c.pending,
                     sessions: c.sessions,
                     transfers: c.transfers,
+                    writer_tokens: c.writer_tokens,
+                    recovery_floors: c.recovery_floors,
                 }))
             }
             Request::Publish { cluster, command }
                 if cluster == self.cluster
                     && matches!(
                         command.change,
-                        Change::Ready { .. } | Change::Release { .. } | Change::Claim { .. }
+                        Change::Ready { .. }
+                            | Change::Release { .. }
+                            | Change::Claim { .. }
+                            | Change::RecordWalFence { .. }
                     ) =>
             {
                 self.execute(command).await.map(Reply::Outcome)
+            }
+            Request::Heartbeat { cluster, report } if cluster == self.cluster => {
+                let view = self.view().await?;
+                self.liveness
+                    .record_heartbeat(view.term, report, Instant::now());
+                Ok(Reply::HeartbeatAck { term: view.term })
             }
             _ => Ok(Reply::Unavailable),
         }

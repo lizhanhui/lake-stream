@@ -431,6 +431,67 @@ pub(super) fn encode<'a>(
             )
             .as_union_value(),
         ),
+        VariableHeader::FenceWalWriterRequest {
+            request_id,
+            stream_id,
+            writer_token,
+            expected_min_committed_end,
+        } => (
+            fb::Message::FenceWalWriterRequest,
+            fb::FenceWalWriterRequest::create(
+                fbb,
+                &fb::FenceWalWriterRequestArgs {
+                    request_id: *request_id,
+                    stream_id: stream_id.0,
+                    writer_token: *writer_token,
+                    expected_min_committed_end: *expected_min_committed_end,
+                },
+            )
+            .as_union_value(),
+        ),
+        VariableHeader::FenceWalWriterResp {
+            request_id,
+            stream_id,
+            previous_epoch,
+            sealed_epoch,
+            committed_end,
+            writer_token,
+            primary_addr,
+        } => {
+            let addr_off = fbb.create_string(primary_addr);
+            (
+                fb::Message::FenceWalWriterResp,
+                fb::FenceWalWriterResp::create(
+                    fbb,
+                    &fb::FenceWalWriterRespArgs {
+                        request_id: *request_id,
+                        stream_id: stream_id.0,
+                        previous_epoch: previous_epoch.0,
+                        sealed_epoch: sealed_epoch.0,
+                        committed_end: *committed_end,
+                        writer_token: *writer_token,
+                        primary_addr: Some(addr_off),
+                    },
+                )
+                .as_union_value(),
+            )
+        }
+        VariableHeader::FenceWalWriterRespError {
+            request_id,
+            stream_id,
+            error_code,
+        } => (
+            fb::Message::FenceWalWriterRespError,
+            fb::FenceWalWriterRespError::create(
+                fbb,
+                &fb::FenceWalWriterRespErrorArgs {
+                    request_id: *request_id,
+                    stream_id: stream_id.0,
+                    error_code: to_fb_error_code(*error_code),
+                },
+            )
+            .as_union_value(),
+        ),
         VariableHeader::IsolateNode {
             request_id,
             target,

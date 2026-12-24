@@ -676,6 +676,29 @@ pub enum VariableHeader {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
+    /// Managed WAL compare-and-advance writer fence request (`0x44`).
+    FenceWalWriterRequest {
+        request_id: u32,
+        stream_id: StreamId,
+        writer_token: u64,
+        expected_min_committed_end: u64,
+    },
+    /// Managed WAL writer fence response carrying durable sealed boundary & successor primary.
+    FenceWalWriterResp {
+        request_id: u32,
+        stream_id: StreamId,
+        previous_epoch: Epoch,
+        sealed_epoch: Epoch,
+        committed_end: u64,
+        writer_token: u64,
+        primary_addr: String,
+    },
+    /// Managed WAL writer fence error response.
+    FenceWalWriterRespError {
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+    },
 }
 
 impl VariableHeader {
@@ -774,6 +797,9 @@ impl VariableHeader {
             VariableHeader::RepairStream { .. }
             | VariableHeader::RepairStreamResp { .. }
             | VariableHeader::RepairStreamRespError { .. } => Opcode::RepairStream,
+            VariableHeader::FenceWalWriterRequest { .. }
+            | VariableHeader::FenceWalWriterResp { .. }
+            | VariableHeader::FenceWalWriterRespError { .. } => Opcode::FenceWalWriter,
         }
     }
 }

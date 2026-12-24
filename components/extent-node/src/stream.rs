@@ -82,6 +82,8 @@ pub(crate) struct StreamView {
     pub evicted: Arc<EvictedHistory>,
     /// Retention GC lower offset floor (`stream.trim_offset`) propagated via `RegisterExtent`.
     pub trim_offset: u64,
+    /// Managed WAL writer token (`0` for unmanaged streams, `>= 1` for managed WAL streams).
+    pub writer_token: u64,
     pub storage_class: StorageClass,
     pub timestamp_type: TimestampType,
     pub next_extent_id: ExtentId,
@@ -105,6 +107,7 @@ impl StreamView {
             downstream_txs: SmallVec::new(),
             evicted: Arc::new(EvictedHistory::default()),
             trim_offset: 0,
+            writer_token: 0,
             storage_class: StorageClass::S3,
             timestamp_type: TimestampType::LogAppendTime,
             next_extent_id: ExtentId(0),
@@ -122,6 +125,13 @@ impl StreamView {
     #[inline(always)]
     pub(crate) fn is_epoch_sealed(&self, epoch: Epoch) -> bool {
         self.sealed_epoch != u64::MAX && (epoch.0 as u64) <= self.sealed_epoch
+    }
+
+    /// Returns `true` for unmanaged streams (`writer_token == 0`) or when a managed
+    /// WAL append carries the exact current durable writer token (`>= 1`).
+    #[inline(always)]
+    pub(crate) fn writer_token_matches(&self, token: u64) -> bool {
+        self.writer_token == 0 || (token != 0 && token == self.writer_token)
     }
 
     #[inline(always)]

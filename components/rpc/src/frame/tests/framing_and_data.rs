@@ -69,6 +69,7 @@ fn unknown_opcode_returns_error() {
             message_type: crate::fb::lake_stream::rpc::Message::NONE,
             message: None,
             error_message: None,
+            writer_token: 0,
         },
     );
     crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);

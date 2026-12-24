@@ -352,6 +352,7 @@ pub(super) fn to_fb_error_code(code: ErrorCode) -> fb::ErrorCode {
         ErrorCode::UnknownNode => fb::ErrorCode::UnknownNode,
         ErrorCode::SealRequired => fb::ErrorCode::SealRequired,
         ErrorCode::StreamAlreadyExists => fb::ErrorCode::StreamAlreadyExists,
+        ErrorCode::WriterFenced => fb::ErrorCode::WriterFenced,
     }
 }
 

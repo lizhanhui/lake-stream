@@ -2,8 +2,14 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use bytes::Bytes;
-use common::errors::{InternalSnafu, ResourceExhaustedSnafu, StorageError, UnknownStreamSnafu};
-use common::types::{Epoch, ErrorCode, Offset, StorageClass, StreamId};
+use common::errors::{
+    EpochStaleSnafu, InternalSnafu, InvalidRequestSnafu, ResourceExhaustedSnafu, StorageError,
+    UnknownStreamSnafu, WriterFencedSnafu,
+};
+use common::producer_state::ProducerStateUpdate;
+use common::types::{
+    Epoch, ErrorCode, ExtentPolicy, ExtentState, Offset, StorageClass, StreamConfig, StreamId,
+};
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
@@ -12,6 +18,9 @@ use super::stream_gate::StreamPermit;
 use super::{
     PlannedSealOutcome, SealMode, SealResolution, SealResolutionSource, StreamManagerStore,
 };
+use crate::controller::schedule_controller;
+use crate::metadata::schedule::{self, CommitGuard, Fence, Member};
+use crate::metadata::types::WalFenceCommit;
 use crate::metadata::{EpochSealResult, InitialActivation};
 
 impl StreamManagerStore {
@@ -168,6 +177,7 @@ impl StreamManagerStore {
             extra_exclude_addrs,
             preserve_replicas,
             None,
+            None,
         )
         .await
     }
@@ -175,7 +185,7 @@ impl StreamManagerStore {
     pub(crate) async fn schedule_locked(
         &self,
         permit: &StreamPermit,
-        fence: &crate::metadata::schedule::Fence,
+        fence: &Fence,
     ) -> Result<PlannedSealOutcome, StorageError> {
         self.advance_locked(
             permit,
@@ -185,26 +195,170 @@ impl StreamManagerStore {
             &[],
             None,
             Some(fence),
+            None,
         )
         .await
     }
 
+    /// Compare-and-advance a managed WAL stream's durable `writer_token`, sealing the prior
+    /// stream epoch under strict authoritative quorum (no silent loss) and waiting until all
+    /// successor replicas have been registered with the new `writer_token` (`ActivationState::Ready`).
+    pub(crate) async fn fence_wal_writer(
+        &self,
+        stream_id: StreamId,
+        writer_token: u64,
+        expected_min_committed_end: u64,
+    ) -> Result<(Epoch, Epoch, u64, String), StorageError> {
+        if writer_token == 0 {
+            return Err(InvalidRequestSnafu {
+                message: "FenceWalWriter requires writer_token >= 1",
+            }
+            .build());
+        }
+        let permit = self.stream_gate.acquire(stream_id).await;
+        let stream = self
+            .store
+            .get_stream(stream_id)
+            .await?
+            .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
+        if stream.writer_token == 0 {
+            return Err(InvalidRequestSnafu {
+                message: format!("stream {stream_id} is not a managed WAL stream"),
+            }
+            .build());
+        }
+        if stream.storage_class == StorageClass::Memory {
+            return Err(InvalidRequestSnafu {
+                message: format!("managed WAL stream {stream_id} cannot use Memory storage class"),
+            }
+            .build());
+        }
+        if stream.wal_data_loss {
+            return Err(InvalidRequestSnafu {
+                message: format!(
+                    "managed WAL stream {stream_id} has recorded data loss; automatic takeover blocked"
+                ),
+            }
+            .build());
+        }
+        if writer_token < stream.writer_token {
+            return Err(WriterFencedSnafu {
+                stream_id,
+                message: format!(
+                    "stale writer token {writer_token} < current {}",
+                    stream.writer_token
+                ),
+            }
+            .build());
+        }
+
+        let current_epoch = self.store.get_stream_epoch(stream_id).await?;
+        if current_epoch == Epoch(0) {
+            return Err(InvalidRequestSnafu {
+                message: format!("managed WAL stream {stream_id} has no active epoch"),
+            }
+            .build());
+        }
+
+        if writer_token == stream.writer_token {
+            if stream.last_fenced_sealed_epoch == 0
+                || stream.last_fenced_sealed_epoch <= stream.last_fenced_prev_epoch
+            {
+                return Err(InvalidRequestSnafu {
+                    message: format!(
+                        "managed WAL stream {stream_id} token {writer_token} has no prior fence proof"
+                    ),
+                }
+                .build());
+            }
+            if stream.last_fenced_committed_end < expected_min_committed_end {
+                return Err(InvalidRequestSnafu {
+                    message: format!(
+                        "managed WAL stream {stream_id} committed_end {} < expected floor {expected_min_committed_end}",
+                        stream.last_fenced_committed_end
+                    ),
+                }
+                .build());
+            }
+            let PlannedSealOutcome::Sealed { new_primary, .. } = self
+                .confirm_already_advanced_epoch_locked(&permit, stream_id, current_epoch)
+                .await?
+            else {
+                unreachable!("confirm_already_advanced_epoch_locked always returns Sealed");
+            };
+            return Ok((
+                Epoch(stream.last_fenced_prev_epoch),
+                Epoch(stream.last_fenced_sealed_epoch),
+                stream.last_fenced_committed_end,
+                new_primary,
+            ));
+        }
+
+        let PlannedSealOutcome::Sealed { new_primary, .. } = self
+            .advance_locked(
+                &permit,
+                stream_id,
+                current_epoch,
+                SealMode::FailureRecovery,
+                &[],
+                None,
+                None,
+                Some(writer_token),
+            )
+            .await?
+        else {
+            unreachable!("FailureRecovery never skips before Phase 1");
+        };
+
+        let refreshed = self
+            .store
+            .get_stream(stream_id)
+            .await?
+            .ok_or_else(|| UnknownStreamSnafu { stream_id }.build())?;
+        if refreshed.wal_data_loss {
+            return Err(InvalidRequestSnafu {
+                message: format!(
+                    "managed WAL stream {stream_id} recorded data loss during fence; blocking takeover"
+                ),
+            }
+            .build());
+        }
+        if refreshed.writer_token != writer_token {
+            return Err(WriterFencedSnafu {
+                stream_id,
+                message: format!(
+                    "concurrent writer token advance: expected {writer_token}, current {}",
+                    refreshed.writer_token
+                ),
+            }
+            .build());
+        }
+        if refreshed.last_fenced_committed_end < expected_min_committed_end {
+            return Err(InvalidRequestSnafu {
+                message: format!(
+                    "managed WAL stream {stream_id} sealed committed_end {} < expected floor {expected_min_committed_end}",
+                    refreshed.last_fenced_committed_end
+                ),
+            }
+            .build());
+        }
+        Ok((
+            Epoch(refreshed.last_fenced_prev_epoch),
+            Epoch(refreshed.last_fenced_sealed_epoch),
+            refreshed.last_fenced_committed_end,
+            new_primary,
+        ))
+    }
+
     async fn select_rebalance_successor(
         &self,
-        fence: &crate::metadata::schedule::Fence,
+        fence: &Fence,
         replication_factor: usize,
         quorum: usize,
         failed_addrs: &[String],
         storage_class: StorageClass,
         prefer_desired: bool,
-    ) -> Result<
-        (
-            Vec<crate::metadata::schedule::Member>,
-            Vec<(String, u8)>,
-            bool,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(Vec<Member>, Vec<(String, u8)>, bool), StorageError> {
         let alive = self.store.get_alive_nodes().await?;
         let desired_valid = if prefer_desired && fence.intent.desired.len() == replication_factor {
             let mut desired_nodes = Vec::with_capacity(replication_factor);
@@ -217,7 +371,7 @@ impl StreamManagerStore {
                     n.incarnation_id != 0
                         && !failed_addrs.contains(&n.addr)
                         && !self.is_node_suspect(&n.addr)
-                        && crate::metadata::schedule::Member::from(*n) == *m
+                        && Member::from(*n) == *m
                 });
                 match (duplicate, matched) {
                     (false, Some(node)) => desired_nodes.push(node),
@@ -235,8 +389,8 @@ impl StreamManagerStore {
                     .filter_map(|m| alive.iter().find(|n| n.node_id == m.id && n.addr == m.addr))
                     .collect();
                 if old_nodes.len() == fence.intent.old.len() {
-                    let before = crate::controller::schedule_controller::collisions(&old_nodes);
-                    let after = crate::controller::schedule_controller::collisions(&desired_nodes);
+                    let before = schedule_controller::collisions(&old_nodes);
+                    let after = schedule_controller::collisions(&desired_nodes);
                     if after.iter().zip(before).any(|(a, b)| *a > b) {
                         ok = false;
                     }
@@ -269,7 +423,7 @@ impl StreamManagerStore {
                 )
                 .await?
                 .iter()
-                .map(crate::metadata::schedule::Member::from)
+                .map(Member::from)
                 .collect()
         };
         let replicas = members
@@ -290,7 +444,8 @@ impl StreamManagerStore {
         mode: SealMode,
         extra_exclude_addrs: &[String],
         preserve_replicas: Option<&[(String, u8)]>,
-        schedule: Option<&crate::metadata::schedule::Fence>,
+        schedule: Option<&Fence>,
+        wal_fence_token: Option<u64>,
     ) -> Result<PlannedSealOutcome, StorageError> {
         debug_assert_eq!(permit.stream_id(), stream_id);
         let seal_t0 = Instant::now();
@@ -328,7 +483,7 @@ impl StreamManagerStore {
         let current_epoch = ctx.current_epoch;
         if current_epoch == Epoch(0) && ctx.active_extent.is_none() {
             if expected_epoch.0 > 0 {
-                return Err(common::errors::EpochStaleSnafu {
+                return Err(EpochStaleSnafu {
                     stream_id,
                     epoch: current_epoch,
                 }
@@ -367,7 +522,7 @@ impl StreamManagerStore {
                 .await;
         }
         if expected_epoch.0 > current_epoch.0 {
-            return Err(common::errors::EpochStaleSnafu {
+            return Err(EpochStaleSnafu {
                 stream_id,
                 epoch: current_epoch,
             }
@@ -515,7 +670,7 @@ impl StreamManagerStore {
         let can_reopen_from_metadata = if !has_active_extent {
             if storage_class == StorageClass::Memory {
                 true
-            } else if active.state == common::types::ExtentState::Flushed {
+            } else if active.state == ExtentState::Flushed {
                 !ctx.has_unflushed_immutable_at_epoch
             } else {
                 false
@@ -562,7 +717,7 @@ impl StreamManagerStore {
                 primary_lost_state: false,
                 reconciled_extents: Vec::new(),
                 failed_addrs: Vec::new(),
-                producer_state: common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: ProducerStateUpdate::Preserve,
                 data_loss: false,
                 resolution_source: SealResolutionSource::NormalQuorum,
                 lost_unflushed_extents: 0,
@@ -592,11 +747,20 @@ impl StreamManagerStore {
                 storage_class,
                 &old_replicas,
                 mode == SealMode::ForceRepair,
+                stream_row.writer_token > 0,
             )
             .await?
         };
         self.metrics.record_seal_phase1(phase1_t0.elapsed());
 
+        if wal_fence_token.is_some()
+            && (data_loss || resolution_source != SealResolutionSource::NormalQuorum)
+        {
+            return Err(InvalidRequestSnafu {
+                message: "managed WAL writer fence requires authoritative quorum with zero data loss",
+            }
+            .build());
+        }
         if schedule.is_some()
             && (data_loss || resolution_source != SealResolutionSource::NormalQuorum)
         {
@@ -644,7 +808,7 @@ impl StreamManagerStore {
                     !f.intent.is_takeover(&f.leader, f.generation),
                 )
                 .await?;
-            guard = Some(crate::metadata::schedule::CommitGuard {
+            guard = Some(CommitGuard {
                 fence: f.clone(),
                 members,
             });
@@ -723,6 +887,10 @@ impl StreamManagerStore {
             asynchronous "seal.before-commit",
             return Err(InternalSnafu { message: "injected seal failure" }.build())
         );
+        let wal_fence = WalFenceCommit {
+            new_writer_token: wal_fence_token.unwrap_or(0),
+            mark_data_loss: data_loss && stream_row.writer_token > 0,
+        };
         let (tx_result, allocated) = match self
             .store
             .commit_seal(
@@ -737,11 +905,12 @@ impl StreamManagerStore {
                 &producer_state,
                 InitialActivation::Pending,
                 guard.as_ref(),
+                wal_fence,
             )
             .await
         {
             Ok(res) => res,
-            Err(err) if schedule.is_some() && crate::metadata::schedule::is_guard_error(&err) => {
+            Err(err) if schedule.is_some() && schedule::is_guard_error(&err) => {
                 // §5.1 step 5: if atomic target validation failed after Phase 1
                 // fenced the old epoch, re-select a fresh recovery placement
                 // under the same expected_epoch rather than abandoning the seal.
@@ -770,7 +939,7 @@ impl StreamManagerStore {
                     .await?;
                 new_replicas = replicas;
                 degraded = is_degraded;
-                let retry_guard = crate::metadata::schedule::CommitGuard {
+                let retry_guard = CommitGuard {
                     fence: f.clone(),
                     members,
                 };
@@ -787,6 +956,7 @@ impl StreamManagerStore {
                         &producer_state,
                         InitialActivation::Pending,
                         Some(&retry_guard),
+                        wal_fence,
                     )
                     .await?
             }
@@ -837,13 +1007,13 @@ impl StreamManagerStore {
                 );
 
                 let (transition, reg_inputs) = if let Some(alloc) = allocated {
-                    let config = common::types::StreamConfig {
+                    let config = StreamConfig {
                         stream_id,
                         replication_factor: new_replicas.len() as u8,
                         epoch: new_epoch,
                         storage_class: stream_row.storage_class,
                         timestamp_type: stream_row.timestamp_type,
-                        policy: common::types::ExtentPolicy {
+                        policy: ExtentPolicy {
                             cache: stream_row.cache_extents,
                             min_capacity: stream_row.min_extent_capacity,
                             max_capacity: stream_row.max_extent_capacity,

@@ -49,6 +49,7 @@ impl MySqlMetadataBackend {
             false,
             initial_activation,
             None,
+            crate::metadata::types::WalFenceCommit::default(),
         )
         .await
     }
@@ -82,6 +83,7 @@ impl MySqlMetadataBackend {
             true,
             InitialActivation::Pending,
             None,
+            crate::metadata::types::WalFenceCommit::default(),
         )
         .await
     }
@@ -152,6 +154,7 @@ impl MySqlMetadataBackend {
         require_unready: bool,
         initial_activation: InitialActivation,
         schedule: Option<&crate::metadata::schedule::CommitGuard>,
+        wal_fence: crate::metadata::types::WalFenceCommit,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         if nodes.is_empty() {
             return InternalSnafu {
@@ -169,7 +172,7 @@ impl MySqlMetadataBackend {
 
         // Step 1: Lock the stream row and fence on the observed epoch.
         let stream_row = sqlx::query(
-            "SELECT epoch, trim_offset, storage_class, cache_extents, producer_state FROM stream WHERE stream_id = ? FOR UPDATE",
+            "SELECT epoch, trim_offset, storage_class, cache_extents, producer_state, writer_token, wal_data_loss FROM stream WHERE stream_id = ? FOR UPDATE",
         )
         .bind(stream_id.0)
         .fetch_optional(&mut *tx)
@@ -187,6 +190,8 @@ impl MySqlMetadataBackend {
 
         let current_epoch = Epoch(stream_row.get::<i32, _>("epoch") as u32);
         let trim_offset = stream_row.get::<u64, _>("trim_offset");
+        let mut current_writer_token = stream_row.get::<u64, _>("writer_token");
+        let current_wal_data_loss = stream_row.get::<u8, _>("wal_data_loss") != 0;
         let mut effective_producer_state: Option<bytes::Bytes> = stream_row
             .get::<Option<Vec<u8>>, _>("producer_state")
             .filter(|v| !v.is_empty())
@@ -220,6 +225,31 @@ impl MySqlMetadataBackend {
                 },
                 None,
             ));
+        }
+
+        if wal_fence.new_writer_token > 0 {
+            if current_writer_token == 0 {
+                return InternalSnafu {
+                    message: format!("stream {stream_id} is not a managed WAL stream"),
+                }
+                .fail();
+            }
+            if current_wal_data_loss {
+                return InternalSnafu {
+                    message: format!("managed WAL stream {stream_id} has recorded data loss"),
+                }
+                .fail();
+            }
+            if wal_fence.new_writer_token <= current_writer_token {
+                return common::errors::WriterFencedSnafu {
+                    stream_id,
+                    message: format!(
+                        "stale writer token {} <= current {current_writer_token}",
+                        wal_fence.new_writer_token
+                    ),
+                }
+                .fail();
+            }
         }
 
         if let Some(g) = schedule {
@@ -287,6 +317,32 @@ impl MySqlMetadataBackend {
                 reconciled_extents,
             )
             .await?;
+
+        if wal_fence.new_writer_token > 0 {
+            sqlx::query(
+                "UPDATE stream SET writer_token = ?, last_fenced_prev_epoch = ?, last_fenced_sealed_epoch = ?, last_fenced_committed_end = ? WHERE stream_id = ?",
+            )
+            .bind(wal_fence.new_writer_token)
+            .bind(expected_epoch.0)
+            .bind(new_epoch.0)
+            .bind(effective_end_offset)
+            .bind(stream_id.0)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "advance managed WAL writer_token",
+            })?;
+            current_writer_token = wal_fence.new_writer_token;
+        }
+        if wal_fence.mark_data_loss && current_writer_token > 0 {
+            sqlx::query("UPDATE stream SET wal_data_loss = 1 WHERE stream_id = ?")
+                .bind(stream_id.0)
+                .execute(&mut *tx)
+                .await
+                .context(DatabaseSnafu {
+                    message: "mark managed WAL data loss",
+                })?;
+        }
 
         // IDP-002: Persist the truncated producer_state snapshot atomically with the epoch seal
         // (binding SQL NULL when a live seal truncated all batches away, and failing closed on
@@ -472,6 +528,7 @@ impl MySqlMetadataBackend {
                     timestamp_floor_ms: ts_floor,
                     trim_offset,
                     producer_state: effective_producer_state,
+                    writer_token: current_writer_token,
                 },
             })
         } else {

@@ -17,6 +17,19 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_CONN
 /// Default per-request budget for storage RPCs.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(DEFAULT_SM_REQUEST_TIMEOUT_MS);
 
+/// Durable proof returned by StreamManager `FenceWalWriter` after sealing the
+/// previous stream epoch under strict quorum, advancing `stream.writer_token`,
+/// and confirming all successor replicas are `ActivationState::Ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalFenceProof {
+    pub stream_id: common::types::StreamId,
+    pub previous_epoch: Epoch,
+    pub sealed_epoch: Epoch,
+    pub committed_end: u64,
+    pub writer_token: u64,
+    pub primary_addr: String,
+}
+
 /// Result of a successful single-entry append: base logical offset, offset span,
 /// stored timestamp (`LogAppendTime` or `CreateTime`), plus extent/epoch diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

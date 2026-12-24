@@ -39,6 +39,17 @@ raft_addr = "127.0.0.1:7911"    # consensus and leader forwarding
 # mysql_database = "lake_stream"
 # mysql_max_connections = 8
 
+# Opt-in automatic PS failover controller (separate from MySQL lease_ms and Raft
+# intervals). Requires generations explicitly enrolled with managed_failover = true.
+# Monotonic clock drift between PM and PS must stay within grant_expiry_wait_ms - 5000 ms.
+# [failover]
+# enabled = false
+# reconcile_interval_ms = 250
+# heartbeat_timeout_ms = 3000
+# grant_expiry_wait_ms = 6000
+# max_concurrent_recoveries = 2
+# retry_backoff_ms = 2000
+
 # Embedded RocksDB (Raft only; ignored in MySQL mode). Omitted keys use SM defaults.
 # PM uses one column family for both the catalog and Raft log, not SM's raft_logs CF.
 [rocksdb]

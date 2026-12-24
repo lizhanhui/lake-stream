@@ -101,6 +101,48 @@ impl StreamClient {
     /// bumps epoch, and allocates a new extent on the surviving (or new) replica set.
     ///
     /// Returns `(new_epoch, new_primary_addr)`.
+    /// Compare-and-advance a managed WAL stream's durable `writer_token` on StreamManager.
+    pub async fn fence_wal_writer(
+        &self,
+        stream_id: StreamId,
+        writer_token: u64,
+        expected_min_committed_end: u64,
+    ) -> Result<crate::WalFenceProof, StorageError> {
+        let req = Frame::new(
+            VariableHeader::FenceWalWriterRequest {
+                request_id: self.alloc_request_id(),
+                stream_id,
+                writer_token,
+                expected_min_committed_end,
+            },
+            None,
+        );
+        let resp = self.send_frame(req, self.request_timeout).await?;
+        Self::check_error(&resp)?;
+        match &resp.variable_header {
+            VariableHeader::FenceWalWriterResp {
+                stream_id,
+                previous_epoch,
+                sealed_epoch,
+                committed_end,
+                writer_token,
+                primary_addr,
+                ..
+            } => Ok(crate::WalFenceProof {
+                stream_id: *stream_id,
+                previous_epoch: *previous_epoch,
+                sealed_epoch: *sealed_epoch,
+                committed_end: *committed_end,
+                writer_token: *writer_token,
+                primary_addr: primary_addr.clone(),
+            }),
+            other => Err(InvalidFrameSnafu {
+                message: format!("expected FenceWalWriterResp, got {:?}", other.opcode()),
+            }
+            .build()),
+        }
+    }
+
     pub async fn seal(
         &self,
         stream_id: StreamId,

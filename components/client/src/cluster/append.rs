@@ -298,6 +298,20 @@ impl ClusterClient {
         &self,
         stream_id: StreamId,
         entries: &[AppendEntryInput],
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendBatchResult, StorageError> {
+        self.append_entries_with_writer_token(stream_id, entries, 0, on_enqueued)
+            .await
+    }
+
+    /// Append entries carrying a fixed managed-WAL `writer_token` (`0` for ordinary streams).
+    /// Ordinary EN failovers refresh routes while resending the exact same `writer_token`;
+    /// `StorageError::WriterFenced` fails immediately without refreshing or sealing.
+    pub async fn append_entries_with_writer_token(
+        &self,
+        stream_id: StreamId,
+        entries: &[AppendEntryInput],
+        writer_token: u64,
         mut on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendBatchResult, StorageError> {
         const MAX_ATTEMPTS: usize = 5;
@@ -325,10 +339,17 @@ impl ClusterClient {
             };
 
             match en
-                .append_entries(stream_id, route.epoch, entries, on_enqueued.take())
+                .append_entries_with_writer_token(
+                    stream_id,
+                    route.epoch,
+                    entries,
+                    writer_token,
+                    on_enqueued.take(),
+                )
                 .await
             {
                 Ok(res) => return Ok(res),
+                Err(e @ StorageError::WriterFenced { .. }) => return Err(e),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
                     let (advanced, seal_err) =
                         self.refresh_route_or_seal(stream_id, &route).await?;

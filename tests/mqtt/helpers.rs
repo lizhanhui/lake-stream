@@ -224,6 +224,7 @@ impl UnifiedTestCluster {
                 },
                 generation: Uuid::new_v4(),
                 binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
+                managed_failover: false,
             }
         };
         let partitions = if num_brokers >= 2 {
@@ -325,6 +326,8 @@ impl UnifiedTestCluster {
                         concurrency: 8,
                         l0_flush_interval_secs: 300,
                         storage_class: Default::default(),
+                        failure_domain: String::new(),
+                        capacity_ranges: 0,
                     }),
                 }),
                 ..Default::default()

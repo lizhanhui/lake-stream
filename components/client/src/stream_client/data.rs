@@ -37,6 +37,26 @@ impl StreamClient {
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
+        self.create_stream_with_writer_token(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            0,
+        )
+        .await
+    }
+
+    pub async fn create_stream_with_writer_token(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        writer_token: u64,
+    ) -> Result<StreamId, StorageError> {
         let req = Frame::new(
             VariableHeader::CreateStream {
                 request_id: self.alloc_request_id(),
@@ -47,7 +67,8 @@ impl StreamClient {
                 policy,
             },
             None,
-        );
+        )
+        .with_writer_token(writer_token);
         let resp = self.send_frame(req, self.request_timeout).await?;
         Self::check_error(&resp)?;
 
@@ -102,6 +123,7 @@ impl StreamClient {
                 timestamp_ms,
                 sequence: None,
             },
+            0,
             None,
         )
         .await
@@ -112,6 +134,7 @@ impl StreamClient {
         stream_id: StreamId,
         epoch: Epoch,
         entry: AppendEntryInput,
+        writer_token: u64,
         on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendResult, StorageError> {
         let AppendEntryInput {
@@ -137,7 +160,8 @@ impl StreamClient {
                 sequence: sequence.unwrap_or(EntrySequence::NONE),
             },
             Some(payload),
-        );
+        )
+        .with_writer_token(writer_token);
         let resp = self.send_append(req, on_enqueued).await?;
         match &resp.variable_header {
             VariableHeader::AppendAck {
@@ -198,6 +222,7 @@ impl StreamClient {
             payloads.len() as u32,
             Vec::new(),
             packed.freeze(),
+            0,
             None,
         )
         .await
@@ -215,9 +240,21 @@ impl StreamClient {
         entries: &[AppendEntryInput],
         on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendBatchResult, StorageError> {
+        self.append_entries_with_writer_token(stream_id, epoch, entries, 0, on_enqueued)
+            .await
+    }
+
+    pub async fn append_entries_with_writer_token(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        entries: &[AppendEntryInput],
+        writer_token: u64,
+        on_enqueued: Option<oneshot::Sender<()>>,
+    ) -> Result<AppendBatchResult, StorageError> {
         if let [entry] = entries {
             let ack = self
-                .send_entry(stream_id, epoch, entry.clone(), on_enqueued)
+                .send_entry(stream_id, epoch, entry.clone(), writer_token, on_enqueued)
                 .await?;
             return Ok(AppendBatchResult {
                 base_offset: ack.offset,
@@ -298,6 +335,7 @@ impl StreamClient {
             entry_count,
             sequences,
             packed.freeze(),
+            writer_token,
             on_enqueued,
         )
         .await
@@ -322,6 +360,7 @@ impl StreamClient {
         Ok(resp)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_packed_append_batch(
         &self,
         stream_id: StreamId,
@@ -329,6 +368,7 @@ impl StreamClient {
         entry_count: u32,
         sequences: Vec<EntrySequence>,
         packed_payload: Bytes,
+        writer_token: u64,
         on_enqueued: Option<oneshot::Sender<()>>,
     ) -> Result<AppendBatchResult, StorageError> {
         let req = Frame::new(
@@ -340,7 +380,8 @@ impl StreamClient {
                 sequences,
             },
             Some(packed_payload),
-        );
+        )
+        .with_writer_token(writer_token);
         let resp = self.send_append(req, on_enqueued).await?;
         match &resp.variable_header {
             VariableHeader::AppendBatchAck {

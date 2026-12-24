@@ -120,6 +120,7 @@ enum ErrorCode : ushort {
     UnknownNode = 15,
     SealRequired = 16,
     StreamAlreadyExists = 17,
+    WriterFenced = 18,
 }
 
 struct EntrySequenceMeta {
@@ -871,6 +872,29 @@ table RepairStreamRespError {
     error_code: ErrorCode = InternalError;
 }
 
+table FenceWalWriterRequest {
+    request_id: uint32;
+    stream_id: uint32;
+    writer_token: uint64;
+    expected_min_committed_end: uint64 = 0;
+}
+
+table FenceWalWriterResp {
+    request_id: uint32;
+    stream_id: uint32;
+    previous_epoch: uint32;
+    sealed_epoch: uint32;
+    committed_end: uint64;
+    writer_token: uint64;
+    primary_addr: string;
+}
+
+table FenceWalWriterRespError {
+    request_id: uint32;
+    stream_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -963,6 +987,9 @@ union Message {
     RepairStream,
     RepairStreamResp,
     RepairStreamRespError,
+    FenceWalWriterRequest,
+    FenceWalWriterResp,
+    FenceWalWriterRespError,
 }
 
 table FrameMetadata {
@@ -970,6 +997,7 @@ table FrameMetadata {
     flags: ubyte = 0;
     message: Message;
     error_message: string;
+    writer_token: uint64 = 0;
 }
 
 root_type FrameMetadata;

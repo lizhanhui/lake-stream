@@ -242,6 +242,7 @@ async fn main() {
                     },
                     generation: Uuid::new_v4(),
                     binding,
+                    managed_failover: false,
                 });
             }
             pm_execute(
@@ -334,6 +335,8 @@ async fn main() {
                 concurrency,
                 l0_flush_interval_secs: l0_flush_secs,
                 storage_class: sc,
+                failure_domain: String::new(),
+                capacity_ranges: 0,
             };
 
             let listener = TcpListener::bind(&listen).await.expect("bind PS listener");

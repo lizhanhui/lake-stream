@@ -956,11 +956,12 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
 
     // Verify stream.producer_state was truncated at offset 5 (batch [5, 10) removed,
     // batch [0, 5) preserved so producer 77's next expected sequence is 5!).
-    let (_, _, post_ps_opt) = sm_inst
+    let post_ps_opt = sm_inst
         .metadata_store()
         .get_stream_epoch_bootstrap(sid)
         .await
-        .unwrap();
+        .unwrap()
+        .producer_state;
     let post_ps_blob = post_ps_opt.expect("producer_state for [0, 5) must be preserved");
     let decoded = ProducerStateTable::decode_snapshot(&post_ps_blob).unwrap();
     // Sequence 5 (next after [0, 5)) must be accepted as next, NOT duplicate or out-of-order!

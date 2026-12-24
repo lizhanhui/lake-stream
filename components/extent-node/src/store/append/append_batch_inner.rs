@@ -120,6 +120,26 @@ impl ExtentNodeStore {
                 }
                 return responses;
             }
+            if pre_view.writer_token != 0
+                && frames
+                    .iter()
+                    .any(|f| !pre_view.writer_token_matches(f.writer_token()))
+            {
+                let expected = pre_view.writer_token;
+                for frame in frames {
+                    responses.push(Frame::error_from_request(
+                        frame,
+                        ErrorCode::WriterFenced,
+                        &format!(
+                            "managed WAL writer token mismatch: client={}, current={}",
+                            frame.writer_token(),
+                            expected
+                        ),
+                        ExtentId(0),
+                    ));
+                }
+                return responses;
+            }
             drop(pre_view);
 
             let batch_len = frames.len() as u64;
@@ -140,6 +160,7 @@ impl ExtentNodeStore {
                             request_id: frame.request_id(),
                             stream_id,
                             epoch,
+                            writer_token: frame.writer_token(),
                             entry_count: 0,
                             offset_span,
                             timestamp_ms,
@@ -157,7 +178,31 @@ impl ExtentNodeStore {
 
             // FAST PATH: Active single writer (prev == 0). Load `StreamView` ONCE.
             let mut view = stream.view_full();
-            if view.is_epoch_sealed(epoch) {
+            if view.writer_token != 0
+                && frames
+                    .iter()
+                    .any(|f| !view.writer_token_matches(f.writer_token()))
+            {
+                let expected = view.writer_token;
+                for frame in frames {
+                    let err = Frame::error_from_request(
+                        frame,
+                        ErrorCode::WriterFenced,
+                        &format!(
+                            "managed WAL writer token mismatch: client={}, current={}",
+                            frame.writer_token(),
+                            expected
+                        ),
+                        ExtentId(0),
+                    );
+                    if let Some(tx) = response_tx {
+                        let _ = tx.try_send(err);
+                    } else {
+                        responses.push(err);
+                    }
+                }
+                (epoch, leader.finish())
+            } else if view.is_epoch_sealed(epoch) {
                 let extent_id = view
                     .last_immutable_extent_at_epoch(epoch)
                     .map(|(id, _, _, _, _)| id)

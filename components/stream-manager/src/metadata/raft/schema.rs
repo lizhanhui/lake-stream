@@ -382,6 +382,11 @@ pub struct StreamRecord {
     pub producer_state: Option<Vec<u8>>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    pub writer_token: u64,
+    pub wal_data_loss: bool,
+    pub last_fenced_prev_epoch: u32,
+    pub last_fenced_sealed_epoch: u32,
+    pub last_fenced_committed_end: u64,
 }
 
 impl StreamRecord {
@@ -398,11 +403,16 @@ impl StreamRecord {
             storage_class: self.storage_class,
             timestamp_type: self.timestamp_type,
             trim_offset: self.trim_offset,
+            writer_token: self.writer_token,
+            wal_data_loss: self.wal_data_loss,
+            last_fenced_prev_epoch: self.last_fenced_prev_epoch,
+            last_fenced_sealed_epoch: self.last_fenced_sealed_epoch,
+            last_fenced_committed_end: self.last_fenced_committed_end,
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let cap = 160 + self.stream_name.len() + self.producer_state.as_ref().map_or(0, Vec::len);
+        let cap = 192 + self.stream_name.len() + self.producer_state.as_ref().map_or(0, Vec::len);
         let mut b = flatbuffers::FlatBufferBuilder::with_capacity(cap);
         let name_off = b.create_string(&self.stream_name);
         let ps_off = self
@@ -429,6 +439,11 @@ impl StreamRecord {
                 producer_state: ps_off,
                 created_at_ms: self.created_at_ms,
                 updated_at_ms: self.updated_at_ms,
+                writer_token: self.writer_token,
+                wal_data_loss: self.wal_data_loss,
+                last_fenced_prev_epoch: self.last_fenced_prev_epoch,
+                last_fenced_sealed_epoch: self.last_fenced_sealed_epoch,
+                last_fenced_committed_end: self.last_fenced_committed_end,
             },
         );
         b.finish(root, None);
@@ -460,6 +475,11 @@ impl StreamRecord {
             producer_state: ps,
             created_at_ms: t.created_at_ms(),
             updated_at_ms: t.updated_at_ms(),
+            writer_token: t.writer_token(),
+            wal_data_loss: t.wal_data_loss(),
+            last_fenced_prev_epoch: t.last_fenced_prev_epoch(),
+            last_fenced_sealed_epoch: t.last_fenced_sealed_epoch(),
+            last_fenced_committed_end: t.last_fenced_committed_end(),
         })
     }
 }

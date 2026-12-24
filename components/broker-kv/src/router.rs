@@ -729,6 +729,7 @@ mod tests {
                 range,
                 generation: assignment.generation,
                 binding: "file:///tmp/unused".into(),
+                managed_failover: false,
             }],
         );
         map.servers.insert(1, server);

@@ -1,6 +1,6 @@
 //! Assemble the optional broker client and own storage/listener lifetimes here.
 use crate::config::BrokerConfig;
-use broker_kv::control::{Change, Directory, Pending};
+use broker_kv::control::{Change, Directory, Pending, PsHeartbeat, PsRangeState, PsRangeStatus};
 use broker_kv::{
     Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid,
     rpc::{Auth, MAX_TIMEOUT_MS},
@@ -9,7 +9,9 @@ use client::ClusterClient;
 use partition_server::GRANT;
 use partition_server::{HostConfig, PartitionServer, PartitionStore};
 use serde::Deserialize;
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, watch};
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -30,6 +32,7 @@ pub(crate) enum Engine {
         Arc<PartitionServer>,
         JoinHandle<()>,
         watch::Sender<bool>,
+        Arc<AtomicBool>,
         Mutex<Option<JoinHandle<()>>>,
     ),
 }
@@ -44,14 +47,15 @@ impl Engine {
                     ..Default::default()
                 }
             }
-            Self::Hosted(server, _, _, _) => server.metrics_snapshot(),
+            Self::Hosted(server, _, _, _, _) => server.metrics_snapshot(),
         }
     }
 
     pub async fn close(&self) -> Result<()> {
         match self {
             Self::Local(store) => store.close().await,
-            Self::Hosted(server, listener, stop, supervisor) => {
+            Self::Hosted(server, listener, stop, draining, supervisor) => {
+                draining.store(true, Ordering::Release);
                 let _ = stop.send(true);
                 if let Some(task) = supervisor.lock().await.take() {
                     let _ = task.await;
@@ -64,7 +68,8 @@ impl Engine {
 }
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Self::Hosted(_, listener, stop, _) = self {
+        if let Self::Hosted(_, listener, stop, draining, _) = self {
+            draining.store(true, Ordering::Release);
             let _ = stop.send(true);
             listener.abort();
         }
@@ -109,6 +114,8 @@ pub(crate) async fn start(
         return Err(invalid("PS registration mismatch"));
     }
     let server = Arc::new(PartitionServer::new(host.concurrency)?);
+    let host_ready = Arc::new(AtomicBool::new(false));
+    let host_draining = Arc::new(AtomicBool::new(false));
     let supervisor = Arc::new(Supervisor {
         pm: pm.clone(),
         config: host.clone(),
@@ -116,6 +123,10 @@ pub(crate) async fn start(
         cluster: cluster.clone(),
         client,
         session: Uuid::new_v4(),
+        ready: host_ready.clone(),
+        draining: host_draining.clone(),
+        loading_ranges: StdMutex::new(BTreeMap::new()),
+        failed_loads: StdMutex::new(BTreeMap::new()),
     });
     let mut ids = std::collections::BTreeSet::new();
     for spec in &host.partitions {
@@ -146,17 +157,23 @@ pub(crate) async fn start(
     match ready {
         Ok(kv) => {
             let listener = server.listen(listener, auth);
+            // Only advertise target eligibility AFTER initial configured loads and TCP bind succeed.
+            host_ready.store(true, Ordering::Release);
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat()).await;
             Ok((
                 Some(kv),
                 Some(Engine::Hosted(
                     server,
                     listener,
                     stop,
+                    host_draining,
                     Mutex::new(Some(task)),
                 )),
             ))
         }
         Err(e) => {
+            host_draining.store(true, Ordering::Release);
             let _ = stop.send(true);
             let _ = task.await;
             let _ = server.close().await;
@@ -172,6 +189,12 @@ struct Supervisor {
     cluster: String,
     client: Arc<ClusterClient>,
     session: Uuid,
+    ready: Arc<AtomicBool>,
+    draining: Arc<AtomicBool>,
+    /// Actively loading `(partition_id -> (epoch, operation))`.
+    loading_ranges: StdMutex<BTreeMap<u64, (u64, Uuid)>>,
+    /// Failed claimed loads `(partition_id -> (epoch, operation, error))` reported in heartbeats.
+    failed_loads: StdMutex<BTreeMap<u64, (u64, Uuid, String)>>,
 }
 impl Supervisor {
     fn mine(&self, p: &Pending) -> bool {
@@ -209,9 +232,79 @@ impl Supervisor {
         if !check(&d) {
             return StaleRouteSnafu.fail();
         }
+        let spec_managed = d
+            .map
+            .tables
+            .get(&a.range.table.0)
+            .and_then(|t| {
+                t.iter()
+                    .find(|s| s.range == a.range && s.generation == a.generation)
+            })
+            .is_some_and(|s| s.managed_failover);
+        let recovery_floor = d.recovery_floors.get(&id).copied().unwrap_or(0);
+        let managed = if (spec_managed || p.fencing) && p.writer_token > 0 {
+            let pre_fenced = if a.epoch > 1 {
+                let fence = self
+                    .config
+                    .fence_wal(
+                        &d.map,
+                        a,
+                        &self.cluster,
+                        self.client.clone(),
+                        p.writer_token,
+                        recovery_floor,
+                    )
+                    .await?;
+                let record_fence = Change::RecordWalFence {
+                    partition: a.range.id,
+                    operation: p.operation,
+                    session,
+                    fence: fence.clone(),
+                };
+                self.pm
+                    .reconcile(record_fence, |dir| {
+                        let current = dir
+                            .pending
+                            .get(&id)
+                            .ok_or_else(|| StaleRouteSnafu.build())?;
+                        if current.operation != p.operation
+                            || current.session != Some(session)
+                            || current.assignment != *a
+                        {
+                            return StaleRouteSnafu.fail();
+                        }
+                        Ok(dir
+                            .transfers
+                            .get(&id)
+                            .and_then(|t| t.wal_fence.as_ref())
+                            .is_some_and(|existing| existing == &fence))
+                    })
+                    .await?;
+                let fresh = self.pm.directory().await?;
+                if !check(&fresh) {
+                    return StaleRouteSnafu.fail();
+                }
+                Some(fence)
+            } else {
+                None
+            };
+            Some(partition_server::ManagedOpen {
+                writer_token: p.writer_token,
+                recovery_floor,
+                pre_fenced,
+            })
+        } else {
+            None
+        };
         let loaded = self
             .config
-            .load(&d.map, a.clone(), &self.cluster, self.client.clone())
+            .load_managed(
+                &d.map,
+                a.clone(),
+                &self.cluster,
+                self.client.clone(),
+                managed,
+            )
             .await?;
         let ready = Change::Ready {
             partition: a.range.id,
@@ -282,6 +375,60 @@ impl Supervisor {
             .await
     }
 
+    async fn send_heartbeat(&self) -> Result<u64> {
+        let hosted = self.server.hosted_status();
+        let hosted_ranges = hosted.len() as u32;
+        let mut ranges: Vec<PsRangeStatus> = hosted
+            .into_iter()
+            .map(|(partition_id, epoch)| PsRangeStatus {
+                partition_id,
+                epoch,
+                operation: None,
+                state: PsRangeState::Serving,
+                error: String::new(),
+            })
+            .collect();
+        for (&partition_id, &(epoch, op)) in self.loading_ranges.lock().unwrap().iter() {
+            ranges.push(PsRangeStatus {
+                partition_id,
+                epoch,
+                operation: Some(op),
+                state: PsRangeState::Loading,
+                error: String::new(),
+            });
+        }
+        for (&partition_id, (epoch, op, err)) in self.failed_loads.lock().unwrap().iter() {
+            ranges.push(PsRangeStatus {
+                partition_id,
+                epoch: *epoch,
+                operation: Some(*op),
+                state: PsRangeState::Failed,
+                error: err.clone(),
+            });
+        }
+        let capacity_ranges = if self.config.capacity_ranges == 0 {
+            64
+        } else {
+            self.config.capacity_ranges
+        };
+        let report = PsHeartbeat {
+            server_id: self.config.server.id,
+            incarnation: self.config.server.incarnation,
+            session: self.session,
+            endpoint: self.config.server.endpoint.clone(),
+            ready: self.ready.load(Ordering::Acquire),
+            draining: self.draining.load(Ordering::Acquire),
+            failure_domain: self.config.failure_domain.clone(),
+            storage_class: self.config.storage_class.as_storage_class().as_u8(),
+            replication_factor: self.config.replication_factor,
+            capacity_ranges,
+            hosted_ranges,
+            supports_managed_failover: true,
+            ranges,
+        };
+        self.pm.heartbeat(report).await
+    }
+
     /// Keep renewal independent of slow storage work. Only successfully closed
     /// stores are eligible to report release. Never re-open an expired grant.
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
@@ -330,6 +477,7 @@ impl Supervisor {
                     Work::Flushed
                 });
             }
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.send_heartbeat()).await;
             let start = Instant::now();
             let snapshot = tokio::time::timeout(Duration::from_secs(2), self.pm.directory())
                 .await
@@ -352,6 +500,12 @@ impl Supervisor {
             let Some(d) = snapshot else {
                 continue;
             };
+            // Prune resolved failed-load notices once PM has moved past that operation.
+            self.failed_loads.lock().unwrap().retain(|pid, (_, op, _)| {
+                d.pending
+                    .get(pid)
+                    .is_some_and(|p| p.operation == *op && p.session == Some(self.session))
+            });
             for (&id, (a, revision)) in &retired {
                 let Some(m) = d.transfers.get(&id) else {
                     continue;
@@ -383,10 +537,22 @@ impl Supervisor {
                 {
                     continue;
                 }
+                let pid = p.assignment.range.id.0;
+                let epoch = p.assignment.epoch;
+                let op = p.operation;
+                self.loading_ranges.lock().unwrap().insert(pid, (epoch, op));
                 let (this, p) = (self.clone(), p.clone());
                 jobs.spawn(async move {
-                    if let Err(e) = this.load(&p).await {
+                    let res = this.load(&p).await;
+                    this.loading_ranges.lock().unwrap().remove(&pid);
+                    if let Err(e) = res {
                         log::error!("partition load {} failed: {e}", p.operation);
+                        this.failed_loads
+                            .lock()
+                            .unwrap()
+                            .insert(pid, (epoch, op, e.to_string()));
+                    } else {
+                        this.failed_loads.lock().unwrap().remove(&pid);
                     }
                     Work::Loaded(p.operation)
                 });

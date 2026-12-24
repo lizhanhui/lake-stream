@@ -12,6 +12,11 @@ CREATE TABLE stream (
     epoch                INT NOT NULL DEFAULT 0,
     trim_offset          BIGINT UNSIGNED NOT NULL DEFAULT 0,
     producer_state       MEDIUMBLOB NULL,
+    writer_token         BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    wal_data_loss        TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    last_fenced_prev_epoch   INT UNSIGNED NOT NULL DEFAULT 0,
+    last_fenced_sealed_epoch INT UNSIGNED NOT NULL DEFAULT 0,
+    last_fenced_committed_end BIGINT UNSIGNED NOT NULL DEFAULT 0,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
 );

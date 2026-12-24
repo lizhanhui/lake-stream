@@ -158,6 +158,7 @@ fn flatbuffers_pm_control_and_forwarding_round_trip() {
                 },
                 generation: Uuid::new_v4(),
                 binding: "s3://bucket/prefix".into(),
+                managed_failover: true,
             }],
         },
     };
@@ -191,4 +192,128 @@ fn flatbuffers_pm_control_and_forwarding_round_trip() {
         decoded_ans,
         PmAnswer::Done(reply) if matches!(*reply, PmReply::Outcome(Err(Rejection::StaleRevision)))
     ));
+}
+
+#[test]
+fn pm_failover_changes_and_heartbeat_roundtrip() {
+    use crate::control::{
+        Change, Command, PmControlRequest, PmReply, PmRequest, PsHeartbeat, PsRangeState,
+        PsRangeStatus, Recovery, WalFenceEvidence,
+    };
+    use crate::fb_codec::pm;
+
+    let op = Uuid::new_v4();
+    let sess = Uuid::new_v4();
+    let inc = Uuid::new_v4();
+    let fence = WalFenceEvidence {
+        stream_id: 42,
+        previous_epoch: 3,
+        sealed_epoch: 4,
+        committed_end: 120,
+        writer_token: 7,
+    };
+    let changes = [
+        Change::SetManagedFailover {
+            partition: PartitionId(10),
+            enabled: true,
+        },
+        Change::BeginFailover {
+            partition: PartitionId(10),
+            expected_epoch: 2,
+            target: 3,
+            incarnation: inc,
+        },
+        Change::GrantFencing {
+            partition: PartitionId(10),
+            operation: op,
+            source_epoch: 2,
+        },
+        Change::RetargetPending {
+            partition: PartitionId(10),
+            operation: op,
+            expected_target: 3,
+            new_target: 4,
+            new_incarnation: inc,
+        },
+        Change::RecordWalFence {
+            partition: PartitionId(10),
+            operation: op,
+            session: sess,
+            fence: fence.clone(),
+        },
+        Change::Ready {
+            session: sess,
+            recovery: Some(Recovery {
+                stream_id: 42,
+                previous_epoch: 3,
+                sealed_epoch: 4,
+                committed_end: 120,
+                revision: 99,
+                writer_token: 7,
+                manifest_writer_epoch: 7,
+                manifest_compactor_epoch: 2,
+            }),
+            partition: PartitionId(10),
+            operation: op,
+            epoch: 3,
+            server_id: 4,
+            incarnation: inc,
+        },
+    ];
+    for change in changes {
+        let req = PmControlRequest {
+            deadline_ms: Some(12345),
+            request: PmRequest::Execute(Command {
+                term: 5,
+                request: Uuid::new_v4(),
+                expected_revision: 8,
+                change,
+            }),
+        };
+        let dec = pm::decode_control_request(&pm::encode_control_request(&req)).unwrap();
+        assert_eq!(dec.request, req.request);
+    }
+
+    let hb = PmControlRequest {
+        deadline_ms: Some(54321),
+        request: PmRequest::Heartbeat {
+            cluster: "pm-prod".into(),
+            report: PsHeartbeat {
+                server_id: 2,
+                incarnation: inc,
+                session: sess,
+                endpoint: "127.0.0.1:7902".into(),
+                ready: true,
+                draining: false,
+                failure_domain: "az-b".into(),
+                storage_class: 2,
+                replication_factor: 3,
+                capacity_ranges: 32,
+                hosted_ranges: 4,
+                supports_managed_failover: true,
+                ranges: vec![
+                    PsRangeStatus {
+                        partition_id: 10,
+                        epoch: 2,
+                        operation: None,
+                        state: PsRangeState::Serving,
+                        error: String::new(),
+                    },
+                    PsRangeStatus {
+                        partition_id: 11,
+                        epoch: 3,
+                        operation: Some(op),
+                        state: PsRangeState::Failed,
+                        error: "WAL truncated".into(),
+                    },
+                ],
+            },
+        },
+    };
+    let dec_hb = pm::decode_control_request(&pm::encode_control_request(&hb)).unwrap();
+    assert_eq!(dec_hb.request, hb.request);
+
+    let ack = PmReply::HeartbeatAck { term: 9 };
+    let dec_ack = pm::decode_control_reply(&pm::encode_control_reply(&ack)).unwrap();
+    assert!(matches!(dec_ack, PmReply::HeartbeatAck { term: 9 }));
 }

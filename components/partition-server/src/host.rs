@@ -46,6 +46,12 @@ pub struct HostConfig {
     /// LakeStream storage class for hosted range WAL streams (`journal_s3` default, or `s3`/`memory`).
     #[serde(default)]
     pub storage_class: WalStorageClass,
+    /// Failure domain (AZ / rack) advertised in PS heartbeats for failover target spread.
+    #[serde(default)]
+    pub failure_domain: String,
+    /// Maximum ranges this host can serve (`0` = default 64).
+    #[serde(default)]
+    pub capacity_ranges: u32,
 }
 
 #[derive(Clone, Deserialize)]
@@ -114,13 +120,7 @@ pub struct Loaded {
 }
 
 impl HostConfig {
-    pub async fn load(
-        &self,
-        map: &PartitionMap,
-        a: Assignment,
-        cluster: &str,
-        client: Arc<ClusterClient>,
-    ) -> Result<Loaded> {
+    fn resolve_local_config(&self, map: &PartitionMap, a: &Assignment) -> Result<LocalConfig> {
         let spec = map
             .tables
             .get(&a.range.table.0)
@@ -144,7 +144,7 @@ impl HostConfig {
                 .ok_or_else(|| StaleRouteSnafu.build())?
                 .mode
         };
-        let cfg = LocalConfig {
+        Ok(LocalConfig {
             mode,
             object_store_url: spec.binding.clone(),
             generation: a.generation.to_string(),
@@ -153,8 +153,45 @@ impl HostConfig {
             max_in_flight: self.max_in_flight,
             keepalive_ms: self.keepalive_ms,
             storage_class: self.storage_class,
-        };
-        let (store, recovery) = PartitionStore::load(&cfg, cluster, client, a.epoch > 1).await?;
+        })
+    }
+
+    /// Execute the durable SM compare-and-advance WAL fence BEFORE `Db::build`
+    /// so the caller can persist `Change::RecordWalFence` in PM first.
+    pub async fn fence_wal(
+        &self,
+        map: &PartitionMap,
+        a: &Assignment,
+        cluster: &str,
+        client: Arc<ClusterClient>,
+        writer_token: u64,
+        recovery_floor: u64,
+    ) -> Result<partition_api::control::WalFenceEvidence> {
+        let cfg = self.resolve_local_config(map, a)?;
+        PartitionStore::fence_wal(&cfg, cluster, client, writer_token, recovery_floor).await
+    }
+
+    pub async fn load(
+        &self,
+        map: &PartitionMap,
+        a: Assignment,
+        cluster: &str,
+        client: Arc<ClusterClient>,
+    ) -> Result<Loaded> {
+        self.load_managed(map, a, cluster, client, None).await
+    }
+
+    pub async fn load_managed(
+        &self,
+        map: &PartitionMap,
+        a: Assignment,
+        cluster: &str,
+        client: Arc<ClusterClient>,
+        managed: Option<crate::ManagedOpen>,
+    ) -> Result<Loaded> {
+        let cfg = self.resolve_local_config(map, &a)?;
+        let (store, recovery) =
+            PartitionStore::load(&cfg, cluster, client, a.epoch > 1, managed).await?;
         Ok(Loaded {
             assignment: a,
             store,
@@ -205,6 +242,17 @@ impl PartitionServer {
             shards,
         }
     }
+    /// Snapshot `(partition_id, epoch)` pairs for ranges currently holding an active grant.
+    pub fn hosted_status(&self) -> Vec<(u64, u64)> {
+        self.stores
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, h)| h.valid())
+            .map(|(&id, h)| (id, h.assignment.epoch))
+            .collect()
+    }
+
     pub async fn activate(&self, loaded: Loaded, until: Instant) -> Result<()> {
         let id = loaded.assignment.range.id.0;
         {
@@ -584,6 +632,8 @@ mod tests {
             pending: BTreeMap::new(),
             sessions: BTreeMap::from([(1, session)]),
             transfers: BTreeMap::new(),
+            writer_tokens: BTreeMap::new(),
+            recovery_floors: BTreeMap::new(),
         };
         *entry.until.write().unwrap() = Instant::now();
         let mut retiring = host.renew(session, Some((&directory, Instant::now())));
