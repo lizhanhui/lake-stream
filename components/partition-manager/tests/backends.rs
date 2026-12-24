@@ -1,7 +1,50 @@
 use partition_api::{PartitionId, PartitionKey, RangePartition, TableId};
 use partition_manager::*;
+use sqlx::Connection;
+use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Duration, sleep, timeout};
 use uuid::Uuid;
+
+static MYSQL_TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
+/// Serializes tests that share the singleton `partition_manager` table in MySQL,
+/// both across worker threads in the same binary (`cargo test`) and across
+/// separate test processes (`cargo nextest`).
+struct MysqlTestGuard {
+    conn: Option<sqlx::MySqlConnection>,
+    _in_process: MutexGuard<'static, ()>,
+}
+
+impl MysqlTestGuard {
+    async fn acquire_and_reset(mysql: &MysqlConfig) -> Self {
+        let in_process = MYSQL_TEST_LOCK.lock().await;
+        let mut conn = sqlx::MySqlConnection::connect(&mysql.url())
+            .await
+            .expect("failed to connect to MySQL for PM test cleanup");
+        let acquired: Option<i32> = sqlx::query_scalar("SELECT GET_LOCK('pm_test_mysql', 60)")
+            .fetch_one(&mut conn)
+            .await
+            .expect("acquire MySQL PM test lock");
+        assert_eq!(acquired, Some(1), "timed out acquiring MySQL PM test lock");
+        sqlx::query("DROP TABLE IF EXISTS partition_manager")
+            .execute(&mut conn)
+            .await
+            .expect("drop partition_manager");
+        Self {
+            conn: Some(conn),
+            _in_process: in_process,
+        }
+    }
+
+    async fn release(mut self) {
+        if let Some(mut conn) = self.conn.take() {
+            let _ = sqlx::query("SELECT RELEASE_LOCK('pm_test_mysql')")
+                .execute(&mut conn)
+                .await;
+            let _ = conn.close().await;
+        }
+    }
+}
 
 fn layout(split: &'static str) -> Change {
     let table = TableId(1);
@@ -269,16 +312,7 @@ async fn mysql_failover() {
         mysql_max_connections: 8,
         ..MysqlConfig::default()
     };
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(&mysql.url())
-        .await
-        .expect("failed to connect to MySQL for PM test cleanup");
-    sqlx::query("DROP TABLE IF EXISTS partition_manager")
-        .execute(&pool)
-        .await
-        .expect("drop partition_manager");
-    pool.close().await;
+    let guard = MysqlTestGuard::acquire_and_reset(&mysql).await;
 
     let cfg = |node_id| PartitionManagerConfig {
         cluster: "conformance".into(),
@@ -294,6 +328,7 @@ async fn mysql_failover() {
         nodes.push(PartitionManager::start(cfg(id)).await.unwrap());
     }
     through_followers(nodes).await;
+    guard.release().await;
 }
 
 fn configs(dir: &std::path::Path, n: u64) -> Vec<PartitionManagerConfig> {
@@ -846,16 +881,7 @@ async fn mysql_and_raft_move_phase_failover_parity() {
         mysql_max_connections: 8,
         ..MysqlConfig::default()
     };
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(&mysql.url())
-        .await
-        .expect("connect to MySQL for parity cleanup");
-    sqlx::query("DROP TABLE IF EXISTS partition_manager")
-        .execute(&pool)
-        .await
-        .expect("drop partition_manager");
-    pool.close().await;
+    let guard = MysqlTestGuard::acquire_and_reset(&mysql).await;
 
     let mysql_cfg = |node_id: u64| PartitionManagerConfig {
         cluster: "parity-m5".into(),
@@ -875,6 +901,7 @@ async fn mysql_and_raft_move_phase_failover_parity() {
         async move { PartitionManager::start(cfg).await.unwrap() }
     })
     .await;
+    guard.release().await;
 
     // 2. Run the EXACT SAME trace on a 5-voter OpenRaft + RocksDB group!
     let dir = tempfile::tempdir().unwrap();
