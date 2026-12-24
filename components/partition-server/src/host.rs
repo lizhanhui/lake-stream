@@ -202,20 +202,36 @@ impl PartitionServer {
             let mut jobs = JoinSet::new();
             loop {
                 tokio::select! {
-                    Some(_) = jobs.join_next()=>{},
-                    incoming = listener.accept(), if jobs.len()<32 => {
-                        let Ok((io,_))=incoming else {tokio::time::sleep(Duration::from_millis(100)).await;continue;};
-                        jobs.spawn(timeout(Duration::from_secs(35),host.clone().handle(io,auth.clone())));
+                    Some(_) = jobs.join_next() => {},
+                    incoming = listener.accept(), if jobs.len() < 64 => {
+                        let Ok((io, _)) = incoming else {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        };
+                        jobs.spawn(host.clone().handle(io, auth.clone()));
                     }
                 }
             }
         })
     }
     async fn handle(self: Arc<Self>, mut io: TcpStream, auth: Auth) -> Result<()> {
-        let req: Request = auth.receive(&mut io, true).await?;
-        let exchange = req.exchange;
-        let result = self.dispatch(req).await;
-        auth.send(&mut io, &Reply { exchange, result }, false).await
+        let _ = io.set_nodelay(true);
+        while !self.slots.is_closed() {
+            let Ok(req) = timeout(Duration::from_secs(30), auth.receive_request(&mut io)).await
+            else {
+                return Ok(());
+            };
+            let req = req?;
+            let exchange = req.exchange;
+            let result = self.dispatch(req).await;
+            timeout(
+                Duration::from_secs(5),
+                auth.send_reply(&mut io, &Reply { exchange, result }),
+            )
+            .await
+            .map_err(|_| DeadlineSnafu.build())??;
+        }
+        Ok(())
     }
 }
 

@@ -15,6 +15,30 @@ pub struct Catalog {
     receipts: BTreeMap<Uuid, ([u8; 32], u64)>,
 }
 
+impl From<Catalog> for CatalogSnapshot {
+    fn from(c: Catalog) -> Self {
+        Self {
+            map: c.map,
+            pending: c.pending,
+            sessions: c.sessions,
+            transfers: c.transfers,
+            receipts: c.receipts,
+        }
+    }
+}
+
+impl From<CatalogSnapshot> for Catalog {
+    fn from(c: CatalogSnapshot) -> Self {
+        Self {
+            map: c.map,
+            pending: c.pending,
+            sessions: c.sessions,
+            transfers: c.transfers,
+            receipts: c.receipts,
+        }
+    }
+}
+
 impl Catalog {
     pub(crate) fn apply(&mut self, cmd: Command, term: u64) -> Outcome {
         use Rejection::*;

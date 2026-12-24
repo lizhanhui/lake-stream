@@ -304,17 +304,20 @@ range. The PM decides which PS may serve it. SM manages stream placement, not KV
 
 | Component | Responsibility | Initial deployment |
 |---|---|---|
-| `components/partition-api` | Shared IDs, range and key definitions, RPC messages, operation identity, errors and versioning. No database or protocol dependencies. | Library |
-| `components/broker-kv` | Client API, map cache, routing, bounded scan coordination, retries and local/remote dispatch. | In `lake-broker` |
-| `components/partition-server` | PS sessions, assignments, per-range `PartitionStore` instances, RPC handlers, admission, recovery and resource budgets. | Embedded in `lake-broker` |
-| `components/partition-manager` | Table catalog, PS membership, partition map, leases, assignment state machine, scheduler and reconciliation. | Independent PM binary with multiple candidates and one active controller |
+| `components/partition-api` | Shared IDs, range and key definitions, FlatBuffers RPC schema (`partition.fbs`, `"LPKV"`), HMAC framing, operation identity, `snafu-virtstack` errors and versioning. No database or protocol dependencies. | Library |
+| `components/broker-kv` | Client API, map cache, routing, bounded scan coordination, retries, per-PS persistent TCP connection pooling and local/remote dispatch. | In `lake-broker` |
+| `components/partition-server` | PS sessions, assignments, per-range `PartitionStore` instances, persistent FlatBuffers RPC handlers, admission, recovery and resource budgets. | Embedded in `lake-broker` |
+| `components/partition-manager` | Table catalog, PS membership, partition map, leases, assignment state machine, scheduler and reconciliation (`PartitionManager` + `PartitionManagerConfig`). | Independent PM binary with multiple candidates and one active controller |
 | `components/slatedb-wal` | Per-generation committed log, ordered durability, replay, producer keepalive and conservative retention. | Library used by each `PartitionStore` |
 | `components/stream-manager` and `components/extent-node` | Stream and extent placement, replication, journal, sealing and recovery. | Existing shared services |
 
 `broker-core` assembles the client and optional PS runtime. Inject a local dispatcher into the
 client so it need not depend on a concrete PS. Both paths validate the same assignment and key
-bounds. Keep PM independent of the `stream-manager` crate. Extract genuinely shared infrastructure,
-not SM domain commands. Moving PS into a standalone process later should not change the client API.
+bounds. Keep PM independent of the `stream-manager` crate and keep `partition.fbs` separate from
+`components/rpc/flatbuffers/protocol.fbs` (mirroring SM's separate `sm_raft.fbs`). Share genuinely
+reusable infrastructure in `common::config` (`MysqlConfig`, `RaftConfig`, `RocksDbConfig`) and
+`snafu-virtstack` error conventions, not SM domain commands. Moving PS into a standalone process
+later should not change the client API.
 
 ## 7. Object Tables, partition keys and ranges
 
@@ -372,7 +375,7 @@ commands, errors, revision ordering and recovery guarantees. The PM is not on th
 
 | Concern | MySQL / OceanBase | OpenRaft + RocksDB |
 |---|---|---|
-| Isolation | Own PM database/schema, connection pool, permissions and initial V1 schema, distinct from broker and SM SQL. | One PM group per cluster, not per range. Separate group identity, peers, ports, log, RocksDB directory, snapshots and membership. Start with three voters across failure domains. |
+| Isolation | Dedicated `partition_manager` table, independent connection pool and initial V1 schema (`MysqlConfig` aligns with SM's `MYSQL_*` defaults; set a dedicated `mysql_database` for full schema isolation). | One PM group per cluster, not per range. Separate group identity, peers, ports, log, RocksDB directory, snapshots and membership. Start with three voters across failure domains. |
 | Leadership | Acquire and renew a controller lease using database time and a monotonic generation. Validate both in the transaction that changes metadata. | Elect through OpenRaft. Submit conditional commands through the leader. Reject superseded controller commands during apply. |
 | Map update | Lock the table revision and affected ranges in a consistent order. Atomically update ownership, operation state and revision. | Apply one deterministic command and atomic RocksDB batch, including last-applied progress. Persist membership and unfinished work in snapshots. |
 | Authoritative read | Use the authoritative primary and a consistent view. A failover must not roll back acknowledged grants. | Use ReadIndex or an equivalent proven linearizable read. Never grant from a stale follower view. |
@@ -508,14 +511,20 @@ sharing only after reference tracking and cleanup are specified.
 [broker client and recovery instructions](../../components/broker-kv/README.md). The client serves
 one externally isolated local range.
 
-**M2.1 implementation:** [Partition Manager](../../components/partition-manager/README.md) selects
-MySQL or an independent OpenRaft + RocksDB group. The logical metadata records in section 8
-share one bounded, atomically persisted catalog. A PM leader change does not change the serving PS.
+**M2.1 implementation:** [Partition Manager](../../components/partition-manager/README.md) (`PartitionManager`)
+selects MySQL or an independent OpenRaft + RocksDB group via `PartitionManagerConfig` (sharing
+`MysqlConfig`, `RaftConfig` and `RocksDbConfig` with `StreamManagerConfig` in `common::config`).
+The logical metadata records in section 8 share one bounded, atomically persisted catalog. A PM
+leader change does not change the serving PS.
 
 **M2.2 implementation:** [broker wiring](../../components/broker-core/src/partition.rs),
 [range host](../../components/partition-server/src/host.rs) and
-[cached client](../../components/broker-kv/src/router.rs). Distributed scans visit one intersecting
-range per page. A warm request does not call PM.
+[cached client](../../components/broker-kv/src/router.rs). PS data-plane RPCs use FlatBuffers
+([`partition.fbs`](../../components/partition-api/flatbuffers/partition.fbs)) framed with
+domain-separated HMAC-SHA256 over persistent pooled TCP connections (4 lanes per PS endpoint,
+transparent read reconnect on idle socket drop, and `snafu-virtstack` virtual stack traces across
+`partition-api`, `partition-server`, `broker-kv`, `partition-manager` and `broker-core`).
+Distributed scans visit one intersecting range per page. A warm request does not call PM.
 
 **M3 implementation:** [controlled handoff](../../components/partition-manager/README.md#controlled-handoff)
 uses a durable per-range process claim, local serving deadlines and a persisted transfer operation.
@@ -524,8 +533,10 @@ before activation. An expired grant cannot authorize a replacement. After a cras
 external isolation of both stores and explicit operator confirmation. No unattended takeover.
 
 **M3.1 implementation:** the [PM router](../../components/partition-manager/src/router.rs) accepts
-all five control operations at any healthy PM endpoint. MySQL publishes the leader's peer address
-with its lease. OpenRaft reuses the voter port. Both [failover tests](../../components/partition-manager/tests/backends.rs)
+all five control operations at any healthy PM endpoint using length-prefixed FlatBuffers frames
+(`PmControlRequest`/`PmControlReply` on ingress and `PmForward`/`PmAnswer` on pooled peer lanes;
+OpenRaft's internal peer RPCs remain separate). MySQL publishes the leader's peer address with its
+lease. OpenRaft reuses the voter port. Both [failover tests](../../components/partition-manager/tests/backends.rs)
 verify that a surviving follower continues serving the same client endpoint after leadership changes.
 
 **Next implementation unit:** M4 — MQTT retained messages. Capture the SQL reference workload

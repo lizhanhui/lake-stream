@@ -1,11 +1,25 @@
 //! Shared contract for partition clients and serving engines. No storage dependencies.
 pub mod control;
 pub mod errors;
+pub mod fb_codec;
 mod model;
 pub mod ordered;
 pub mod rpc;
 #[cfg(test)]
 mod tests;
+
+#[allow(
+    dead_code,
+    unused_imports,
+    non_snake_case,
+    non_camel_case_types,
+    unsafe_op_in_unsafe_fn,
+    mismatched_lifetime_syntaxes,
+    clippy::all
+)]
+pub mod fb {
+    include!(concat!(env!("OUT_DIR"), "/flatbuffers/mod.rs"));
+}
 
 use bytes::Bytes;
 pub use errors::*;

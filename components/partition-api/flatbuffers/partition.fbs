@@ -1,0 +1,510 @@
+// FlatBuffers schema for Lake Stream Partition Layer RPCs:
+//   1. Partition Server (PS) data-plane RPC: PsRequest / PsReply (HMAC-SHA256 authenticated)
+//   2. Partition Manager (PM) control-plane & forwarding RPC: PmControlRequest / PmControlReply /
+//      PmForward / PmAnswer
+
+namespace lake_stream.partition;
+
+file_identifier "LPKV";
+
+// ── Shared model types ───────────────────────────────────────────────────────
+
+table PartitionKey {
+    namespace_id: uint16;
+    key: [ubyte];
+}
+
+table Key {
+    table_id: uint32;
+    partition: PartitionKey;
+    row: [ubyte];
+}
+
+table RangePartition {
+    id: uint64;
+    table_id: uint32;
+    lower: PartitionKey;
+    upper: PartitionKey;
+}
+
+table Assignment {
+    range: RangePartition;
+    generation: [ubyte];   // 16-byte UUID
+    server_id: uint64;
+    incarnation: [ubyte];  // 16-byte UUID
+    epoch: uint64;
+}
+
+table Record {
+    value: [ubyte];
+    revision: uint64;
+    has_expires_at: bool = false;
+    expires_at_ms: uint64 = 0;
+}
+
+table OptionalRecord {
+    present: bool = false;
+    record: Record;
+}
+
+enum ConditionKind : ubyte {
+    Any = 0,
+    Absent = 1,
+    Revision = 2,
+}
+
+table Mutation {
+    key: Key;
+    condition_kind: ConditionKind = Any;
+    condition_revision: uint64 = 0;
+    has_value: bool = false;
+    value: [ubyte];
+    has_expires_at: bool = false;
+    expires_at_ms: uint64 = 0;
+}
+
+table ScanPrefix {
+    namespace_id: uint16;
+    prefix: [ubyte];
+}
+
+table ScanRange {
+    namespace_id: uint16;
+    start: [ubyte];
+    end: [ubyte];
+}
+
+table ScanRows {
+    partition: PartitionKey;
+    prefix: [ubyte];
+}
+
+union ScanSpec {
+    ScanPrefix,
+    ScanRange,
+    ScanRows,
+}
+
+table Query {
+    table_id: uint32;
+    scan: ScanSpec;
+}
+
+table LocalCursor {
+    instance: [ubyte]; // 16-byte UUID
+    revision: uint64;
+    query: Query;
+    resume: [ubyte];
+    read_time: uint64;
+}
+
+table RoutedCursor {
+    assignment: Assignment;
+    query: Query;
+    read_time: uint64;
+    local: LocalCursor;
+}
+
+union CursorSpec {
+    LocalCursor,
+    RoutedCursor,
+}
+
+table KeyRecord {
+    key: Key;
+    record: Record;
+}
+
+table Page {
+    rows: [KeyRecord];
+    next: CursorSpec;
+}
+
+table PageLimit {
+    items: uint64;
+    bytes: uint64;
+}
+
+// ── PS Data-Plane RPC ────────────────────────────────────────────────────────
+
+table OpGet {
+    key: Key;
+}
+
+table OpMultiGet {
+    keys: [Key];
+    read_time: uint64;
+}
+
+table OpWrite {
+    id: [ubyte]; // 16-byte UUID
+    ops: [Mutation];
+}
+
+table OpScan {
+    query: Query;
+    limit: PageLimit;
+    cursor: LocalCursor;
+    read_time: uint64;
+}
+
+union PsOp {
+    OpGet,
+    OpMultiGet,
+    OpWrite,
+    OpScan,
+}
+
+table PsRequest {
+    exchange: [ubyte]; // 16-byte UUID
+    assignment: Assignment;
+    deadline_ms: uint64;
+    op: PsOp;
+}
+
+enum PsErrorKind : ubyte {
+    Unavailable = 0,
+    StaleRoute = 1,
+    Deadline = 2,
+    Overloaded = 3,
+    UnknownOutcome = 4,
+    Invalid = 5,
+    WrongPartition = 6,
+    MixedGroups = 7,
+    Conflict = 8,
+    RequestMismatch = 9,
+    StaleCursor = 10,
+    Closed = 11,
+    Corrupt = 12,
+    Storage = 13,
+}
+
+table PsError {
+    kind: PsErrorKind = Unavailable;
+    message: string;
+    partition_id: uint64 = 0;
+    conflict_index: uint64 = 0;
+}
+
+table RespRecord {
+    present: bool = false;
+    record: Record;
+}
+
+table RespRecords {
+    records: [OptionalRecord];
+}
+
+table RespRevision {
+    revision: uint64;
+}
+
+table RespPage {
+    page: Page;
+}
+
+union PsResponse {
+    RespRecord,
+    RespRecords,
+    RespRevision,
+    RespPage,
+}
+
+table PsReply {
+    exchange: [ubyte]; // 16-byte UUID
+    ok: bool = false;
+    response: PsResponse;
+    error: PsError;
+}
+
+// ── PM Control-Plane & Forwarding RPC ────────────────────────────────────────
+
+table ServerInfo {
+    id: uint64;
+    incarnation: [ubyte]; // 16-byte UUID
+    endpoint: string;
+}
+
+table PartitionSpec {
+    range: RangePartition;
+    generation: [ubyte]; // 16-byte UUID
+    binding: string;
+}
+
+table RecoveryInfo {
+    stream_id: uint32;
+    previous_epoch: uint32;
+    sealed_epoch: uint32;
+    committed_end: uint64;
+    revision: uint64;
+}
+
+enum ExclusionKind : ubyte {
+    Drained = 0,
+    External = 1,
+}
+
+table ExclusionInfo {
+    kind: ExclusionKind = Drained;
+    revision: uint64 = 0;
+    wal_evidence: string;
+    manifest_evidence: string;
+}
+
+table TransferInfo {
+    operation: [ubyte];      // 16-byte UUID
+    source: Assignment;
+    source_session: [ubyte]; // 16-byte UUID
+    target: Assignment;
+    exclusion: ExclusionInfo;
+    recovery: RecoveryInfo;
+}
+
+table PendingInfo {
+    operation: [ubyte]; // 16-byte UUID
+    assignment: Assignment;
+    session: [ubyte];   // optional 16-byte UUID (empty if None)
+}
+
+table TablePartitionsEntry {
+    table_id: uint32;
+    partitions: [PartitionSpec];
+}
+
+table RouteEntry {
+    partition_id: uint64;
+    assignment: Assignment;
+}
+
+table PartitionMap {
+    revision: uint64;
+    tables: [TablePartitionsEntry];
+    servers: [ServerInfo];
+    routes: [RouteEntry];
+}
+
+table PendingEntry {
+    partition_id: uint64;
+    pending: PendingInfo;
+}
+
+table SessionEntry {
+    partition_id: uint64;
+    session: [ubyte]; // 16-byte UUID
+}
+
+table TransferEntry {
+    partition_id: uint64;
+    transfer: TransferInfo;
+}
+
+table ReceiptEntry {
+    request_id: [ubyte]; // 16-byte UUID
+    digest: [ubyte];     // 32-byte SHA-256
+    revision: uint64;
+}
+
+table Directory {
+    term: uint64;
+    map: PartitionMap;
+    pending: [PendingEntry];
+    sessions: [SessionEntry];
+    transfers: [TransferEntry];
+}
+
+table CatalogSnapshot {
+    map: PartitionMap;
+    pending: [PendingEntry];
+    sessions: [SessionEntry];
+    transfers: [TransferEntry];
+    receipts: [ReceiptEntry];
+}
+
+table PmView {
+    term: uint64;
+    catalog: CatalogSnapshot;
+}
+
+table ChangeBootstrap {
+    table_id: uint32;
+    partitions: [PartitionSpec];
+}
+
+table ChangeRegister {
+    server: ServerInfo;
+}
+
+table ChangeAssign {
+    partition_id: uint64;
+    expected_epoch: uint64;
+    server_id: uint64;
+    incarnation: [ubyte];
+}
+
+table ChangeClaim {
+    partition_id: uint64;
+    operation: [ubyte];
+    session: [ubyte];
+    incarnation: [ubyte];
+}
+
+table ChangeBeginMove {
+    partition_id: uint64;
+    expected_epoch: uint64;
+    target: uint64;
+    incarnation: [ubyte];
+}
+
+table ChangeRelease {
+    partition_id: uint64;
+    operation: [ubyte];
+    session: [ubyte];
+    revision: uint64;
+}
+
+table ChangeConfirmIsolation {
+    partition_id: uint64;
+    operation: [ubyte];
+    source_epoch: uint64;
+    wal_evidence: string;
+    manifest_evidence: string;
+}
+
+table ChangeReady {
+    session: [ubyte];
+    recovery: RecoveryInfo;
+    partition_id: uint64;
+    operation: [ubyte];
+    epoch: uint64;
+    server_id: uint64;
+    incarnation: [ubyte];
+}
+
+union ChangeSpec {
+    ChangeBootstrap,
+    ChangeRegister,
+    ChangeAssign,
+    ChangeClaim,
+    ChangeBeginMove,
+    ChangeRelease,
+    ChangeConfirmIsolation,
+    ChangeReady,
+}
+
+table PmCommand {
+    term: uint64;
+    request: [ubyte]; // 16-byte UUID
+    expected_revision: uint64;
+    change: ChangeSpec;
+}
+
+enum RejectionKind : ubyte {
+    StaleTerm = 0,
+    StaleRevision = 1,
+    InvalidLayout = 2,
+    InvalidServer = 3,
+    UnknownPartition = 4,
+    AlreadyExists = 5,
+    Busy = 6,
+    StaleAssignment = 7,
+    InvalidRequest = 8,
+    RequestMismatch = 9,
+    Capacity = 10,
+}
+
+table PmOutcome {
+    ok: bool = false;
+    revision: uint64 = 0;
+    rejection: RejectionKind = StaleTerm;
+}
+
+table ReqDirectory {
+    cluster: string;
+}
+
+table ReqPublish {
+    cluster: string;
+    command: PmCommand;
+}
+
+table ReqView {
+}
+
+table ReqMap {
+}
+
+table ReqExecute {
+    command: PmCommand;
+}
+
+union PmRequestBody {
+    ReqDirectory,
+    ReqPublish,
+    ReqView,
+    ReqMap,
+    ReqExecute,
+}
+
+table PmControlRequest {
+    has_deadline: bool = false;
+    deadline_ms: uint64 = 0;
+    request: PmRequestBody;
+}
+
+table ReplyDirectory {
+    directory: Directory;
+}
+
+table ReplyView {
+    view: PmView;
+}
+
+table ReplyMap {
+    map: PartitionMap;
+}
+
+table ReplyOutcome {
+    outcome: PmOutcome;
+}
+
+table ReplyUnavailable {
+}
+
+union PmReplyBody {
+    ReplyDirectory,
+    ReplyView,
+    ReplyMap,
+    ReplyOutcome,
+    ReplyUnavailable,
+}
+
+table PmControlReply {
+    reply: PmReplyBody;
+}
+
+table PmPeer {
+    id: uint64;
+    addr: string;
+}
+
+table PmForward {
+    cluster: string;
+    target: uint64;
+    hop: ubyte;
+    deadline_ms: uint64;
+    request: PmRequestBody;
+}
+
+enum PmAnswerKind : ubyte {
+    Done = 0,
+    Hint = 1,
+    Unavailable = 2,
+}
+
+table PmAnswer {
+    kind: PmAnswerKind = Unavailable;
+    reply: PmControlReply;
+    hint: PmPeer;
+}
+
+root_type PsRequest;
