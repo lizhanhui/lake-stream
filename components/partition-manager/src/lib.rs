@@ -120,6 +120,37 @@ pub enum Reply {
     Unavailable,
 }
 
+impl Manager {
+    async fn handle(&self, request: Request) -> Result<Reply> {
+        match request {
+            Request::View => self.view().await.map(Reply::View),
+            Request::Map => self.view().await.map(|v| Reply::Map(v.catalog.map)),
+            Request::Execute(cmd) => self.execute(cmd).await.map(Reply::Outcome),
+            Request::Directory { cluster } if cluster == self.1 => {
+                let view = self.view().await?;
+                let c = view.catalog;
+                Ok(Reply::Directory(Directory {
+                    term: view.term,
+                    map: c.map,
+                    pending: c.pending,
+                    sessions: c.sessions,
+                    transfers: c.transfers,
+                }))
+            }
+            Request::Publish { cluster, command }
+                if cluster == self.1
+                    && matches!(
+                        command.change,
+                        Change::Ready { .. } | Change::Release { .. } | Change::Claim { .. }
+                    ) =>
+            {
+                self.execute(command).await.map(Reply::Outcome)
+            }
+            _ => Ok(Reply::Unavailable),
+        }
+    }
+}
+
 /// Trusted control network only. No user keys or user operations on this endpoint.
 pub async fn serve(socket: tokio::net::TcpListener, pm: std::sync::Arc<Manager>) -> Result<()> {
     let mut jobs = tokio::task::JoinSet::new();
@@ -131,14 +162,7 @@ pub async fn serve(socket: tokio::net::TcpListener, pm: std::sync::Arc<Manager>)
                 let pm=pm.clone();
                 jobs.spawn(tokio::time::timeout(Duration::from_secs(10),async move {
                     let request:Request=wire::receive(&mut io,1024*1024).await?;
-                    let reply=match request {
-                        Request::View=>pm.view().await.map(Reply::View),
-                        Request::Map=>pm.view().await.map(|v|Reply::Map(v.catalog.map)),
-                        Request::Execute(cmd)=>pm.execute(cmd).await.map(Reply::Outcome),
-                        Request::Directory{cluster} if cluster==pm.1=>pm.view().await.map(|v|Reply::Directory(Directory{term:v.term,map:v.catalog.map,pending:v.catalog.pending})),
-                        Request::Publish{cluster,command} if cluster==pm.1 && matches!(command.change,Change::Ready{..})=>pm.execute(command).await.map(Reply::Outcome),
-                        _=>Ok(Reply::Unavailable),
-                    }.unwrap_or(Reply::Unavailable);
+                    let reply=pm.handle(request).await.unwrap_or(Reply::Unavailable);
                     wire::send(&mut io,&reply,4*1024*1024).await
                 }));
             }

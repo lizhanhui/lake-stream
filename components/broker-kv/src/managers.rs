@@ -1,5 +1,5 @@
 use crate::{
-    control::{Change, Command, ControlReply, Directory, Lookup, Pending, Rejection},
+    control::{Change, Command, ControlReply, Directory, Lookup, Rejection},
     *,
 };
 use serde::Deserialize;
@@ -55,29 +55,30 @@ impl Managers {
             _ => Err(Error::Unavailable),
         }
     }
-    /// Concurrent PS starts may advance the global revision. Reconcile the
-    /// original pending intent before issuing a command at a new revision.
-    pub async fn publish(&self, pending: &Pending) -> Result<()> {
-        let a = &pending.assignment;
+    /// Retry a single intent against fresh controller terms and catalog revisions.
+    /// The predicate reconciles a lost acknowledgement without resubmitting a
+    /// superseded claim, readiness message or release.
+    pub async fn reconcile(
+        &self,
+        change: Change,
+        applied: impl Fn(&Directory) -> Result<bool>,
+    ) -> Result<()> {
+        let mut request = Uuid::new_v4();
+        let mut previous = None;
         for _ in 0..8 {
             let d = self.directory().await?;
-            if d.map.routes.get(&a.range.id.0) == Some(a) {
+            if applied(&d)? {
                 return Ok(());
             }
-            if d.pending.get(&a.range.id.0) != Some(pending) {
-                return Err(Error::StaleRoute);
+            if previous.is_some_and(|revision| revision != d.map.revision) {
+                request = Uuid::new_v4();
             }
+            previous = Some(d.map.revision);
             let command = Command {
                 term: d.term,
                 expected_revision: d.map.revision,
-                request: Uuid::new_v4(),
-                change: Change::Ready {
-                    partition: a.range.id,
-                    epoch: a.epoch,
-                    operation: pending.operation,
-                    server_id: a.server_id,
-                    incarnation: a.incarnation,
-                },
+                request,
+                change: change.clone(),
             };
             match self
                 .call(Lookup::Publish {

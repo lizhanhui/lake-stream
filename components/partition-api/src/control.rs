@@ -32,7 +32,37 @@ pub enum Change {
         server_id: u64,
         incarnation: Uuid,
     },
+    /// A fresh process nonce must be committed before opening either storage layer.
+    Claim {
+        partition: PartitionId,
+        operation: Uuid,
+        session: Uuid,
+        incarnation: Uuid,
+    },
+    BeginMove {
+        partition: PartitionId,
+        expected_epoch: u64,
+        target: u64,
+        incarnation: Uuid,
+    },
+    /// Voluntary release is valid only from the recorded boot, after close.
+    Release {
+        partition: PartitionId,
+        operation: Uuid,
+        session: Uuid,
+        revision: u64,
+    },
+    /// Operator-only acknowledgement; never inferred from heartbeat loss.
+    ConfirmIsolation {
+        partition: PartitionId,
+        operation: Uuid,
+        source_epoch: u64,
+        wal_evidence: String,
+        manifest_evidence: String,
+    },
     Ready {
+        session: Uuid,
+        recovery: Option<Recovery>,
         partition: PartitionId,
         operation: Uuid,
         epoch: u64,
@@ -69,6 +99,37 @@ pub type Outcome = Result<u64, Rejection>;
 pub struct Pending {
     pub operation: Uuid,
     pub assignment: Assignment,
+    pub session: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recovery {
+    pub stream_id: u32,
+    pub previous_epoch: u32,
+    pub sealed_epoch: u32,
+    pub committed_end: u64,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Exclusion {
+    Drained {
+        revision: u64,
+    },
+    External {
+        wal_evidence: String,
+        manifest_evidence: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transfer {
+    pub operation: Uuid,
+    pub source: Assignment,
+    pub source_session: Uuid,
+    pub target: Assignment,
+    pub exclusion: Option<Exclusion>,
+    pub recovery: Option<Recovery>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,12 +159,14 @@ impl std::fmt::Display for Command {
     }
 }
 
-/// A control snapshot for explicitly configured static owners. No PM retry journal.
+/// A control snapshot for the serving and provisional owners. No PM retry journal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Directory {
     pub term: u64,
     pub map: PartitionMap,
     pub pending: BTreeMap<u64, Pending>,
+    pub sessions: BTreeMap<u64, Uuid>,
+    pub transfers: BTreeMap<u64, Transfer>,
 }
 #[derive(Serialize, Deserialize)]
 pub enum Lookup {

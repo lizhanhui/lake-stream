@@ -21,8 +21,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
-struct Pm(Child);
-impl Drop for Pm {
+struct ChildGuard(Child);
+impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -85,7 +85,14 @@ async fn broker(pm: &Managers, s: &Server, ids: &[u64], sm: &str, rf: u8) -> Arc
         .unwrap()
 }
 
-async fn exercise(pm: Pm, managers: Managers, sm: &str, dir: &Path, rf: u8, servers: [Server; 2]) {
+async fn exercise(
+    pm: ChildGuard,
+    managers: Managers,
+    sm: &str,
+    dir: &Path,
+    rf: u8,
+    servers: [Server; 3],
+) {
     let table = TableId(1);
     let part = |id, lower, upper| PartitionSpec {
         range: RangePartition {
@@ -147,9 +154,6 @@ async fn exercise(pm: Pm, managers: Managers, sm: &str, dir: &Path, rf: u8, serv
             .unwrap(),
         1
     );
-    // Stop PM to prove both reads and writes use the warm map.
-    drop(pm);
-    assert!(managers.directory().await.is_err());
     assert_eq!(
         right
             .put_if_absent(id, key("g"), "middle".into())
@@ -211,7 +215,8 @@ async fn exercise(pm: Pm, managers: Managers, sm: &str, dir: &Path, rf: u8, serv
     let mut proxied = map;
     let endpoint = servers[1].endpoint.clone();
     proxied.servers.get_mut(&2).unwrap().endpoint = proxy.local_addr().unwrap().to_string();
-    let retry = PartitionClient::routed(managers, proxied, None, auth.clone(), 5000).unwrap();
+    let retry =
+        PartitionClient::routed(managers.clone(), proxied, None, auth.clone(), 5000).unwrap();
     let relay = tokio::spawn(async move {
         for attempt in 0..2 {
             let (mut from, _) = proxy.accept().await.unwrap();
@@ -234,28 +239,135 @@ async fn exercise(pm: Pm, managers: Managers, sm: &str, dir: &Path, rf: u8, serv
     );
     relay.await.unwrap();
     assert_eq!(right.get(&key("g")).await.unwrap().unwrap().value, "new");
-    b.stop().await;
+    let partition = PartitionId(2);
+    let move_to = |expected_epoch, server: &Server| Change::BeginMove {
+        partition,
+        expected_epoch,
+        target: server.id,
+        incarnation: server.incarnation,
+    };
+    bootstrap(&managers, move_to(1, &servers[0])).await;
+    let moved = wait_for(&managers, 2).await;
+    let transfer = &moved.transfers[&2];
     assert!(matches!(
-        left.get(&key("g")).await,
-        Err(Error::Unavailable | Error::Closed)
+        transfer.exclusion,
+        Some(control::Exclusion::Drained { revision: 2 })
     ));
-    assert!(left.get(&key("a")).await.unwrap().is_some());
+    let report = transfer.recovery.as_ref().unwrap();
+    assert!(report.sealed_epoch > report.previous_epoch && report.committed_end > 0);
+    assert_eq!(right.get(&key("g")).await.unwrap().unwrap().value, "new");
+    assert_eq!(
+        left.put_if_absent(id, key("g"), "middle".into())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(right.get(&key("q")).await.unwrap().unwrap().value, "q");
+    let child = ChildGuard(
+        Process::new(env::current_exe().unwrap())
+            .arg("--target")
+            .arg(sm)
+            .arg(rf.to_string())
+            .arg(&managers.endpoints[0])
+            .arg(serde_json::to_string(&servers[2]).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    bootstrap(&managers, move_to(2, &servers[2])).await;
+    wait_for(&managers, 3).await;
+    let receipt = Uuid::new_v4();
+    assert_eq!(
+        left.compare_and_set(receipt, key("g"), 2, "survive".into())
+            .await
+            .unwrap(),
+        3
+    );
+    let pid = child.0.id();
+    drop(child);
+    assert!(left.get(&key("g")).await.is_err());
+    bootstrap(&managers, move_to(3, &servers[1])).await;
+    let blocked = managers.directory().await.unwrap();
+    assert!(!blocked.pending.contains_key(&2) && !blocked.map.routes.contains_key(&2));
+    assert!(right.get(&key("g")).await.is_err());
+    // In this isolated fixture the child was the only process for PS3 and its
+    // manifest writes were local filesystem calls. Never infer this from a timeout.
+    bootstrap(
+        &managers,
+        Change::ConfirmIsolation {
+            partition,
+            operation: blocked.transfers[&2].operation,
+            source_epoch: 3,
+            wal_evidence: format!("test writer {pid} killed and reaped, no restart"),
+            manifest_evidence: format!("exclusive file store; process {pid} reaped"),
+        },
+    )
+    .await;
+    let recovered = wait_for(&managers, 4).await;
+    assert_eq!(
+        recovered.transfers[&2].recovery.as_ref().unwrap().revision,
+        3
+    );
+    assert_eq!(
+        right.get(&key("g")).await.unwrap().unwrap().value,
+        "survive"
+    );
+    assert_eq!(
+        left.compare_and_set(receipt, key("g"), 2, "survive".into())
+            .await
+            .unwrap(),
+        3
+    );
+    drop(pm);
+    assert!(managers.directory().await.is_err());
+    assert_eq!(
+        left.compare_and_set(Uuid::new_v4(), key("g"), 3, "warm".into())
+            .await
+            .unwrap(),
+        4
+    );
+    assert_eq!(right.get(&key("g")).await.unwrap().unwrap().value, "warm");
+    tokio::time::sleep(partition_server::GRANT + Duration::from_millis(500)).await;
+    assert!(right.get(&key("g")).await.is_err());
+    assert!(left.delete(Uuid::new_v4(), key("g")).await.is_err());
+    assert!(left.get(&key("a")).await.is_err());
+    b.stop().await;
     a.stop().await;
     println!(
-        "RF{rf}: two broker contexts, three ranges: refresh, warm PM outage, scans, retry and owner loss passed"
+        "RF{rf}: graceful moves, abrupt PS exit, isolation gate, replay, retry and expired-grant rejection passed"
     );
+}
+
+async fn wait_for(pm: &Managers, epoch: u64) -> control::Directory {
+    for _ in 0..300 {
+        let d = pm.directory().await.unwrap();
+        if d.map.routes.get(&2).is_some_and(|a| a.epoch == epoch) {
+            return d;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("handoff stalled before epoch {epoch}")
 }
 
 #[tokio::main(worker_threads = 6)]
 async fn main() {
     let args: Vec<_> = env::args().collect();
+    if args[1] == "--target" {
+        let managers = Managers {
+            cluster: "partition-test".into(),
+            endpoints: vec![args[4].clone()],
+        };
+        let server: Server = serde_json::from_str(&args[5]).unwrap();
+        let _owner = broker(&managers, &server, &[], &args[2], args[3].parse().unwrap()).await;
+        std::future::pending::<()>().await;
+        return;
+    }
     let dir = Path::new(&args[2]);
     let mut ports = vec![];
-    for _ in 0..4 {
+    for _ in 0..5 {
         ports.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let addr = |index: usize| ports[index].local_addr().unwrap().to_string();
-    let servers = [1, 2].map(|id| Server {
+    let servers = [1, 2, 3].map(|id| Server {
         id,
         incarnation: Uuid::new_v4(),
         endpoint: addr(id as usize),
@@ -279,15 +391,17 @@ peers=[{{id=1,addr="{}"}}]
 "#,
             addr(0),
             dir.display(),
-            addr(3)
+            addr(4)
         ),
     )
     .unwrap();
     drop(ports);
-    let pm = Pm(Process::new(env::var_os("PM_BINARY").unwrap())
-        .arg(cfg)
-        .spawn()
-        .unwrap());
+    let pm = ChildGuard(
+        Process::new(env::var_os("PM_BINARY").unwrap())
+            .arg(cfg)
+            .spawn()
+            .unwrap(),
+    );
     for _ in 0..100 {
         if managers.directory().await.is_ok() {
             break;

@@ -302,6 +302,7 @@ fn fixture(fake: Fake) -> (LakeWal, Arc<Fake>) {
     log.entries.lock().push(codec::header(&config, 1));
     (
         LakeWal {
+            recovery_floor: 0,
             log: log.clone(),
             config,
             id: StreamId(1),
@@ -674,4 +675,15 @@ fn reject_invalid_pipeline_limits() {
     assert!(config.validate().is_err());
     config.producer_keepalive = Duration::from_millis(1);
     config.validate().unwrap();
+}
+
+#[tokio::test]
+async fn recovery_rejects_tail_below_sealed_boundary_before_append() {
+    let (wal, log) = fixture(Fake::default());
+    let result = Db::builder("floor", Arc::new(InMemory::new()))
+        .with_wal_writer(Box::new(wal.with_recovery_floor(2)))
+        .build()
+        .await;
+    assert!(result.is_err());
+    assert_eq!(log.tail().await.unwrap(), 1);
 }

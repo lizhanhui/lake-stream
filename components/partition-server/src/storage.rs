@@ -1,6 +1,6 @@
 use super::{Error, PartitionStore, Result, invalid, storage_error};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
-use partition_api::{RangePartition, ordered};
+use partition_api::{RangePartition, control::Recovery, ordered};
 use serde::{Deserialize, Serialize};
 use slatedb_wal::{
     ClusterClient, Config, LakeWal, StreamId,
@@ -84,6 +84,19 @@ impl PartitionStore {
         cluster: &str,
         client: Arc<ClusterClient>,
     ) -> Result<Self> {
+        Ok(Self::load(config, cluster, client, false).await?.0)
+    }
+
+    pub(crate) async fn load(
+        config: &LocalConfig,
+        cluster: &str,
+        client: Arc<ClusterClient>,
+        recover: bool,
+    ) -> Result<(Self, Option<Recovery>)> {
+        if recover && !matches!(config.mode, OpenMode::Open) {
+            return Err(invalid("transfer requires an existing range"));
+        }
+        let mut boundary = None;
         let wal_config = config.wal_config(cluster)?;
         let url = url::Url::parse(&config.object_store_url)
             .map_err(|_| invalid("invalid object store URL"))?;
@@ -152,9 +165,35 @@ impl PartitionStore {
                 if binding != config.binding(cluster, binding.stream_id) {
                     return Err(invalid("partition binding mismatch"));
                 }
-                LakeWal::open(client, wal_config, StreamId(binding.stream_id))
+                let stream = StreamId(binding.stream_id);
+                if recover {
+                    if client
+                        .describe_stream_by_name(&config.stream_name())
+                        .await
+                        .map_err(storage_error)?
+                        != stream
+                    {
+                        return Err(invalid("recovery stream identity mismatch"));
+                    }
+                    let (previous, current, end) = client
+                        .seal_for_recovery(stream)
+                        .await
+                        .map_err(storage_error)?;
+                    if end.0 == 0 {
+                        return Err(invalid("empty recovery WAL"));
+                    }
+                    boundary = Some(Recovery {
+                        stream_id: stream.0,
+                        previous_epoch: previous.0,
+                        sealed_epoch: current.0,
+                        committed_end: end.0,
+                        revision: 0,
+                    });
+                }
+                LakeWal::open(client, wal_config, stream)
                     .await
                     .map_err(storage_error)?
+                    .with_recovery_floor(boundary.as_ref().map_or(0, |b| b.committed_end))
             }
         };
         let settings = Settings {
@@ -168,7 +207,13 @@ impl PartitionStore {
             .build()
             .await
             .map_err(storage_error)?;
-        Self::from_db(db, config.range.clone()).await
+        // The WAL initializer verifies the manifest and replays the committed
+        // prefix through its own fence before Db::build returns.
+        let store = Self::from_db(db, config.range.clone()).await?;
+        if let Some(report) = boundary.as_mut() {
+            report.revision = store.revision().await;
+        }
+        Ok((store, boundary))
     }
 }
 async fn put_new(store: &Arc<dyn ObjectStore>, key: &Path, binding: &Binding) -> Result<()> {

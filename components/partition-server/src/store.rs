@@ -6,8 +6,8 @@ use slatedb_wal::slatedb::{
     config::{DurabilityLevel, ReadOptions, ScanOptions},
 };
 use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, RwLock},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, MutexGuard};
 use uuid::Uuid;
@@ -21,8 +21,16 @@ struct State {
 pub struct PartitionStore {
     db: Arc<Db>,
     state: Arc<Mutex<State>>,
+    pub(crate) grant: Option<Arc<RwLock<Instant>>>,
     instance: Uuid,
     range: RangePartition,
+}
+
+fn check_grant(grant: Option<&Arc<RwLock<Instant>>>) -> Result<()> {
+    if grant.is_some_and(|until| Instant::now() >= *until.read().unwrap()) {
+        return Err(Error::StaleRoute);
+    }
+    Ok(())
 }
 
 fn now_ms() -> Result<u64> {
@@ -56,12 +64,14 @@ impl PartitionStore {
                 revision,
                 closed: false,
             })),
+            grant: None,
             instance: Uuid::new_v4(),
             range,
         })
     }
     async fn lock(&self) -> Result<MutexGuard<'_, State>> {
         let state = self.state.lock().await;
+        check_grant(self.grant.as_ref())?;
         if state.closed {
             return Err(Error::Closed);
         }
@@ -75,6 +85,9 @@ impl PartitionStore {
             Some(b) => codec::decode(b, now),
             None => Ok(None),
         }
+    }
+    pub(crate) async fn revision(&self) -> u64 {
+        self.state.lock().await.revision
     }
     pub async fn close(&self) -> Result<()> {
         let mut state = self.state.lock().await;
@@ -104,6 +117,7 @@ impl Partition for PartitionStore {
             digest,
         } = codec::prepare(id, ops, &self.range)?;
         let mut state = self.state.clone().lock_owned().await;
+        check_grant(self.grant.as_ref())?;
         if state.closed {
             return Err(Error::Closed);
         }
@@ -148,7 +162,9 @@ impl Partition for PartitionStore {
         batch.put_bytes(receipt, result.freeze());
         // Keep the lock through the durability barrier even if the RPC caller disappears.
         let db = self.db.clone();
+        let grant = self.grant.clone();
         tokio::spawn(async move {
+            check_grant(grant.as_ref())?;
             state.closed = true;
             db.write(batch)
                 .await

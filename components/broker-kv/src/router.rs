@@ -218,7 +218,12 @@ impl Router {
                     Err(Error::UnknownOutcome) if attempt == 0 => {
                         uncertain = true;
                     }
-                    Err(Error::StaleRoute | Error::WrongPartition { .. }) if attempt == 0 => {
+                    Err(
+                        Error::StaleRoute
+                        | Error::Unavailable
+                        | Error::Closed
+                        | Error::WrongPartition { .. },
+                    ) if attempt == 0 => {
                         map = self.refresh(&map).await?;
                     }
                     Err(_) if uncertain => return Err(Error::UnknownOutcome),

@@ -9,9 +9,12 @@ See the [partition layer plan](../../docs/plan/partition-layer.md).
 Use a dedicated [Partition Manager](../partition-manager/README.md) with either metadata backend.
 Bootstrap the complete table, register each fixed PS identity and assign each range to it. PM's
 `binding` is the dedicated object-store URL, not the path to the binding JSON. Leave the initial
-assignments pending. The broker loads all selected ranges, reports readiness, then checks every
-published assignment before enabling dispatch. On partial creation, reconcile the affected ranges
-and set each successfully created range to `open` before retrying.
+assignments pending. The broker claims each range with a unique process session, loads it and
+checks the published assignment before serving. `partitions` lists **unclaimed initial** ranges.
+Use `partitions = []` for an idle transfer target. The supervisor picks up incoming moves at runtime
+and always opens existing storage. A restart cannot reuse an old session. Follow the
+[controlled handoff procedure](../partition-manager/README.md#controlled-handoff) for any range
+already claimed, including an interrupted load. Never recreate missing storage to clear a claim.
 
 ```toml
 [partition]
@@ -32,9 +35,11 @@ concurrency = 8
 Omit `[partition.host]` on a client-only broker. Supply the same cluster-specific random secret
 (at least 32 bytes) via the named environment variable to every participant. PS frames use
 HMAC-SHA256, not encryption. Keep both PM and PS on a trusted private network. PM control RPCs
-are unauthenticated. Use synchronized clocks for deadlines and expiry. An incarnation is pinned
-in this fixed-owner deployment, **not** a fencing mechanism. Never run two processes for one
-assignment. Prove the prior writer is isolated before any controlled reopen.
+are unauthenticated. Synchronize clocks for request deadlines and expiry. A configured incarnation
+identifies the registered PS; a separate per-process session owns each claimed range. The local
+serving deadline is five seconds from the start of a successful authoritative PM read. Once it
+expires, that range retires and cannot be revived by a late renewal. Move it through PM, not by
+restarting a broker with the same configuration. A deadline is not proof of storage isolation.
 
 A warm request goes directly to the owner, locally or by internal TCP. A stale route triggers one
 map refresh. An ambiguous remote write gets at most one retry with the same operation UUID;
@@ -136,8 +141,9 @@ PM_BINARY=target/debug/partition-manager python3 components/slatedb-wal/tests/lo
   --rf 3 --partition-probe target/debug/examples/partition_probe
 ```
 
-The two broker contexts run in one process with separate PS listeners, three real WAL-backed
-ranges and a dedicated PM process. The probe refreshes stale routes, stops PM, verifies warm
-local and remote reads and writes, walks ordered pages across owners, drops a committed CAS
-reply and checks that the retry returns the same revision. It then stops one broker and checks
-that its range becomes unavailable while the other broker's ranges still work.
+The probe starts two broker contexts with three WAL-backed ranges and a dedicated PM process.
+It refreshes stale routes, checks ordered pages and drops a committed CAS reply. It then moves a
+range twice, the second time to a third broker in a separate process. After killing and reaping
+that process the probe verifies that no replacement can load before explicit isolation confirmation.
+It checks replay, retry receipts and revision continuity, then stops PM and verifies that warm
+operations succeed only within the existing serving deadline. This is not a power-loss test.

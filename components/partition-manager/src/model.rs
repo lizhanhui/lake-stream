@@ -10,6 +10,8 @@ use uuid::Uuid;
 pub struct Catalog {
     pub map: PartitionMap,
     pub pending: BTreeMap<u64, Pending>,
+    pub sessions: BTreeMap<u64, Uuid>,
+    pub transfers: BTreeMap<u64, Transfer>,
     receipts: BTreeMap<Uuid, ([u8; 32], u64)>,
 }
 
@@ -47,6 +49,26 @@ impl Catalog {
         }
         *self = next;
         Ok(revision)
+    }
+
+    fn exclude(&mut self, id: u64, operation: Uuid, evidence: Exclusion) -> Result<(), Rejection> {
+        let movement = self
+            .transfers
+            .get_mut(&id)
+            .ok_or(Rejection::StaleAssignment)?;
+        if movement.operation != operation || movement.exclusion.is_some() {
+            return Err(Rejection::StaleAssignment);
+        }
+        movement.exclusion = Some(evidence);
+        self.pending.insert(
+            id,
+            Pending {
+                operation,
+                assignment: movement.target.clone(),
+                session: None,
+            },
+        );
+        Ok(())
     }
 
     fn transition(&mut self, request: Uuid, change: Change) -> Result<(), Rejection> {
@@ -125,8 +147,11 @@ impl Catalog {
                 {
                     return Err(InvalidServer);
                 }
-                // Static assignments only. No replacement until storage exclusion exists.
-                if map.routes.contains_key(&id) || self.pending.contains_key(&id) {
+
+                if map.routes.contains_key(&id)
+                    || self.pending.contains_key(&id)
+                    || self.transfers.contains_key(&id)
+                {
                     return Err(Busy);
                 }
                 if expected_epoch != 0 {
@@ -143,11 +168,110 @@ impl Catalog {
                     id,
                     Pending {
                         operation: request,
+                        session: None,
                         assignment,
                     },
                 );
             }
+            Change::Claim {
+                partition,
+                operation,
+                session,
+                incarnation,
+            } => {
+                let pending = self.pending.get_mut(&partition.0).ok_or(StaleAssignment)?;
+                if session.is_nil()
+                    || pending.operation != operation
+                    || pending.assignment.incarnation != incarnation
+                {
+                    return Err(StaleAssignment);
+                }
+                if pending.session.is_some() {
+                    return Err(Busy);
+                }
+                pending.session = Some(session);
+            }
+            Change::BeginMove {
+                partition,
+                expected_epoch,
+                target,
+                incarnation,
+            } => {
+                let id = partition.0;
+                if map
+                    .servers
+                    .get(&target)
+                    .is_none_or(|s| s.incarnation != incarnation)
+                {
+                    return Err(InvalidServer);
+                }
+                // A failed provisional loader also owns a writer claim. It cannot
+                // be replaced without running the same isolation protocol.
+                let (source, source_session) = if let Some(a) = map.routes.remove(&id) {
+                    (a, self.sessions.remove(&id).ok_or(StaleAssignment)?)
+                } else {
+                    let p = self.pending.remove(&id).ok_or(Busy)?;
+                    (p.assignment, p.session.ok_or(Busy)?)
+                };
+                if expected_epoch != source.epoch || source.server_id == target {
+                    return Err(StaleAssignment);
+                }
+                let target = Assignment {
+                    epoch: source.epoch.checked_add(1).ok_or(Capacity)?,
+                    server_id: target,
+                    incarnation,
+                    ..source.clone()
+                };
+                self.transfers.insert(
+                    id,
+                    Transfer {
+                        operation: request,
+                        source,
+                        source_session,
+                        target,
+                        exclusion: None,
+                        recovery: None,
+                    },
+                );
+            }
+            Change::Release {
+                partition,
+                operation,
+                session,
+                revision,
+            } => {
+                let movement = self.transfers.get(&partition.0).ok_or(StaleAssignment)?;
+                if movement.source_session != session {
+                    return Err(StaleAssignment);
+                }
+                return self.exclude(partition.0, operation, Exclusion::Drained { revision });
+            }
+            Change::ConfirmIsolation {
+                partition,
+                operation,
+                source_epoch,
+                wal_evidence,
+                manifest_evidence,
+            } => {
+                let movement = self.transfers.get(&partition.0).ok_or(StaleAssignment)?;
+                if movement.source.epoch != source_epoch
+                    || wal_evidence.trim().is_empty()
+                    || manifest_evidence.trim().is_empty()
+                {
+                    return Err(InvalidRequest);
+                }
+                return self.exclude(
+                    partition.0,
+                    operation,
+                    Exclusion::External {
+                        wal_evidence,
+                        manifest_evidence,
+                    },
+                );
+            }
             Change::Ready {
+                session,
+                recovery,
                 partition,
                 operation,
                 epoch,
@@ -156,13 +280,38 @@ impl Catalog {
             } => {
                 let pending = self.pending.get(&partition.0).ok_or(StaleAssignment)?;
                 let a = &pending.assignment;
-                if pending.operation != operation
+                if pending.session != Some(session)
+                    || pending.operation != operation
                     || a.epoch != epoch
                     || a.server_id != server_id
                     || a.incarnation != incarnation
                 {
                     return Err(StaleAssignment);
                 }
+                if a.epoch > 1 {
+                    let movement = self
+                        .transfers
+                        .get_mut(&partition.0)
+                        .ok_or(StaleAssignment)?;
+                    let report = recovery.ok_or(InvalidRequest)?;
+                    if movement.target != *a
+                        || movement.operation != operation
+                        || report.sealed_epoch <= report.previous_epoch
+                        || report.committed_end == 0
+                    {
+                        return Err(InvalidRequest);
+                    }
+                    if let Exclusion::Drained { revision } =
+                        movement.exclusion.as_ref().ok_or(Busy)?
+                        && report.revision < *revision
+                    {
+                        return Err(InvalidRequest);
+                    }
+                    movement.recovery = Some(report);
+                } else if recovery.is_some() {
+                    return Err(InvalidRequest);
+                }
+                self.sessions.insert(partition.0, session);
                 map.routes.insert(partition.0, a.clone());
                 self.pending.remove(&partition.0);
             }
