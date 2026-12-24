@@ -361,6 +361,7 @@ impl InteropCluster {
                         keepalive_ms: 5_000,
                         concurrency: 8,
                         l0_flush_interval_secs: 300,
+                        storage_class: Default::default(),
                     }),
                 }),
                 ..Default::default()

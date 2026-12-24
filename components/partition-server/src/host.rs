@@ -1,4 +1,4 @@
-use crate::{LocalConfig, OpenMode, PartitionStore, ShardMetricsSnapshot};
+use crate::{LocalConfig, OpenMode, PartitionStore, ShardMetricsSnapshot, WalStorageClass};
 use partition_api::{
     control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
@@ -43,6 +43,9 @@ pub struct HostConfig {
     /// retention window without writing empty SSTs for idle shards.
     #[serde(default = "default_l0_flush_interval_secs")]
     pub l0_flush_interval_secs: u64,
+    /// LakeStream storage class for hosted range WAL streams (`journal_s3` default, or `s3`/`memory`).
+    #[serde(default)]
+    pub storage_class: WalStorageClass,
 }
 
 #[derive(Clone, Deserialize)]
@@ -149,6 +152,7 @@ impl HostConfig {
             replication_factor: self.replication_factor,
             max_in_flight: self.max_in_flight,
             keepalive_ms: self.keepalive_ms,
+            storage_class: self.storage_class,
         };
         let (store, recovery) = PartitionStore::load(&cfg, cluster, client, a.epoch > 1).await?;
         Ok(Loaded {
