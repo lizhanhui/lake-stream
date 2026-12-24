@@ -5,7 +5,6 @@ pub mod encode;
 #[cfg(test)]
 mod tests;
 
-use std::fmt;
 use std::time::Duration;
 
 use broker_core::record_batch::MqttRecordMeta;
@@ -142,45 +141,78 @@ pub mod prop_id {
     pub const SHARED_SUBSCRIPTION_AVAILABLE: u8 = 0x2A;
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(snafu::Snafu)]
+#[snafu(visibility(pub))]
+#[snafu_virtstack::stack_trace_debug]
 pub enum MqttCodecError {
-    Malformed(&'static str),
-    ProtocolError(&'static str),
-    UnsupportedProtocolVersion(u8),
-    PacketTooLarge { size: usize, max: usize },
-    Io(String),
+    #[snafu(display("malformed MQTT packet: {message}"))]
+    Malformed {
+        message: &'static str,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    #[snafu(display("MQTT protocol error: {message}"))]
+    ProtocolError {
+        message: &'static str,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    #[snafu(display("unsupported MQTT protocol level {version}"))]
+    UnsupportedProtocolVersion {
+        version: u8,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    #[snafu(display("MQTT packet size {size} exceeds max {max}"))]
+    PacketTooLarge {
+        size: usize,
+        max: usize,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    #[snafu(display("MQTT I/O error: {message}"))]
+    Io {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
 }
 
 impl MqttCodecError {
+    #[track_caller]
+    pub fn malformed(message: &'static str) -> Self {
+        MalformedSnafu { message }.build()
+    }
+
+    #[track_caller]
+    pub fn protocol_error(message: &'static str) -> Self {
+        ProtocolSnafu { message }.build()
+    }
+
+    #[track_caller]
+    pub fn unsupported_protocol_version(version: u8) -> Self {
+        UnsupportedProtocolVersionSnafu { version }.build()
+    }
+
+    #[track_caller]
+    pub fn io(message: impl Into<String>) -> Self {
+        IoSnafu {
+            message: message.into(),
+        }
+        .build()
+    }
+
     /// Map codec error to the appropriate MQTT v5.0 Disconnect/ConnAck Reason Code (§4.13.1).
     pub fn v5_reason_code(&self) -> u8 {
         match self {
-            Self::Malformed(_) => reason::MALFORMED_PACKET,
-            Self::ProtocolError(_) => reason::PROTOCOL_ERROR,
-            Self::UnsupportedProtocolVersion(_) => reason::UNSUPPORTED_PROTOCOL_VERSION,
+            Self::Malformed { .. } => reason::MALFORMED_PACKET,
+            Self::ProtocolError { .. } => reason::PROTOCOL_ERROR,
+            Self::UnsupportedProtocolVersion { .. } => reason::UNSUPPORTED_PROTOCOL_VERSION,
             Self::PacketTooLarge { .. } => reason::PACKET_TOO_LARGE,
-            Self::Io(_) => reason::UNSPECIFIED_ERROR,
+            Self::Io { .. } => reason::UNSPECIFIED_ERROR,
         }
     }
 }
-
-impl fmt::Display for MqttCodecError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            MqttCodecError::Malformed(msg) => write!(f, "malformed MQTT packet: {msg}"),
-            MqttCodecError::ProtocolError(msg) => write!(f, "MQTT protocol error: {msg}"),
-            MqttCodecError::UnsupportedProtocolVersion(v) => {
-                write!(f, "unsupported MQTT protocol level {v}")
-            }
-            MqttCodecError::PacketTooLarge { size, max } => {
-                write!(f, "MQTT packet size {size} exceeds max {max}")
-            }
-            MqttCodecError::Io(e) => write!(f, "MQTT I/O error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for MqttCodecError {}
 
 /// Returned by [`encode_packet_with_policy`] when a packet still exceeds the peer's declared
 /// `Maximum Packet Size` (`0x27`) even after stripping optional diagnostic properties.
@@ -490,10 +522,11 @@ impl MqttFrameReader {
         let header_len = 1 + varint_len;
         let total_len = header_len.saturating_add(rem_len);
         if total_len > self.max_packet_bytes {
-            return Err(MqttCodecError::PacketTooLarge {
+            return PacketTooLargeSnafu {
                 size: total_len,
                 max: self.max_packet_bytes,
-            });
+            }
+            .fail();
         }
         if self.buf.len() < total_len {
             return Ok(None);

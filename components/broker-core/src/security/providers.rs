@@ -9,9 +9,9 @@ use parking_lot::Mutex;
 use crate::routing::{TopicFilter, parse_shared_subscription};
 
 use super::{
-    AclOperation, AclResource, AuditEvent, AuditOutcome, AuditSink, AuthCredentials, AuthError,
-    AuthExchangeStep, Authenticator, Authorizer, AuthzDecision, EnhancedAuthSession,
-    EnhancedAuthenticator, Principal, ProtocolKind,
+    AclOperation, AclResource, AnonymousNotAllowedSnafu, AuditEvent, AuditOutcome, AuditSink,
+    AuthCredentials, AuthError, AuthExchangeStep, Authenticator, Authorizer, AuthzDecision,
+    EnhancedAuthSession, EnhancedAuthenticator, InvalidCredentialsSnafu, Principal, ProtocolKind,
 };
 
 /// Constant-time byte-slice equality check to avoid timing side channels on password verification.
@@ -61,10 +61,10 @@ impl Authenticator for AllowAnonymousAuthenticator {
                 if self.allow_anonymous {
                     Ok(Principal::anonymous())
                 } else {
-                    Err(AuthError::AnonymousNotAllowed)
+                    AnonymousNotAllowedSnafu.fail()
                 }
             }
-            AuthCredentials::UserPassword { .. } => Err(AuthError::InvalidCredentials),
+            AuthCredentials::UserPassword { .. } => InvalidCredentialsSnafu.fail(),
         }
     }
 }
@@ -117,7 +117,7 @@ impl Authenticator for StaticUserAuthenticator {
                 if self.allow_anonymous {
                     Ok(Principal::anonymous())
                 } else {
-                    Err(AuthError::AnonymousNotAllowed)
+                    AnonymousNotAllowedSnafu.fail()
                 }
             }
             AuthCredentials::UserPassword { username, password } => {
@@ -125,7 +125,7 @@ impl Authenticator for StaticUserAuthenticator {
                     Some(expected) if ct_eq(expected, password) => {
                         Ok(Principal::user(username.clone()))
                     }
-                    _ => Err(AuthError::InvalidCredentials),
+                    _ => InvalidCredentialsSnafu.fail(),
                 }
             }
         }
@@ -582,20 +582,24 @@ impl EnhancedAuthenticator for ScramSha256Authenticator {
         use base64::Engine;
 
         if !self.supports_method(method) {
-            return Err(AuthError::InvalidCredentials);
+            return InvalidCredentialsSnafu.fail();
         }
         let Some(raw) = client_data else {
-            return Err(AuthError::InvalidCredentials);
+            return InvalidCredentialsSnafu.fail();
         };
-        let msg = std::str::from_utf8(raw).map_err(|_| AuthError::InvalidCredentials)?;
+        let msg = std::str::from_utf8(raw).map_err(|_| InvalidCredentialsSnafu.build())?;
         // Strip GS2 header (`n,,`, `y,,`, etc.)
         let mut parts = msg.splitn(3, ',');
-        let _gs2 = parts.next().ok_or(AuthError::InvalidCredentials)?;
-        let _authzid = parts.next().ok_or(AuthError::InvalidCredentials)?;
+        let _gs2 = parts
+            .next()
+            .ok_or_else(|| InvalidCredentialsSnafu.build())?;
+        let _authzid = parts
+            .next()
+            .ok_or_else(|| InvalidCredentialsSnafu.build())?;
         let client_first_bare = parts
             .next()
             .filter(|s| !s.is_empty())
-            .ok_or(AuthError::InvalidCredentials)?;
+            .ok_or_else(|| InvalidCredentialsSnafu.build())?;
 
         let mut username: Option<String> = None;
         let mut client_nonce: Option<String> = None;
@@ -607,10 +611,10 @@ impl EnhancedAuthenticator for ScramSha256Authenticator {
             }
         }
         let (Some(username), Some(client_nonce)) = (username, client_nonce) else {
-            return Err(AuthError::InvalidCredentials);
+            return InvalidCredentialsSnafu.fail();
         };
         let Some(password) = self.users.get(&username).cloned() else {
-            return Err(AuthError::InvalidCredentials);
+            return InvalidCredentialsSnafu.fail();
         };
 
         let server_nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -654,24 +658,24 @@ mod tests {
             username: "alice".into(),
             password: b"secret".to_vec(),
         };
-        assert_eq!(
+        assert!(matches!(
             allow
                 .authenticate(ProtocolKind::Mqtt, &creds, "127.0.0.1")
                 .await,
-            Err(AuthError::InvalidCredentials)
-        );
+            Err(AuthError::InvalidCredentials { .. })
+        ));
         assert!(!format!("{creds:?}").contains("secret"));
 
         let deny = AllowAnonymousAuthenticator::new(false);
-        assert_eq!(
+        assert!(matches!(
             deny.authenticate(
                 ProtocolKind::Kafka,
                 &AuthCredentials::Anonymous,
                 "127.0.0.1"
             )
             .await,
-            Err(AuthError::AnonymousNotAllowed)
-        );
+            Err(AuthError::AnonymousNotAllowed { .. })
+        ));
     }
 
     #[tokio::test]
@@ -700,7 +704,7 @@ mod tests {
                 "10.0.0.1",
             )
             .await;
-        assert_eq!(bad, Err(AuthError::InvalidCredentials));
+        assert!(matches!(bad, Err(AuthError::InvalidCredentials { .. })));
     }
 
     #[tokio::test]
