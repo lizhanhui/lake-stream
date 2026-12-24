@@ -29,3 +29,9 @@ mod retained_kv;
 
 #[path = "mqtt/partition_qualification.rs"]
 mod partition_qualification;
+
+#[path = "mqtt/partition_journal_recovery.rs"]
+mod partition_journal_recovery;
+
+#[path = "mqtt/partition_auto_failover.rs"]
+mod partition_auto_failover;
