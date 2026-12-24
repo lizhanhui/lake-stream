@@ -1,3 +1,6 @@
+#[path = "../lsctl_partition.rs"]
+mod partition;
+
 use std::time::{Duration, Instant};
 
 use broker_core::routing::MqttPartitionStrategy;
@@ -12,7 +15,7 @@ use protocol_kafka::admin_client::KafkaAdminClient;
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum OutputFormat {
+pub(crate) enum OutputFormat {
     Table,
     Json,
 }
@@ -58,6 +61,11 @@ EXAMPLES:
   lsctl repair stream my-stream --accept-data-loss
   lsctl repair stream --all --dry-run
 
+  # Inspect or manually fail over KV Partition Layer ranges
+  lsctl --pm-addr 127.0.0.1:7900 partition status
+  lsctl partition failover 1 --target 2 --mode external \\
+    --wal-evidence \"old PS-1 isolated\" --manifest-evidence \"old PS-1 stopped\" --wait
+
   # Use LS_SM_ADDR (comma-separated for HA failover) with JSON output
   LS_SM_ADDR=10.0.0.1:9800,10.0.0.2:9800 lsctl -o json describe node"
 )]
@@ -71,6 +79,16 @@ struct Cli {
         global = true
     )]
     sm_addr: String,
+
+    /// PartitionManager TCP address(es) for `partition` commands, comma-separated for failover.
+    #[arg(
+        short = 'p',
+        long = "pm-addr",
+        env = "LS_PM_ADDR",
+        default_value = "127.0.0.1:7900",
+        global = true
+    )]
+    pm_addr: String,
 
     /// lake-broker Kafka TCP address(es) for `binding` commands, comma-separated for failover.
     #[arg(
@@ -165,6 +183,25 @@ EXAMPLES:
     Binding {
         #[command(subcommand)]
         action: BindingAction,
+    },
+    /// Inspect and manually fail over / manage KV Partition Layer ranges via Partition Manager.
+    #[command(
+        visible_alias = "part",
+        after_help = "\
+EXAMPLES:
+  lsctl --pm-addr 127.0.0.1:7900 partition status
+  lsctl partition move 1 --target 2 --wait
+  lsctl partition failover 1 --target 2 --mode external \\
+    --wal-evidence \"old PS-1 stopped\" --manifest-evidence \"old PS-1 isolated\" --wait
+  lsctl partition failover 1 --target 2 --mode auto --wait
+  lsctl partition confirm-isolation 1 --wal-evidence \"...\" --manifest-evidence \"...\" --wait
+  lsctl partition retarget 1 --target 3 --wait
+  lsctl partition set-managed 1 true
+  lsctl partition register-server 4 10.0.0.14:7980"
+    )]
+    Partition {
+        #[command(subcommand)]
+        action: partition::PartitionAction,
     },
 }
 
@@ -888,6 +925,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     if let Commands::Binding { action } = cli.command {
         return run_binding_command(&cli.broker_addr, timeout, cli.output, action).await;
     }
+    if let Commands::Partition { action } = cli.command {
+        return partition::run_partition_command(&cli.pm_addr, timeout, cli.output, action).await;
+    }
 
     let sm_addrs: Vec<String> = cli
         .sm_addr
@@ -1200,7 +1240,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
-        Commands::Binding { .. } => unreachable!("handled before connecting to StreamManager"),
+        Commands::Binding { .. } | Commands::Partition { .. } => {
+            unreachable!("handled before connecting to StreamManager")
+        }
     }
 
     Ok(())

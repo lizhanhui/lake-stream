@@ -897,3 +897,232 @@ async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
     en.stop().await;
     sm.stop().await;
 }
+
+/// End-to-end CLI verification: when automatic failover criteria are not met
+/// (`managed_failover = false` legacy generation + dead PS-1), an operator uses
+/// `lsctl partition status`, `lsctl partition failover --mode external --wait`,
+/// `lsctl partition set-managed`, and `lsctl partition register-server` to restore KV service.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
+    ensure_test_ps_rpc_key();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let kv_dir = tmp.path().join("kv-range-1");
+    std::fs::create_dir_all(&kv_dir).unwrap();
+
+    let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
+    let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "lsctl", true).await;
+    let (pm, pm_addr, pm_task) = start_failover_pm(
+        tmp.path(),
+        FailoverConfig {
+            enabled: true,
+            reconcile_interval_ms: 100,
+            heartbeat_timeout_ms: 800,
+            grant_expiry_wait_ms: 1_000,
+            max_concurrent_recoveries: 2,
+            retry_backoff_ms: 300,
+        },
+    )
+    .await;
+
+    let ps1 = Server {
+        id: 1,
+        incarnation: Uuid::new_v4(),
+        endpoint: alloc_ep(),
+    };
+    let ps2 = Server {
+        id: 2,
+        incarnation: Uuid::new_v4(),
+        endpoint: alloc_ep(),
+    };
+    pm_exec(
+        &pm,
+        Change::Bootstrap {
+            table: TableId(1),
+            partitions: vec![PartitionSpec {
+                range: RangePartition {
+                    id: PartitionId(1),
+                    table: TableId(1),
+                    lower: None,
+                    upper: None,
+                },
+                generation: Uuid::new_v4(),
+                binding: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+                managed_failover: false, // Automatic failover blocked!
+            }],
+        },
+    )
+    .await;
+    pm_exec(&pm, Change::Register(ps1.clone())).await;
+
+    // Register PS-2 through `lsctl partition register-server`!
+    let lsctl = env!("CARGO_BIN_EXE_lsctl");
+    let reg_out = tokio::process::Command::new(lsctl)
+        .args([
+            "--pm-addr",
+            &pm_addr,
+            "-o",
+            "json",
+            "partition",
+            "register-server",
+            "2",
+            &ps2.endpoint,
+            "--incarnation",
+            &ps2.incarnation.to_string(),
+        ])
+        .output()
+        .await
+        .expect("run lsctl register-server");
+    assert!(
+        reg_out.status.success(),
+        "lsctl register-server failed: {}",
+        String::from_utf8_lossy(&reg_out.stderr)
+    );
+
+    pm_exec(
+        &pm,
+        Change::Assign {
+            partition: PartitionId(1),
+            expected_epoch: 0,
+            server_id: ps1.id,
+            incarnation: ps1.incarnation,
+        },
+    )
+    .await;
+
+    let ctx1 = start_ps_broker(
+        1,
+        ps1.clone(),
+        vec![HostedRange {
+            id: 1,
+            mode: OpenMode::Create,
+        }],
+        &sm_addr,
+        &pm_addr,
+        WalStorageClass::JournalS3,
+        "az-a",
+    )
+    .await;
+    let ctx2 = start_ps_broker(
+        2,
+        ps2.clone(),
+        vec![],
+        &sm_addr,
+        &pm_addr,
+        WalStorageClass::JournalS3,
+        "az-b",
+    )
+    .await;
+
+    let k = Key::new(TableId(1), 1, "manual-key", "r");
+    let rev1 = ctx1
+        .kv
+        .as_ref()
+        .unwrap()
+        .write_batch(
+            Uuid::new_v4(),
+            &[Mutation::put(k.clone(), "saved-before-crash")],
+        )
+        .await
+        .unwrap();
+
+    // Stop PS-1 -> because managed_failover = false, automatic failover MUST refuse!
+    ctx1.stop().await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while pm.failover_metrics().blocked_legacy_total == 0 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // Operator inspects status via `lsctl partition status` (both table and json).
+    let status_out = tokio::process::Command::new(lsctl)
+        .args(["--pm-addr", &pm_addr, "-o", "json", "partition", "status"])
+        .output()
+        .await
+        .expect("run lsctl partition status");
+    assert!(
+        status_out.status.success(),
+        "lsctl status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["catalog"]["map"]["routes"]["1"]["server_id"], 1);
+
+    // Operator executes one-command manual failover to PS-2 with isolation evidence and --wait!
+    let fo_out = tokio::process::Command::new(lsctl)
+        .args([
+            "--pm-addr",
+            &pm_addr,
+            "-o",
+            "json",
+            "partition",
+            "failover",
+            "1",
+            "--target",
+            "2",
+            "--mode",
+            "external",
+            "--wal-evidence",
+            "PS-1 process stopped and isolated",
+            "--manifest-evidence",
+            "PS-1 stopped; exclusive local prefix",
+            "--wait",
+            "--timeout",
+            "20",
+        ])
+        .output()
+        .await
+        .expect("run lsctl partition failover");
+    assert!(
+        fo_out.status.success(),
+        "lsctl failover failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&fo_out.stdout),
+        String::from_utf8_lossy(&fo_out.stderr)
+    );
+    let fo_json: serde_json::Value = serde_json::from_slice(&fo_out.stdout).unwrap();
+    assert_eq!(fo_json["action"], "failover-external");
+    assert_eq!(fo_json["target_server_id"], 2);
+    assert_eq!(fo_json["target_epoch"], 2);
+    assert_eq!(fo_json["waited_ready"], true);
+
+    // Verify KV service is fully restored on PS-2 with 100% of acknowledged writes intact!
+    let kv2 = ctx2.kv.as_ref().unwrap();
+    let got = kv2.get(&k).await.unwrap().unwrap();
+    assert_eq!(got.value.as_ref(), b"saved-before-crash");
+    assert_eq!(got.revision, rev1);
+    let rev2 = kv2
+        .write_batch(
+            Uuid::new_v4(),
+            &[Mutation::put(k.clone(), "restored-by-lsctl")],
+        )
+        .await
+        .unwrap();
+    assert!(rev2 > rev1);
+
+    // Operator can also enroll the restored range for automatic failover via `lsctl partition set-managed`!
+    let enroll_out = tokio::process::Command::new(lsctl)
+        .args([
+            "--pm-addr",
+            &pm_addr,
+            "partition",
+            "set-managed",
+            "1",
+            "true",
+        ])
+        .output()
+        .await
+        .expect("run lsctl set-managed");
+    assert!(
+        enroll_out.status.success(),
+        "lsctl set-managed failed: {}",
+        String::from_utf8_lossy(&enroll_out.stderr)
+    );
+    assert!(pm.view().await.unwrap().catalog.map.tables[&1][0].managed_failover);
+
+    ctx2.stop().await;
+    pm_task.abort();
+    let _ = pm.stop().await;
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}

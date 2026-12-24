@@ -1,6 +1,6 @@
 # `lsctl` CLI Usage Guide
 
-`lsctl` is Lake Stream's cluster administration CLI. It speaks Lake Stream's native FlatBuffers TCP wire protocol directly to Stream Manager (no HTTP health port or extra daemon required) to inspect cluster state and perform scheduled, zero-disruption `ExtentNode` decommissioning.
+`lsctl` is Lake Stream's cluster administration CLI. It speaks Lake Stream's native FlatBuffers TCP wire protocols directly to **Stream Manager** (`--sm-addr`), **Partition Manager** (`--pm-addr`), and **`lake-broker`** Kafka Admin (`--broker-addr`) with no HTTP health port or extra daemon required — supporting cluster inspection, scheduled `ExtentNode` decommissioning, stream repair, MQTT-to-Kafka binding management, and manual KV Partition Layer failover/recovery.
 
 ---
 
@@ -37,6 +37,8 @@ All global flags can be placed before or after the subcommand:
 | Flag | Short | Env Var | Default | Description |
 |---|---|---|---|---|
 | `--sm-addr <ADDRS>` | `-s` | `LS_SM_ADDR` | `127.0.0.1:9800` | Stream Manager TCP address(es). Accepts comma-separated addresses for automatic multi-SM failover (e.g., `10.0.0.1:9800,10.0.0.2:9800`). |
+| `--pm-addr <ADDRS>` | `-p` | `LS_PM_ADDR` | `127.0.0.1:7900` | Partition Manager TCP address(es) for `partition` commands. Accepts comma-separated addresses for failover; healthy PM followers forward transparently to the PM leader. |
+| `--broker-addr <ADDRS>` | `-b` | `LS_BROKER_ADDR` | `127.0.0.1:9092` | `lake-broker` Kafka TCP address(es) for `binding` commands. Accepts comma-separated addresses for failover. |
 | `--timeout-ms <MS>` | — | — | `10000` | Per-RPC request timeout in milliseconds. |
 | `--output <FORMAT>` | `-o` | — | `table` | Output format: `table` (human-readable) or `json` (machine-readable). |
 | `--help` | `-h` | — | — | Print help and examples for `lsctl` or any subcommand. |
@@ -168,6 +170,100 @@ lsctl unisolate extent-node 10.0.0.11:9801
 
 ---
 
+### 6. `partition` (alias: `part`)
+
+Inspect Partition Manager state and manually restore KV service when automatic PS failover criteria are not met (for example, legacy generations with `managed_failover = false`, `StorageClass::Memory`, unavailable spares during an outage, or operator-verified crash isolation). All `partition` commands target `--pm-addr` / `LS_PM_ADDR` and support `-o table` and `-o json`.
+
+#### `partition status` (aliases: `describe`, `ls`)
+
+Inspect the authoritative PM leader `View`: current `term`, catalog `revision`, registered Partition Servers (`id`, `incarnation`, `endpoint`), and every range partition (`managed_failover`, `writer_token`, `recovery_floor`, active `ROUTE`, `PENDING` claim/fencing state, and active/last `TRANSFER` operation UUID).
+
+```bash
+lsctl --pm-addr 127.0.0.1:7900 partition status
+lsctl -o json partition status
+```
+
+#### `partition failover <PARTITION_ID> --target <SERVER_ID>`
+
+One-command manual failover to restore a KV range onto a healthy target PS.
+
+```bash
+# Restore a legacy or blocked range after verifying old PS isolation (default: --mode external)
+lsctl partition failover 1 --target 2 --mode external \
+  --wal-evidence "old PS-1 power-cycled and isolated" \
+  --manifest-evidence "old PS-1 stopped; exclusive S3 prefix" \
+  --wait --timeout 60
+
+# Trigger pre-open two-store fencing explicitly on a managed generation (managed_failover = true)
+lsctl partition failover 1 --target 2 --mode auto --wait --timeout 60
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--target <SERVER_ID>` | *(required)* | Target registered Partition Server ID. |
+| `--mode <external\|auto>` | `external` | `external`: withdraws route via `BeginMove` (or resumes an existing un-excluded transfer to `--target`) and submits `ConfirmIsolation` with operator-supplied evidence. `auto`: requires `managed_failover = true`, submits `BeginFailover`, waits `--grant-wait-ms`, and submits `GrantFencing`. |
+| `--wal-evidence <TEXT>` | `""` | Non-empty proof that the old PS WAL writer is isolated (required for `--mode external`). |
+| `--manifest-evidence <TEXT>` | `""` | Non-empty proof that the old PS manifest/compactor is isolated (required for `--mode external`). |
+| `--grant-wait-ms <MS>` | `6000` | Wait after route withdrawal before `GrantFencing` in `--mode auto` (`5000 ms` PS `GRANT` + `1000 ms` margin). |
+| `--wait` | `false` | Poll PM until `routes[partition_id]` is live on `--target` at the successor epoch. |
+| `--timeout <SECS>` | `60` | Maximum seconds to wait when `--wait` is set. |
+
+#### `partition confirm-isolation <PARTITION_ID>`
+
+Submit operator `ConfirmIsolation` for an already-withdrawn transfer (`exclusion == None`). Auto-resolves `--operation` and `--source-epoch` from the active transfer in PM when omitted.
+
+```bash
+lsctl partition confirm-isolation 1 \
+  --wal-evidence "old PS-1 terminated; WAL writer stopped" \
+  --manifest-evidence "old PS-1 terminated; S3 writer stopped" \
+  --wait --timeout 60
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `--wal-evidence <TEXT>` | *(required)* | Non-empty proof of WAL writer isolation. |
+| `--manifest-evidence <TEXT>` | *(required)* | Non-empty proof of object-store manifest isolation. |
+| `--operation <UUID>` | *(auto)* | Transfer operation UUID (inferred from active transfer if omitted). |
+| `--source-epoch <EPOCH>` | *(auto)* | Source assignment epoch (inferred from active transfer if omitted). |
+| `--wait` / `--timeout <SECS>` | `false` / `60` | Poll PM until the transfer target publishes a live route. |
+
+#### `partition move <PARTITION_ID> --target <SERVER_ID>`
+
+Initiate a planned whole-range move (`Change::BeginMove`) to a healthy target PS (the source drains gracefully, flushes dirty memtables to L0, and sends `Release`).
+
+```bash
+lsctl partition move 1 --target 2 --wait --timeout 60
+```
+
+#### `partition retarget <PARTITION_ID> --target <SERVER_ID>`
+
+Conditionally retarget an **unclaimed** `Pending` assignment (`session == None`) via `Change::RetargetPending` when the original destination PS is unavailable before claiming. Allocates a fresh operation UUID and higher `writer_token` while preserving exclusion and recovery floors. (If the pending assignment was already claimed, use `partition failover` instead.)
+
+```bash
+lsctl partition retarget 1 --target 3 --wait --timeout 60
+```
+
+#### `partition set-managed <PARTITION_ID> <true|false>`
+
+Enroll or unenroll a range generation for automatic PS failover (`Change::SetManagedFailover`). Rejected with `Busy` only while a pending assignment or unfinished transfer is active for that range.
+
+```bash
+lsctl partition set-managed 1 true
+lsctl partition set-managed 1 false
+```
+
+#### `partition register-server <SERVER_ID> <ENDPOINT> [--incarnation <UUID>]`
+
+Register a new or replacement Partition Server incarnation in PM (`Change::Register`). Generates a random UUIDv4 when `--incarnation` is omitted and prints the registered incarnation UUID for `lake-broker` host configuration.
+
+```bash
+lsctl partition register-server 4 10.0.0.14:7980
+lsctl -o json partition register-server 4 10.0.0.14:7980 \
+  --incarnation 11111111-2222-4333-8444-555555555555
+```
+
+---
+
 ## Operational Recipes
 
 ### Rolling Software Upgrade
@@ -214,4 +310,27 @@ If you isolated a node by mistake or decided to abort maintenance before stoppin
 
 ```bash
 lsctl unisolate en-1
+```
+
+### Manual KV Partition Failover When Automatic Criteria Are Unmet
+
+When automatic PS failover is blocked (e.g., a legacy `managed_failover = false` range, all spares previously unavailable, or an operator-verified power loss):
+
+```bash
+export LS_PM_ADDR="pm-1.internal:7900,pm-2.internal:7900,pm-3.internal:7900"
+
+# 1. Inspect partitions, registered PS hosts, and any in-flight transfer/pending state
+lsctl partition status
+
+# 2. (Optional) Register a freshly provisioned replacement PS host
+lsctl -o json partition register-server 4 10.0.0.14:7980
+
+# 3. Verify the failed PS is stopped/isolated, then restore partition 1 onto server 4
+lsctl partition failover 1 --target 4 --mode external \
+  --wal-evidence "PS-1 host powered off and fenced" \
+  --manifest-evidence "PS-1 stopped; exclusive S3 prefix" \
+  --wait --timeout 60
+
+# 4. (Optional) Enroll a legacy range for automatic PS failover going forward
+lsctl partition set-managed 1 true
 ```
