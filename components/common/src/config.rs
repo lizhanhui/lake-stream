@@ -208,14 +208,13 @@ pub enum RocksDbCompression {
     Zstd,
 }
 
-/// Tuning configuration for `StreamManager`'s embedded RocksDB metadata store
-/// (used when `metadata_backend = "raft"`).
+/// RocksDB tuning shared by StreamManager and Partition Manager in Raft mode.
 ///
 /// Defaults are sized for LakeStream's 14-CF embedded Raft+RocksDB layout inside
 /// a 2-CPU / 4 GiB `StreamManager` pod handling 40,000+ streams, synchronous WAL
 /// appends, and point + prefix-scan metadata queries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RocksDbConfig {
     // ── Memtable & write buffer budget ──
     /// Per-CF memtable size in bytes for domain/index CFs. Default: 16 MiB.
@@ -226,11 +225,11 @@ pub struct RocksDbConfig {
     pub max_write_buffer_number: i32,
     /// Minimum immutable memtables merged before flushing to L0. Default: 1.
     pub min_write_buffer_number_to_merge: i32,
-    /// Hard total memtable RAM cap across all 14 CFs (`0` = disabled). Default: 256 MiB.
+    /// Hard total memtable RAM cap across all CFs (`0` = disabled). Default: 256 MiB.
     pub db_write_buffer_size_bytes: usize,
 
     // ── Shared block cache & SST read tuning ──
-    /// Shared LRU block cache size across all 14 CFs (`0` = disabled). Default: 256 MiB.
+    /// Shared LRU block cache size across all CFs (`0` = disabled). Default: 256 MiB.
     pub block_cache_size_bytes: usize,
     /// Uncompressed SST data block size in bytes. Default: 16 KiB.
     pub block_size_bytes: usize,
@@ -277,7 +276,7 @@ pub struct RocksDbConfig {
     pub log_file_time_to_roll_secs: usize,
 
     // ── Statistics ──
-    /// Enable RocksDB statistics collection (also exports `sm_rocksdb_*` on `/metrics` & OTLP).
+    /// Enable RocksDB statistics collection. SM also exports `sm_rocksdb_*` on `/metrics` & OTLP.
     /// Default: true.
     pub enable_statistics: bool,
     /// Statistics granularity when `enable_statistics = true`. Default: `except_detailed_timers`.
@@ -347,8 +346,8 @@ impl RocksDbConfig {
         if self.block_size_bytes == 0 {
             return Err("rocksdb.block_size_bytes must be > 0".to_string());
         }
-        if self.bloom_filter_bits_per_key.is_nan() || self.bloom_filter_bits_per_key < 0.0 {
-            return Err("rocksdb.bloom_filter_bits_per_key must be >= 0.0".to_string());
+        if !self.bloom_filter_bits_per_key.is_finite() || self.bloom_filter_bits_per_key < 0.0 {
+            return Err("rocksdb.bloom_filter_bits_per_key must be finite and >= 0.0".to_string());
         }
         if self.max_background_jobs < 1 {
             return Err("rocksdb.max_background_jobs must be >= 1".to_string());

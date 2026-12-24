@@ -596,6 +596,7 @@ dependencies = [
  "crc32fast",
  "nix",
  "parking_lot 0.13.0",
+ "rocksdb",
  "serde",
  "smallvec",
  "snafu",
@@ -3014,6 +3015,7 @@ dependencies = [
 name = "partition-manager"
 version = "0.28.0"
 dependencies = [
+ "common",
  "futures-util",
  "openraft",
  "partition-api",

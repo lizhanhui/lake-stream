@@ -34,6 +34,7 @@ impl Store {
         peers: Vec<Peer>,
         dir: PathBuf,
         bootstrap: bool,
+        rocksdb: &common::config::RocksDbConfig,
     ) -> Result<(Self, TcpListener)> {
         let mut members = BTreeMap::new();
         let mut addresses = std::collections::BTreeSet::new();
@@ -50,7 +51,16 @@ impl Store {
             return Err("only the smallest voter ID can bootstrap".into());
         }
         let socket = TcpListener::bind(&local.addr).await?;
-        let db = log::Disk(Arc::new(rocksdb::DB::open_default(dir)?));
+        // Preserve PM's single column family for log entries, votes, snapshots and catalog.
+        let db = log::Disk(
+            common::rocksdb_store::open_rocksdb(
+                &dir,
+                rocksdb,
+                &[rocksdb::DEFAULT_COLUMN_FAMILY_NAME],
+                None,
+            )?
+            .db,
+        );
         let identity = (cluster.clone(), id, members.clone());
         match db.read::<(String, u64, BTreeMap<u64, Peer>)>(b"pm_identity")? {
             Some(prior) if prior != identity => {

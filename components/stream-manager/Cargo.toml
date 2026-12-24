@@ -29,7 +29,7 @@ tokio-util = { workspace = true }
 openraft = { workspace = true }
 openraft-rt-tokio = { workspace = true }
 rocksdb = { workspace = true }
-common = { path = "../common" }
+common = { path = "../common", features = ["rocksdb"] }
 rpc = { path = "../rpc" }
 server = { path = "../server" }
 client = { path = "../client" }
