@@ -275,7 +275,7 @@ async fn mysql_failover() {
     };
     let mut nodes = vec![];
     for id in 1..=3 {
-        nodes.push(Manager::start(cfg(id)).await.unwrap());
+        nodes.push(Manager::start(cfg(id), &Default::default()).await.unwrap());
     }
     through_followers(nodes).await;
 }
@@ -308,7 +308,7 @@ async fn raft_failover() {
     let dir = tempfile::tempdir().unwrap();
     let mut nodes = vec![];
     for cfg in configs(dir.path(), 3).into_iter().rev() {
-        nodes.push(Manager::start(cfg).await.unwrap());
+        nodes.push(Manager::start(cfg, &Default::default()).await.unwrap());
     }
     through_followers(nodes).await;
 }
@@ -317,12 +317,14 @@ async fn raft_failover() {
 async fn rocks_reopen_with_pending_operation() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = configs(dir.path(), 1).pop().unwrap();
-    let pm = Manager::start(cfg.clone()).await.unwrap();
+    let pm = Manager::start(cfg.clone(), &Default::default())
+        .await
+        .unwrap();
     leader(std::slice::from_ref(&pm)).await;
     let old = prepare(&pm).await;
     pm.stop().await.unwrap();
     drop(pm);
-    let pm = Manager::start(cfg).await.unwrap();
+    let pm = Manager::start(cfg, &Default::default()).await.unwrap();
     leader(std::slice::from_ref(&pm)).await;
     resume(&pm, old).await;
     pm.stop().await.unwrap();

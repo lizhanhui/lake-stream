@@ -1,0 +1,60 @@
+# Partition Manager: single-voter development instance, internal network only.
+# Run from the repository root: cargo run --locked -p partition-manager -- conf/partition-manager.toml
+listen = "127.0.0.1:7900"       # broker/PS and administrative control RPCs
+
+[metadata]
+cluster = "pm-dev"              # must match the broker's managers.cluster
+node_id = 1                     # stable, unique, nonzero within this PM cluster
+
+# OpenRaft + RocksDB. Use a persistent, dedicated directory per voter, never SM's.
+# For three voters use the same complete peer list on all three nodes. Only the
+# smallest ID bootstraps a new group; set bootstrap = false for subsequent starts.
+backend = "raft"
+data_dir = "./pm-1"
+bootstrap = true
+peers = [
+  { id = 1, addr = "127.0.0.1:7911" },  # consensus and leader forwarding
+  # { id = 2, addr = "127.0.0.1:7912" },
+  # { id = 3, addr = "127.0.0.1:7913" },
+]
+
+# MySQL alternative: replace the Raft block above with the following four lines.
+# Use a dedicated PM schema and set the connection URL in the environment.
+# backend = "mysql"
+# peer_addr = "127.0.0.1:7911"
+# url_env = "PM_DATABASE_URL"
+# lease_ms = 3000
+
+# Embedded RocksDB (Raft only; ignored in MySQL mode). Omitted keys use SM defaults.
+# PM uses one column family for both the catalog and Raft log, not SM's raft_logs CF.
+[rocksdb]
+write_buffer_size_bytes = 16777216      # 16 MiB per memtable, including Raft log entries
+max_write_buffer_number = 3
+min_write_buffer_number_to_merge = 1
+db_write_buffer_size_bytes = 268435456  # 256 MiB global cap; 0 disables
+block_cache_size_bytes = 268435456      # 256 MiB LRU; 0 disables
+block_size_bytes = 16384                # 16 KiB SST blocks
+bloom_filter_bits_per_key = 10.0        # 0.0 disables
+cache_index_and_filter_blocks = true
+pin_l0_filter_and_index_blocks_in_cache = true
+
+compression = "lz4"                     # none | lz4 | zstd
+bottommost_compression = "zstd"
+max_background_jobs = 4
+max_open_files = 512                    # -1 for unlimited
+level_zero_file_num_compaction_trigger = 4
+target_file_size_base_bytes = 33554432
+max_bytes_for_level_base_bytes = 134217728
+max_total_wal_size_bytes = 268435456    # 0 for RocksDB's automatic limit
+bytes_per_sync = 1048576
+wal_bytes_per_sync = 0                  # Raft writes still sync explicitly
+
+log_level = "info"                      # debug | info | warn | error | fatal | header
+db_log_dir = ""                         # empty uses data_dir
+max_log_file_size_bytes = 16777216
+keep_log_file_num = 5
+log_file_time_to_roll_secs = 0
+enable_statistics = true
+stats_level = "except_detailed_timers"
+stats_dump_period_sec = 600             # LOG statistics; 0 disables
+stats_persist_period_sec = 0

@@ -248,16 +248,19 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let pm = Manager::start(Config::Raft {
-            cluster: "guard".into(),
-            node_id: 1,
-            peers: vec![Peer {
-                id: 1,
-                addr: addr.to_string(),
-            }],
-            data_dir: dir.path().into(),
-            bootstrap: true,
-        })
+        let pm = Manager::start(
+            Config::Raft {
+                cluster: "guard".into(),
+                node_id: 1,
+                peers: vec![Peer {
+                    id: 1,
+                    addr: addr.to_string(),
+                }],
+                data_dir: dir.path().into(),
+                bootstrap: true,
+            },
+            &Default::default(),
+        )
         .await
         .unwrap();
         let mut stream = TcpStream::connect(addr).await.unwrap();

@@ -7,6 +7,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+common = { path = "../common", features = ["rocksdb"] }
 partition-api = { path = "../partition-api" }
 openraft.workspace = true
 rocksdb.workspace = true

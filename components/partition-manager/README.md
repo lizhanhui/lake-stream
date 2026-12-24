@@ -5,8 +5,10 @@ backend per PM cluster. The StreamManager backend and lifecycle are independent.
 store user records or provision WAL streams. It coordinates controlled transfers but does not
 independently fence storage writers. See the [partition plan](../../docs/plan/partition-layer.md).
 
-Run `cargo run --locked -p partition-manager -- pm.toml`. Use separate internal addresses for
-control requests and consensus. These endpoints are **unauthenticated development endpoints**;
+From the repository root, run `cargo run --locked -p partition-manager -- conf/partition-manager.toml`.
+The [sample](../../conf/partition-manager.toml) starts one local Raft voter and includes a commented
+MySQL alternative. Relative directories resolve from the process working directory.
+Use separate internal addresses for control requests and consensus. These endpoints are **unauthenticated development endpoints**;
 use loopback or an isolated trusted network only. No external KV listener is provided.
 
 ## MySQL
@@ -60,6 +62,15 @@ peer list. Use a different directory, group name and ports from StreamManager.
 RocksDB stores votes, ordered logs, the applied catalog and snapshots. Snapshot publication and
 installation are serialized with apply. Installation replaces state and snapshot in a single
 synchronous write batch. Authoritative views require a successful `ReadIndex` barrier.
+
+### RocksDB tuning
+
+Set a top-level `[rocksdb]` table alongside `[metadata]` and restart the voter to apply changes.
+The [sample](../../conf/partition-manager.toml) lists the supported memory, cache, compression,
+compaction, WAL, logging and statistics options. Omitted keys use the same defaults as SM.
+MySQL mode does not open RocksDB. PM's single column family uses `write_buffer_size_bytes`
+for both catalog and log entries; SM's separate `raft_log_write_buffer_size_bytes` does not apply.
+The tuning options do not disable synchronous Raft writes or change the database layout.
 
 ## Control protocol
 

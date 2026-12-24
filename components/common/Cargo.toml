@@ -9,6 +9,7 @@ license = { workspace = true }
 fault-injection = []
 
 [dependencies]
+rocksdb = { workspace = true, optional = true }
 bytes = { workspace = true }
 crc32fast = { workspace = true }
 smallvec = { workspace = true }

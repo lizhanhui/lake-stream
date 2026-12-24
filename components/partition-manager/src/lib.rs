@@ -61,7 +61,7 @@ impl Drop for Manager {
     }
 }
 impl Manager {
-    pub async fn start(config: Config) -> Result<Self> {
+    pub async fn start(config: Config, rocksdb: &common::config::RocksDbConfig) -> Result<Self> {
         let cluster = match &config {
             Config::Mysql { cluster, .. } | Config::Raft { cluster, .. } => cluster.clone(),
         };
@@ -113,9 +113,15 @@ impl Manager {
                     .find(|p| p.id == node_id)
                     .ok_or("PM node absent from peer list")?
                     .clone();
-                let (store, socket) =
-                    raft::Store::start(cluster.clone(), node_id, peers, data_dir, bootstrap)
-                        .await?;
+                let (store, socket) = raft::Store::start(
+                    cluster.clone(),
+                    node_id,
+                    peers,
+                    data_dir,
+                    bootstrap,
+                    rocksdb,
+                )
+                .await?;
                 (Backend::Raft(store), peer, socket)
             }
         };
