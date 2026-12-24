@@ -117,6 +117,8 @@ rpc = { path = "components/rpc" }
 broker-core = { path = "components/broker-core" }
 protocol-kafka = { path = "components/protocol-kafka" }
 protocol-mqtt = { path = "components/protocol-mqtt" }
+partition-api = { path = "components/partition-api" }
+uuid = { workspace = true }
 
 [[example]]
 name = "readiness_probe"
@@ -170,7 +172,6 @@ env_logger = { workspace = true }
 crc32fast = { workspace = true }
 crc32c = { workspace = true }
 kafka-protocol = { workspace = true }
-uuid = { workspace = true }
 confluent-kafka = { version = "1", default-features = false, features = ["gzip", "snappy", "lz4", "zstd"] }
 rumqttc = { version = "0.25", default-features = false }
 async-trait = { workspace = true }
@@ -181,7 +182,6 @@ rustls-pki-types = { workspace = true }
 base64 = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
-partition-api = { path = "components/partition-api" }
 partition-manager = { path = "components/partition-manager" }
 partition-server = { path = "components/partition-server" }
 broker-kv = { path = "components/broker-kv" }

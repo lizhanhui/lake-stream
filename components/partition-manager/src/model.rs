@@ -179,7 +179,12 @@ impl Catalog {
             }
             Change::SetManagedFailover { partition, enabled } => {
                 let id = partition.0;
-                if self.pending.contains_key(&id) || self.transfers.contains_key(&id) {
+                if self.pending.contains_key(&id)
+                    || self
+                        .transfers
+                        .get(&id)
+                        .is_some_and(|t| t.recovery.is_none())
+                {
                     return Err(Busy);
                 }
                 let spec = self.find_spec_mut(partition).ok_or(UnknownPartition)?;
