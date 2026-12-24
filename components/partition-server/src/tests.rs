@@ -355,6 +355,7 @@ async fn missing_manifest_never_creates_on_open() {
         replication_factor: 3,
         max_in_flight: 1,
         keepalive_ms: 200,
+        storage_class: WalStorageClass::JournalS3,
     };
     let client = Arc::new(slatedb_wal::ClusterClient::new(vec!["127.0.0.1:1".into()]));
     assert!(matches!(

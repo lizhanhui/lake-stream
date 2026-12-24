@@ -3,7 +3,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use partition_api::{CorruptSnafu, RangePartition, control::Recovery, ordered};
 use serde::{Deserialize, Serialize};
 use slatedb_wal::{
-    ClusterClient, Config, LakeWal, StreamId,
+    ClusterClient, Config, LakeWal, StorageClass, StreamId,
     slatedb::{Db, admin::AdminBuilder, config::Settings},
 };
 use std::{sync::Arc, time::Duration};
@@ -14,6 +14,30 @@ use uuid::Uuid;
 pub enum OpenMode {
     Create,
     Open,
+}
+
+/// LakeStream storage class used for a range's private SlateDB WAL stream.
+///
+/// `JournalS3` (default) waits for primary local journal sync + secondary quorum.
+/// `S3` and `Memory` acknowledge replicated ExtentNode RAM before background S3 flush
+/// (volatile against simultaneous power loss of all replicas).
+#[derive(Clone, Copy, Deserialize, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WalStorageClass {
+    #[default]
+    JournalS3,
+    S3,
+    Memory,
+}
+
+impl WalStorageClass {
+    pub fn as_storage_class(self) -> StorageClass {
+        match self {
+            Self::JournalS3 => StorageClass::JournalS3,
+            Self::S3 => StorageClass::S3,
+            Self::Memory => StorageClass::Memory,
+        }
+    }
 }
 
 /// Single-owner settings. The configured object prefix belongs to one range only.
@@ -27,6 +51,8 @@ pub struct LocalConfig {
     pub replication_factor: u8,
     pub max_in_flight: usize,
     pub keepalive_ms: u64,
+    #[serde(default)]
+    pub storage_class: WalStorageClass,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -37,6 +63,7 @@ struct Binding {
     generation: String,
     range: RangePartition,
     replication_factor: u8,
+    storage_class: u8,
     stream_id: u32,
 }
 
@@ -61,6 +88,8 @@ impl LocalConfig {
         }
         let mut wal = Config::new(self.stream_name(), generation.as_u128());
         wal.replication_factor = self.replication_factor;
+        wal.storage_class = self.storage_class.as_storage_class();
+        wal.allow_volatile = !wal.storage_class.uses_journal();
         wal.max_in_flight = self.max_in_flight;
         wal.producer_keepalive = Duration::from_millis(self.keepalive_ms);
         Ok(wal)
@@ -72,6 +101,7 @@ impl LocalConfig {
             generation: self.generation.clone(),
             range: self.range.clone(),
             replication_factor: self.replication_factor,
+            storage_class: self.storage_class.as_storage_class().as_u8(),
             stream_id: id,
         }
     }

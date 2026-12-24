@@ -657,6 +657,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                     keepalive_ms: 200,
                     concurrency: 8,
                     l0_flush_interval_secs: 0,
+                    storage_class: Default::default(),
                 }),
             }),
             ..Default::default()
@@ -808,6 +809,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                     keepalive_ms: 200,
                     concurrency: 8,
                     l0_flush_interval_secs: 300,
+                    storage_class: Default::default(),
                 }),
             }),
             ..Default::default()

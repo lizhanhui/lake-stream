@@ -10,7 +10,7 @@ mod store;
 mod tests;
 
 use partition_api::*;
-pub use storage::{LocalConfig, OpenMode};
+pub use storage::{LocalConfig, OpenMode, WalStorageClass};
 pub use store::{PartitionStore, ShardMetricsSnapshot};
 
 #[track_caller]

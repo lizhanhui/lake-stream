@@ -49,7 +49,7 @@ use common::config::{
 use extent_node::ExtentNode;
 use hdrhistogram::Histogram;
 use partition_manager::PartitionManager;
-use partition_server::{GRANT, HostConfig, HostedRange, OpenMode, PartitionServer};
+use partition_server::{GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass};
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -75,6 +75,7 @@ struct BenchParams {
     ops: usize,
     value_bytes: usize,
     wal_in_flight: usize,
+    storage_class: WalStorageClass,
     workload: String,
 }
 
@@ -89,6 +90,15 @@ impl BenchParams {
         };
         let servers = parse_usize("KV_BENCH_SERVERS", 2).max(2);
         let ranges = parse_usize("KV_BENCH_RANGES", 4).max(servers);
+        let storage_class = match std::env::var("KV_BENCH_STORAGE_CLASS")
+            .unwrap_or_else(|_| "journal_s3".to_string())
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "s3" => WalStorageClass::S3,
+            "memory" => WalStorageClass::Memory,
+            _ => WalStorageClass::JournalS3,
+        };
         Self {
             rf: (parse_usize("KV_BENCH_RF", 2).clamp(1, 3)) as u8,
             servers,
@@ -97,6 +107,7 @@ impl BenchParams {
             ops: parse_usize("KV_BENCH_OPS", 500),
             value_bytes: parse_usize("KV_BENCH_VALUE_BYTES", 1024),
             wal_in_flight: parse_usize("KV_BENCH_WAL_IN_FLIGHT", 1).clamp(1, 5),
+            storage_class,
             workload: std::env::var("KV_BENCH_WORKLOAD")
                 .unwrap_or_else(|_| "all".to_string())
                 .to_ascii_lowercase(),
@@ -391,6 +402,7 @@ async fn main() {
             keepalive_ms: 60_000,
             concurrency: 64,
             l0_flush_interval_secs: 300,
+            storage_class: params.storage_class,
         };
         let ps = Arc::new(PartitionServer::new(64).unwrap());
         let session = Uuid::new_v4();
@@ -477,8 +489,9 @@ async fn main() {
     let warm_refreshes_start = client.router_metrics().unwrap().pm_map_refreshes_total;
 
     println!(
-        "\n=== Distributed Broker KV Benchmark (RF={}, JournalS3, servers={}, ranges={}, concurrency={}, val={}B, wal_in_flight={}) ===",
+        "\n=== Distributed Broker KV Benchmark (RF={}, {:?}, servers={}, ranges={}, concurrency={}, val={}B, wal_in_flight={}) ===",
         params.rf,
+        params.storage_class,
         params.servers,
         params.ranges,
         params.concurrency,
