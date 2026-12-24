@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use broker_kv::Managers;
 use bytes::Bytes;
 use common::types::{StorageClass, StreamId};
@@ -558,7 +558,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         .publish_mqtt(broker_core::publish::MqttPublishInput {
             topic: "q2rec/resume".into(),
             payload: Bytes::from_static(b"must-resume"),
-            meta: MqttRecordMeta {
+            meta: MqttRecordMetadata {
                 qos: 2,
                 retain: true,
                 publisher_client_id: Some("q2-recover-cli".into()),
@@ -678,7 +678,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
             .prepare_intent(topic, ts)
             .await
             .unwrap();
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: 2,
             retain: true,
             publisher_client_id: Some("q2-recover-cli".into()),
@@ -802,7 +802,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         .put_or_delete(
             "q2rec/pre-kv-superseded",
             Bytes::from_static(b"winner-v2"),
-            MqttRecordMeta {
+            MqttRecordMetadata {
                 qos: 1,
                 retain: true,
                 ..Default::default()
@@ -920,7 +920,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         .put_or_delete(
             "will/retained-race",
             Bytes::from_static(b"after-will-v2"),
-            MqttRecordMeta {
+            MqttRecordMetadata {
                 qos: 1,
                 retain: true,
                 ..Default::default()

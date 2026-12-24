@@ -28,7 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use broker_core::BrokerContext;
 use broker_core::config::BrokerConfig;
 use broker_core::errors::{BrokerError, InternalSnafu, InvalidConfigSnafu, MessageTooLargeSnafu};
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::TopicFilter;
 use broker_kv::{
     Condition, Cursor, Error as KvError, Key, Mutation, PageLimit, PartitionClient, Query, Record,
@@ -113,7 +113,7 @@ pub struct ResolvedRetained {
     pub timestamp_ms: u64,
     pub revision: u64,
     pub payload: Bytes,
-    pub meta: MqttRecordMeta,
+    pub meta: MqttRecordMetadata,
 }
 
 /// Durable retained-mutation intent shared by QoS 2 and retained-Will recovery paths.
@@ -166,7 +166,7 @@ pub fn topic_key(table_id: TableId, topic: &str) -> Key {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RetainedRecordValue {
     timestamp_ms: u64,
-    meta: MqttRecordMeta,
+    meta: MqttRecordMetadata,
     payload: Bytes,
 }
 
@@ -204,8 +204,8 @@ impl RetainedRecordValue {
             return Err(corrupt("truncated metadata"));
         }
         let meta_raw = src.split_to(meta_len);
-        let meta =
-            MqttRecordMeta::decode(&meta_raw).ok_or_else(|| corrupt("invalid MqttRecordMeta"))?;
+        let meta = MqttRecordMetadata::decode(&meta_raw)
+            .ok_or_else(|| corrupt("invalid MqttRecordMeta"))?;
         let payload_len = src.get_u32() as usize;
         if src.len() != payload_len {
             return Err(corrupt("payload length mismatch"));
@@ -332,7 +332,7 @@ impl RetainedStore {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMeta,
+        meta: MqttRecordMetadata,
     ) -> Result<u64, BrokerError> {
         self.put_or_delete_with_op(Uuid::new_v4(), topic, payload, meta, unix_now_ms())
             .await
@@ -345,7 +345,7 @@ impl RetainedStore {
         op_id: Uuid,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMeta,
+        meta: MqttRecordMetadata,
         timestamp_ms: u64,
     ) -> Result<u64, BrokerError> {
         let kv = self.require_kv()?;
@@ -385,7 +385,7 @@ impl RetainedStore {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMeta,
+        meta: MqttRecordMetadata,
         intent: &RetainedIntent,
     ) -> Result<ApplyIntentOutcome, BrokerError> {
         let kv = self.require_kv()?;
@@ -537,7 +537,7 @@ impl RetainedStore {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMeta,
+        meta: MqttRecordMetadata,
         timestamp_ms: u64,
         condition: Condition,
     ) -> Result<Mutation, BrokerError> {
@@ -1141,7 +1141,7 @@ mod tests {
     #[tokio::test]
     async fn multi_range_wildcards_parent_case_empty_levels_and_dollar_isolation() {
         let store = build_multi_range_retained(2).await;
-        let meta = |qos: u8| MqttRecordMeta {
+        let meta = |qos: u8| MqttRecordMetadata {
             qos,
             retain: true,
             content_type: Some("text/plain".into()),
@@ -1251,7 +1251,7 @@ mod tests {
     #[tokio::test]
     async fn stale_cursor_restarts_without_duplicate_delivery_or_starvation() {
         let store = build_multi_range_retained(1).await;
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: 1,
             retain: true,
             ..Default::default()
@@ -1305,7 +1305,7 @@ mod tests {
     async fn expired_cleanup_is_conditional_and_preserves_racing_publish() {
         let store = build_multi_range_retained(16).await;
         let now = unix_now_ms();
-        let expiring_meta = MqttRecordMeta {
+        let expiring_meta = MqttRecordMetadata {
             qos: 1,
             retain: true,
             expiry_at_ms: Some(now + 60_000),
@@ -1318,7 +1318,7 @@ mod tests {
 
         // Simulate Broker B replacing `race/topic` with a fresh non-expiring retained message
         // while Broker A is about to clean up `old_rev` after observing it expired!
-        let fresh_meta = MqttRecordMeta {
+        let fresh_meta = MqttRecordMetadata {
             qos: 1,
             retain: true,
             expiry_at_ms: None,
@@ -1347,7 +1347,7 @@ mod tests {
         assert_eq!(live.payload.as_ref(), b"fresh-from-b");
 
         // Now verify `get_at` with a future read_time hides an expired record and cleans it up.
-        let short_meta = MqttRecordMeta {
+        let short_meta = MqttRecordMetadata {
             qos: 0,
             retain: true,
             expiry_at_ms: Some(now + 5_000),
@@ -1377,7 +1377,7 @@ mod tests {
     #[tokio::test]
     async fn durable_intent_prevents_stale_overwrite_and_resurrection() {
         let store = build_multi_range_retained(16).await;
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: 2,
             retain: true,
             ..Default::default()
@@ -1487,7 +1487,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_batch_is_rejected_before_reaching_slatedb() {
         let store = build_multi_range_retained(16).await;
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: 1,
             retain: true,
             ..Default::default()
@@ -1564,7 +1564,7 @@ mod tests {
                 scan_page_bytes: 1024 * 1024,
             },
         );
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: 0,
             retain: true,
             ..Default::default()

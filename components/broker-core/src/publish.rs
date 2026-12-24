@@ -21,7 +21,7 @@ use crate::catalog::{TopicCatalog, TopicInfo};
 use crate::errors::BrokerError;
 use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::record_batch::{
-    COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMeta, TOPIC_HEADER_KEY,
+    COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMetadata, TOPIC_HEADER_KEY,
     decode_record_batch_to_canonical, encode_canonical_to_record_batch,
     parse_and_validate_record_batch,
 };
@@ -41,7 +41,7 @@ const INLINE_ADVANCE_MAX_BYTES: usize = 4096;
 pub struct MqttPublishInput {
     pub topic: String,
     pub payload: Bytes,
-    pub meta: MqttRecordMeta,
+    pub meta: MqttRecordMetadata,
 }
 
 /// Durable storage outcome returned by [`PublishRouter::publish_mqtt`].
@@ -142,7 +142,7 @@ impl PublishRouter {
                                 if abs_off < base_offset || abs_off >= next_offset {
                                     continue;
                                 }
-                                let mut meta = MqttRecordMeta {
+                                let mut meta = MqttRecordMetadata {
                                     qos: 2,
                                     retain: false,
                                     ..Default::default()

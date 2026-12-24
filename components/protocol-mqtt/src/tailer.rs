@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
 use broker_core::record_batch::{
-    COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMeta, TOPIC_HEADER_KEY,
+    COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMetadata, TOPIC_HEADER_KEY,
     decode_record_batch_to_canonical, peek_canonical_topic,
 };
 use broker_core::routing::TopicFilter;
@@ -474,15 +474,15 @@ fn is_secondary_copy(msg: &CanonicalMessage) -> bool {
 fn canonical_to_mqtt(
     msg: CanonicalMessage,
     fallback_routing_topic: &str,
-) -> (String, Bytes, MqttRecordMeta) {
+) -> (String, Bytes, MqttRecordMetadata) {
     let mut explicit_topic: Option<String> = None;
-    let mut parsed_meta: Option<MqttRecordMeta> = None;
+    let mut parsed_meta: Option<MqttRecordMetadata> = None;
     let mut extra_user_props: Vec<(String, String)> = Vec::new();
 
     for (k, v) in msg.headers {
         if k == MQTT_META_HEADER_KEY {
             if let Some(raw) = v {
-                parsed_meta = MqttRecordMeta::decode(&raw);
+                parsed_meta = MqttRecordMetadata::decode(&raw);
             }
             continue;
         }
@@ -505,7 +505,7 @@ fn canonical_to_mqtt(
     }
 
     let is_native_mqtt = parsed_meta.is_some();
-    let mut meta = parsed_meta.unwrap_or_else(|| MqttRecordMeta {
+    let mut meta = parsed_meta.unwrap_or_else(|| MqttRecordMetadata {
         qos: QoS::ExactlyOnce as u8,
         retain: false,
         ..Default::default()

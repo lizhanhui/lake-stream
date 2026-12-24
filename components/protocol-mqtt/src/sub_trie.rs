@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use bytes::Bytes;
 use common::types::StreamId;
@@ -26,7 +26,7 @@ const RELIABLE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct SessionDelivery {
     pub topic: String,
     pub payload: Bytes,
-    pub meta: MqttRecordMeta,
+    pub meta: MqttRecordMetadata,
     pub granted_qos: QoS,
     pub retain_as_published: bool,
     pub sub_ids: Vec<u32>,
@@ -647,7 +647,7 @@ impl LocalSubTrie {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: &MqttRecordMeta,
+        meta: &MqttRecordMetadata,
         publisher_client_id: Option<&str>,
     ) {
         let matched = self.collect_matched(topic);
@@ -685,7 +685,7 @@ impl LocalSubTrie {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: &MqttRecordMeta,
+        meta: &MqttRecordMetadata,
         stream_origin: Option<(StreamId, u64)>,
         publisher_client_id: Option<&str>,
     ) -> bool {
@@ -761,7 +761,7 @@ impl LocalSubTrie {
         filter: &str,
         topic: &str,
         payload: Bytes,
-        meta: &MqttRecordMeta,
+        meta: &MqttRecordMetadata,
         stream_origin: Option<(StreamId, u64)>,
     ) {
         let candidates: Vec<LocalSubscriber> = {
