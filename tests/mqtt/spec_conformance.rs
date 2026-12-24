@@ -1145,6 +1145,7 @@ async fn mqtt_tls_mtls_websocket_and_wss_transports() {
         mesh_port: 0,
         health_port: 0,
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
+        partition: Some(cluster.client_partition_config()),
         ..Default::default()
     };
     assert!(cfg.mqtt_tls_active());

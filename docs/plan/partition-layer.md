@@ -539,5 +539,19 @@ OpenRaft's internal peer RPCs remain separate). MySQL publishes the leader's pee
 lease. OpenRaft reuses the voter port. Both [failover tests](../../components/partition-manager/tests/backends.rs)
 verify that a surviving follower continues serving the same client endpoint after leadership changes.
 
-**Next implementation unit:** M4 — MQTT retained messages. Capture the SQL reference workload
-before removing retained SQL.
+**M4 implementation:** [`RetainedStore`](../../components/protocol-mqtt/src/retained.rs) stores
+retained records directly in the partition KV layer (`TableId(1)` default; `NS_NORMAL = 1`,
+`NS_SYSTEM = 2` for `$` isolation; `PartitionKey = exact topic bytes`; `RowKey = b"r"`) with
+versioned value encoding, full WAL batch preflight against the 1 MiB frame limit, exact single-range
+reads, literal-prefix multi-range wildcard streaming with `Receive Maximum` backpressure and
+`StaleCursor` restart from `[last_seen_topic, 0x00]`, live counting for `$SYS/broker/retained/count`,
+and conditional expired cleanup (`delete_if_version`). Removed `broker_mqtt_retained`, the local
+topic index, startup hydration and `MeshMsg::RetainedChanged`. QoS 2 (`broker_mqtt_qos2_in` 3-stage
+`Reserved -> Published -> Completed`) and retained Wills (`broker_mqtt_will`) persist durable
+`RetainedIntent` (`op_id`, fixed timestamp, observed revision) before mutating KV so retries resume
+incomplete updates without double-appending, overwriting newer values or resurrecting deletions.
+Large-value (> 1 MiB) external object offload is deferred (AWS IoT Core caps payloads at 128 KiB,
+and LakeStream plans larger extent / `RecordBatch` capacity); oversized retained publishes return
+`PACKET_TOO_LARGE` without harming the shard.
+
+**Next implementation unit:** M5 — Qualification and operational readiness.

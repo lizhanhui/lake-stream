@@ -20,7 +20,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::codec::QoS;
-use crate::retained::RetainedStore;
 use crate::session::ActiveSessions;
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 
@@ -98,12 +97,11 @@ struct StreamAdvanceWork {
 }
 
 /// Dispatches inbound `BrokerMesh` messages (`DirectPublish`, `StreamAdvance`, `SharedDeliver`,
-/// `KickSession`, `RetainedChanged`) to local MQTT sessions and per-`StreamId` worker tasks so
-/// slow subscribers on one stream apply backpressure without blocking control messages or other streams.
+/// `KickSession`) to local MQTT sessions and per-`StreamId` worker tasks so slow subscribers on
+/// one stream apply backpressure without blocking control messages or other streams.
 pub struct StreamTailerManager {
     ctx: Arc<BrokerContext>,
     local_subs: Arc<LocalSubTrie>,
-    retained: Arc<RetainedStore>,
     active_sessions: Arc<ActiveSessions>,
     stream_windows: Mutex<HashMap<StreamId, StreamOffsetWindow>>,
     stream_workers: Mutex<HashMap<StreamId, mpsc::Sender<StreamAdvanceWork>>>,
@@ -113,13 +111,11 @@ impl StreamTailerManager {
     pub fn new(
         ctx: Arc<BrokerContext>,
         local_subs: Arc<LocalSubTrie>,
-        retained: Arc<RetainedStore>,
         active_sessions: Arc<ActiveSessions>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ctx,
             local_subs,
-            retained,
             active_sessions,
             stream_windows: Mutex::new(HashMap::new()),
             stream_workers: Mutex::new(HashMap::new()),
@@ -188,9 +184,6 @@ impl StreamTailerManager {
                             }) => {
                                 me.active_sessions
                                     .kick_if_older(&client_id, new_epoch, reason_code);
-                            }
-                            Ok(MeshMsg::RetainedChanged { topic, deleted }) => {
-                                me.retained.apply_index_change(&topic, deleted);
                             }
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

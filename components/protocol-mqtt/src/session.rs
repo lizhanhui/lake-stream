@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use broker_core::BrokerContext;
+use broker_core::errors::BrokerError;
 use broker_core::mesh::MeshMsg;
 use broker_core::publish::MqttPublishInput;
 use broker_core::record_batch::MqttRecordMeta;
@@ -32,9 +33,9 @@ use uuid::Uuid;
 
 use crate::codec::{
     AuthPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader,
-    Packet, ProtocolVersion, reason, write_packet_with_policy,
+    Packet, ProtocolVersion, QoS, reason, write_packet_with_policy,
 };
-use crate::retained::RetainedStore;
+use crate::retained::{RetainedScanStream, RetainedStore};
 use crate::store::{DurableSub, InflightOut, MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, MqttStateStore};
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 use crate::tailer::StreamOffsetWindow;
@@ -46,6 +47,8 @@ use self::lifecycle::{
 };
 
 pub const DELIVERY_CHANNEL_CAP: usize = 2048;
+const RETAINED_STREAM_JOBS_CAP: usize = 32;
+const RETAINED_DELIVERY_CAP: usize = 16;
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const CURSOR_FLUSH_BATCH_COUNT: usize = 64;
 const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -106,7 +109,12 @@ pub(super) struct Qos0ForwardJob {
     pub(super) topic: String,
     pub(super) payload: Bytes,
     pub(super) meta: MqttRecordMeta,
-    pub(super) retain: bool,
+}
+
+pub(super) struct RetainedStreamJob {
+    pub(super) stream: RetainedScanStream,
+    pub(super) granted_qos: QoS,
+    pub(super) sub_ids: Vec<u32>,
 }
 
 /// Per-connection bounded LRU allocator for Server-to-Client Topic Aliases (§3.3.2.3.4).
@@ -200,9 +208,11 @@ pub(super) struct SessionState {
     pub(super) known_filters: HashMap<String, DurableSub>,
     /// Queued retained or deferred deliveries waiting for `inflight_out.len() < peer_receive_maximum`.
     pub(super) deferred_outbound: VecDeque<SessionDelivery>,
-    /// Ordered per-session QoS 0 forward queue so QoS 0 Kafka/Mesh publishes pipeline cleanly
-    /// without stalling the TCP read loop on per-packet quorum RTTs.
+    /// Ordered per-session QoS 0 forward queue so non-retained QoS 0 Kafka/Mesh publishes
+    /// pipeline cleanly without stalling the TCP read loop on per-packet quorum RTTs.
     pub(super) qos0_tx: mpsc::Sender<Qos0ForwardJob>,
+    /// Bounded queue feeding the per-connection paginated retained-message streamer.
+    pub(super) retained_jobs_tx: mpsc::Sender<RetainedStreamJob>,
 }
 
 impl SessionState {
@@ -749,15 +759,51 @@ pub async fn serve_mqtt_stream<S>(
     }
 
     let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
+    let (retained_jobs_tx, mut retained_jobs_rx) =
+        mpsc::channel::<RetainedStreamJob>(RETAINED_STREAM_JOBS_CAP);
+    let (retained_tx, mut retained_rx) =
+        mpsc::channel::<Result<SessionDelivery, BrokerError>>(RETAINED_DELIVERY_CAP);
+    let retained_worker = tokio::spawn(async move {
+        while let Some(mut job) = retained_jobs_rx.recv().await {
+            loop {
+                match job.stream.next_page().await {
+                    Ok(Some(items)) => {
+                        for item in items {
+                            let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
+                            let mut meta = item.meta;
+                            meta.retain = true;
+                            let delivery = SessionDelivery {
+                                topic: item.topic,
+                                payload: item.payload,
+                                meta,
+                                granted_qos: job.granted_qos.min_qos(msg_qos),
+                                retain_as_published: true,
+                                sub_ids: job.sub_ids.clone(),
+                                stream_origin: None,
+                                share_group: None,
+                                publisher_client_id: None,
+                            };
+                            if retained_tx.send(Ok(delivery)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        let _ = retained_tx.send(Err(e)).await;
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
     let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
     let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
     let qos0_rt = rt.clone();
     let qos0_worker = tokio::spawn(async move {
         while let Some(job) = qos0_rx.recv().await {
-            let topic_for_ret = job.topic.clone();
-            let payload_for_ret = job.payload.clone();
-            let meta_for_ret = job.meta.clone();
-            match qos0_rt
+            if let Err(e) = qos0_rt
                 .ctx
                 .publish_router
                 .publish_mqtt(MqttPublishInput {
@@ -767,17 +813,7 @@ pub async fn serve_mqtt_stream<S>(
                 })
                 .await
             {
-                Ok(_) => {
-                    if job.retain
-                        && let Err(e) = qos0_rt
-                            .retained
-                            .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
-                            .await
-                    {
-                        warn!("mqtt QoS 0 retained put failed on '{topic_for_ret}': {e}");
-                    }
-                }
-                Err(e) => warn!("mqtt QoS 0 pipelined publish failed: {e}"),
+                warn!("mqtt QoS 0 pipelined publish failed: {e}");
             }
         }
     });
@@ -816,6 +852,7 @@ pub async fn serve_mqtt_stream<S>(
         known_filters: HashMap::new(),
         deferred_outbound: VecDeque::new(),
         qos0_tx,
+        retained_jobs_tx,
     };
 
     if lease_res.session_present
@@ -951,6 +988,33 @@ pub async fn serve_mqtt_stream<S>(
                     }
                 }
             }
+            Some(ret_res) = retained_rx.recv(), if can_recv_delivery => {
+                match ret_res {
+                    Ok(delivery) => {
+                        if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
+                            break 'conn;
+                        }
+                    }
+                    Err(e) => {
+                        warn!("mqtt retained scan stream failed for '{}': {e}", state.client_id);
+                        if version == ProtocolVersion::V5 {
+                            let _ = write_packet_with_policy(
+                                &mut writer,
+                                version,
+                                &Packet::Disconnect(DisconnectPacket {
+                                    reason_code: reason::UNSPECIFIED_ERROR,
+                                    reason_string: Some(format!("retained scan failed: {e}")),
+                                    ..Default::default()
+                                }),
+                                state.request_problem_information,
+                                state.peer_max_packet_size,
+                            )
+                            .await;
+                        }
+                        break 'conn;
+                    }
+                }
+            }
             Some(delivery) = delivery_rx.recv(), if can_recv_delivery => {
                 if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
                     break 'conn;
@@ -1045,6 +1109,8 @@ pub async fn serve_mqtt_stream<S>(
         flush_pending_cursors(&rt, &mut state).await;
     }
     drop(state);
+    drop(retained_rx);
+    retained_worker.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
 
     rt.local_subs

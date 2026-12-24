@@ -11,7 +11,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::retained::RetainedStore;
-use crate::store::MqttStateStore;
 use crate::sub_trie::LocalSubTrie;
 
 /// Spawn a background task that periodically publishes standard `$SYS/broker/*` metrics
@@ -19,7 +18,6 @@ use crate::sub_trie::LocalSubTrie;
 /// as retained QoS 0 messages isolated under the `$` namespace (`[MQTT-4.7.2-1]`).
 pub fn spawn_sys_topic_publisher(
     ctx: Arc<BrokerContext>,
-    store: MqttStateStore,
     local_subs: Arc<LocalSubTrie>,
     retained: Arc<RetainedStore>,
     interval_secs: u64,
@@ -32,7 +30,7 @@ pub fn spawn_sys_topic_publisher(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    publish_sys_snapshot(&ctx, &store, &local_subs, &retained, started.elapsed().as_secs()).await;
+                    publish_sys_snapshot(&ctx, &local_subs, &retained, started.elapsed().as_secs()).await;
                 }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -46,7 +44,6 @@ pub fn spawn_sys_topic_publisher(
 
 async fn publish_sys_snapshot(
     ctx: &BrokerContext,
-    store: &MqttStateStore,
     local_subs: &LocalSubTrie,
     retained: &RetainedStore,
     uptime_secs: u64,
@@ -54,7 +51,7 @@ async fn publish_sys_snapshot(
     let active_conns = ctx.metrics.mqtt_active_connections.load(Ordering::Relaxed);
     let msgs_in = ctx.metrics.mqtt_publishes_in_total.load(Ordering::Relaxed);
     let msgs_out = ctx.metrics.mqtt_publishes_out_total.load(Ordering::Relaxed);
-    let retained_count = store.count_retained().await.unwrap_or(0);
+    let retained_count = retained.count_live().await.unwrap_or(0);
 
     let entries = [
         ("$SYS/broker/uptime", format!("{uptime_secs} seconds")),

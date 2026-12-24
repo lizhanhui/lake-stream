@@ -36,7 +36,6 @@ const TAG_STREAM_ADVANCE: u8 = 0x04;
 const TAG_KICK_SESSION: u8 = 0x05;
 const TAG_ATG_ADVANCE: u8 = 0x06;
 const TAG_BINDING_INVALIDATE: u8 = 0x07;
-const TAG_RETAINED_CHANGED: u8 = 0x08;
 const TAG_SHARED_ROUTE_UPDATE: u8 = 0x09;
 const TAG_SHARED_DELIVER: u8 = 0x0A;
 const TAG_SUB_ROUTE_SNAPSHOT_REQ: u8 = 0x0B;
@@ -92,10 +91,6 @@ pub enum MeshMsg {
         min_epoch: u64,
     },
     BindingInvalidate,
-    RetainedChanged {
-        topic: String,
-        deleted: bool,
-    },
     SharedRouteUpdate {
         broker_id: i32,
         incarnation_id: u64,
@@ -239,11 +234,6 @@ impl MeshMsg {
                 buf.put_u8(TAG_BINDING_INVALIDATE);
                 buf.put_u8(0);
             }
-            MeshMsg::RetainedChanged { topic, deleted } => {
-                buf.put_u8(TAG_RETAINED_CHANGED);
-                buf.put_u8(u8::from(*deleted));
-                put_str_u16(&mut buf, topic);
-            }
             MeshMsg::SharedRouteUpdate {
                 broker_id,
                 incarnation_id,
@@ -371,10 +361,6 @@ impl MeshMsg {
                 min_epoch: take_u64(&mut src)?,
             }),
             TAG_BINDING_INVALIDATE => Some(MeshMsg::BindingInvalidate),
-            TAG_RETAINED_CHANGED => Some(MeshMsg::RetainedChanged {
-                topic: take_str_u16(&mut src)?,
-                deleted: flags != 0,
-            }),
             TAG_SHARED_ROUTE_UPDATE => Some(MeshMsg::SharedRouteUpdate {
                 broker_id: take_i32(&mut src)?,
                 incarnation_id: take_u64(&mut src)?,
@@ -817,10 +803,6 @@ mod tests {
             },
             MeshMsg::AtgAdvance { min_epoch: 12 },
             MeshMsg::BindingInvalidate,
-            MeshMsg::RetainedChanged {
-                topic: "status/a".into(),
-                deleted: true,
-            },
             MeshMsg::SharedRouteUpdate {
                 broker_id: 1,
                 incarnation_id: 11,

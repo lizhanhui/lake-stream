@@ -47,7 +47,7 @@ async fn read(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
     db.get_with_options(key, &opts).await.map_err(storage_error)
 }
 impl PartitionStore {
-    pub(crate) async fn from_db(db: Db, range: RangePartition) -> Result<Self> {
+    pub async fn from_db(db: Db, range: RangePartition) -> Result<Self> {
         let revision = match read(&db, codec::REVISION).await {
             Ok(Some(mut v)) if v.len() == 8 => v.get_u64(),
             Ok(None) => 0,
@@ -146,10 +146,18 @@ impl Partition for PartitionStore {
             let allowed = match op.condition {
                 Condition::Any => true,
                 Condition::Absent => self.get_at(&key, now).await?.is_none(),
-                Condition::Revision(n) => self
-                    .get_at(&key, now)
-                    .await?
-                    .is_some_and(|r| r.revision == n),
+                Condition::Revision(n) => {
+                    if op.value.is_none() {
+                        match read(&self.db, &key).await? {
+                            Some(raw) => codec::decode_revision(&raw)? == n,
+                            None => false,
+                        }
+                    } else {
+                        self.get_at(&key, now)
+                            .await?
+                            .is_some_and(|r| r.revision == n)
+                    }
+                }
             };
             if !allowed {
                 return ConflictSnafu { index }.fail();

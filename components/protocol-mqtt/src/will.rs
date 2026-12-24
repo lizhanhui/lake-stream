@@ -18,7 +18,7 @@ use log::{debug, info, warn};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use crate::retained::RetainedStore;
+use crate::retained::{ApplyIntentOutcome, RetainedStore};
 use crate::store::{MqttStateStore, WILL_PUBLISH_LEASE_MS};
 
 /// Coordinates Will message firing, delayed-Will timers, dead-broker orphan sweeps, and session expiry.
@@ -113,29 +113,100 @@ impl WillCoordinator {
             return Ok(false);
         }
 
-        // 1. Compute Will Message Expiry Interval from publish time (MQTT 5.0 §3.1.3.2.4),
-        //    NOT CONNECT time, and publish BEFORE deleting `broker_mqtt_will` (crash-safe).
+        // 1. If this Will is retained, persist a durable `RetainedIntent` (op_id, publish_ms,
+        //    observed_rev) BEFORE publishing so retries after a crash or lost reply reuse the same
+        //    operation identity and never overwrite a newer retained value or resurrect a deletion.
+        let mut intent = will.retain_intent;
+        let is_retry = intent.is_some();
+        let mut publish_ms = intent.map(|i| i.timestamp_ms).unwrap_or_else(unix_now_ms);
+        if will.meta.retain && intent.is_none() {
+            let fresh = self
+                .retained
+                .prepare_intent(&will.topic, publish_ms)
+                .await?;
+            let persisted = self
+                .store
+                .persist_will_retain_intent(client_id, expected_epoch, fresh, false)
+                .await?;
+            if persisted {
+                intent = Some(fresh);
+            } else {
+                // Another sweeper may have persisted an intent concurrently or epoch moved on.
+                let Some(reloaded) = self.store.load_will(client_id).await? else {
+                    return Ok(false);
+                };
+                if reloaded.session_epoch != expected_epoch {
+                    return Ok(false);
+                }
+                if let Some(existing) = reloaded.retain_intent {
+                    publish_ms = existing.timestamp_ms;
+                    intent = Some(existing);
+                } else {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Compute Will Message Expiry Interval from Will publish time (MQTT 5.0 §3.1.3.2.4),
+        // deterministic across retries when `publish_ms` was persisted.
         let mut publish_meta = will.meta.clone();
         if let Some(secs) = will.message_expiry_secs {
             publish_meta.expiry_at_ms =
-                Some(unix_now_ms().saturating_add((secs as u64).saturating_mul(1000)));
+                Some(publish_ms.saturating_add((secs as u64).saturating_mul(1000)));
         }
-        self.ctx
-            .publish_router
-            .publish_mqtt(MqttPublishInput {
-                topic: will.topic.clone(),
-                payload: will.payload.clone(),
-                meta: publish_meta.clone(),
-            })
-            .await?;
 
-        if publish_meta.retain {
-            self.retained
-                .put_or_delete(&will.topic, will.payload, publish_meta)
+        // 2. Publish to message stream if not already marked published on a prior attempt.
+        if !will.published {
+            self.ctx
+                .publish_router
+                .publish_mqtt(MqttPublishInput {
+                    topic: will.topic.clone(),
+                    payload: will.payload.clone(),
+                    meta: publish_meta.clone(),
+                })
                 .await?;
+            let _ = self
+                .store
+                .mark_will_published(client_id, expected_epoch)
+                .await;
         }
 
-        // 2. Fenced delete verifying epoch match so a racing reconnect's new Will is never deleted.
+        // 3. Apply durable retained intent (bounded CAS retry only on fresh first-attempt races;
+        //    crash/timeout retries reconcile `Superseded` without overwriting newer retained state).
+        if publish_meta.retain {
+            let mut current = intent.expect("retained Will intent prepared");
+            for attempt in 0..8 {
+                match self
+                    .retained
+                    .apply_intent(
+                        &will.topic,
+                        will.payload.clone(),
+                        publish_meta.clone(),
+                        &current,
+                    )
+                    .await?
+                {
+                    ApplyIntentOutcome::Applied(_) => break,
+                    ApplyIntentOutcome::Superseded if is_retry || attempt == 7 => break,
+                    ApplyIntentOutcome::Superseded => {
+                        let next = self
+                            .retained
+                            .prepare_intent(&will.topic, publish_ms)
+                            .await?;
+                        if !self
+                            .store
+                            .persist_will_retain_intent(client_id, expected_epoch, next, true)
+                            .await?
+                        {
+                            return Ok(false);
+                        }
+                        current = next;
+                    }
+                }
+            }
+        }
+
+        // 4. Fenced delete verifying epoch match so a racing reconnect's new Will is never deleted.
         let _ = self
             .store
             .delete_will_if_epoch(client_id, expected_epoch)

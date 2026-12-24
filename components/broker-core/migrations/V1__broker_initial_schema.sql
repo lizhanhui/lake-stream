@@ -200,11 +200,15 @@ CREATE TABLE broker_mqtt_inflight (
 );
 
 CREATE TABLE broker_mqtt_qos2_in (
-    client_id     VARBINARY(255) NOT NULL,
-    packet_id     SMALLINT UNSIGNED NOT NULL,
-    stream_id     INT UNSIGNED NOT NULL DEFAULT 0,
-    stream_offset BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    session_epoch BIGINT UNSIGNED NOT NULL,
+    client_id           VARBINARY(255) NOT NULL,
+    packet_id           SMALLINT UNSIGNED NOT NULL,
+    stream_id           INT UNSIGNED NOT NULL DEFAULT 0,
+    stream_offset       BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    session_epoch       BIGINT UNSIGNED NOT NULL,
+    stage               TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    retain_op_id        BINARY(16) NULL,
+    retain_timestamp_ms BIGINT UNSIGNED NULL,
+    retain_observed_rev BIGINT UNSIGNED NULL,
     PRIMARY KEY (client_id, packet_id),
     CONSTRAINT fk_mqtt_q2_session FOREIGN KEY (client_id)
         REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
@@ -219,19 +223,13 @@ CREATE TABLE broker_mqtt_will (
     metadata_blob       MEDIUMBLOB NOT NULL,
     payload             LONGBLOB NOT NULL,
     fire_at_ms          BIGINT UNSIGNED NULL,
+    published           TINYINT(1) NOT NULL DEFAULT 0,
+    retain_op_id        BINARY(16) NULL,
+    retain_publish_ms   BIGINT UNSIGNED NULL,
+    retain_observed_rev BIGINT UNSIGNED NULL,
     INDEX idx_mqtt_will_due (fire_at_ms),
     CONSTRAINT fk_mqtt_will_session FOREIGN KEY (client_id)
         REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
-);
-
-CREATE TABLE broker_mqtt_retained (
-    is_dollar     TINYINT(1) NOT NULL DEFAULT 0,
-    topic         VARBINARY(512) NOT NULL,
-    timestamp_ms  BIGINT UNSIGNED NOT NULL,
-    expiry_at_ms  BIGINT UNSIGNED NULL,
-    metadata_blob MEDIUMBLOB NOT NULL,
-    payload       LONGBLOB NOT NULL,
-    PRIMARY KEY (is_dollar, topic)
 );
 
 CREATE TABLE broker_mqtt_share_cursor (

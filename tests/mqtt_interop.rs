@@ -21,24 +21,64 @@ mod mbt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
+use broker_core::partition::PartitionConfig;
 use broker_core::security::{
     AclOperation, AclResource, AllowAnonymousAuthenticator, Authorizer, AuthzDecision,
     NoopAuditSink, Principal, SecurityServices,
 };
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use broker_kv::Managers;
+use common::config::{
+    ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
+    RaftPeerConfig, StreamManagerConfig,
+};
 use common::types::StorageClass;
 use extent_node::ExtentNode;
+use partition_api::{
+    PartitionId, PartitionKey, RangePartition, TableId,
+    control::{Change, Command as PmCommand, PartitionSpec, Server},
+};
+use partition_manager::PartitionManager;
+use partition_server::{HostConfig, HostedRange, OpenMode};
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
+use protocol_mqtt::retained::NS_NORMAL;
 use serial_test::serial;
 use stream_manager::StreamManager;
+use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+const INTEROP_PS_RPC_KEY_ENV: &str = "LAKE_MQTT_INTEROP_PS_KEY";
+const INTEROP_CLUSTER_ID: &str = "lake-stream-cluster";
+
+fn ensure_interop_ps_rpc_key() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        if std::env::var(INTEROP_PS_RPC_KEY_ENV)
+            .map(|v| v.len() >= 32)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        // SAFETY: initialized once under `OnceLock` at serial test startup before PS workers read it.
+        unsafe {
+            std::env::set_var(INTEROP_PS_RPC_KEY_ENV, key);
+        }
+    });
+}
+
+fn free_loopback_addr() -> String {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().unwrap().to_string()
+}
 
 /// Minimal test authorizer matching Eclipse Paho's `test_subscribe_failure` expectation:
 /// denies `SUBSCRIBE` on exact filter `"test/nosubscribe"` while allowing all other
@@ -91,7 +131,10 @@ impl InteropBrokerNode {
 pub(crate) struct InteropCluster {
     pub(crate) sm: StreamManager,
     pub(crate) ens: Vec<ExtentNode>,
+    pub(crate) pm: Arc<PartitionManager>,
+    pub(crate) pm_serve_task: JoinHandle<()>,
     pub(crate) brokers: Vec<InteropBrokerNode>,
+    pub(crate) _tmp_dir: TempDir,
 }
 
 impl InteropCluster {
@@ -101,6 +144,13 @@ impl InteropCluster {
         security: Option<Arc<SecurityServices>>,
     ) -> Self {
         support::init_logging("warn");
+        ensure_interop_ps_rpc_key();
+        let tmp_dir = TempDir::new().expect("create interop tempdir");
+        let extents_dir = tmp_dir.path().join("extents");
+        let kv_dir = tmp_dir.path().join("kv");
+        std::fs::create_dir_all(&extents_dir).unwrap();
+        std::fs::create_dir_all(&kv_dir).unwrap();
+
         let sm_cfg = StreamManagerConfig {
             bind_ip: "127.0.0.1".into(),
             port: 0,
@@ -119,6 +169,9 @@ impl InteropCluster {
         let sm_addr = sm.addr().to_string();
         let _leader = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
+        let extents_url = url::Url::from_directory_path(&extents_dir)
+            .unwrap()
+            .to_string();
         let mut ens = Vec::new();
         for idx in 1..=2 {
             let en = ExtentNode::start(ExtentNodeConfig {
@@ -132,6 +185,20 @@ impl InteropCluster {
                 // GitHub runner; the resulting failover stalls MQTT CONNACK past
                 // the Paho client's read deadline. Match the production default.
                 heartbeat_interval_ms: 5_000,
+                flush_interval_secs: 600,
+                object_storage: ObjectStorageConfig {
+                    object_store_url: extents_url.clone(),
+                    s3_namespace: "mqtt-interop".into(),
+                    ..Default::default()
+                },
+                journal_path: tmp_dir
+                    .path()
+                    .join(format!("journal-{idx}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                journal_size_bytes: 32 * 1024 * 1024,
+                journal_io_depth: 16,
+                journal_direct_io: false,
                 ..Default::default()
             })
             .await;
@@ -139,8 +206,114 @@ impl InteropCluster {
         }
         support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
-        let mut brokers = Vec::with_capacity(num_brokers);
+        let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pm_addr = pm_listener.local_addr().unwrap().to_string();
+        let pm_raft_addr = free_loopback_addr();
+        let pm = Arc::new(
+            PartitionManager::start(PartitionManagerConfig {
+                listen: pm_addr.clone(),
+                cluster: INTEROP_CLUSTER_ID.into(),
+                metadata_backend: MetadataBackendKind::Raft,
+                raft_bootstrap: true,
+                raft: RaftConfig {
+                    raft_node_id: 1,
+                    raft_data_dir: tmp_dir.path().join("pm").to_string_lossy().into_owned(),
+                    raft_peers: vec![RaftPeerConfig {
+                        node_id: 1,
+                        raft_addr: pm_raft_addr,
+                        rpc_addr: String::new(),
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .expect("start interop PM"),
+        );
+        let pm_serve_task = {
+            let pm_c = pm.clone();
+            tokio::spawn(async move {
+                let _ = partition_manager::serve(pm_listener, pm_c).await;
+            })
+        };
+        let pm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while pm.view().await.is_err() {
+            assert!(
+                tokio::time::Instant::now() < pm_deadline,
+                "interop PM Raft leader election timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let pm_exec = |change: Change| {
+            let pm = pm.clone();
+            async move {
+                let view = pm.view().await.unwrap();
+                let res = pm
+                    .execute(PmCommand {
+                        term: view.term,
+                        request: Uuid::new_v4(),
+                        expected_revision: view.catalog.map.revision,
+                        change,
+                    })
+                    .await
+                    .unwrap();
+                assert!(res.is_ok(), "interop PM command rejected: {res:?}");
+            }
+        };
+
+        let table = TableId(1);
+        let spec = |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| {
+            let dir = kv_dir.join(format!("range-{id}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            PartitionSpec {
+                range: RangePartition {
+                    id: PartitionId(id),
+                    table,
+                    lower,
+                    upper,
+                },
+                generation: Uuid::new_v4(),
+                binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
+            }
+        };
+        pm_exec(Change::Bootstrap {
+            table,
+            partitions: vec![
+                spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
+                spec(2, Some(PartitionKey::new(NS_NORMAL, "m")), None),
+            ],
+        })
+        .await;
+
+        let mut servers = Vec::with_capacity(num_brokers);
         for idx in 1..=num_brokers {
+            let srv = Server {
+                id: idx as u64,
+                incarnation: Uuid::new_v4(),
+                endpoint: free_loopback_addr(),
+            };
+            pm_exec(Change::Register(srv.clone())).await;
+            servers.push(srv);
+        }
+        let assignments: Vec<(u64, usize)> = if num_brokers >= 2 {
+            vec![(1, 0), (2, 1)]
+        } else {
+            vec![(1, 0), (2, 0)]
+        };
+        for &(pid, b_idx) in &assignments {
+            let srv = &servers[b_idx];
+            pm_exec(Change::Assign {
+                partition: PartitionId(pid),
+                expected_epoch: 0,
+                server_id: srv.id,
+                incarnation: srv.incarnation,
+            })
+            .await;
+        }
+
+        let mut brokers = Vec::with_capacity(num_brokers);
+        for (idx, ps_srv) in servers.iter().enumerate() {
             let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ports = BoundBrokerPorts {
@@ -148,8 +321,18 @@ impl InteropCluster {
                 mqtt_port: mqtt_listener.local_addr().unwrap().port(),
                 mesh_port: 0,
             };
+            let hosted_ids: Vec<HostedRange> = assignments
+                .iter()
+                .filter(|&&(_, b_idx)| b_idx == idx)
+                .map(|&(pid, _)| HostedRange {
+                    id: pid,
+                    mode: OpenMode::Create,
+                })
+                .collect();
+            let srv = ps_srv.clone();
             let mut cfg = BrokerConfig {
-                broker_id: idx as i32,
+                broker_id: (idx + 1) as i32,
+                cluster_id: INTEROP_CLUSTER_ID.into(),
                 bind_ip: "127.0.0.1".into(),
                 advertise_host: Some("127.0.0.1".into()),
                 kafka_port: ports.kafka_port,
@@ -160,8 +343,25 @@ impl InteropCluster {
                 heartbeat_interval_ms: 1_000,
                 broker_ttl_ms: 10_000,
                 default_replication_factor: 2,
-                default_storage_class: StorageClass::Memory.as_u8(), // Memory for fast hermetic tests
+                default_storage_class: StorageClass::Memory.as_u8(),
                 atg_generalize_thresholds: vec![100, 10],
+                partition: Some(PartitionConfig {
+                    managers: Managers {
+                        cluster: INTEROP_CLUSTER_ID.into(),
+                        endpoints: vec![pm_addr.clone()],
+                    },
+                    rpc_key_env: INTEROP_PS_RPC_KEY_ENV.into(),
+                    timeout_ms: 5_000,
+                    host: Some(HostConfig {
+                        listen: srv.endpoint.clone(),
+                        server: srv,
+                        partitions: hosted_ids,
+                        replication_factor: 2,
+                        max_in_flight: 1,
+                        keepalive_ms: 5_000,
+                        concurrency: 8,
+                    }),
+                }),
                 ..Default::default()
             };
             configure(&mut cfg);
@@ -186,7 +386,14 @@ impl InteropCluster {
             let _ = b.ctx.registry.refresh_now().await;
         }
 
-        Self { sm, ens, brokers }
+        Self {
+            sm,
+            ens,
+            pm,
+            pm_serve_task,
+            brokers,
+            _tmp_dir: tmp_dir,
+        }
     }
 
     pub(crate) fn broker(&self, idx: usize) -> &InteropBrokerNode {
@@ -197,6 +404,8 @@ impl InteropCluster {
         for b in self.brokers.drain(..) {
             b.stop().await;
         }
+        self.pm_serve_task.abort();
+        let _ = self.pm.stop().await;
         for en in self.ens.drain(..) {
             en.stop().await;
         }

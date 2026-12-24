@@ -110,6 +110,59 @@ async fn only_one_cas_wins_and_recreate_rejects_old_revision() {
 }
 
 #[tokio::test]
+async fn delete_if_version_cleans_expired_revision_without_clobbering_newer_put() {
+    let db = store().await;
+    // Write an already-expired record at rev 1.
+    let exp_rev = db
+        .write_batch(
+            Uuid::new_v4(),
+            &[Mutation::put(key("exp"), "stale").expires_at(1)],
+        )
+        .await
+        .unwrap();
+    assert!(db.get(&key("exp")).await.unwrap().is_none());
+    // CAS put against an expired revision must still conflict.
+    assert!(matches!(
+        db.compare_and_set(Uuid::new_v4(), key("exp"), exp_rev, "cas".into())
+            .await,
+        Err(Error::Conflict { .. })
+    ));
+    // Conditional delete against the observed expired revision physically removes it.
+    let del_rev = db
+        .delete_if_version(Uuid::new_v4(), key("exp"), exp_rev)
+        .await
+        .unwrap();
+    assert!(del_rev > exp_rev);
+    // Second conditional delete conflicts because the record is gone.
+    assert!(matches!(
+        db.delete_if_version(Uuid::new_v4(), key("exp"), exp_rev)
+            .await,
+        Err(Error::Conflict { .. })
+    ));
+
+    // Now test expiring record replaced by a newer live publish before conditional cleanup.
+    let old_rev = db
+        .write_batch(
+            Uuid::new_v4(),
+            &[Mutation::put(key("race"), "old").expires_at(1)],
+        )
+        .await
+        .unwrap();
+    let new_rev = db
+        .put(Uuid::new_v4(), key("race"), "fresh".into())
+        .await
+        .unwrap();
+    assert!(new_rev > old_rev);
+    assert!(matches!(
+        db.delete_if_version(Uuid::new_v4(), key("race"), old_rev)
+            .await,
+        Err(Error::Conflict { .. })
+    ));
+    assert_eq!(db.get(&key("race")).await.unwrap().unwrap().value, "fresh");
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn pages_are_ordered_bound_and_expiry_aware() {
     let db = store().await;
     let ops = [

@@ -2,6 +2,7 @@
 
 use std::sync::atomic::Ordering;
 
+use broker_core::errors::BrokerError;
 use broker_core::publish::MqttPublishInput;
 use broker_core::routing::{TopicFilter, parse_shared_subscription, validate_concrete_topic};
 use broker_core::security::{
@@ -18,14 +19,15 @@ use crate::codec::{
     SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason,
     write_packet_with_policy,
 };
+use crate::retained::{ApplyIntentOutcome, ResolvedRetained, RetainedIntent};
 use crate::store::{
     DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES,
-    Qos2DeleteOutcome, Qos2ReserveOutcome,
+    Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
 use super::lifecycle::{record_cursor_advance, unix_now_ms};
-use super::{MqttRuntime, Qos0ForwardJob, SessionState};
+use super::{MqttRuntime, Qos0ForwardJob, RetainedStreamJob, SessionState};
 
 pub(super) enum InboundAction {
     Continue,
@@ -265,13 +267,41 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
 
             match p.qos {
                 QoS::AtMostOnce => {
-                    if state
+                    if p.retain {
+                        // Execute retained QoS 0 publishes inline so per-connection ordering is
+                        // strictly preserved across QoS 0 and subsequent QoS 0/1/2 retained writes.
+                        let topic_for_ret = p.topic.clone();
+                        let payload_for_ret = p.payload.clone();
+                        let meta_for_ret = meta.clone();
+                        match rt
+                            .ctx
+                            .publish_router
+                            .publish_mqtt(MqttPublishInput {
+                                topic: p.topic,
+                                payload: p.payload,
+                                meta,
+                            })
+                            .await
+                        {
+                            Ok(_) => {
+                                if let Err(e) = rt
+                                    .retained
+                                    .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
+                                    .await
+                                {
+                                    warn!(
+                                        "mqtt QoS 0 retained put failed on '{topic_for_ret}': {e}"
+                                    );
+                                }
+                            }
+                            Err(e) => warn!("mqtt QoS 0 retained publish failed: {e}"),
+                        }
+                    } else if state
                         .qos0_tx
                         .send(Qos0ForwardJob {
                             topic: p.topic,
                             payload: p.payload,
                             meta,
-                            retain: p.retain,
                         })
                         .await
                         .is_err()
@@ -303,7 +333,7 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             {
                                 warn!("mqtt retained put failed on '{topic_for_ret}': {e}");
                                 (
-                                    reason::UNSPECIFIED_ERROR,
+                                    retained_error_reason_code(&e),
                                     Some(format!("failed to persist retained message: {e}")),
                                 )
                             } else if state.version == ProtocolVersion::V5
@@ -322,6 +352,11 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             )
                         }
                     };
+                    // MQTT 3.1.1 PUBACK has no reason code: close on storage failure rather than
+                    // falsely acknowledging an unpersisted publish.
+                    if state.version == ProtocolVersion::V311 && rc >= 0x80 {
+                        return InboundAction::CloseAbrupt;
+                    }
                     if send_session_packet(
                         writer,
                         state,
@@ -353,10 +388,10 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                         };
                     }
 
-                    // MQTT-009 / MQTT-012 / MQTT-013: Atomically fence on `session_epoch` and
-                    // reserve the dedup marker with a plain `INSERT` BEFORE appending so a failed
-                    // SQL write, duplicate packet ID (`1062`), or kicked zombie session can never
-                    // clobber an existing marker or cause a duplicate LakeStream append.
+                    // MQTT-009 / MQTT-012 / MQTT-013 + M4 durable retained intent:
+                    // Reserve the dedup marker BEFORE appending, record `Published` + durable
+                    // `RetainedIntent` BEFORE mutating KV, and only transition to `Completed` and
+                    // send success `PUBREC` once both stream and retained effects are durable.
                     let (rc, reason_str) = match rt
                         .store
                         .reserve_qos2_in(&state.client_id, state.session_epoch, pid)
@@ -372,23 +407,72 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                         Ok(Qos2ReserveOutcome::EpochMismatch) => {
                             return InboundAction::CloseAbrupt;
                         }
-                        Ok(Qos2ReserveOutcome::AlreadyExists) => {
+                        Ok(Qos2ReserveOutcome::AlreadyExists(existing)) => {
                             // If `dup == 0` on an already-active packet ID in v5, report 0x91
-                            // (Packet Identifier in use); if `dup == 1` (retransmission), reply 0x00.
+                            // (Packet Identifier in use); if `dup == 1` (retransmission), resume
+                            // any incomplete retained step before replying PUBREC(0x00).
                             if state.version == ProtocolVersion::V5 && !p.dup {
                                 (
                                     reason::PACKET_IDENTIFIER_IN_USE,
                                     Some(format!("packet identifier {pid} is already in use")),
                                 )
-                            } else {
+                            } else if existing.stage == Qos2Stage::Completed {
                                 state.inbound_qos2_inflight.insert(pid);
                                 (reason::SUCCESS, None)
+                            } else if p.retain {
+                                match complete_qos2_retained(
+                                    rt,
+                                    state,
+                                    pid,
+                                    &p.topic,
+                                    p.payload,
+                                    &p.properties,
+                                    existing.retain_intent,
+                                    now_ms,
+                                    true,
+                                )
+                                .await
+                                {
+                                    Qos2RetainedResult::Completed => {
+                                        state.inbound_qos2_inflight.insert(pid);
+                                        (reason::SUCCESS, None)
+                                    }
+                                    Qos2RetainedResult::EpochMismatch => {
+                                        return InboundAction::CloseAbrupt;
+                                    }
+                                    Qos2RetainedResult::Failed(code, msg) => {
+                                        warn!(
+                                            "mqtt QoS 2 retained retry failed on '{}': {msg}",
+                                            p.topic
+                                        );
+                                        (code, Some(msg))
+                                    }
+                                }
+                            } else {
+                                match rt
+                                    .store
+                                    .complete_qos2_in(&state.client_id, state.session_epoch, pid)
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        state.inbound_qos2_inflight.insert(pid);
+                                        (reason::SUCCESS, None)
+                                    }
+                                    Ok(false) => return InboundAction::CloseAbrupt,
+                                    Err(e) => {
+                                        warn!("mqtt QoS 2 completion update failed: {e}");
+                                        (
+                                            reason::UNSPECIFIED_ERROR,
+                                            Some(format!("QoS 2 completion write failed: {e}")),
+                                        )
+                                    }
+                                }
                             }
                         }
                         Ok(Qos2ReserveOutcome::Reserved) => {
                             let topic_for_ret = p.topic.clone();
                             let payload_for_ret = p.payload.clone();
-                            let meta_for_ret = meta.clone();
+                            let props_for_ret = p.properties.clone();
                             match rt
                                 .ctx
                                 .publish_router
@@ -400,66 +484,137 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                 .await
                             {
                                 Ok(outcome) => {
-                                    let final_marker = InflightIn {
-                                        stream_id: outcome
-                                            .canonical_stream_id
-                                            .unwrap_or(StreamId(0)),
-                                        offset: outcome.canonical_offset.unwrap_or(0),
-                                        session_epoch: state.session_epoch,
-                                    };
-                                    match rt
-                                        .store
-                                        .commit_qos2_in(
-                                            &state.client_id,
-                                            state.session_epoch,
-                                            pid,
-                                            final_marker,
-                                        )
-                                        .await
-                                    {
-                                        Ok(false) => {
-                                            return InboundAction::CloseAbrupt;
-                                        }
-                                        Err(e) => {
-                                            warn!("mqtt QoS 2 dedup commit failed: {e}");
-                                        }
-                                        Ok(true) => {}
-                                    }
-                                    if p.retain
-                                        && let Err(e) = rt
-                                            .retained
-                                            .put_or_delete(
-                                                &topic_for_ret,
-                                                payload_for_ret,
-                                                meta_for_ret,
-                                            )
-                                            .await
-                                    {
-                                        warn!(
-                                            "mqtt QoS 2 retained put failed on '{topic_for_ret}': {e}"
-                                        );
-                                        let _ = rt
+                                    let stream_id =
+                                        outcome.canonical_stream_id.unwrap_or(StreamId(0));
+                                    let offset = outcome.canonical_offset.unwrap_or(0);
+                                    if !p.retain {
+                                        let final_marker = InflightIn {
+                                            stream_id,
+                                            offset,
+                                            session_epoch: state.session_epoch,
+                                            stage: Qos2Stage::Completed,
+                                            retain_intent: None,
+                                        };
+                                        match rt
                                             .store
-                                            .delete_qos2_in(
+                                            .commit_qos2_in(
                                                 &state.client_id,
                                                 state.session_epoch,
                                                 pid,
+                                                final_marker,
                                             )
-                                            .await;
-                                        (
-                                            reason::UNSPECIFIED_ERROR,
-                                            Some(format!(
-                                                "failed to persist retained message: {e}"
-                                            )),
-                                        )
-                                    } else {
-                                        state.inbound_qos2_inflight.insert(pid);
-                                        if state.version == ProtocolVersion::V5
-                                            && !outcome.matched_any_subscriber
+                                            .await
                                         {
-                                            (reason::NO_MATCHING_SUBSCRIBERS, None)
-                                        } else {
-                                            (reason::SUCCESS, None)
+                                            Ok(false) => return InboundAction::CloseAbrupt,
+                                            Err(e) => {
+                                                warn!("mqtt QoS 2 dedup commit failed: {e}");
+                                                (
+                                                    reason::UNSPECIFIED_ERROR,
+                                                    Some(format!("QoS 2 dedup commit failed: {e}")),
+                                                )
+                                            }
+                                            Ok(true) => {
+                                                state.inbound_qos2_inflight.insert(pid);
+                                                if state.version == ProtocolVersion::V5
+                                                    && !outcome.matched_any_subscriber
+                                                {
+                                                    (reason::NO_MATCHING_SUBSCRIBERS, None)
+                                                } else {
+                                                    (reason::SUCCESS, None)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        // Prepare durable retained intent BEFORE mutating KV,
+                                        // recording `Qos2Stage::Published` in SQL so retries never
+                                        // double-append to LakeStream even if KV fails here.
+                                        let prepared = rt
+                                            .retained
+                                            .prepare_intent(&topic_for_ret, now_ms)
+                                            .await;
+                                        let (prepared_intent, prepare_err) = match prepared {
+                                            Ok(i) => (Some(i), None),
+                                            Err(e) => (None, Some(e)),
+                                        };
+                                        let published_marker = InflightIn {
+                                            stream_id,
+                                            offset,
+                                            session_epoch: state.session_epoch,
+                                            stage: Qos2Stage::Published,
+                                            retain_intent: prepared_intent,
+                                        };
+                                        match rt
+                                            .store
+                                            .commit_qos2_in(
+                                                &state.client_id,
+                                                state.session_epoch,
+                                                pid,
+                                                published_marker,
+                                            )
+                                            .await
+                                        {
+                                            Ok(false) => return InboundAction::CloseAbrupt,
+                                            Err(e) => {
+                                                warn!(
+                                                    "mqtt QoS 2 published marker commit failed: {e}"
+                                                );
+                                                (
+                                                    reason::UNSPECIFIED_ERROR,
+                                                    Some(format!(
+                                                        "QoS 2 retained intent persist failed: {e}"
+                                                    )),
+                                                )
+                                            }
+                                            Ok(true) => {
+                                                if let Some(e) = prepare_err {
+                                                    warn!(
+                                                        "mqtt QoS 2 retained intent prepare failed on '{topic_for_ret}': {e}"
+                                                    );
+                                                    (
+                                                        retained_error_reason_code(&e),
+                                                        Some(format!(
+                                                            "failed to prepare retained message: {e}"
+                                                        )),
+                                                    )
+                                                } else {
+                                                    match complete_qos2_retained(
+                                                        rt,
+                                                        state,
+                                                        pid,
+                                                        &topic_for_ret,
+                                                        payload_for_ret,
+                                                        &props_for_ret,
+                                                        prepared_intent,
+                                                        now_ms,
+                                                        false,
+                                                    )
+                                                    .await
+                                                    {
+                                                        Qos2RetainedResult::Completed => {
+                                                            state.inbound_qos2_inflight.insert(pid);
+                                                            if state.version == ProtocolVersion::V5
+                                                                && !outcome.matched_any_subscriber
+                                                            {
+                                                                (
+                                                                    reason::NO_MATCHING_SUBSCRIBERS,
+                                                                    None,
+                                                                )
+                                                            } else {
+                                                                (reason::SUCCESS, None)
+                                                            }
+                                                        }
+                                                        Qos2RetainedResult::EpochMismatch => {
+                                                            return InboundAction::CloseAbrupt;
+                                                        }
+                                                        Qos2RetainedResult::Failed(code, msg) => {
+                                                            warn!(
+                                                                "mqtt QoS 2 retained put failed on '{topic_for_ret}': {msg}"
+                                                            );
+                                                            (code, Some(msg))
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -478,6 +633,9 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             }
                         }
                     };
+                    if state.version == ProtocolVersion::V311 && rc >= 0x80 {
+                        return InboundAction::CloseAbrupt;
+                    }
                     if send_session_packet(
                         writer,
                         state,
@@ -790,7 +948,8 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
 
     let now_ms = unix_now_ms();
     let mut reason_codes = Vec::with_capacity(pkt.filters.len());
-    let mut retained_to_send = Vec::new();
+    let mut immediate_retained: Vec<(ResolvedRetained, QoS, Vec<u32>)> = Vec::new();
+    let mut retained_stream_jobs: Vec<RetainedStreamJob> = Vec::new();
     let mut persist_subs: Vec<(String, DurableSub)> = Vec::new();
     let mut persist_cursors: Vec<(StreamId, u64, u64)> = Vec::new();
     let mut persist_filter_floors: Vec<(String, StreamId, u64, u64)> = Vec::new();
@@ -966,24 +1125,46 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
         reason_codes.push(granted_qos as u8);
 
         let send_retained = !is_shared
+            && rt.ctx.config.mqtt_retain_available
             && match f.retain_handling {
                 0 => true,
                 1 => !existed,
                 _ => false,
             };
-        if send_retained
-            && let Ok(parsed) = TopicFilter::parse(&f.filter)
-            && let Ok(items) = rt.retained.query(&parsed).await
-        {
-            for item in items {
-                let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
-                retained_to_send.push((
-                    item,
-                    granted_qos.min_qos(msg_qos),
-                    pkt.subscription_identifier
-                        .into_iter()
-                        .collect::<Vec<u32>>(),
-                ));
+        if send_retained && let Ok(parsed) = TopicFilter::parse(&f.filter) {
+            match rt.retained.open_query_stream(&parsed).await {
+                Ok(mut stream) => {
+                    let sub_ids: Vec<u32> = pkt.subscription_identifier.into_iter().collect();
+                    match stream.take_single_item_if_done() {
+                        Some(None) => {}
+                        Some(Some(item)) => {
+                            let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
+                            immediate_retained.push((item, granted_qos.min_qos(msg_qos), sub_ids));
+                        }
+                        None => {
+                            retained_stream_jobs.push(RetainedStreamJob {
+                                stream,
+                                granted_qos,
+                                sub_ids,
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!("mqtt retained query failed on filter '{}': {e}", f.filter);
+                    if !existed {
+                        rt.local_subs.unsubscribe(&state.client_id, &f.filter);
+                        state.known_filters.remove(&f.filter);
+                        if persist_subs.last().is_some_and(|(pf, _)| pf == &f.filter) {
+                            persist_subs.pop();
+                        }
+                    } else if let Some(prev) = existing_sub {
+                        state.known_filters.insert(f.filter.clone(), prev);
+                    }
+                    reason_codes.pop();
+                    reason_codes.push(reason::UNSPECIFIED_ERROR);
+                    continue;
+                }
             }
         }
     }
@@ -1019,9 +1200,8 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
     )
     .await?;
 
-    // Deliver retained messages immediately while respecting peer_receive_maximum; defer any
-    // excess QoS 1/2 retained messages onto `state.deferred_outbound` until PUBACK/PUBCOMP arrives.
-    for (item, granted_qos, sub_ids) in retained_to_send {
+    // Fast path: single-item retained responses (exact topics) deliver right after SUBACK.
+    for (item, granted_qos, sub_ids) in immediate_retained {
         let mut meta = item.meta;
         meta.retain = true;
         let delivery = SessionDelivery {
@@ -1039,6 +1219,14 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             state.deferred_outbound.push_back(delivery);
         } else {
             send_outbound_delivery(rt, state, writer, delivery).await?;
+        }
+    }
+
+    // Stream multi-item / multi-page wildcard retained scans through the bounded per-connection
+    // retained worker with end-to-end backpressure.
+    for job in retained_stream_jobs {
+        if state.retained_jobs_tx.send(job).await.is_err() {
+            return Ok(InboundAction::CloseAbrupt);
         }
     }
 
@@ -1196,4 +1384,120 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         .mqtt_publishes_out_total
         .fetch_add(1, Ordering::Relaxed);
     Ok(())
+}
+
+fn retained_error_reason_code(err: &BrokerError) -> u8 {
+    match err {
+        BrokerError::MessageTooLarge { .. } => reason::PACKET_TOO_LARGE,
+        _ => reason::UNSPECIFIED_ERROR,
+    }
+}
+
+enum Qos2RetainedResult {
+    Completed,
+    EpochMismatch,
+    Failed(u8, String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn complete_qos2_retained(
+    rt: &MqttRuntime,
+    state: &SessionState,
+    pid: u16,
+    topic: &str,
+    payload: Bytes,
+    props: &PublishProperties,
+    existing_intent: Option<RetainedIntent>,
+    now_ms: u64,
+    is_retry: bool,
+) -> Qos2RetainedResult {
+    let mut intent = match existing_intent {
+        Some(i) => i,
+        None => {
+            let fresh = match rt.retained.prepare_intent(topic, now_ms).await {
+                Ok(i) => i,
+                Err(e) => {
+                    return Qos2RetainedResult::Failed(
+                        retained_error_reason_code(&e),
+                        format!("failed to prepare retained intent: {e}"),
+                    );
+                }
+            };
+            match rt
+                .store
+                .update_qos2_retain_intent(&state.client_id, state.session_epoch, pid, fresh)
+                .await
+            {
+                Ok(true) => fresh,
+                Ok(false) => return Qos2RetainedResult::EpochMismatch,
+                Err(e) => {
+                    return Qos2RetainedResult::Failed(
+                        reason::UNSPECIFIED_ERROR,
+                        format!("failed to persist retained intent: {e}"),
+                    );
+                }
+            }
+        }
+    };
+
+    for attempt in 0..8 {
+        let meta = props.to_record_meta(
+            QoS::ExactlyOnce,
+            true,
+            intent.timestamp_ms,
+            Some(state.client_id.clone()),
+        );
+        match rt
+            .retained
+            .apply_intent(topic, payload.clone(), meta, &intent)
+            .await
+        {
+            Ok(ApplyIntentOutcome::Applied(_)) => break,
+            Ok(ApplyIntentOutcome::Superseded) if is_retry || attempt == 7 => break,
+            Ok(ApplyIntentOutcome::Superseded) => {
+                let next = match rt.retained.prepare_intent(topic, intent.timestamp_ms).await {
+                    Ok(i) => i,
+                    Err(e) => {
+                        return Qos2RetainedResult::Failed(
+                            retained_error_reason_code(&e),
+                            format!("failed to refresh retained intent: {e}"),
+                        );
+                    }
+                };
+                match rt
+                    .store
+                    .update_qos2_retain_intent(&state.client_id, state.session_epoch, pid, next)
+                    .await
+                {
+                    Ok(true) => intent = next,
+                    Ok(false) => return Qos2RetainedResult::EpochMismatch,
+                    Err(e) => {
+                        return Qos2RetainedResult::Failed(
+                            reason::UNSPECIFIED_ERROR,
+                            format!("failed to update retained intent: {e}"),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                return Qos2RetainedResult::Failed(
+                    retained_error_reason_code(&e),
+                    format!("failed to persist retained message: {e}"),
+                );
+            }
+        }
+    }
+
+    match rt
+        .store
+        .complete_qos2_in(&state.client_id, state.session_epoch, pid)
+        .await
+    {
+        Ok(true) => Qos2RetainedResult::Completed,
+        Ok(false) => Qos2RetainedResult::EpochMismatch,
+        Err(e) => Qos2RetainedResult::Failed(
+            reason::UNSPECIFIED_ERROR,
+            format!("failed to finalize QoS 2 completion marker: {e}"),
+        ),
+    }
 }

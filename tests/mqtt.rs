@@ -23,3 +23,6 @@ mod security_and_audit;
 
 #[path = "mqtt/spec_conformance.rs"]
 mod spec_conformance;
+
+#[path = "mqtt/retained_kv.rs"]
+mod retained_kv;

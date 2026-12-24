@@ -25,6 +25,9 @@ pub const DEFAULT_GROUP_INITIAL_REBALANCE_DELAY_MS: u64 = 50;
 pub const DEFAULT_MQTT_MAX_PACKET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 pub const DEFAULT_MQTT_RECEIVE_MAXIMUM: u16 = 65_535;
 pub const DEFAULT_MQTT_QOS0_MAX_IN_FLIGHT: usize = 1024;
+pub const DEFAULT_MQTT_RETAINED_TABLE_ID: u32 = 1;
+pub const DEFAULT_MQTT_RETAINED_SCAN_PAGE_ITEMS: usize = 64;
+pub const DEFAULT_MQTT_RETAINED_SCAN_PAGE_BYTES: usize = 1024 * 1024; // 1 MiB
 pub const DEFAULT_ATG_MIN_EXTENT_CAPACITY: u32 = 256 * 1024; // 256 KiB
 pub const DEFAULT_ATG_MAX_EXTENT_CAPACITY: u32 = 16 * 1024 * 1024; // 16 MiB
 
@@ -126,6 +129,12 @@ pub struct BrokerConfig {
     pub mqtt_max_qos: u8,
     /// Whether retained messages are supported (`0x25` in `CONNACK`; `false` rejects with `0x9A`).
     pub mqtt_retain_available: bool,
+    /// Object Table ID in the partition layer used for MQTT retained records (default `1`).
+    pub mqtt_retained_table_id: u32,
+    /// Maximum number of retained records fetched per KV scan page (default `64`, clamped to `1..=1024`).
+    pub mqtt_retained_scan_page_items: usize,
+    /// Maximum byte budget per KV scan page for retained wildcard queries (default `1 MiB`, clamped to `1..=4 MiB`).
+    pub mqtt_retained_scan_page_bytes: usize,
     /// Whether wildcard subscriptions (`+`/`#`) are supported (`0x28`; `false` rejects with `0xA2`).
     pub mqtt_wildcard_sub_available: bool,
     /// Whether MQTT v5 Subscription Identifiers are supported (`0x29`; `false` rejects with `0xA1`).
@@ -259,6 +268,9 @@ impl Default for BrokerConfig {
             mqtt_max_session_expiry_secs: None,
             mqtt_max_qos: 2,
             mqtt_retain_available: true,
+            mqtt_retained_table_id: DEFAULT_MQTT_RETAINED_TABLE_ID,
+            mqtt_retained_scan_page_items: DEFAULT_MQTT_RETAINED_SCAN_PAGE_ITEMS,
+            mqtt_retained_scan_page_bytes: DEFAULT_MQTT_RETAINED_SCAN_PAGE_BYTES,
             mqtt_wildcard_sub_available: true,
             mqtt_sub_id_available: true,
             mqtt_shared_sub_available: true,
