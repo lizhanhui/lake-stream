@@ -4,6 +4,51 @@
 
 **Safety contract:** A lost heartbeat triggers recovery, not ownership. Withdraw the route, expire old reads, fence the WAL, conditionally claim SlateDB metadata, replay, then publish exactly one owner. If any step lacks proof, keep the range unavailable and report why. No operator confirmation is needed on the proven automatic path.
 
+## Automatic Failover Eligibility Criteria
+
+Automatic PS failover runs **only when all criteria below hold simultaneously**. If any precondition is unmet, Partition Manager fails closed, leaves the range unavailable without synthesizing isolation evidence, records the exact blocked reason in `FailoverMetrics::blocked_partitions`, and waits for either conditions to clear or explicit manual recovery via [`lsctl partition failover`](../lsctl.md#6-partition-alias-part).
+
+### 1. Control-Plane & Timing Criteria
+- **PM reconciler enabled:** `[failover] enabled = true` in [`conf/partition-manager.toml`](../../conf/partition-manager.toml) (enabled by default).
+- **Generation enrolled:** `PartitionSpec::managed_failover == true` (enabled by default on newly bootstrapped specs; legacy or opted-out ranges with `managed_failover = false` are never auto-failed-over until enrolled via `lsctl partition set-managed <pid> true`).
+- **Authoritative PM leadership & observation grace:** The reconciler executes only on the authoritative PM leader (MySQL live lease + candidate match, or OpenRaft `ReadIndex`). After any PM leadership change, unseen owners receive a full `heartbeat_timeout_ms` grace period before being declared dead.
+- **Session-exact liveness loss:** The serving owner (or claimed provisional loader) either missed session-scoped `PsHeartbeat`s past `heartbeat_timeout_ms`, restarted with a different `(incarnation, session)` (a fresh boot never masks loss of the prior session), or explicitly reported `PsRangeState::Failed` for its exact `(partition_id, epoch, operation)`.
+- **Serving-grant expiry wait & clock assumption:** After authoritative route withdrawal (`BeginFailover`), PM waits at least `grant_expiry_wait_ms` (default `6000 ms` = `5000 ms` PS serving `GRANT` + `1000 ms` drift margin) before issuing `GrantFencing`, restarting this wait on PM leadership change. Monotonic clock drift between PM and PS hosts must stay within `grant_expiry_wait_ms - 5000 ms`.
+- **Concurrency & backoff guardrails:** Active unfinished recoveries are below `max_concurrent_recoveries` (default `2`), and the partition is outside its per-partition `retry_backoff_ms` window.
+
+### 2. Stream Layer (WAL) Criteria
+- **Durable WAL storage class:** `StorageClass::JournalS3` or intact `StorageClass::S3`. **`StorageClass::Memory` is strictly excluded** (rejected at managed WAL creation, range open, and PM target selection).
+- **Managed WAL binding:** The stream was provisioned with a durable non-zero `writer_token` (`stream.writer_token >= 1`) enforced by Stream Manager and Extent Nodes on all append paths.
+- **Authoritative seal quorum with zero data loss:** Stream Manager `FenceWalWriter` resolves the prior stream epoch through normal intersecting quorum (`SealResolutionSource::NormalQuorum`) with `data_loss == false`. Silent `AutoAllUnknownStream` RAM-wipe truncation on `S3` is prohibited for managed WAL streams.
+- **No historical WAL data loss:** Sticky `stream.wal_data_loss == false` (any operator `--accept-data-loss` repair permanently blocks automatic takeover until reprovisioned).
+- **Continuous, non-regressed replay prefix:** `committed_end > 0`, `committed_end >= catalog.recovery_floors[partition_id]`, `stream.trim_offset <= manifest.replay_after_wal_id + 1`, and the post-seal stream tail equals `committed_end` exactly.
+
+### 3. Object Storage Criteria
+- **Atomic conditional create (`PutMode::Create` / `If-None-Match: *`):** The object store must enforce server-side atomic put-if-not-exists (returning `412 Precondition Failed` / `AlreadyExists` on collision) for `provisioning.json`, `binding.json`, and SlateDB's numbered `manifest/` and `compactions/` objects. S3 proxies or gateways that silently ignore `If-None-Match: *` are **unsafe**. *(ETag `PutMode::Update` is not required.)*
+- **Strong read-after-write and read-after-list consistency:** Immediately after manifest `N+1` or compactions `M+1` is written, any subsequent `LIST` and `GET` from any PS host must observe it.
+- **Shared multi-host access & dedicated prefix:** Every candidate failover PS host must have identical `GET` / `PUT` (`If-None-Match: *`) / `LIST` access via external IAM/environment credentials (no credentials, query parameters, or fragments in binding URLs) over a supported persistent scheme (`s3://`, `gs://`, `az://`, or shared POSIX `file://` for dev/test) with a dedicated non-empty prefix per range generation.
+- **No TTL / lifecycle expiration on the KV prefix:** Do not apply bucket expiration rules to `<binding>/partition/**`; manifests, compactions state, and compacted SSTs are long-lived (keep them separate from expiring cold LakeStream extent objects).
+- **Existing valid database & binding:** `binding.json` and the SlateDB manifest must already exist and match `(version, cluster, generation, range, replication_factor, storage_class, stream_id)`. Recovery never silently recreates a missing database.
+
+### 4. Target PS Eligibility Criteria
+A candidate replacement PS is eligible to receive a failover assignment only if **all** of the following hold:
+- Registered in `catalog.map.servers` with exact matching `(server_id, incarnation, endpoint)`.
+- Fresh positive `PsHeartbeat` received in the **current PM leader term** within `heartbeat_timeout_ms` (unseen servers are never assumed eligible).
+- `ready == true` (initial configured ranges loaded and PS TCP listener bound), `draining == false`, `supports_managed_failover == true`, and no conflicting/ambiguous active sessions on the same `(server_id, incarnation)`.
+- Compatible storage: `storage_class != Memory`, `replication_factor > 0`, and matching source `storage_class` / `replication_factor` when observed.
+- Available capacity: `hosted_ranges + pending_or_transferring_on_target < capacity_ranges`.
+- Distinct server from the failed owner (and distinct incarnation from source on retarget), preferring a distinct `failure_domain` and lowest current range count.
+
+### 5. Manual Fallback When Criteria Are Not Met
+When automatic failover cannot proceed (for example: `managed_failover = false`, `StorageClass::Memory`, no eligible spare PS, or hard-blocked storage isolation), operators inspect state and restore KV service explicitly using `lsctl`:
+- Inspect stuck ranges, active transfers, and registered hosts: `lsctl partition status`
+- Register a replacement PS host if needed: `lsctl partition register-server <id> <endpoint>`
+- Restore after verifying external isolation of both stores: `lsctl partition failover <pid> --target <sid> --mode external --wal-evidence "..." --manifest-evidence "..." --wait`
+- Retarget an unclaimed dead destination: `lsctl partition retarget <pid> --target <sid> --wait`
+- Enroll a restored legacy range for future automatic failover: `lsctl partition set-managed <pid> true`
+
+See [`docs/lsctl.md`](../lsctl.md#6-partition-alias-part) for complete CLI syntax and options.
+
 ## 1. Persist the Recovery Protocol
 
 - Extend [partition control types](../../components/partition-api/src/control.rs), [FlatBuffers](../../components/partition-api/flatbuffers/partition.fbs), codecs, and the [PM catalog](../../components/partition-manager/src/model.rs). Persist a monotonically increasing, single-use `u64` writer token per generation, bound to the partition, operation, assignment epoch, target incarnation, and boot session. Distinguish a provisional **fencing** assignment from permission to serve.
@@ -27,18 +72,18 @@
 - Add session-specific PS heartbeats to the existing [broker supervisor](../../components/broker-core/src/partition.rs) and [PM client](../../components/broker-kv/src/managers.rs), forwarded to the leader. Report readiness, compatible storage, load capacity, and failed loads. Ordinary directory reads cannot renew liveness. Keep observations out of the durable receipt log.
 - Run a cancellable leader-only reconciler in [Partition Manager](../../components/partition-manager/src/lib.rs) for both backends. Reset observation windows on leadership change. Choose a fresh, compatible, non-draining spare using [placement logic](../../components/partition-manager/src/scheduler.rs), prefer another failure domain, limit concurrent recovery, and back off retries. Handle source loss during planned moves and target loss at each stage.
 - After authoritative route withdrawal, wait out the full [serving grant](../../components/partition-server/src/host.rs) plus clock margin unless cleanly released; restart the wait on leader change. Preserve pre/post-I/O expiry checks and prevent delayed responses or restarted processes from reviving old grants. Document clock assumptions.
-- Make automatic recovery opt-in in [PM config](../../conf/partition-manager.toml). Enable only for explicitly managed generations and capable peers; keep legacy generations on controlled recovery until safely reprovisioned or enrolled offline. Expose attempt counts, phase durations, blocked reasons, and recovery progress.
+- Enable automatic recovery by default in [PM config](../../conf/partition-manager.toml) (`[failover] enabled = true`, `PartitionSpec::managed_failover = true`); retain controlled manual recovery (`lsctl partition failover --mode external` / `ConfirmIsolation`) for legacy or opted-out generations (`managed_failover = false`). Expose attempt counts, phase durations, blocked reasons, and recovery progress.
 
 ## 5. Prove the Failure Cases
 
 - Add deterministic tests for wire round trips, stale claims, duplicate commands, leader changes, and target crashes at each phase on [both PM backends](../../components/partition-manager/tests/backends.rs). Test token enforcement across EN restart, stream failover, producer expiry, and delayed appends.
-- Extend [partition qualification](../../tests/mqtt/partition_qualification.rs) with abrupt PS death and a live PS cut off only from PM while retaining WAL and object-store access. Delay reads, WAL writes, L0 flushes, compactions, and old loader completion. Verify one serving owner, preservation of acknowledged writes and receipts, continued unaffected ranges, and automatic client recovery without `ConfirmIsolation`.
-- Exercise `JournalS3` and intact `S3` success, plus missing-prefix `S3`, premature trim, unavailable quorum, no spare, and legacy/`Memory` refusal. Run format, Clippy, targeted suites, and workspace tests. Update [partition design](partition-layer.md), [architecture](../design.md), and [README](../../README.md) with rollout, timing, monitoring, and manual fallback.
+- Add end-to-end qualification in [partition_auto_failover.rs](../../tests/mqtt/partition_auto_failover.rs) with abrupt PS death and a live PS cut off only from PM while retaining WAL and object-store access. Verify one serving owner, preservation of acknowledged writes and receipts, continued unaffected ranges, automatic client recovery without `ConfirmIsolation`, and manual `lsctl partition` failover fallback.
+- Exercise `JournalS3` and intact `S3` success, plus missing-prefix `S3`, premature trim, unavailable quorum, no spare, and legacy/`Memory` refusal. Run format, Clippy, targeted suites, and workspace tests. Update [partition design](partition-layer.md), [architecture](../design.md), [CLI guide](../lsctl.md), and [README](../../README.md) with rollout, timing, monitoring, and manual fallback.
 
 ## Implementation Checklist
 
-- [ ] **Protocol:** Define and test durable recovery attempts, fencing evidence, PM transitions, and wire formats.
-- [ ] **WAL Fencing:** Implement managed WAL ownership in SM, both metadata backends, EN, and client retries; prohibit unproven recovery.
-- [ ] **Pre-Open Claims & Replay:** Integrate conditional SlateDB writer and compactor claims, bounded replay, and activation gates.
-- [ ] **Liveness & Reconciler:** Add PS reports, leader-only failure reconciliation, safe target selection, configuration, and metrics.
-- [ ] **Qualification & Docs:** Exercise power loss, asymmetric partitions, stale I/O, and interrupted recovery; document and validate rollout.
+- [x] **Protocol:** Define and test durable recovery attempts, fencing evidence, PM transitions, and wire formats.
+- [x] **WAL Fencing:** Implement managed WAL ownership in SM, both metadata backends, EN, and client retries; prohibit unproven recovery.
+- [x] **Pre-Open Claims & Replay:** Integrate conditional SlateDB writer and compactor claims, bounded replay, and activation gates.
+- [x] **Liveness & Reconciler:** Add PS reports, leader-only failure reconciliation, safe target selection, configuration, and metrics.
+- [x] **Qualification & Docs:** Exercise power loss, asymmetric partitions, stale I/O, interrupted recovery, and manual `lsctl` fallback; document and validate rollout.
