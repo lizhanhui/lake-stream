@@ -39,7 +39,7 @@ fn assign() -> Change {
         incarnation: Uuid::from_u128(44),
     }
 }
-async fn prepare(pm: &Manager) -> u64 {
+async fn prepare(pm: &PartitionManager) -> u64 {
     let view = pm.view().await.unwrap();
     assert_eq!(view.catalog.map.revision, 0, "use an empty PM schema");
     let t = view.term;
@@ -73,7 +73,7 @@ async fn prepare(pm: &Manager) -> u64 {
     assert!(catalog.map.routes.is_empty());
     t
 }
-async fn resume(pm: &Manager, old: u64) {
+async fn resume(pm: &PartitionManager, old: u64) {
     let view = pm.view().await.unwrap();
     let term = view.term;
     assert!(term > old);
@@ -248,7 +248,7 @@ async fn resume(pm: &Manager, old: u64) {
         12
     );
 }
-async fn leader(nodes: &[Manager]) -> usize {
+async fn leader(nodes: &[PartitionManager]) -> usize {
     timeout(Duration::from_secs(15), async {
         loop {
             for (index, pm) in nodes.iter().enumerate() {
@@ -265,10 +265,13 @@ async fn leader(nodes: &[Manager]) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mysql_failover() {
-    let sm = common::config::StreamManagerConfig::default();
+    let mysql = MysqlConfig {
+        mysql_max_connections: 8,
+        ..MysqlConfig::default()
+    };
     let pool = sqlx::mysql::MySqlPoolOptions::new()
         .max_connections(1)
-        .connect(&sm.mysql_url())
+        .connect(&mysql.url())
         .await
         .expect("failed to connect to MySQL for PM test cleanup");
     sqlx::query("DROP TABLE IF EXISTS partition_manager")
@@ -277,44 +280,51 @@ async fn mysql_failover() {
         .expect("drop partition_manager");
     pool.close().await;
 
-    let cfg = |node_id| Config::Mysql {
+    let cfg = |node_id| PartitionManagerConfig {
+        cluster: "conformance".into(),
+        metadata_backend: MetadataBackendKind::Mysql,
         node_id,
         peer_addr: "127.0.0.1:0".into(),
-        cluster: "conformance".into(),
-        mysql_host: sm.mysql_host.clone(),
-        mysql_port: sm.mysql_port,
-        mysql_username: sm.mysql_username.clone(),
-        mysql_password: sm.mysql_password.clone(),
-        mysql_database: sm.mysql_database.clone(),
-        mysql_max_connections: 8,
         lease_ms: 900,
+        mysql: mysql.clone(),
+        ..PartitionManagerConfig::default()
     };
     let mut nodes = vec![];
     for id in 1..=3 {
-        nodes.push(Manager::start(cfg(id), &Default::default()).await.unwrap());
+        nodes.push(PartitionManager::start(cfg(id)).await.unwrap());
     }
     through_followers(nodes).await;
 }
 
-fn configs(dir: &std::path::Path, n: u64) -> Vec<Config> {
+fn configs(dir: &std::path::Path, n: u64) -> Vec<PartitionManagerConfig> {
     let ports: Vec<_> = (0..n)
         .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
         .collect();
     let peers: Vec<_> = ports
         .iter()
         .zip(1..)
-        .map(|(p, id)| Peer {
-            id,
-            addr: p.local_addr().unwrap().to_string(),
+        .map(|(p, id)| RaftPeerConfig {
+            node_id: id,
+            raft_addr: p.local_addr().unwrap().to_string(),
+            rpc_addr: String::new(),
         })
         .collect();
     (1..=n)
-        .map(|id| Config::Raft {
+        .map(|id| PartitionManagerConfig {
             cluster: "conformance".into(),
-            node_id: id,
-            peers: peers.clone(),
-            data_dir: dir.join(id.to_string()),
-            bootstrap: id == 1,
+            metadata_backend: MetadataBackendKind::Raft,
+            raft_bootstrap: id == 1,
+            raft: RaftConfig {
+                raft_node_id: id,
+                raft_data_dir: dir.join(id.to_string()).to_string_lossy().to_string(),
+                raft_peers: peers.clone(),
+                raft_heartbeat_interval_ms: 100,
+                raft_election_timeout_min_ms: 350,
+                raft_election_timeout_max_ms: 700,
+                raft_snapshot_logs_threshold: 128,
+                ..RaftConfig::default()
+            },
+            ..PartitionManagerConfig::default()
         })
         .collect()
 }
@@ -324,7 +334,7 @@ async fn raft_failover() {
     let dir = tempfile::tempdir().unwrap();
     let mut nodes = vec![];
     for cfg in configs(dir.path(), 3).into_iter().rev() {
-        nodes.push(Manager::start(cfg, &Default::default()).await.unwrap());
+        nodes.push(PartitionManager::start(cfg).await.unwrap());
     }
     through_followers(nodes).await;
 }
@@ -333,14 +343,12 @@ async fn raft_failover() {
 async fn rocks_reopen_with_pending_operation() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = configs(dir.path(), 1).pop().unwrap();
-    let pm = Manager::start(cfg.clone(), &Default::default())
-        .await
-        .unwrap();
+    let pm = PartitionManager::start(cfg.clone()).await.unwrap();
     leader(std::slice::from_ref(&pm)).await;
     let old = prepare(&pm).await;
     pm.stop().await.unwrap();
     drop(pm);
-    let pm = Manager::start(cfg, &Default::default()).await.unwrap();
+    let pm = PartitionManager::start(cfg).await.unwrap();
     leader(std::slice::from_ref(&pm)).await;
     resume(&pm, old).await;
     pm.stop().await.unwrap();
@@ -357,7 +365,7 @@ impl Drop for Ingress {
     }
 }
 impl Ingress {
-    async fn start(pm: std::sync::Arc<Manager>) -> Self {
+    async fn start(pm: std::sync::Arc<PartitionManager>) -> Self {
         let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         Self {
             addr: socket.local_addr().unwrap(),
@@ -434,7 +442,7 @@ impl Ingress {
     }
 }
 
-async fn through_followers(mut nodes: Vec<Manager>) {
+async fn through_followers(mut nodes: Vec<PartitionManager>) {
     use std::sync::Arc;
     let index = leader(&nodes).await;
     let original = nodes.remove(index);

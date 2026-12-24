@@ -299,9 +299,12 @@ async fn idle_s3_stream_recovers_after_time_based_flush_and_ttl_eviction_rf2_and
             heartbeat_interval_ms: 400, // drives system tick every 400ms
             flush_interval_secs: 1,     // TimeBasedFlush after ~1.0-1.25s idle
             flushed_cache_ttl_secs: 1,  // TTL memory eviction 1s after ForwardFlushed
-            s3_bucket: bucket.clone(),
-            s3_namespace: namespace.clone(),
-            s3_path_style: path_style,
+            object_storage: common::config::ObjectStorageConfig {
+                s3_bucket: bucket.clone(),
+                s3_namespace: namespace.clone(),
+                s3_path_style: path_style,
+                ..Default::default()
+            },
             ..Default::default()
         };
         ExtentNode::start(cfg)

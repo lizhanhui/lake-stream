@@ -790,7 +790,7 @@ async fn s3_flusher_defers_local_flushed_and_unpin_until_sm_ack() {
     let s3_client = Arc::new(crate::s3::S3Client::from_store(
         Arc::new(object_store::memory::InMemory::new()),
         "test-bucket",
-        &common::config::ExtentNodeConfig::default(),
+        &common::config::ObjectStorageConfig::default(),
     ));
     store.set_s3_client(Arc::clone(&s3_client));
 

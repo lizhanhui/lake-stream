@@ -197,7 +197,7 @@ async fn graceful_stop_disconnects_immediately_and_flushes_rf1_active_s3_extent(
     let sm_addrs = vec![sm_addr.clone()];
     // Start en1 pointing at the 3s-PUT-delay proxy via explicit config (no env mutation).
     let mut en1_cfg = en_config_with_s3(&sm_addrs, &bucket, &namespace, path_style);
-    en1_cfg.s3_endpoint = format!("http://{proxy_addr}");
+    en1_cfg.object_storage.s3_endpoint = format!("http://{proxy_addr}");
     let en1 = ExtentNode::start(en1_cfg).await;
     let en1_addr = en1.addr().to_string();
     sleep(Duration::from_millis(600)).await;

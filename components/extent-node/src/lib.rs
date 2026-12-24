@@ -212,7 +212,7 @@ impl ExtentNode {
         // Returns None if s3_bucket is empty (S3 flush disabled).
         // Only wire flush_tx when S3 is actually configured so flush_rx is never
         // dropped while flush_tx remains Some(closed_sender).
-        let s3_setup = if let Some(s3_client) = S3Client::new(&config).await {
+        let s3_setup = if let Some(s3_client) = S3Client::new(&config.object_storage).await {
             let (flush_tx, flush_rx) = mpsc::channel::<FlushRequest>(1024);
             store_inner.set_flush_tx(flush_tx);
             Some((Arc::new(s3_client), flush_rx))
@@ -290,7 +290,7 @@ impl ExtentNode {
             let flusher_store = Arc::clone(&store);
             let (flusher_tx, flusher_rx) = oneshot::channel();
             let shutdown_timeout = Duration::from_secs(config.shutdown_flush_timeout_secs);
-            let flush_concurrency = config.s3_flush_concurrency;
+            let flush_concurrency = config.object_storage.s3_flush_concurrency;
             let handle = tokio::spawn(async move {
                 crate::s3_flusher::run(
                     s3_client,

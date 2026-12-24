@@ -7,66 +7,16 @@ use router::PmRequestRouter;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 mod wire;
+pub use common::config::{
+    MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig, RaftPeerConfig,
+    RocksDbConfig,
+};
 pub use model::*;
 pub use raft::Peer;
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-fn default_mysql_host() -> String {
-    common::config::StreamManagerConfig::default().mysql_host
-}
-fn default_mysql_port() -> u16 {
-    common::config::StreamManagerConfig::default().mysql_port
-}
-fn default_mysql_username() -> String {
-    common::config::StreamManagerConfig::default().mysql_username
-}
-fn default_mysql_password() -> String {
-    common::config::StreamManagerConfig::default().mysql_password
-}
-fn default_mysql_database() -> String {
-    common::config::StreamManagerConfig::default().mysql_database
-}
-fn default_mysql_max_connections() -> u32 {
-    8
-}
-fn default_lease_ms() -> u64 {
-    3000
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Config {
-    Mysql {
-        node_id: u64,
-        peer_addr: String,
-        cluster: String,
-        #[serde(default = "default_mysql_host")]
-        mysql_host: String,
-        #[serde(default = "default_mysql_port")]
-        mysql_port: u16,
-        #[serde(default = "default_mysql_username")]
-        mysql_username: String,
-        #[serde(default = "default_mysql_password")]
-        mysql_password: String,
-        #[serde(default = "default_mysql_database")]
-        mysql_database: String,
-        #[serde(default = "default_mysql_max_connections")]
-        mysql_max_connections: u32,
-        #[serde(default = "default_lease_ms")]
-        lease_ms: u64,
-    },
-    Raft {
-        cluster: String,
-        node_id: u64,
-        peers: Vec<Peer>,
-        data_dir: PathBuf,
-        #[serde(default)]
-        bootstrap: bool,
-    },
-}
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct View {
@@ -84,94 +34,67 @@ struct Local {
     backend: Backend,
 }
 
-pub struct Manager {
+pub struct PartitionManager {
     local: Arc<Local>,
     router: PmRequestRouter,
     listener: tokio::task::JoinHandle<()>,
 }
-impl Drop for Manager {
+impl Drop for PartitionManager {
     fn drop(&mut self) {
         self.listener.abort();
     }
 }
-impl Manager {
-    pub async fn start(config: Config, rocksdb: &common::config::RocksDbConfig) -> Result<Self> {
-        let cluster = match &config {
-            Config::Mysql { cluster, .. } | Config::Raft { cluster, .. } => cluster.clone(),
-        };
+impl PartitionManager {
+    pub async fn start(config: PartitionManagerConfig) -> Result<Self> {
+        let cluster = config.cluster.clone();
         if cluster.is_empty() || cluster.len() > 128 {
             return Err("invalid PM cluster name".into());
         }
-        let (backend, peer, socket) = match config {
-            Config::Mysql {
-                node_id,
-                peer_addr,
-                mysql_host,
-                mysql_port,
-                mysql_username,
-                mysql_password,
-                mysql_database,
-                mysql_max_connections,
-                lease_ms,
-                ..
-            } => {
-                if node_id == 0
-                    || peer_addr.is_empty()
-                    || peer_addr.len() > 512
-                    || mysql_host.is_empty()
-                    || mysql_database.is_empty()
-                    || mysql_max_connections == 0
-                    || !(500..=60000).contains(&lease_ms)
+        let (backend, peer, socket) = match config.metadata_backend {
+            MetadataBackendKind::Mysql => {
+                config.mysql.validate()?;
+                if config.node_id == 0
+                    || config.peer_addr.is_empty()
+                    || config.peer_addr.len() > 512
+                    || !(500..=60000).contains(&config.lease_ms)
                 {
-                    return Err("invalid PM node_id, peer_addr, MySQL settings or lease_ms".into());
+                    return Err("invalid PM node_id, peer_addr or lease_ms".into());
                 }
-                let socket = TcpListener::bind(&peer_addr).await?;
+                let socket = TcpListener::bind(&config.peer_addr).await?;
                 let addr = socket.local_addr()?;
                 if addr.ip().is_unspecified() {
                     return Err("PM peer_addr must be reachable".into());
                 }
                 let peer = Peer {
-                    id: node_id,
+                    id: config.node_id,
                     addr: addr.to_string(),
                 };
-                let mysql_url = common::config::StreamManagerConfig {
-                    mysql_host,
-                    mysql_port,
-                    mysql_username,
-                    mysql_password,
-                    mysql_database,
-                    ..Default::default()
-                }
-                .mysql_url();
                 let store = mysql::Store::start(
                     cluster.clone(),
-                    &mysql_url,
-                    mysql_max_connections,
+                    &config.mysql.url(),
+                    config.mysql.mysql_max_connections,
                     peer.clone(),
-                    Duration::from_millis(lease_ms),
+                    Duration::from_millis(config.lease_ms),
                 )
                 .await?;
                 (Backend::Mysql(store), peer, socket)
             }
-            Config::Raft {
-                node_id,
-                peers,
-                data_dir,
-                bootstrap,
-                ..
-            } => {
-                let peer = peers
+            MetadataBackendKind::Raft => {
+                let peer = config
+                    .raft
+                    .raft_peers
                     .iter()
-                    .find(|p| p.id == node_id)
-                    .ok_or("PM node absent from peer list")?
-                    .clone();
+                    .find(|p| p.node_id == config.raft.raft_node_id)
+                    .map(|p| Peer {
+                        id: p.node_id,
+                        addr: p.raft_addr.clone(),
+                    })
+                    .ok_or("PM node absent from peer list")?;
                 let (store, socket) = raft::Store::start(
                     cluster.clone(),
-                    node_id,
-                    peers,
-                    data_dir,
-                    bootstrap,
-                    rocksdb,
+                    &config.raft,
+                    config.raft_bootstrap,
+                    &config.rocksdb,
                 )
                 .await?;
                 (Backend::Raft(store), peer, socket)
@@ -281,7 +204,7 @@ enum Incoming {
     Plain(Request),
 }
 
-async fn control(mut io: tokio::net::TcpStream, pm: Arc<Manager>) -> Result<()> {
+async fn control(mut io: tokio::net::TcpStream, pm: Arc<PartitionManager>) -> Result<()> {
     let start = partition_api::rpc::now_ms()?;
     let msg = wire::receive(&mut io, 1024 * 1024).await?;
     let (deadline, request) = match msg {
@@ -293,7 +216,7 @@ async fn control(mut io: tokio::net::TcpStream, pm: Arc<Manager>) -> Result<()> 
 }
 
 /// Trusted control network only. Forwarded requests use a separate peer framing domain.
-pub async fn serve(socket: TcpListener, pm: Arc<Manager>) -> Result<()> {
+pub async fn serve(socket: TcpListener, pm: Arc<PartitionManager>) -> Result<()> {
     let mut jobs = tokio::task::JoinSet::new();
     loop {
         tokio::select! {

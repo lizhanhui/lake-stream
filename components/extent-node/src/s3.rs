@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::config::ExtentNodeConfig;
+use common::config::ObjectStorageConfig;
 use futures_util::stream::{self, StreamExt};
 use log::{info, warn};
 use object_store::aws::AmazonS3Builder;
@@ -59,7 +59,7 @@ fn s3_io_handle() -> Handle {
 
 /// Object store client wrapper for flushed extent storage.
 ///
-/// Initialized from `ExtentNodeConfig::object_store_url` (or legacy `s3_bucket`).
+/// Initialized from [`ObjectStorageConfig::object_store_url`] (or legacy `s3_bucket`).
 /// Uses `Arc<dyn ObjectStore>` internally so AWS S3, Tencent COS, MinIO, GCS,
 /// Azure Blob, local filesystem, and in-memory stores share a single code path.
 pub struct S3Client {
@@ -78,24 +78,20 @@ pub struct S3Client {
 }
 
 impl S3Client {
-    /// Create a new [`S3Client`] from the given [`ExtentNodeConfig`].
+    /// Create a new [`S3Client`] from the given [`ObjectStorageConfig`].
     ///
     /// Returns `None` if both `object_store_url` and `s3_bucket` are empty
     /// (object storage flush disabled). Panics if an explicitly configured
     /// storage URL fails to initialize so misconfigurations fail fast.
-    pub async fn new(config: &ExtentNodeConfig) -> Option<Self> {
+    pub async fn new(config: &ObjectStorageConfig) -> Option<Self> {
         Self::try_new(config).unwrap_or_else(|e| {
-            panic!("failed to initialize object store from ExtentNodeConfig: {e:?}")
+            panic!("failed to initialize object store from ObjectStorageConfig: {e:?}")
         })
     }
 
-    /// Fallible constructor from [`ExtentNodeConfig`].
-    pub fn try_new(config: &ExtentNodeConfig) -> Result<Option<Self>, S3Error> {
-        let raw_url = if !config.object_store_url.is_empty() {
-            config.object_store_url.clone()
-        } else if !config.s3_bucket.is_empty() {
-            format!("s3://{}", config.s3_bucket)
-        } else {
+    /// Fallible constructor from [`ObjectStorageConfig`].
+    pub fn try_new(config: &ObjectStorageConfig) -> Result<Option<Self>, S3Error> {
+        let Some(raw_url) = config.effective_url() else {
             return Ok(None);
         };
 
@@ -143,7 +139,7 @@ impl S3Client {
     pub fn from_store(
         store: Arc<dyn ObjectStore>,
         bucket: impl Into<String>,
-        config: &ExtentNodeConfig,
+        config: &ObjectStorageConfig,
     ) -> Self {
         let compression = Compression::from_config(&config.s3_compression).unwrap_or_else(|e| {
             warn!("invalid s3_compression config: {e}, defaulting to None");
@@ -433,7 +429,7 @@ fn normalize_virtual_hosted_endpoint(endpoint: &str, bucket: &str) -> String {
 /// `file://`, or `memory://`) and [`ExtentNodeConfig`].
 fn build_object_store(
     raw_url: &str,
-    config: &ExtentNodeConfig,
+    config: &ObjectStorageConfig,
 ) -> Result<(Arc<dyn ObjectStore>, String, bool), S3Error> {
     let parsed = Url::parse(raw_url).map_err(|e| {
         InitFailedSnafu {
@@ -824,7 +820,7 @@ mod tests {
             .build()
             .expect("build mock AmazonS3");
 
-        let cfg = ExtentNodeConfig {
+        let cfg = ObjectStorageConfig {
             s3_namespace: "ns".to_string(),
             ..Default::default()
         };
@@ -989,7 +985,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn in_memory_and_local_fs_crud_multipart_range_and_idempotent_delete() {
         // 1. InMemory via `memory://` URL with small multipart threshold to exercise multipart path.
-        let mem_cfg = ExtentNodeConfig {
+        let mem_cfg = ObjectStorageConfig {
             object_store_url: "memory://".to_string(),
             s3_namespace: "ns".to_string(),
             s3_multipart_threshold: 16,
@@ -1006,7 +1002,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let fs_cfg = ExtentNodeConfig {
+        let fs_cfg = ObjectStorageConfig {
             object_store_url: format!("file://{}", tmp_dir.display()),
             s3_namespace: "ns".to_string(),
             s3_multipart_threshold: 16,
@@ -1136,7 +1132,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn get_object_suffix_falls_back_on_not_supported_for_azure() {
         let store = Arc::new(NoSuffixStore(Arc::new(InMemory::new())));
-        let client = S3Client::from_store(store, "az-container", &ExtentNodeConfig::default());
+        let client = S3Client::from_store(store, "az-container", &ObjectStorageConfig::default());
         let body = b"abcdefghijklmnopqrstuvwxyz".to_vec();
         client
             .put_object("ns/data/1/0_1.dat", body.clone())

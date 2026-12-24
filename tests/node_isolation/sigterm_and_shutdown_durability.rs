@@ -664,7 +664,7 @@ async fn shutdown_uploads_s3_extents_when_sm_unreachable() {
     let s3 = s3_test_config();
     let probe_cfg = make_en_cfg(&sm_addr, "sm-down-probe", 1000, Some(&s3));
     ensure_s3_bucket(&probe_cfg).await;
-    let s3_client = S3Client::new(&probe_cfg).await.unwrap();
+    let s3_client = S3Client::new(&probe_cfg.object_storage).await.unwrap();
 
     let mut cfg1 = make_en_cfg(&sm_addr, "sm-down-en-1", 1000, Some(&s3));
     cfg1.shutdown_isolate_timeout_secs = 1;

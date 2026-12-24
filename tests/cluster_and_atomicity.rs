@@ -375,7 +375,6 @@ async fn cluster_client_cold_route_append_does_not_deadlock() {
         port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         heartbeat_interval_ms: 500,
-        s3_bucket: String::new(),
         ..Default::default()
     })
     .await;

@@ -237,7 +237,9 @@ pub(crate) async fn listen(socket: TcpListener, local: Weak<Local>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Config, Manager};
+    use crate::{
+        MetadataBackendKind, PartitionManager, PartitionManagerConfig, RaftConfig, RaftPeerConfig,
+    };
     use partition_api::rpc::now_ms;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -248,19 +250,22 @@ mod tests {
             .unwrap()
             .local_addr()
             .unwrap();
-        let pm = Manager::start(
-            Config::Raft {
-                cluster: "guard".into(),
-                node_id: 1,
-                peers: vec![Peer {
-                    id: 1,
-                    addr: addr.to_string(),
+        let pm = PartitionManager::start(PartitionManagerConfig {
+            cluster: "guard".into(),
+            metadata_backend: MetadataBackendKind::Raft,
+            raft_bootstrap: true,
+            raft: RaftConfig {
+                raft_node_id: 1,
+                raft_data_dir: dir.path().to_string_lossy().to_string(),
+                raft_peers: vec![RaftPeerConfig {
+                    node_id: 1,
+                    raft_addr: addr.to_string(),
+                    rpc_addr: String::new(),
                 }],
-                data_dir: dir.path().into(),
-                bootstrap: true,
+                ..RaftConfig::default()
             },
-            &Default::default(),
-        )
+            ..PartitionManagerConfig::default()
+        })
         .await
         .unwrap();
         let mut stream = TcpStream::connect(addr).await.unwrap();

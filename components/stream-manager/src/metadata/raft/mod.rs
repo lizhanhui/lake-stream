@@ -115,13 +115,14 @@ impl RaftMetadataBackend {
         self_peer_addr: String,
         peer_client: PeerClientPool,
     ) -> Result<Arc<Self>, StorageError> {
-        if config.raft_node_id == 0 {
+        let raft = &config.raft;
+        if raft.raft_node_id == 0 {
             return InternalSnafu {
                 message: "raft_node_id must be >= 1 when metadata_backend = \"raft\"",
             }
             .fail();
         }
-        if config.raft_data_dir.is_empty() {
+        if raft.raft_data_dir.is_empty() {
             return InternalSnafu {
                 message: "raft_data_dir must be non-empty when metadata_backend = \"raft\"",
             }
@@ -132,7 +133,7 @@ impl RaftMetadataBackend {
             .validate()
             .map_err(|message| InternalSnafu { message }.build())?;
 
-        let data_dir = PathBuf::from(&config.raft_data_dir);
+        let data_dir = PathBuf::from(&raft.raft_data_dir);
         let snapshot_dir = data_dir.join("snapshots");
         let OpenedRocksDb { db, db_options } = open_rocksdb_with_config(&data_dir, &config.rocksdb)
             .map_err(|e| {
@@ -167,13 +168,13 @@ impl RaftMetadataBackend {
 
         let raft_cfg = OpenRaftConfig {
             cluster_name: "lake-stream-sm".to_string(),
-            heartbeat_interval: config.raft_heartbeat_interval_ms.max(20),
-            election_timeout_min: config.raft_election_timeout_min_ms.max(60),
-            election_timeout_max: config
+            heartbeat_interval: raft.raft_heartbeat_interval_ms.max(20),
+            election_timeout_min: raft.raft_election_timeout_min_ms.max(60),
+            election_timeout_max: raft
                 .raft_election_timeout_max_ms
-                .max(config.raft_election_timeout_min_ms + 50),
+                .max(raft.raft_election_timeout_min_ms + 50),
             snapshot_policy: SnapshotPolicy::LogsSinceLast(
-                config.raft_snapshot_logs_threshold.max(100),
+                raft.raft_snapshot_logs_threshold.max(100),
             ),
             max_in_snapshot_log_to_keep: 1000,
             enable_pre_vote: Some(true),
@@ -188,8 +189,8 @@ impl RaftMetadataBackend {
         })?);
 
         let network = SmRaftNetworkFactory::new(peer_client.clone());
-        let raft = Raft::new(
-            config.raft_node_id,
+        let raft_node = Raft::new(
+            raft.raft_node_id,
             raft_cfg,
             network,
             log_store,
@@ -198,15 +199,15 @@ impl RaftMetadataBackend {
         .await
         .map_err(|e| {
             InternalSnafu {
-                message: format!("start OpenRaft node {}: {e}", config.raft_node_id),
+                message: format!("start OpenRaft node {}: {e}", raft.raft_node_id),
             }
             .build()
         })?;
 
         Ok(Arc::new(Self {
-            node_id: config.raft_node_id,
+            node_id: raft.raft_node_id,
             self_peer_addr,
-            raft: Arc::new(raft),
+            raft: Arc::new(raft_node),
             db,
             db_options,
             statistics_enabled,

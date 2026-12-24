@@ -1,34 +1,43 @@
 # Partition Manager: single-voter development instance, internal network only.
 # Run from the repository root: cargo run --locked -p partition-manager -- conf/partition-manager.toml
 listen = "127.0.0.1:7900"       # broker/PS and administrative control RPCs
-
-[metadata]
 cluster = "pm-dev"              # must match the broker's managers.cluster
-node_id = 1                     # stable, unique, nonzero within this PM cluster
 
-# OpenRaft + RocksDB. Use a persistent, dedicated directory per voter, never SM's.
+# Metadata backend: "raft" (embedded OpenRaft + RocksDB) or "mysql".
+metadata_backend = "raft"
+
+# Embedded OpenRaft + RocksDB (shared RaftConfig schema with SM).
+# Use a persistent, dedicated directory per voter, never SM's.
 # For three voters use the same complete peer list on all three nodes. Only the
-# smallest ID bootstraps a new group; set bootstrap = false for subsequent starts.
-backend = "raft"
-data_dir = "./pm-1"
-bootstrap = true
-peers = [
-  { id = 1, addr = "127.0.0.1:7911" },  # consensus and leader forwarding
-  # { id = 2, addr = "127.0.0.1:7912" },
-  # { id = 3, addr = "127.0.0.1:7913" },
-]
+# smallest ID bootstraps a new group; set raft_bootstrap = false for subsequent starts.
+raft_node_id = 1
+raft_data_dir = "./pm-1"
+raft_bootstrap = true
+raft_heartbeat_interval_ms = 100
+raft_election_timeout_min_ms = 350
+raft_election_timeout_max_ms = 700
+raft_snapshot_logs_threshold = 128
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:7911"    # consensus and leader forwarding
+# [[raft_peers]]
+# node_id = 2
+# raft_addr = "127.0.0.1:7912"
+# [[raft_peers]]
+# node_id = 3
+# raft_addr = "127.0.0.1:7913"
 
-# MySQL alternative: replace the Raft block above with the lines below.
-# Omitted MySQL fields use the same defaults and MYSQL_* env fallbacks as SM.
-# backend = "mysql"
+# MySQL alternative: set metadata_backend = "mysql" and configure the fields below
+# (shared MysqlConfig schema with SM; omitted fields use MYSQL_* env fallbacks).
+# node_id = 1
 # peer_addr = "127.0.0.1:7911"
+# lease_ms = 3000
 # mysql_host = "localhost"
 # mysql_port = 3306
 # mysql_username = "root"
 # mysql_password = "password"
 # mysql_database = "lake_stream"
 # mysql_max_connections = 8
-# lease_ms = 3000
 
 # Embedded RocksDB (Raft only; ignored in MySQL mode). Omitted keys use SM defaults.
 # PM uses one column family for both the catalog and Raft log, not SM's raft_logs CF.

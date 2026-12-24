@@ -103,11 +103,14 @@ pub(crate) fn en_config_with_s3(
         port: 0,
         stream_manager_addrs: sm_addrs.to_vec(),
         heartbeat_interval_ms: 1000,
-        s3_bucket: bucket.to_string(),
-        s3_endpoint,
-        s3_region,
-        s3_namespace: namespace.to_string(),
-        s3_path_style: path_style,
+        object_storage: common::config::ObjectStorageConfig {
+            s3_bucket: bucket.to_string(),
+            s3_endpoint,
+            s3_region,
+            s3_namespace: namespace.to_string(),
+            s3_path_style: path_style,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -119,7 +122,7 @@ pub(crate) async fn s3_client_for_test(
     path_style: bool,
 ) -> S3Client {
     let (s3_endpoint, s3_region) = s3_test_endpoint_and_region();
-    let config = ExtentNodeConfig {
+    let config = common::config::ObjectStorageConfig {
         s3_bucket: bucket.to_string(),
         s3_endpoint,
         s3_region,
