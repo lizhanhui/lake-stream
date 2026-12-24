@@ -1,0 +1,196 @@
+# Distributed Broker KV — Performance & Profiling Report
+
+**Complete · 2026-12-24 UTC+8 · `v0.28.0` (`e361279`).** Measures and profiles the partition KV data plane (`broker-kv` -> `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster and single-host loopback harnesses.
+
+[Partition layer plan](../plan/partition-layer.md) · [Broker KV README](../../components/broker-kv/README.md) · [SlateDB WAL README](../../components/slatedb-wal/README.md) · [Kafka cluster matrix](profiling.md)
+
+## 1. Test Topologies
+
+### A. 3-Host Cluster (`examples/kv_cluster_bench.rs`)
+
+| Role | Host | IP | Specs | Services |
+| --- | --- | --- | --- | --- |
+| Node 1 + Driver | `tx1` (`VM-132-135-tencentos`) | `9.134.132.135` | 16 vCPU, Xeon Platinum 8255C | SM (Raft 1), EN (`az-1`), PM (Raft 1), PS 1 (Ranges `1, 4`), bench driver |
+| Node 2 | `tx2` (`root@tx2.dev`) | `9.134.135.80` | 8 vCPU, `/data` 49 GiB | SM (Raft 2), EN (`az-2`), PM (Raft 2), PS 2 (Ranges `2, 5`) |
+| Node 3 | `tx3` (`root@tx3.dev`) | `21.6.29.178` | 8 vCPU, `/data` 49 GiB | SM (Raft 3), EN (`az-3`), PM (Raft 3), PS 3 (Ranges `3, 6`) |
+
+- Inter-host ICMP RTT from `tx1`: **`0.447 ms`** avg to `tx2`, **`0.199 ms`** avg to `tx3`.
+- Replication factor: **RF=3** across `az-1`, `az-2`, `az-3` (quorum across physical hosts).
+- Extent Node journals: 256 MiB ring per host on `/data` with `journal_io_depth = 32`, `journal_direct_io = true`.
+- Partition Server settings: 6 ordered non-overlapping ranges (`r000/`..`r005/`), `concurrency = 512`, `wal_in_flight = 1`, FlatBuffers + HMAC-SHA256 over full-duplex multiplexed TCP lanes (`POOL_LANES = 4`).
+- Driver on `tx1` runs as a pure routed client (all calls traverse TCP; calls to `tx2`/`tx3` cross physical NICs). Every run recorded **0.00% errors**, **0 retries**, and **0 warm PM map refreshes**.
+
+### B. Single-Host Loopback Harnesses
+
+- **`benches/distributed_kv.rs`:** Self-contained 1-SM (Raft) + RF ExtentNodes + 1-PM (Raft) + 2 PS hosts + 4 ranges on `tx1` (`127.0.0.1`), used for before/after optimization comparisons and `StorageClass::S3` vs. `JournalS3` sweeps.
+- **`examples/mqtt_retained_bench.rs`:** 2 unified `lake-broker` pods (MQTT + embedded PS) + 3 ranges + RF=2 `JournalS3` on `tx1`, separating client-visible MQTT latency from PartitionServer `await_durable`.
+
+---
+
+## 2. 3-Host Cluster Results (`RF=3`, 6 Ranges, 1 KiB Default)
+
+### Single-Thread & Cross-Host Fan-Out (`concurrency=8` suite)
+
+| Workload | `JournalS3` ops/s | `JournalS3` p50 ms | `JournalS3` p99 ms | `S3` ops/s | `S3` p50 ms | `S3` p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `put` `tx1` TCP (1-thread) | 151.8* | 5.163 | 24.639 | **1,718.0** | **0.579** | **0.663** |
+| `put` `tx2` remote (1-thread) | 361.1 | 2.587 | 4.879 | **1,155.3** | **0.853** | **1.119** |
+| `put` `tx3` remote (1-thread) | 353.1 | 2.705 | 4.479 | **1,362.9** | **0.729** | **0.832** |
+| `get` `tx1` TCP (1-thread) | 8,165.5 | 0.119 | 0.158 | **8,161.6** | **0.120** | **0.151** |
+| `get` `tx2` remote (1-thread) | 4,098.8 | 0.239 | 0.318 | **4,331.2** | **0.226** | **0.301** |
+| `get` `tx3` remote (1-thread) | 4,706.2 | 0.209 | 0.251 | **4,430.5** | **0.221** | **0.290** |
+| `multi_get` 18-key 3-host fanout | 2,171.5 | 0.448 | 0.585 | **2,199.8** | **0.442** | **0.562** |
+| `cas` `tx2` remote (1-thread) | 364.9 | 2.475 | 4.903 | **1,134.8** | **0.879** | **1.043** |
+| `scan` 1-range `tx2` (64 keys) | 470.4 | 2.095 | 2.473 | **484.9** | **2.026** | **2.495** |
+| `scan` all 6 ranges 3-host (384 keys) | 121.0 | 8.207 | 8.895 | **121.0** | **8.199** | **9.039** |
+
+*\*In `JournalS3` mode, ranges whose primary ExtentNode was placed on `tx1`'s `/data` disk observed higher sync latency (`await_durable_avg = 7.40–8.12 ms`) than primaries on `tx2`/`tx3` (`2.62–3.03 ms`).*
+
+### Payload Size Sweep (`tx2` Remote `put`, 1-Thread, RF=3 `JournalS3`)
+
+| Payload Size | ops/s | MiB/s | p50 ms | p95 ms | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 256 B | 382.4 | 0.09 | 2.457 | 3.655 | 4.463 |
+| 1 KiB | 369.2 | 0.36 | 2.585 | 3.385 | 4.391 |
+| 16 KiB | 267.2 | 4.18 | 3.369 | 4.879 | 6.035 |
+| 64 KiB | 188.2 | 11.76 | 5.111 | 6.083 | 7.955 |
+| 128 KiB | 122.2 | 15.27 | 7.543 | 9.471 | 29.039 |
+
+### Multi-Worker Concurrency Scaling (`8w → 128w`, RF=3, 3 Hosts / 6 Ranges)
+
+| Workload | `JournalS3` ops/s | `JournalS3` MiB/s | `JournalS3` p50 / p99 ms | `S3` ops/s | `S3` MiB/s | `S3` p50 / p99 ms |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| `concurrent put` (8w, 6r) | 1,199.1 | 1.17 | 4.339 / 26.335 | **9,129.5** | 8.92 | **0.824 / 1.516** |
+| `concurrent put` (32w, 6r) | 3,576.2 | 3.49 | 6.603 / 32.111 | — | — | — |
+| `concurrent put` (64w, 6r) | 5,721.2 | 5.59 | 7.731 / 34.047 | **37,546.0** | 36.67 | **1.638 / 2.715** |
+| `concurrent put` (128w, 6r) | **13,029.3** | 12.72 | 7.547 / 30.367 | **56,719.1** | 55.39 | **2.157 / 3.527** |
+| `hot-range put tx2` (8w) | 1,719.7 | 1.68 | 4.555 / 6.119 | **6,465.7** | 6.31 | **1.165 / 1.786** |
+| `hot-range put tx2` (32w) | 5,861.7 | 5.72 | 4.967 / 7.587 | — | — | — |
+| `hot-range put tx2` (64w) | 11,477.1 | 11.21 | 5.203 / 9.479 | **29,534.4** | 28.84 | **1.991 / 2.889** |
+| `hot-range put tx2` (128w) | **20,240.9** | 19.77 | 6.155 / 8.927 | **44,661.9** | 43.62 | **2.699 / 4.091** |
+| `concurrent 80/20 R/W` (8w) | 4,910.0 | 4.79 | 0.238 / 16.607 | **20,468.7** | 19.99 | **0.273 / 1.192** |
+| `concurrent 80/20 R/W` (32w) | 15,750.5 | 15.38 | 0.340 / 26.191 | — | — | — |
+| `concurrent 80/20 R/W` (64w) | 28,583.2 | 27.91 | 0.418 / 22.655 | **95,998.9** | 93.75 | **0.471 / 2.018** |
+| `concurrent 80/20 R/W` (128w) | **58,660.1** | 57.29 | 0.494 / 18.207 | **139,362.9** | 136.10 | **0.660 / 2.705** |
+
+### Per-Host PartitionServer `await_durable` Telemetry (End of 3-Host Run)
+
+| Host / Range | `JournalS3` Writes | `JournalS3` `await_durable` avg / max | `S3` Writes | `S3` `await_durable` avg / max |
+| --- | ---: | --- | ---: | --- |
+| `tx1` PS 1 · Range 1 | 6,665 | 7.402 ms / 67.704 ms | 78,375 | 0.559 ms / 2.088 ms |
+| `tx1` PS 1 · Range 4 | 6,162 | 3.027 ms / 8.103 ms | 77,855 | 0.734 ms / 6.710 ms |
+| `tx2` PS 2 · Range 2 | 32,713 | 2.620 ms / 48.696 ms | 104,437 | 0.730 ms / 4.760 ms |
+| `tx2` PS 2 · Range 5 | 6,161 | 8.121 ms / 62.481 ms | 77,857 | 0.646 ms / 6.366 ms |
+| `tx3` PS 3 · Range 3 | 6,662 | 2.867 ms / 7.991 ms | 78,347 | 0.741 ms / 7.392 ms |
+| `tx3` PS 3 · Range 6 | 6,160 | 2.615 ms / 28.335 ms | 77,853 | 0.571 ms / 3.122 ms |
+
+---
+
+## 3. Data-Plane Optimization Impact (`3868bc8`)
+
+Measured on `benches/distributed_kv.rs` (2 PS hosts, 4 ranges, RF=2 `JournalS3`, 1 KiB values) before vs. after commit `3868bc8` (zero-linger `PartitionStore` group commit, lock-free `DurabilityLevel::Remote` reads, full-duplex multiplexed PS TCP lanes, parallel cross-range `multi_get`, coalesced framing, and precomputed HMAC templates):
+
+| Workload | Before (`7594bc3`) | After (`3868bc8`) | Gain |
+| --- | --- | --- | --- |
+| `multi_get` 16-key cross-range | 2,734.9 ops/s (p50 0.354 ms) | **3,959.0 ops/s (p50 0.249 ms)** | **1.45× ops/s, 1.42× lower p50** |
+| `concurrent 80/20 R/W` (8w) | 2,814.1 ops/s (p50 1.579 ms) | **6,435.5 ops/s (p50 0.103 ms)** | **2.29× ops/s, 15.3× lower p50** |
+| `hot-range put` (8w -> range 1) | 417.6 ops/s (p50 17.823 ms) | **1,509.2 ops/s (p50 4.555 ms)** | **3.61× ops/s, 3.91× lower p50** |
+| `concurrent put` (32w, 4r) | 1,334.4 ops/s* (p50 20.239 ms) | **4,612.0 ops/s (p50 6.155 ms)** | **3.46× ops/s, 3.29× lower p50** |
+| `concurrent 80/20 R/W` (32w) | 6,124.0 ops/s* (p99 62.399 ms) | **21,206.5 ops/s (p50 0.169 ms, p99 12.039 ms)** | **3.46× ops/s, 5.18× lower p99** |
+| `hot-range put` (32w -> range 1) | 1,534.6 ops/s* (p50 19.983 ms) | **6,086.2 ops/s (p50 4.747 ms)** | **14.6× vs. baseline** |
+| `concurrent 80/20 R/W` (64w) | — | **31,654.2 ops/s (p50 0.310 ms)** | — |
+| `hot-range put` (64w -> range 1) | — | **8,423.6 ops/s (p50 7.123 ms)** | **20.2× vs. baseline** |
+
+*\*Measured after releasing the range mutex across `await_durable()` but before `PartitionStore` group-commit coalescing (when throughput was capped by `LakeWal`'s 5-entry per-producer sequence window).*
+
+### Loopback `StorageClass::S3` Comparison (`benches/distributed_kv.rs`, 2 PS hosts, 4 ranges, 1 KiB)
+
+| Workload | `JournalS3` (RF=2) | `S3` (RF=2) | `S3` (RF=3) |
+| --- | ---: | ---: | ---: |
+| `put` local / remote (1-thread) | 368 / 441 ops/s (p50 2.36 / 2.07 ms) | **4,704 / 3,483 ops/s (p50 0.212 / 0.286 ms)** | — |
+| `get` local / remote (1-thread) | 169,120 / 9,716 ops/s (p50 0.005 / 0.099 ms) | **170,464 / 9,100 ops/s (p50 0.005 / 0.107 ms)** | — |
+| `concurrent put` (32w, 4r) | 4,612 ops/s (p50 6.16 ms) | **49,962 ops/s (p50 0.611 ms, p99 1.17 ms)** | **53,289 ops/s (p50 0.580 ms, p99 0.98 ms)** |
+| `concurrent 80/20 R/W` (32w) | 21,207 ops/s (p50 0.169 ms) | **109,917 ops/s (p50 0.236 ms, p99 1.18 ms)** | **112,022 ops/s (p50 0.232 ms, p99 1.17 ms)** |
+| `hot-range put` (32w -> range 1) | 6,086 ops/s (p50 4.75 ms) | **41,800 ops/s (p50 0.688 ms, p99 1.09 ms)** | **42,787 ops/s (p50 0.658 ms, p99 1.05 ms)** |
+| `concurrent put` (64w, 4r) | 7,324 ops/s (p50 8.38 ms) | **70,408 ops/s (p50 0.877 ms, p99 1.56 ms)** | — |
+| `concurrent 80/20 R/W` (64w) | 31,654 ops/s (p50 0.310 ms) | **124,163 ops/s (p50 0.377 ms, p99 2.20 ms)** | — |
+| `hot-range put` (64w -> range 1) | 8,424 ops/s (p50 7.12 ms) | **64,324 ops/s (p50 0.945 ms, p99 1.42 ms)** | — |
+
+> **Durability note:** `StorageClass::S3` acknowledges once a write reaches quorum ExtentNode RAM replicas (with asynchronous S3 flush); it is volatile against simultaneous power loss of all replicas. `StorageClass::JournalS3` additionally syncs the primary local disk journal before acknowledging.
+
+---
+
+## 4. End-to-End MQTT Retained Benchmark (`examples/mqtt_retained_bench.rs`)
+
+2 unified `lake-broker` nodes, 3 ranges, RF=2 `JournalS3`, 0.00% errors, **0** warm PM refreshes, **0** idle-shard L0 flushes:
+
+| Workload | Ops | ops/s | p50 ms | p95 ms | p99 ms | p99.9 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Local QoS 1 retained `PUBLISH` (1 KiB) | 300 | 267.4 | 2.713 | 6.439 | 26.239 | 28.927 |
+| Remote QoS 1 retained `PUBLISH` (1 KiB) | 300 | 239.6 | 2.887 | 7.263 | 32.111 | 37.343 |
+| Exact `SUBSCRIBE` local (1 KiB) | 200 | 10,908.6 | 0.090 | 0.108 | 0.128 | 0.168 |
+| Exact `SUBSCRIBE` remote (1 KiB) | 200 | 6,413.3 | 0.149 | 0.182 | 0.216 | 0.280 |
+| Wildcard `SUBSCRIBE` `factory/+/temp` (32 topics) | 50 | 950.2 | 1.028 | 1.143 | 1.385 | 1.385 |
+| Wildcard `SUBSCRIBE` `factory/#` (parent + 33 topics) | 50 | 921.2 | 1.070 | 1.186 | 1.355 | 1.355 |
+| Churn replace + delete (1 KiB) | 200 | 311.0 | 2.761 | 5.979 | 7.715 | 24.751 |
+| Hot topic 4-way contention (1 KiB) | 300 | 387.2 | 9.471 | 14.655 | 21.375 | 24.895 |
+| Remote QoS 1 `PUBLISH` (64 KiB) | 50 | 185.0 | 5.143 | 8.075 | 8.639 | 8.639 |
+| Remote QoS 1 `PUBLISH` (128 KiB) | 50 | 142.8 | 6.951 | 9.087 | 9.975 | 9.975 |
+
+Separated PartitionServer `await_durable`: **2.795 ms avg** (Range 1) / **2.879 ms avg** (Range 2), showing broker/MQTT/RPC overhead is **~0.17 ms** at p50 while WAL durability accounts for nearly all QoS 1 retained write latency.
+
+---
+
+## 5. CPU Profile (`perf record` on `tx2` PartitionServer)
+
+Collected on `tx2` (`kv_cluster_bench server`, 8 vCPU Xeon Platinum 8255C) with `perf record -F 99 -g --call-graph dwarf` over 10 s sustained 64-worker RF=3 `StorageClass::S3` runs:
+
+- **`profile_put` (64w, 10 s):** **292,011 ops** (**29,167.4 ops/s**, 28.48 MiB/s, p50 1.783 ms, p99 10.887 ms, 0.00% err)
+- **`profile_rw` (64w, 10 s, 80/20 R/W):** **688,783 ops** (**68,843.5 ops/s**, 67.23 MiB/s, p50 0.436 ms, p99 6.779 ms, 0.00% err)
+
+### Top Self-CPU Hotspots (`tx2` PartitionServer)
+
+| Symbol | `profile_put` | `profile_rw` | Call Path / Root Cause |
+| --- | ---: | ---: | --- |
+| `sha2::sha256::soft::unroll::compress` | **14.46%** | **10.59%** | Pure-Rust scalar SHA-256 used in `partition_api::rpc::Auth` (`receive_request` / `frame_raw` HMAC-SHA256) and `partition_server::codec::prepare` (idempotency receipt digest) |
+| `[kernel] try_to_wake_up` / `futex_wake` via `parking_lot::Condvar::notify_one_slow` | **6.49%** | **6.75%** | Per-request `tokio::spawn` task handoffs inside `PartitionServer::handle` and SlateDB/Tokio scheduler wakeups |
+| `libc::__memmove_avx_unaligned_erms` | **4.85%** | **6.31%** | Request/reply framing copies and SlateDB MemTable buffer copies (`slatedb::utils::clamp_allocated_size_bytes`) |
+| `[kernel] finish_task_switch` | **3.99%** | — | Context-switch overhead under high per-request task spawning |
+
+### Prioritized Optimization Candidates
+
+1. **Hardware-accelerated SHA-256 / HMAC (`~10–14%` PS & client CPU):** Replace pure-Rust scalar `sha2` in `partition-api::rpc::Auth` and `partition-server::codec::prepare` with runtime-dispatched AVX2/SHA-NI assembly (`ring::hmac` / `ring::digest`, already in `Cargo.lock`, or `sha2/asm`).
+2. **Inline fast-path reads in `PartitionServer::handle` (`~5–7%` CPU):** Dispatch lock-free `Operation::Get` inline or on a bounded worker pool rather than calling `JoinSet::spawn` for every single read frame, reducing `futex_wake` and task-switch overhead.
+3. **Zero-copy frame assembly (`~3–5%` CPU):** Encode FlatBuffers directly into a pre-sized buffer with a reserved 36-byte `[len][hmac]` prefix header instead of encoding into a separate `Vec<u8>` and copying into `frame_raw`.
+
+---
+
+## 6. Reproduction
+
+### Single-Host Loopback KV Benchmark
+
+```sh
+# JournalS3 (default)
+cargo bench --locked --bench distributed_kv
+
+# StorageClass::S3 at 32 / 64 concurrent workers
+KV_BENCH_STORAGE_CLASS=s3 KV_BENCH_RF=2 KV_BENCH_CONCURRENCY=64 KV_BENCH_OPS=12800 \
+  cargo bench --locked --bench distributed_kv
+```
+
+### Single-Host MQTT Retained Benchmark
+
+```sh
+cargo run --release --locked --example mqtt_retained_bench
+```
+
+### 3-Host Cluster Benchmark
+
+Build release binaries and deploy `stream-manager`, `extent-node`, `partition-manager`, and `examples/kv_cluster_bench` to each host:
+
+```sh
+cargo build --release --locked --bin stream-manager --bin extent-node --example kv_cluster_bench
+cargo build --release --locked -p partition-manager --bin partition-manager
+```
+
+Start 3-node Raft `stream-manager`, 3 `extent-node`s, and 3-node Raft `partition-manager` across `tx1`/`tx2`/`tx3`, then bootstrap, launch the 3 `kv_cluster_bench server` hosts, and run `kv_cluster_bench bench` (with `--workload all|concurrent|profile_put|profile_rw`).
