@@ -61,11 +61,11 @@ impl StreamManagerStore {
         start_offset: u64,
         epoch: Epoch,
     ) -> Result<SealResolution, StorageError> {
-        let storage_class = self
-            .store
-            .get_stream(stream_id)
-            .await?
+        let stream = self.store.get_stream(stream_id).await?;
+        let storage_class = stream
+            .as_ref()
             .map_or(StorageClass::S3, |s| s.storage_class);
+        let managed_wal = stream.as_ref().is_some_and(|s| s.writer_token > 0);
         let replicas = self.store.get_replicas(stream_id, epoch).await?;
         self.resolve_committed_offset_with_replicas(
             stream_id,
@@ -75,6 +75,7 @@ impl StreamManagerStore {
             storage_class,
             &replicas,
             false,
+            managed_wal,
         )
         .await
     }
@@ -89,6 +90,7 @@ impl StreamManagerStore {
         storage_class: StorageClass,
         replicas: &[crate::metadata::StreamReplicaRow],
         allow_data_loss: bool,
+        managed_wal: bool,
     ) -> Result<SealResolution, StorageError> {
         if replicas.is_empty() {
             return Err(InternalSnafu {
@@ -456,7 +458,12 @@ impl StreamManagerStore {
                 // Automatic recovery for Memory/S3 when every replica affirmatively
                 // returned UnknownStream (confirmed full volatile RAM wipe; never
                 // triggered by network partitions or unreachable nodes).
-                if !allow_data_loss && !storage_class.uses_journal() && all_replicas_unknown_stream
+                // Managed WAL streams MUST NEVER auto-truncate on RAM loss because
+                // silently dropping or reusing committed WAL offsets breaks failover safety.
+                if !allow_data_loss
+                    && !storage_class.uses_journal()
+                    && !managed_wal
+                    && all_replicas_unknown_stream
                 {
                     let res = self
                         .resolve_durable_metadata_floor(

@@ -157,6 +157,8 @@ pub(crate) struct AppendJob {
     pub stream_id: StreamId,
     /// Epoch under which this append was admitted by the Primary.
     pub epoch: Epoch,
+    /// Managed WAL writer token carried by the client frame (`0` if unmanaged).
+    pub writer_token: u64,
     /// `0` for single-entry `Append`; `>= 1` for universally framed `AppendBatch`.
     pub entry_count: u32,
     /// Single-entry logical `offset_span` (ignored when `entry_count > 0`).
@@ -243,6 +245,7 @@ pub(crate) enum StreamOps {
         replica_addrs: Vec<String>,
         timestamp_floor_ms: u64,
         trim_offset: u64,
+        writer_token: u64,
         decoded_producer_state: Option<crate::producer_state::ProducerStateTable>,
         reply: oneshot::Sender<Frame>,
     },

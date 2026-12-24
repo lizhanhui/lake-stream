@@ -120,6 +120,8 @@ pub struct AllocatedTransitionWire {
     pub timestamp_floor_ms: u64,
     pub trim_offset: u64,
     pub producer_state: Option<Vec<u8>>,
+    #[serde(default)]
+    pub writer_token: u64,
 }
 
 impl From<AllocatedTransitionWire> for crate::metadata::types::AllocatedTransition {
@@ -133,6 +135,7 @@ impl From<AllocatedTransitionWire> for crate::metadata::types::AllocatedTransiti
                     .producer_state
                     .filter(|v| !v.is_empty())
                     .map(bytes::Bytes::from),
+                writer_token: w.writer_token,
             },
         }
     }
@@ -394,6 +397,10 @@ pub enum RaftResponse {
     GcStats(MetadataGcStatsWire),
     ErrStreamAlreadyExists(String),
     ErrUnknownStream(u32),
+    ErrWriterFenced {
+        stream_id: u32,
+        message: String,
+    },
     ErrInternal(String),
 }
 
@@ -410,6 +417,13 @@ impl RaftResponse {
                 stream_id: StreamId(id),
             }
             .build()),
+            Self::ErrWriterFenced { stream_id, message } => {
+                Err(common::errors::WriterFencedSnafu {
+                    stream_id: StreamId(stream_id),
+                    message,
+                }
+                .build())
+            }
             Self::ErrInternal(message) => Err(InternalSnafu { message }.build()),
             other => extract(other).map_err(|unexpected| {
                 InternalSnafu {
@@ -480,6 +494,7 @@ pub fn build_cmd_create_stream(
     nodes: &[(String, u8)],
     epoch: Epoch,
     initial_ready: bool,
+    writer_token: u64,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(256);
     let name_off = b.create_string(name);
@@ -511,6 +526,7 @@ pub fn build_cmd_create_stream(
             nodes: Some(nodes_vec),
             epoch: epoch.0,
             initial_ready,
+            writer_token,
         },
     );
     finish_stamped(
@@ -545,6 +561,7 @@ pub fn build_cmd_declare_stream(
     storage_class: StorageClass,
     timestamp_type: TimestampType,
     policy: ExtentPolicy,
+    writer_token: u64,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(192);
     let name_off = b.create_string(name);
@@ -560,6 +577,7 @@ pub fn build_cmd_declare_stream(
             cache: policy.cache,
             scale_factor: policy.scale_factor,
             enable_extent_pool: policy.enable_extent_pool,
+            writer_token,
         },
     );
     finish_stamped(
@@ -769,6 +787,7 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
     require_unready: bool,
     initial_ready: bool,
     schedule: Option<&[u8]>,
+    wal_fence: crate::metadata::types::WalFenceCommit,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(512);
     let mut node_offs = Vec::with_capacity(nodes.len());
@@ -818,6 +837,8 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
             require_unready,
             initial_ready,
             schedule_guard,
+            wal_writer_token: wal_fence.new_writer_token,
+            wal_mark_data_loss: wal_fence.mark_data_loss,
         },
     );
     finish_stamped(

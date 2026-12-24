@@ -102,6 +102,14 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
+    #[snafu(display("writer fenced on managed WAL stream {stream_id}: {message}"))]
+    WriterFenced {
+        stream_id: StreamId,
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+
     #[snafu(display("unknown producer id on stream {stream_id}: {message}"))]
     UnknownProducerId {
         stream_id: StreamId,
@@ -279,6 +287,7 @@ impl StorageError {
             StorageError::UnknownNode { .. } => ErrorCode::UnknownNode,
             StorageError::SealRequired { .. } => ErrorCode::SealRequired,
             StorageError::StreamAlreadyExists { .. } => ErrorCode::StreamAlreadyExists,
+            StorageError::WriterFenced { .. } => ErrorCode::WriterFenced,
             _ => ErrorCode::InternalError,
         }
     }

@@ -71,7 +71,7 @@ impl Frame {
         let meta_end = meta_start + metadata_len;
         let bulk_len = total_len - meta_end;
 
-        let (variable_header, opcode, flags, error_message) = {
+        let (variable_header, opcode, flags, error_message, writer_token) = {
             let metadata_slice = &src[meta_start..meta_end];
             if !fb::frame_metadata_buffer_has_identifier(metadata_slice) {
                 src.advance(total_len);
@@ -114,7 +114,8 @@ impl Frame {
                 .error_message()
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            (variable_header, opcode, flags, error_message)
+            let writer_token = meta.writer_token();
+            (variable_header, opcode, flags, error_message, writer_token)
         };
 
         // Advance past frame header + FlatBuffers metadata; only split_to if bulk bytes exist.
@@ -135,6 +136,7 @@ impl Frame {
             variable_header,
             payload,
             error_message,
+            writer_token,
         };
         // Populate canonical computed flags on FixedHeader for consistency.
         frame.header.flags = frame.flags();

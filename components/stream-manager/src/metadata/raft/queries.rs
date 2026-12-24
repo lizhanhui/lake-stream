@@ -1011,9 +1011,9 @@ impl<'a> SnapReader<'a> {
     pub fn get_stream_epoch_bootstrap(
         &self,
         stream_id: StreamId,
-    ) -> Result<(u64, u64, Option<Bytes>), StorageError> {
+    ) -> Result<crate::metadata::types::EpochBootstrap, StorageError> {
         let Some(s) = self.get_stream_rec(stream_id)? else {
-            return Ok((0, 0, None));
+            return Ok(crate::metadata::types::EpochBootstrap::default());
         };
         let ts_floor = self
             .list_stream_extents(stream_id)?
@@ -1023,7 +1023,12 @@ impl<'a> SnapReader<'a> {
             .max()
             .unwrap_or(0);
         let ps = s.producer_state.filter(|v| !v.is_empty()).map(Bytes::from);
-        Ok((ts_floor, s.trim_offset, ps))
+        Ok(crate::metadata::types::EpochBootstrap {
+            timestamp_floor_ms: ts_floor,
+            trim_offset: s.trim_offset,
+            producer_state: ps,
+            writer_token: s.writer_token,
+        })
     }
 
     fn resolve_seek_replicas(

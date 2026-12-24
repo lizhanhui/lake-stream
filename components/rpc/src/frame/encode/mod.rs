@@ -47,6 +47,7 @@ impl Frame {
                     message_type: msg_type,
                     message: Some(msg_offset),
                     error_message: err_msg_off,
+                    writer_token: self.writer_token,
                 },
             );
             fb::finish_frame_metadata_buffer(&mut fbb, meta);
@@ -199,7 +200,12 @@ impl Frame {
             | VariableHeader::DescribeTransitionsRespError { .. }
             | VariableHeader::RepairStream { .. }
             | VariableHeader::RepairStreamResp { .. }
-            | VariableHeader::RepairStreamRespError { .. }) => discovery_and_admin::encode(vh, fbb),
+            | VariableHeader::RepairStreamRespError { .. }
+            | VariableHeader::FenceWalWriterRequest { .. }
+            | VariableHeader::FenceWalWriterResp { .. }
+            | VariableHeader::FenceWalWriterRespError { .. }) => {
+                discovery_and_admin::encode(vh, fbb)
+            }
         }
     }
 }

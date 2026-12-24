@@ -591,11 +591,34 @@ and LakeStream plans larger extent / `RecordBatch` capacity); oversized retained
   - 4-way hot-topic contention (1 KiB): `387.2 ops/s`, `p50 = 9.47 ms`; 64 KiB / 128 KiB remote
     writes: `p50 = 5.14 / 6.95 ms`, `p99 < 10 ms`.
 - **Recovery procedure & production limits:** Planned moves use `Change::BeginMove` (drain + L0
-  flush -> `Release` -> `Claim` -> WAL seal + replay -> `Ready`). Abrupt PS failure requires
-  external isolation of both WAL and object-store writers followed by explicit
-  `Change::ConfirmIsolation` (never automatic timeout takeover). Process-restart journal tests do
-  not prove hardware power-cut durability or unlimited offline retention beyond
-  `metadata_retention_secs`. Large retained values (`> 1 MiB` WAL frame) and online split/merge
-  remain deferred.
+  flush -> `Release` -> `Claim` -> WAL seal + replay -> `Ready`). For **legacy generations**
+  (`managed_failover = false`), abrupt PS failure still requires external isolation of both stores
+  followed by explicit `Change::ConfirmIsolation`. For **managed generations**
+  (`managed_failover = true` + `[failover] enabled = true` in `conf/partition-manager.toml`), PM
+  automatically recovers ranges without manual `ConfirmIsolation` using pre-open two-store fencing
+  (see [`automatic-ps-failover.md`](automatic-ps-failover.md)):
+  - **Protocol & WAL fencing:** PM persists a strictly increasing single-use `u64` `writer_token`
+    and monotonic `recovery_floor` per generation (`BeginFailover` -> `grant_expiry_wait_ms` wait ->
+    `GrantFencing` (`Exclusion::AutoFencing`) -> `Claim` -> SM `FenceWalWriter` compare-and-advance
+    -> `RecordWalFence` -> SlateDB conditional `EpochClaim::AssignIfGreater(writer_token)` +
+    `CompactorBuilder::with_expected_epoch(observed)` -> post-open manifest & compactions
+    verification -> `Ready`). ExtentNodes enforce exact `writer_token` equality on every managed
+    append path before producer deduplication; StreamManager prohibits `AutoAllUnknownStream` silent
+    truncation and `StorageClass::Memory` on managed WAL streams and persists sticky `wal_data_loss`
+    on any manual data-loss repair.
+  - **Timing & clock assumptions:** `grant_expiry_wait_ms` defaults to `6000 ms` (`5000 ms` PS
+    serving `GRANT` + `1000 ms` monotonic clock-drift margin). Both the unseen-owner grace period
+    and the grant-expiry wait reset on PM leadership change.
+  - **Rollout, monitoring & manual fallback:** Roll out by enabling `[failover] enabled = true` on
+    PM and provisioning (or offline-enrolling via `Change::SetManagedFailover`) ranges with
+    `managed_failover = true` on `JournalS3` or intact `S3`. Monitor
+    `PartitionManager::failover_metrics()` (`recovery_attempts_total`, `fencing_grants_total`,
+    `retargets_total`, `recoveries_completed_total`, `last_recovery_duration_ms`,
+    `active_recoveries`, `blocked_no_spare_total`, `blocked_legacy_total`,
+    `blocked_storage_incompatible_total`, and per-partition `blocked_partitions`). Operator
+    `Change::ConfirmIsolation` remains available for legacy ranges or hard-blocked recovery cases.
+  - Process-restart journal tests do not prove hardware power-cut durability or unlimited offline
+    retention beyond `metadata_retention_secs`. Large retained values (`> 1 MiB` WAL frame) and
+    online split/merge remain deferred.
 
-**Approved M1–M5 branch scope complete.** Follow-up work: M6 (MQTT session state) and M7 (Kafka/queue state).
+**Approved M1–M5 + Automatic PS Failover scope complete.** Follow-up work: M6 (MQTT session state) and M7 (Kafka/queue state).

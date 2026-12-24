@@ -496,15 +496,76 @@ impl ClusterClient {
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
-        let sm = self.get_sm_client(None).await?;
-        sm.create_stream(
+        self.create_managed_wal_stream(
             name,
             replication_factor,
             storage_class,
             timestamp_type,
             policy,
+            0,
         )
         .await
+    }
+
+    /// Create a stream, optionally bound to an initial managed-WAL `writer_token` (`>= 1`).
+    pub async fn create_managed_wal_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        initial_writer_token: u64,
+    ) -> Result<StreamId, StorageError> {
+        let sm = self.get_sm_client(None).await?;
+        sm.create_stream_with_writer_token(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            initial_writer_token,
+        )
+        .await
+    }
+
+    /// Compare-and-advance a managed WAL stream's durable writer token on StreamManager,
+    /// sealing the previous epoch under strict quorum and updating the cached Primary route.
+    pub async fn fence_wal_writer(
+        &self,
+        stream_id: StreamId,
+        writer_token: u64,
+        expected_min_committed_end: u64,
+    ) -> Result<crate::WalFenceProof, StorageError> {
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
+            let sm = self.get_sm_client(None).await?;
+            match sm
+                .fence_wal_writer(stream_id, writer_token, expected_min_committed_end)
+                .await
+            {
+                Ok(proof) => {
+                    if !proof.primary_addr.is_empty() {
+                        self.routes.lock().await.insert(
+                            stream_id,
+                            StreamRoute {
+                                epoch: proof.sealed_epoch,
+                                primary_addr: proof.primary_addr.clone(),
+                            },
+                        );
+                    }
+                    return Ok(proof);
+                }
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(InternalSnafu {
+            message: format!("fence_wal_writer failed for stream {stream_id}"),
+        }
+        .build())
     }
 
     /// Open a stream by name (describe or create), wait for initial readiness, and

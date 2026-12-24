@@ -94,7 +94,16 @@ impl RangeBalancer {
         loads: &[ServerLoad],
         now: Instant,
     ) -> Option<Change> {
-        let active_work = catalog.transfers.len() + catalog.pending.len();
+        // Count distinct unfinished partition operations (avoid counting completed
+        // transfers forever or double-counting a transfer that also has a Pending row).
+        let active_work = catalog
+            .transfers
+            .iter()
+            .filter(|(_, t)| t.recovery.is_none())
+            .map(|(&id, _)| id)
+            .chain(catalog.pending.keys().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
         if self.config.max_concurrent_moves == 0
             || active_work >= self.config.max_concurrent_moves
             || loads.len() < 2
@@ -149,7 +158,10 @@ impl RangeBalancer {
             if range.ops_per_sec == 0 {
                 continue;
             }
-            if catalog.transfers.contains_key(&range.partition_id)
+            if catalog
+                .transfers
+                .get(&range.partition_id)
+                .is_some_and(|t| t.recovery.is_none())
                 || catalog.pending.contains_key(&range.partition_id)
             {
                 continue;
@@ -256,6 +268,7 @@ mod tests {
                 },
                 generation: Uuid::from_u128(1),
                 binding: "file:///tmp/r1".into(),
+                managed_failover: false,
             },
             PartitionSpec {
                 range: RangePartition {
@@ -266,6 +279,7 @@ mod tests {
                 },
                 generation: Uuid::from_u128(2),
                 binding: "file:///tmp/r2".into(),
+                managed_failover: false,
             },
         ];
         catalog.map.tables.insert(1, specs.clone());

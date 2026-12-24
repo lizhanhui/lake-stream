@@ -47,6 +47,7 @@ impl ExtentNodeStore {
 
     async fn register_extent(&self, frame: Frame) -> Frame {
         let request_id = frame.request_id();
+        let writer_token = frame.writer_token();
         let (
             extent_id,
             role,
@@ -187,6 +188,7 @@ impl ExtentNodeStore {
                         replica_addrs,
                         timestamp_floor_ms,
                         trim_offset,
+                        writer_token,
                         decoded_producer_state,
                     )
                 });
@@ -220,6 +222,7 @@ impl ExtentNodeStore {
                         replica_addrs,
                         timestamp_floor_ms,
                         trim_offset,
+                        writer_token,
                         decoded_producer_state,
                     )
                 });
@@ -248,6 +251,7 @@ impl ExtentNodeStore {
                         replica_addrs,
                         timestamp_floor_ms,
                         trim_offset,
+                        writer_token,
                         decoded_producer_state,
                         reply: reply_tx,
                     })
@@ -283,6 +287,7 @@ impl ExtentNodeStore {
         replica_addrs: Vec<String>,
         timestamp_floor_ms: u64,
         trim_offset: u64,
+        writer_token: u64,
         decoded_producer_state: Option<ProducerStateTable>,
     ) -> Frame {
         let stream_id = stream.id;
@@ -292,6 +297,12 @@ impl ExtentNodeStore {
 
         if self.is_epoch_sealed(stream_id, epoch) || stream.is_epoch_sealed(epoch) {
             return err_frame(ErrorCode::EpochStale, "epoch has already been sealed");
+        }
+        if state.writer_token > 0 && (writer_token == 0 || writer_token < state.writer_token) {
+            return err_frame(
+                ErrorCode::WriterFenced,
+                "stale or missing managed WAL writer_token on RegisterExtent",
+            );
         }
 
         if role == ROLE_PRIMARY
@@ -428,6 +439,7 @@ impl ExtentNodeStore {
         };
 
         let clear_init_forward = ri.is_primary() && replication_factor >= 2;
+        state.writer_token = writer_token;
         match stream.try_register_extent_with_role_with_state(
             state,
             extent_id,

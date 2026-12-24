@@ -17,6 +17,9 @@ pub struct PartitionSpec {
     pub generation: Uuid,
     /// Immutable object prefix containing the partition binding.
     pub binding: String,
+    /// Opt-in flag enabling automatic PS failover with pre-open fencing for this generation.
+    #[serde(default)]
+    pub managed_failover: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +27,12 @@ pub enum Change {
     Bootstrap {
         table: TableId,
         partitions: Vec<PartitionSpec>,
+    },
+    /// Offline enrollment or unenrollment of a range generation for automatic failover.
+    /// Rejected while any pending assignment or transfer is active for that range.
+    SetManagedFailover {
+        partition: PartitionId,
+        enabled: bool,
     },
     Register(Server),
     Assign {
@@ -44,6 +53,40 @@ pub enum Change {
         expected_epoch: u64,
         target: u64,
         incarnation: Uuid,
+    },
+    /// Automatic failover initiated after source PS liveness loss on a managed generation.
+    /// Withdraws the route immediately without authorizing the target to open storage until
+    /// `GrantFencing` (after serving-grant expiry) or `Release` completes.
+    BeginFailover {
+        partition: PartitionId,
+        expected_epoch: u64,
+        target: u64,
+        incarnation: Uuid,
+    },
+    /// Authorizes the target of a withdrawn managed transfer to execute pre-open two-store
+    /// fencing after the source PS serving grant plus clock margin has elapsed.
+    GrantFencing {
+        partition: PartitionId,
+        operation: Uuid,
+        source_epoch: u64,
+    },
+    /// Conditionally retargets an unclaimed provisional assignment (`session == None`) when
+    /// the destination PS died before claiming, invalidating the old operation ID and
+    /// allocating a fresh monotonic writer token while preserving exclusion and recovery floors.
+    RetargetPending {
+        partition: PartitionId,
+        operation: Uuid,
+        expected_target: u64,
+        new_target: u64,
+        new_incarnation: Uuid,
+    },
+    /// Persists durable SM WAL fence proof for a claimed provisional loader before `Db::build`,
+    /// advancing the partition's monotonic recovery floor.
+    RecordWalFence {
+        partition: PartitionId,
+        operation: Uuid,
+        session: Uuid,
+        fence: WalFenceEvidence,
     },
     /// Voluntary release is valid only from the recorded boot, after close.
     Release {
@@ -100,6 +143,22 @@ pub struct Pending {
     pub operation: Uuid,
     pub assignment: Assignment,
     pub session: Option<Uuid>,
+    /// Monotonically increasing, single-use writer token persisted per generation.
+    #[serde(default)]
+    pub writer_token: u64,
+    /// True when this provisional assignment is in fencing recovery mode (pre-open
+    /// two-store fence required before serving).
+    #[serde(default)]
+    pub fencing: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WalFenceEvidence {
+    pub stream_id: u32,
+    pub previous_epoch: u32,
+    pub sealed_epoch: u32,
+    pub committed_end: u64,
+    pub writer_token: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +168,12 @@ pub struct Recovery {
     pub sealed_epoch: u32,
     pub committed_end: u64,
     pub revision: u64,
+    #[serde(default)]
+    pub writer_token: u64,
+    #[serde(default)]
+    pub manifest_writer_epoch: u64,
+    #[serde(default)]
+    pub manifest_compactor_epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,15 +185,33 @@ pub enum Exclusion {
         wal_evidence: String,
         manifest_evidence: String,
     },
+    /// Automatic failover authorization granted after route withdrawal + serving-grant expiry.
+    /// Distinct from operator `External` evidence; never synthesized from missed heartbeats alone.
+    AutoFencing {
+        writer_token: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TransferKind {
+    #[default]
+    Planned,
+    Failover,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
     pub operation: Uuid,
+    #[serde(default)]
+    pub kind: TransferKind,
     pub source: Assignment,
     pub source_session: Uuid,
     pub target: Assignment,
+    #[serde(default)]
+    pub target_writer_token: u64,
     pub exclusion: Option<Exclusion>,
+    #[serde(default)]
+    pub wal_fence: Option<WalFenceEvidence>,
     pub recovery: Option<Recovery>,
 }
 
@@ -167,6 +250,10 @@ pub struct Directory {
     pub pending: BTreeMap<u64, Pending>,
     pub sessions: BTreeMap<u64, Uuid>,
     pub transfers: BTreeMap<u64, Transfer>,
+    #[serde(default)]
+    pub writer_tokens: BTreeMap<u64, u64>,
+    #[serde(default)]
+    pub recovery_floors: BTreeMap<u64, u64>,
 }
 
 /// Wire snapshot of the full PM catalog, including retry receipts.
@@ -176,6 +263,10 @@ pub struct CatalogSnapshot {
     pub pending: BTreeMap<u64, Pending>,
     pub sessions: BTreeMap<u64, Uuid>,
     pub transfers: BTreeMap<u64, Transfer>,
+    #[serde(default)]
+    pub writer_tokens: BTreeMap<u64, u64>,
+    #[serde(default)]
+    pub recovery_floors: BTreeMap<u64, u64>,
     pub receipts: BTreeMap<Uuid, ([u8; 32], u64)>,
 }
 
@@ -186,10 +277,54 @@ pub struct ControlView {
     pub catalog: CatalogSnapshot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PsRangeState {
+    Serving,
+    Loading,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsRangeStatus {
+    pub partition_id: u64,
+    pub epoch: u64,
+    pub operation: Option<Uuid>,
+    pub state: PsRangeState,
+    pub error: String,
+}
+
+/// Ephemeral session-scoped PS liveness and capacity report forwarded to the PM leader.
+/// Never persisted in the PM catalog receipt journal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsHeartbeat {
+    pub server_id: u64,
+    pub incarnation: Uuid,
+    pub session: Uuid,
+    pub endpoint: String,
+    pub ready: bool,
+    pub draining: bool,
+    pub failure_domain: String,
+    pub storage_class: u8,
+    pub replication_factor: u8,
+    pub capacity_ranges: u32,
+    pub hosted_ranges: u32,
+    pub supports_managed_failover: bool,
+    pub ranges: Vec<PsRangeStatus>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PmRequest {
-    Directory { cluster: String },
-    Publish { cluster: String, command: Command },
+    Directory {
+        cluster: String,
+    },
+    Publish {
+        cluster: String,
+        command: Command,
+    },
+    Heartbeat {
+        cluster: String,
+        report: PsHeartbeat,
+    },
     View,
     Map,
     Execute(Command),
@@ -207,6 +342,7 @@ pub enum PmReply {
     View(ControlView),
     Map(PartitionMap),
     Outcome(Outcome),
+    HeartbeatAck { term: u64 },
     Unavailable,
 }
 

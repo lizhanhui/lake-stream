@@ -236,6 +236,7 @@ impl ExtentNodeStore {
                         && batch[run_end].entry_count == 0
                         && batch[run_end].offset_span > 0
                         && batch[run_end].epoch == run_epoch
+                        && batch[run_end].writer_token == job.writer_token
                     {
                         let next_bytes =
                             PER_ENTRY_WIRE_OVERHEAD.saturating_add(batch[run_end].payload.len());
@@ -257,6 +258,28 @@ impl ExtentNodeStore {
                     }
 
                     let view = stream.view();
+                    if !view.writer_token_matches(job.writer_token) {
+                        let expected = view.writer_token;
+                        for failed in &batch[idx..run_end] {
+                            let err = Frame::append_ack_error(
+                                failed.request_id,
+                                failed.stream_id,
+                                failed.epoch,
+                                ExtentId(0),
+                                ErrorCode::WriterFenced,
+                                &format!(
+                                    "managed WAL writer token mismatch: client={}, current={}",
+                                    failed.writer_token, expected
+                                ),
+                            );
+                            if let Some(ref tx) = failed.response_tx {
+                                let _ = tx.try_send(err);
+                            }
+                        }
+                        idx = run_end;
+                        just_sealed = false;
+                        continue;
+                    }
                     if view.is_epoch_sealed(run_epoch) {
                         let sealed_eid = view
                             .last_immutable_extent_at_epoch(run_epoch)
@@ -355,6 +378,25 @@ impl ExtentNodeStore {
                 }
 
                 let view = stream.view();
+                if !view.writer_token_matches(job.writer_token) {
+                    let err = Frame::append_ack_error(
+                        job.request_id,
+                        job.stream_id,
+                        job.epoch,
+                        ExtentId(0),
+                        ErrorCode::WriterFenced,
+                        &format!(
+                            "managed WAL writer token mismatch: client={}, current={}",
+                            job.writer_token, view.writer_token
+                        ),
+                    );
+                    if let Some(ref tx) = job.response_tx {
+                        let _ = tx.try_send(err);
+                    }
+                    idx += 1;
+                    just_sealed = false;
+                    continue;
+                }
                 if view.is_epoch_sealed(job.epoch) {
                     let sealed_eid = view
                         .last_immutable_extent_at_epoch(job.epoch)

@@ -19,6 +19,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use client::AppendEntryInput;
 pub use client::ClusterClient;
+pub use common::errors::StorageError;
 use common::types::{
     EntrySequence, ExtentPolicy, ExtentState, Offset, StreamRecord, TimestampType,
 };
@@ -139,6 +140,7 @@ fn read_limit(state: ExtentState, end: u64, high: Offset) -> Result<u64> {
 struct Native {
     client: Arc<ClusterClient>,
     id: StreamId,
+    writer_token: u64,
 }
 #[async_trait]
 impl Log for Native {
@@ -215,10 +217,11 @@ impl Log for Native {
             .collect();
         let ack = self
             .client
-            .append_entries(self.id, &items, enqueued)
+            .append_entries_with_writer_token(self.id, &items, self.writer_token, enqueued)
             .await
             .map_err(|err| match err {
-                common::errors::StorageError::InvalidProducerEpoch { .. } => WalError::Fenced,
+                common::errors::StorageError::InvalidProducerEpoch { .. }
+                | common::errors::StorageError::WriterFenced { .. } => WalError::Fenced,
                 other => unavailable(other),
             })?;
         // Only a writer fence may move forward relative to the observed tail.
@@ -245,6 +248,9 @@ impl Log for Native {
 #[derive(Clone)]
 pub struct LakeWal {
     recovery_floor: u64,
+    writer_token: u64,
+    sealed_end: Option<u64>,
+    write_gate: Option<tokio::sync::watch::Receiver<bool>>,
     log: Arc<dyn Log>,
     config: Config,
     id: StreamId,
@@ -252,20 +258,51 @@ pub struct LakeWal {
 impl LakeWal {
     /// Provision once. Persist the returned stream ID alongside the Config.
     pub async fn create(client: Arc<ClusterClient>, config: Config) -> Result<Self> {
+        Self::create_inner(client, config, 0).await
+    }
+
+    /// Provision a managed WAL stream bound to an initial durable `writer_token` (`>= 1`).
+    pub async fn create_managed(
+        client: Arc<ClusterClient>,
+        config: Config,
+        writer_token: u64,
+    ) -> Result<Self> {
+        if writer_token == 0 {
+            return Err(invalid("managed WAL requires writer_token >= 1"));
+        }
+        if config.storage_class == StorageClass::Memory {
+            return Err(invalid("managed WAL cannot use Memory storage class"));
+        }
+        Self::create_inner(client, config, writer_token).await
+    }
+
+    async fn create_inner(
+        client: Arc<ClusterClient>,
+        config: Config,
+        writer_token: u64,
+    ) -> Result<Self> {
         config.validate()?;
         let id = client
-            .create_stream(
+            .create_managed_wal_stream(
                 &config.name,
                 config.replication_factor,
                 config.storage_class,
                 TimestampType::LogAppendTime,
                 ExtentPolicy::default(),
+                writer_token,
             )
             .await
             .map_err(unavailable)?;
         let wal = Self {
             recovery_floor: 0,
-            log: Arc::new(Native { client, id }),
+            writer_token,
+            sealed_end: None,
+            write_gate: None,
+            log: Arc::new(Native {
+                client,
+                id,
+                writer_token,
+            }),
             id,
             config,
         };
@@ -278,16 +315,53 @@ impl LakeWal {
         wal.verify().await?;
         Ok(wal)
     }
+
     /// Reject a regressed tail between SM seal and SlateDB writer initialization.
     pub fn with_recovery_floor(mut self, committed_end: u64) -> Self {
         self.recovery_floor = committed_end;
         self
     }
+
+    /// Gate new appends and keepalives until the caller verifies writer and compactor claims.
+    pub fn with_write_gate(mut self, gate: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.write_gate = Some(gate);
+        self
+    }
+
     pub fn stream_id(&self) -> StreamId {
         self.id
     }
+
     /// Resolve without creating or adopting a replacement stream.
     pub async fn open(client: Arc<ClusterClient>, config: Config, id: StreamId) -> Result<Self> {
+        Self::open_inner(client, config, id, 0, None).await
+    }
+
+    /// Open a managed WAL stream bound to `writer_token` (`>= 1`) and an optional fixed
+    /// SM-fenced replay boundary `sealed_end` (exclusive).
+    pub async fn open_managed(
+        client: Arc<ClusterClient>,
+        config: Config,
+        id: StreamId,
+        writer_token: u64,
+        sealed_end: Option<u64>,
+    ) -> Result<Self> {
+        if writer_token == 0 {
+            return Err(invalid("managed WAL requires writer_token >= 1"));
+        }
+        if config.storage_class == StorageClass::Memory {
+            return Err(invalid("managed WAL cannot use Memory storage class"));
+        }
+        Self::open_inner(client, config, id, writer_token, sealed_end).await
+    }
+
+    async fn open_inner(
+        client: Arc<ClusterClient>,
+        config: Config,
+        id: StreamId,
+        writer_token: u64,
+        sealed_end: Option<u64>,
+    ) -> Result<Self> {
         config.validate()?;
         if client
             .describe_stream_by_name(&config.name)
@@ -299,7 +373,14 @@ impl LakeWal {
         }
         let wal = Self {
             recovery_floor: 0,
-            log: Arc::new(Native { client, id }),
+            writer_token,
+            sealed_end,
+            write_gate: None,
+            log: Arc::new(Native {
+                client,
+                id,
+                writer_token,
+            }),
             config,
             id,
         };
@@ -332,16 +413,36 @@ impl LakeWal {
 impl WriterInit for LakeWal {
     async fn fence_and_init(&self, manifest: &mut WriterManifest) -> Result<WriterInitResult> {
         let epoch = manifest.epoch();
-        let token = i16::try_from(epoch).map_err(|_| invalid("producer epoch exhausted"))?;
-        if token == 0 {
+        if epoch == 0 {
             return Err(invalid("zero writer epoch"));
         }
+        // When backed by a durable SM/EN writer_token, decouple the full-width u64
+        // ownership token from the expiring i16 per-producer deduplication epoch.
+        let prod_epoch = if self.writer_token > 0 {
+            if epoch != self.writer_token {
+                return Err(WalError::Fenced);
+            }
+            ((epoch - 1) % (i16::MAX as u64)) as i16 + 1
+        } else {
+            let token = i16::try_from(epoch).map_err(|_| invalid("producer epoch exhausted"))?;
+            if token == 0 {
+                return Err(invalid("zero writer epoch"));
+            }
+            token
+        };
         let trim = self.verify().await?;
         let next = self.log.tail().await?;
         let state = manifest.manifest();
         let replay_start = state.replay_after_wal_id() + 1;
         if trim > replay_start {
             return Err(WalError::WalTruncated(replay_start));
+        }
+        if let Some(bound) = self.sealed_end {
+            // Managed recovery replays strictly through the SM-sealed boundary; any
+            // unexpected tail movement proves concurrent/fenced interference.
+            if next != bound {
+                return Err(WalError::Fenced);
+            }
         }
         if next < self.recovery_floor
             || next <= state.replay_after_wal_id()
@@ -350,17 +451,22 @@ impl WriterInit for LakeWal {
             return Err(WalError::WalTruncated(next));
         }
         // The old producer may still commit before the server accepts our
-        // epoch bump. Include that suffix in replay, not just the initial tail.
+        // epoch bump (for legacy non-managed streams). Include that suffix in replay.
         let fence_id = self
             .log
             .append(
                 next,
-                token,
+                prod_epoch,
                 0,
                 vec![codec::fence(self.config.generation, epoch)],
                 None,
             )
             .await?;
+        if let Some(bound) = self.sealed_end
+            && fence_id != bound
+        {
+            return Err(WalError::Fenced);
+        }
         let end = fence_id
             .checked_add(1)
             .ok_or_else(|| invalid("WAL exhausted"))?;
@@ -373,7 +479,8 @@ impl WriterInit for LakeWal {
             replay_iterator: Box::new(replay),
             wal_writer: Box::new(writer::Writer::new(
                 self.clone(),
-                token,
+                epoch,
+                prod_epoch,
                 fence_id,
                 state.last_l0_seq(),
             )),

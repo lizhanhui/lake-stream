@@ -71,6 +71,20 @@ impl Managers {
         }
     }
 
+    /// Forward an ephemeral session-scoped PS liveness/capacity report to the PM leader.
+    pub async fn heartbeat(&self, report: control::PsHeartbeat) -> Result<u64> {
+        match self
+            .call(PmRequest::Heartbeat {
+                cluster: self.cluster.clone(),
+                report,
+            })
+            .await?
+        {
+            PmReply::HeartbeatAck { term } => Ok(term),
+            _ => UnavailableSnafu.fail(),
+        }
+    }
+
     /// Retry a single intent against fresh controller terms and catalog revisions.
     /// The predicate reconciles a lost acknowledgement without resubmitting a
     /// superseded claim, readiness message or release.

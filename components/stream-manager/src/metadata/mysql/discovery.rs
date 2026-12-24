@@ -504,9 +504,9 @@ impl MySqlMetadataBackend {
     pub async fn get_stream_epoch_bootstrap(
         &self,
         stream_id: StreamId,
-    ) -> Result<(u64, u64, Option<bytes::Bytes>), StorageError> {
+    ) -> Result<crate::metadata::types::EpochBootstrap, StorageError> {
         let row = sqlx::query(
-            "SELECT s.trim_offset, s.producer_state, \
+            "SELECT s.trim_offset, s.producer_state, s.writer_token, \
                     (SELECT MAX(e.max_timestamp) FROM extent e \
                      WHERE e.stream_id = s.stream_id AND e.state IN (?, ?)) AS ts_floor \
              FROM stream s WHERE s.stream_id = ?",
@@ -527,9 +527,15 @@ impl MySqlMetadataBackend {
                     .get::<Option<Vec<u8>>, _>("producer_state")
                     .filter(|v| !v.is_empty())
                     .map(bytes::Bytes::from);
-                Ok((ts_floor, trim_offset, producer_state))
+                let writer_token = r.get::<u64, _>("writer_token");
+                Ok(crate::metadata::types::EpochBootstrap {
+                    timestamp_floor_ms: ts_floor,
+                    trim_offset,
+                    producer_state,
+                    writer_token,
+                })
             }
-            None => Ok((0, 0, None)),
+            None => Ok(crate::metadata::types::EpochBootstrap::default()),
         }
     }
 
@@ -540,8 +546,8 @@ impl MySqlMetadataBackend {
         &self,
         stream_id: StreamId,
     ) -> Result<(u64, u64), StorageError> {
-        let (ts_floor, trim_offset, _) = self.get_stream_epoch_bootstrap(stream_id).await?;
-        Ok((ts_floor, trim_offset))
+        let b = self.get_stream_epoch_bootstrap(stream_id).await?;
+        Ok((b.timestamp_floor_ms, b.trim_offset))
     }
 
     /// Resolve a target millisecond timestamp against StreamManager metadata.

@@ -11,7 +11,7 @@ mod rocksdb;
 mod tests;
 
 pub use extent_node::*;
-pub use managers::{PartitionManagerConfig, StreamManagerConfig};
+pub use managers::{FailoverConfig, PartitionManagerConfig, StreamManagerConfig};
 pub use metadata::{
     DEFAULT_PM_LEASE_MS, DEFAULT_PM_PORT, DEFAULT_PM_RAFT_PORT,
     DEFAULT_RAFT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_RAFT_ELECTION_TIMEOUT_MIN_MS,

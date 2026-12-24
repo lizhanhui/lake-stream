@@ -161,6 +161,26 @@ impl MetadataStore {
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
+        self.create_stream_with_writer_token(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            0,
+        )
+        .await
+    }
+
+    pub async fn create_stream_with_writer_token(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        writer_token: u64,
+    ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
                 m.create_stream(
@@ -169,6 +189,7 @@ impl MetadataStore {
                     storage_class,
                     timestamp_type,
                     policy,
+                    writer_token,
                 )
                 .await
             }
@@ -179,6 +200,7 @@ impl MetadataStore {
                     storage_class,
                     timestamp_type,
                     policy,
+                    writer_token,
                 )
                 .await
             }
@@ -684,6 +706,7 @@ impl MetadataStore {
             producer_state,
             initial_activation,
             None,
+            types::WalFenceCommit::default(),
         )
         .await
     }
@@ -702,6 +725,7 @@ impl MetadataStore {
         producer_state: &common::producer_state::ProducerStateUpdate,
         initial_activation: InitialActivation,
         schedule: Option<&schedule::CommitGuard>,
+        wal_fence: types::WalFenceCommit,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
@@ -718,6 +742,7 @@ impl MetadataStore {
                     false,
                     initial_activation,
                     schedule,
+                    wal_fence,
                 )
                 .await
             }
@@ -735,6 +760,7 @@ impl MetadataStore {
                     false,
                     initial_activation,
                     schedule,
+                    wal_fence,
                 )
                 .await
             }
@@ -1014,7 +1040,7 @@ impl MetadataStore {
     pub async fn get_stream_epoch_bootstrap(
         &self,
         stream_id: StreamId,
-    ) -> Result<(u64, u64, Option<bytes::Bytes>), StorageError> {
+    ) -> Result<EpochBootstrap, StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => m.get_stream_epoch_bootstrap(stream_id).await,
             MetadataBackend::Raft(r) => r.get_stream_epoch_bootstrap(stream_id).await,

@@ -339,6 +339,7 @@ async fn main() {
             },
             generation: Uuid::new_v4(),
             binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
+            managed_failover: false,
         });
     }
     pm_exec(
@@ -413,6 +414,8 @@ async fn main() {
             concurrency: 64,
             l0_flush_interval_secs: 300,
             storage_class: params.storage_class,
+            failure_domain: String::new(),
+            capacity_ranges: 0,
         };
         let ps = Arc::new(PartitionServer::new(64).unwrap());
         let session = Uuid::new_v4();

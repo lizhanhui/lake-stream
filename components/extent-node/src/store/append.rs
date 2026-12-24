@@ -160,9 +160,24 @@ impl ExtentNodeStore {
                     AppendOutcome::Completed,
                 );
             }
+            let is_tick = batch_entry_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
+            let client_writer_token = frame.writer_token();
+            if !is_tick && !pre_view.writer_token_matches(client_writer_token) {
+                return (
+                    Some(Frame::error_from_request(
+                        &frame,
+                        ErrorCode::WriterFenced,
+                        &format!(
+                            "managed WAL writer token mismatch: client={}, current={}",
+                            client_writer_token, pre_view.writer_token
+                        ),
+                        ExtentId(0),
+                    )),
+                    AppendOutcome::Completed,
+                );
+            }
             drop(pre_view);
 
-            let is_tick = batch_entry_count == 0 && (frame.flags() & FLAG_SYSTEM_TICK != 0);
             let mut leader = if is_tick {
                 match stream.try_acquire_leader_if_idle() {
                     Some(g) => g,
@@ -177,6 +192,7 @@ impl ExtentNodeStore {
                             request_id,
                             stream_id,
                             epoch,
+                            writer_token: client_writer_token,
                             entry_count: batch_entry_count,
                             offset_span: single_offset_span,
                             timestamp_ms: single_timestamp_ms,
@@ -194,7 +210,29 @@ impl ExtentNodeStore {
 
             // Re-verify `StreamView` AFTER acquiring `in_flight` leadership.
             let view = stream.view();
-            if view.is_epoch_sealed(epoch) {
+            if !is_tick && !view.writer_token_matches(client_writer_token) {
+                let err = Some(Frame::error_from_request(
+                    &frame,
+                    ErrorCode::WriterFenced,
+                    &format!(
+                        "managed WAL writer token mismatch: client={}, current={}",
+                        client_writer_token, view.writer_token
+                    ),
+                    ExtentId(0),
+                ));
+                drop(view);
+                let owned = leader.finish();
+                (
+                    epoch,
+                    err,
+                    AppendOutcome::Completed,
+                    is_tick,
+                    None,
+                    Bytes::new(),
+                    frame.request_id(),
+                    owned,
+                )
+            } else if view.is_epoch_sealed(epoch) {
                 let err = if is_tick {
                     None
                 } else {

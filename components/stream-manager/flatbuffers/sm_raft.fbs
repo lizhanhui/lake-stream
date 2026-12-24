@@ -38,6 +38,11 @@ table StoredStream {
     producer_state: [ubyte];
     created_at_ms: uint64;
     updated_at_ms: uint64;
+    writer_token: uint64 = 0;
+    wal_data_loss: bool = false;
+    last_fenced_prev_epoch: uint32 = 0;
+    last_fenced_sealed_epoch: uint32 = 0;
+    last_fenced_committed_end: uint64 = 0;
 }
 
 table StoredExtent {
@@ -180,6 +185,7 @@ table CmdCreateStream {
     nodes: [ReplicaAssign];
     epoch: uint32;
     initial_ready: bool;
+    writer_token: uint64 = 0;
 }
 
 table CmdDeclareStream {
@@ -192,6 +198,7 @@ table CmdDeclareStream {
     cache: uint16;
     scale_factor: ubyte;
     enable_extent_pool: bool;
+    writer_token: uint64 = 0;
 }
 
 table CmdAllocateInitialExtent {
@@ -260,6 +267,8 @@ table CmdBumpEpochAndSealAllocate {
     require_unready: bool;
     initial_ready: bool;
     schedule_guard: [ubyte];
+    wal_writer_token: uint64 = 0;
+    wal_mark_data_loss: bool = false;
 }
 
 table CmdSealEpochOnly {

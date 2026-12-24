@@ -1117,6 +1117,7 @@ mod tests {
                 range: r.clone(),
                 generation,
                 binding: format!("mem://{id}"),
+                managed_failover: false,
             });
             map.routes.insert(
                 id,

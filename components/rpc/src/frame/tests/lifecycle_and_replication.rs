@@ -498,6 +498,7 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
             message_type: crate::fb::lake_stream::rpc::Message::HeartbeatAck,
             message: Some(hb.as_union_value()),
             error_message: None,
+            writer_token: 0,
         },
     );
     crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);

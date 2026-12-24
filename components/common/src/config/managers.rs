@@ -196,6 +196,43 @@ impl StreamManagerConfig {
     }
 }
 
+/// Opt-in automatic Partition Server failover settings for [`PartitionManagerConfig`].
+///
+/// Separate from MySQL `lease_ms` and Raft heartbeat/election intervals.
+///
+/// **Clock assumption:** Monotonic clock skew/drift rate between PM and PS nodes
+/// must stay within `grant_expiry_wait_ms - 5000` ms (default 1000 ms margin over
+/// the 5000 ms PS serving `GRANT`) so old reads expire strictly before `GrantFencing`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct FailoverConfig {
+    /// Enable the leader-only automatic PS failover reconciler (default `false`).
+    pub enabled: bool,
+    /// Reconciler loop interval in milliseconds (default `250`).
+    pub reconcile_interval_ms: u64,
+    /// Time without a fresh session-scoped PS heartbeat before considering an owner dead (default `3000`).
+    pub heartbeat_timeout_ms: u64,
+    /// Wait after authoritative route withdrawal before `GrantFencing` (default `6000` = 5s `GRANT` + 1s margin).
+    pub grant_expiry_wait_ms: u64,
+    /// Maximum concurrent unfinished failover recoveries across the cluster (default `2`).
+    pub max_concurrent_recoveries: usize,
+    /// Retry backoff per blocked/failed partition in milliseconds (default `2000`).
+    pub retry_backoff_ms: u64,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            reconcile_interval_ms: 250,
+            heartbeat_timeout_ms: 3_000,
+            grant_expiry_wait_ms: 6_000,
+            max_concurrent_recoveries: 2,
+            retry_backoff_ms: 2_000,
+        }
+    }
+}
+
 /// Configuration for a Partition Manager process.
 ///
 /// Shares [`MysqlConfig`], [`RaftConfig`], and [`RocksDbConfig`] with
@@ -227,6 +264,8 @@ pub struct PartitionManagerConfig {
     pub raft: RaftConfig,
     /// Shared embedded RocksDB tuning settings (used when `metadata_backend = "raft"`).
     pub rocksdb: RocksDbConfig,
+    /// Opt-in automatic PS failover controller settings.
+    pub failover: FailoverConfig,
 }
 
 impl Default for PartitionManagerConfig {
@@ -245,6 +284,7 @@ impl Default for PartitionManagerConfig {
                 ..RaftConfig::default()
             },
             rocksdb: RocksDbConfig::default(),
+            failover: FailoverConfig::default(),
         }
     }
 }

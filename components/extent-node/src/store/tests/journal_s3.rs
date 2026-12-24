@@ -1047,6 +1047,7 @@ async fn mixed_journal_chunks_preserve_standalone_limits_and_sequence_positions(
                         request_id,
                         stream_id: sid,
                         epoch: Epoch(1),
+                        writer_token: 0,
                         entry_count: 0,
                         offset_span: 1,
                         timestamp_ms: 0,

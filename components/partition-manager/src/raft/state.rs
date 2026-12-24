@@ -141,6 +141,7 @@ mod tests {
                     },
                     generation: Uuid::new_v4(),
                     binding: "s3://test/11".into(),
+                    managed_failover: false,
                 }],
             },
             Change::Register(Server {

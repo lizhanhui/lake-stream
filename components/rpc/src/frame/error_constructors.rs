@@ -406,6 +406,22 @@ impl Frame {
         )
     }
 
+    pub fn fence_wal_writer_resp_error(
+        request_id: u32,
+        stream_id: StreamId,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::FenceWalWriterRespError {
+                request_id,
+                stream_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn error_from_request(
         request: &Frame,
         error_code: ErrorCode,
@@ -579,6 +595,11 @@ impl Frame {
                 stream_id,
                 ..
             } => Self::delete_stream_resp_error(*request_id, *stream_id, error_code, message),
+            VariableHeader::FenceWalWriterRequest {
+                request_id,
+                stream_id,
+                ..
+            } => Self::fence_wal_writer_resp_error(*request_id, *stream_id, error_code, message),
             VariableHeader::FlushExtent {
                 request_id,
                 stream_id,

@@ -27,6 +27,23 @@ pub struct StreamRow {
     pub storage_class: StorageClass,
     pub timestamp_type: TimestampType,
     pub trim_offset: u64,
+    /// Managed WAL writer token (`0` for ordinary streams, `>= 1` for managed WAL streams).
+    pub writer_token: u64,
+    /// Sticky flag persisted if any data-loss recovery occurred on a managed WAL stream.
+    pub wal_data_loss: bool,
+    pub last_fenced_prev_epoch: u32,
+    pub last_fenced_sealed_epoch: u32,
+    pub last_fenced_committed_end: u64,
+}
+
+/// Optional atomic managed-WAL fence commit carried inside `bump_epoch_and_seal_allocate`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalFenceCommit {
+    /// When non-zero, atomically compare-and-advance `stream.writer_token` to this strictly
+    /// greater token and record `(expected_epoch, new_epoch, effective_end_offset)`.
+    pub new_writer_token: u64,
+    /// When `true` on a managed WAL stream, atomically persist sticky `wal_data_loss = true`.
+    pub mark_data_loss: bool,
 }
 
 /// Summary counters returned by a single metadata retention GC pass (`CARBON-015`).
@@ -344,6 +361,7 @@ pub struct EpochBootstrap {
     pub timestamp_floor_ms: u64,
     pub trim_offset: u64,
     pub producer_state: Option<bytes::Bytes>,
+    pub writer_token: u64,
 }
 
 /// Newly created `Advance` transition and epoch bootstrap returned atomically

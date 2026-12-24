@@ -15,7 +15,7 @@ async fn idle_record_serializes_with_data_and_flush_without_advancing_user_seq()
         ..Default::default()
     });
     wal.config.producer_keepalive = Duration::from_secs(1);
-    let mut writer = writer::Writer::new(wal.clone(), 3, 0, 0);
+    let mut writer = writer::Writer::new(wal.clone(), 3, 3, 0, 0);
     tokio::time::timeout(Duration::from_secs(2), log.started.notified())
         .await
         .unwrap();
@@ -157,7 +157,7 @@ async fn dropped_signal_drains_then_resumes_and_retry_waits_for_predecessor() {
             ..Default::default()
         });
         wal.config.max_in_flight = 5;
-        let mut writer = writer::Writer::new(wal, 1, 0, 0);
+        let mut writer = writer::Writer::new(wal, 1, 1, 0, 0);
         writer.append(&[row(1)]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), log.started.notified())
             .await
@@ -304,6 +304,9 @@ fn fixture(fake: Fake) -> (LakeWal, Arc<Fake>) {
     (
         LakeWal {
             recovery_floor: 0,
+            writer_token: 0,
+            sealed_end: None,
+            write_gate: None,
             log: log.clone(),
             config,
             id: StreamId(1),
@@ -363,7 +366,7 @@ async fn ack_gates_observer_and_flush() {
         gate: Some(Notify::new()),
         ..Default::default()
     });
-    let mut writer = writer::Writer::new(wal, 1, 0, 0);
+    let mut writer = writer::Writer::new(wal, 1, 1, 0, 0);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     writer
         .observer()
@@ -395,7 +398,7 @@ async fn failed_rpc_does_not_advance() {
         fail: true,
         ..Default::default()
     });
-    let mut writer = writer::Writer::new(wal, 1, 0, 0);
+    let mut writer = writer::Writer::new(wal, 1, 1, 0, 0);
     writer.append(&[row(1)]).await.unwrap();
     assert!(matches!(
         writer.flush().await.unwrap().completion.await,
@@ -496,7 +499,7 @@ async fn checkpoint_keeps_old_wal_and_reopen_keeps_new_state() {
 #[tokio::test]
 async fn grouped_prefix_survives_close_and_cancelled_barrier() {
     let (wal, log) = fixture(Fake::default());
-    let mut w = writer::Writer::new(wal.clone(), 1, 0, 0);
+    let mut w = writer::Writer::new(wal.clone(), 1, 1, 0, 0);
     let mut barriers = vec![];
     for i in 1..=23 {
         w.append(&[row(i * 3)]).await.unwrap();
@@ -601,7 +604,7 @@ async fn pipeline_holds_credits_and_durability_behind_first_ack() {
             ..Default::default()
         });
         wal.config.max_in_flight = 5;
-        let mut writer = writer::Writer::new(wal, 1, 0, 0);
+        let mut writer = writer::Writer::new(wal, 1, 1, 0, 0);
         // Queue one at a time so the first five entries occupy five RPCs.
         for i in 1..=5 {
             writer.append(&[row(i)]).await.unwrap();
@@ -684,7 +687,7 @@ async fn check_retry_drain(delay_enqueue: bool) {
         ..Default::default()
     });
     wal.config.max_in_flight = 3;
-    let mut writer = writer::Writer::new(wal, 1, 0, 0);
+    let mut writer = writer::Writer::new(wal, 1, 1, 0, 0);
     for i in 1..=3 {
         writer.append(&[row(i)]).await.unwrap();
         tokio::time::timeout(Duration::from_secs(1), log.started.notified())

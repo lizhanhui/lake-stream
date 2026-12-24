@@ -428,6 +428,11 @@ impl StreamClient {
             Some(ErrorCode::StreamAlreadyExists) => {
                 StreamAlreadyExistsSnafu { stream_name: msg }.build()
             }
+            Some(ErrorCode::WriterFenced) => common::errors::WriterFencedSnafu {
+                stream_id: resp.stream_id(),
+                message: msg,
+            }
+            .build(),
             _ => InternalSnafu { message: msg }.build(),
         })
     }

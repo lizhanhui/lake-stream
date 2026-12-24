@@ -229,6 +229,15 @@ table PartitionSpec {
     range: RangePartition;
     generation: [ubyte]; // 16-byte UUID
     binding: string;
+    managed_failover: bool = false;
+}
+
+table WalFenceEvidenceInfo {
+    stream_id: uint32;
+    previous_epoch: uint32;
+    sealed_epoch: uint32;
+    committed_end: uint64;
+    writer_token: uint64;
 }
 
 table RecoveryInfo {
@@ -237,11 +246,15 @@ table RecoveryInfo {
     sealed_epoch: uint32;
     committed_end: uint64;
     revision: uint64;
+    writer_token: uint64 = 0;
+    manifest_writer_epoch: uint64 = 0;
+    manifest_compactor_epoch: uint64 = 0;
 }
 
 enum ExclusionKind : ubyte {
     Drained = 0,
     External = 1,
+    AutoFencing = 2,
 }
 
 table ExclusionInfo {
@@ -249,6 +262,12 @@ table ExclusionInfo {
     revision: uint64 = 0;
     wal_evidence: string;
     manifest_evidence: string;
+    writer_token: uint64 = 0;
+}
+
+enum TransferKind : ubyte {
+    Planned = 0,
+    Failover = 1,
 }
 
 table TransferInfo {
@@ -258,12 +277,22 @@ table TransferInfo {
     target: Assignment;
     exclusion: ExclusionInfo;
     recovery: RecoveryInfo;
+    kind: TransferKind = Planned;
+    target_writer_token: uint64 = 0;
+    wal_fence: WalFenceEvidenceInfo;
 }
 
 table PendingInfo {
     operation: [ubyte]; // 16-byte UUID
     assignment: Assignment;
     session: [ubyte];   // optional 16-byte UUID (empty if None)
+    writer_token: uint64 = 0;
+    fencing: bool = false;
+}
+
+table U64PairEntry {
+    partition_id: uint64;
+    value: uint64;
 }
 
 table TablePartitionsEntry {
@@ -310,6 +339,8 @@ table Directory {
     pending: [PendingEntry];
     sessions: [SessionEntry];
     transfers: [TransferEntry];
+    writer_tokens: [U64PairEntry];
+    recovery_floors: [U64PairEntry];
 }
 
 table CatalogSnapshot {
@@ -318,6 +349,8 @@ table CatalogSnapshot {
     sessions: [SessionEntry];
     transfers: [TransferEntry];
     receipts: [ReceiptEntry];
+    writer_tokens: [U64PairEntry];
+    recovery_floors: [U64PairEntry];
 }
 
 table PmView {
@@ -380,6 +413,39 @@ table ChangeReady {
     incarnation: [ubyte];
 }
 
+table ChangeSetManagedFailover {
+    partition_id: uint64;
+    enabled: bool = false;
+}
+
+table ChangeBeginFailover {
+    partition_id: uint64;
+    expected_epoch: uint64;
+    target: uint64;
+    incarnation: [ubyte];
+}
+
+table ChangeGrantFencing {
+    partition_id: uint64;
+    operation: [ubyte];
+    source_epoch: uint64;
+}
+
+table ChangeRetargetPending {
+    partition_id: uint64;
+    operation: [ubyte];
+    expected_target: uint64;
+    new_target: uint64;
+    new_incarnation: [ubyte];
+}
+
+table ChangeRecordWalFence {
+    partition_id: uint64;
+    operation: [ubyte];
+    session: [ubyte];
+    fence: WalFenceEvidenceInfo;
+}
+
 union ChangeSpec {
     ChangeBootstrap,
     ChangeRegister,
@@ -389,6 +455,11 @@ union ChangeSpec {
     ChangeRelease,
     ChangeConfirmIsolation,
     ChangeReady,
+    ChangeSetManagedFailover,
+    ChangeBeginFailover,
+    ChangeGrantFencing,
+    ChangeRetargetPending,
+    ChangeRecordWalFence,
 }
 
 table PmCommand {
@@ -437,12 +508,48 @@ table ReqExecute {
     command: PmCommand;
 }
 
+enum PsRangeStateKind : ubyte {
+    Serving = 0,
+    Loading = 1,
+    Failed = 2,
+}
+
+table PsRangeStatusInfo {
+    partition_id: uint64;
+    epoch: uint64;
+    operation: [ubyte]; // optional 16-byte UUID
+    state: PsRangeStateKind = Serving;
+    error: string;
+}
+
+table PsHeartbeatInfo {
+    server_id: uint64;
+    incarnation: [ubyte];
+    session: [ubyte];
+    endpoint: string;
+    ready: bool = false;
+    draining: bool = false;
+    failure_domain: string;
+    storage_class: ubyte = 0;
+    replication_factor: ubyte = 0;
+    capacity_ranges: uint32 = 0;
+    hosted_ranges: uint32 = 0;
+    supports_managed_failover: bool = false;
+    ranges: [PsRangeStatusInfo];
+}
+
+table ReqHeartbeat {
+    cluster: string;
+    report: PsHeartbeatInfo;
+}
+
 union PmRequestBody {
     ReqDirectory,
     ReqPublish,
     ReqView,
     ReqMap,
     ReqExecute,
+    ReqHeartbeat,
 }
 
 table PmControlRequest {
@@ -467,6 +574,10 @@ table ReplyOutcome {
     outcome: PmOutcome;
 }
 
+table ReplyHeartbeatAck {
+    term: uint64;
+}
+
 table ReplyUnavailable {
 }
 
@@ -476,6 +587,7 @@ union PmReplyBody {
     ReplyMap,
     ReplyOutcome,
     ReplyUnavailable,
+    ReplyHeartbeatAck,
 }
 
 table PmControlReply {

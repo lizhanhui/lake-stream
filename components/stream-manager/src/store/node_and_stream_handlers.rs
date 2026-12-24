@@ -5,7 +5,7 @@ use common::config::{
     DEFAULT_MIN_EXTENT_CAPACITY,
 };
 use common::errors::StorageError;
-use common::types::{ErrorCode, ExtentId, ExtentPolicy, Offset};
+use common::types::{ErrorCode, ExtentId, ExtentPolicy, Offset, StorageClass};
 use futures_util::future;
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
@@ -306,14 +306,25 @@ impl StreamManagerStore {
             enable_extent_pool: policy.enable_extent_pool,
         };
 
+        let writer_token = frame.writer_token();
+        if writer_token > 0 && storage_class == StorageClass::Memory {
+            return Frame::error_from_request(
+                &frame,
+                ErrorCode::InvalidRequest,
+                "managed WAL streams cannot use StorageClass::Memory",
+                ExtentId(0),
+            );
+        }
+
         match self
             .store
-            .create_stream(
+            .create_stream_with_writer_token(
                 &stream_name,
                 replication_factor,
                 storage_class,
                 timestamp_type,
                 policy,
+                writer_token,
             )
             .await
         {
@@ -344,6 +355,56 @@ impl StreamManagerStore {
                 error!("create_stream failed: {e}");
                 Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
             }
+        }
+    }
+
+    /// Managed WAL compare-and-advance writer fence (`Opcode::FenceWalWriter`).
+    pub(super) async fn handle_fence_wal_writer(&self, frame: Frame) -> Frame {
+        let (request_id, stream_id, writer_token, expected_min_committed_end) =
+            match &frame.variable_header {
+                VariableHeader::FenceWalWriterRequest {
+                    request_id,
+                    stream_id,
+                    writer_token,
+                    expected_min_committed_end,
+                } => (
+                    *request_id,
+                    *stream_id,
+                    *writer_token,
+                    *expected_min_committed_end,
+                ),
+                _ => {
+                    return Frame::error_from_request(
+                        &frame,
+                        ErrorCode::InvalidRequest,
+                        "invalid FenceWalWriterRequest frame",
+                        ExtentId(0),
+                    );
+                }
+            };
+
+        match self
+            .fence_wal_writer(stream_id, writer_token, expected_min_committed_end)
+            .await
+        {
+            Ok((previous_epoch, sealed_epoch, committed_end, primary_addr)) => Frame::new(
+                VariableHeader::FenceWalWriterResp {
+                    request_id,
+                    stream_id,
+                    previous_epoch,
+                    sealed_epoch,
+                    committed_end,
+                    writer_token,
+                    primary_addr,
+                },
+                None,
+            ),
+            Err(e) => Frame::fence_wal_writer_resp_error(
+                request_id,
+                stream_id,
+                e.wire_error_code(),
+                &e.to_string(),
+            ),
         }
     }
 

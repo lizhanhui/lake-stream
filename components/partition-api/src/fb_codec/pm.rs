@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::control::{
     CatalogSnapshot, Change, Command, ControlView, Directory, Exclusion, Outcome, PartitionMap,
     PartitionSpec, Pending, PmAnswer, PmControlRequest, PmForward, PmPeer, PmReply, PmRequest,
-    Recovery, Rejection, Server, Transfer,
+    PsHeartbeat, PsRangeState, PsRangeStatus, Recovery, Rejection, Server, Transfer, TransferKind,
+    WalFenceEvidence,
 };
 use crate::fb::lake_stream::partition as fb;
 use crate::{PartitionId, Result, TableId, invalid};
@@ -55,6 +56,7 @@ fn encode_partition_spec<'a>(
             range: Some(range),
             generation: Some(generation),
             binding: Some(binding),
+            managed_failover: p.managed_failover,
         },
     )
 }
@@ -70,7 +72,34 @@ fn decode_partition_spec(p: fb::PartitionSpec<'_>) -> Result<PartitionSpec> {
             .binding()
             .ok_or_else(|| invalid("missing PartitionSpec.binding"))?
             .to_owned(),
+        managed_failover: p.managed_failover(),
     })
+}
+
+fn encode_wal_fence<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    f: &WalFenceEvidence,
+) -> WIPOffset<fb::WalFenceEvidenceInfo<'a>> {
+    fb::WalFenceEvidenceInfo::create(
+        fbb,
+        &fb::WalFenceEvidenceInfoArgs {
+            stream_id: f.stream_id,
+            previous_epoch: f.previous_epoch,
+            sealed_epoch: f.sealed_epoch,
+            committed_end: f.committed_end,
+            writer_token: f.writer_token,
+        },
+    )
+}
+
+fn decode_wal_fence(f: fb::WalFenceEvidenceInfo<'_>) -> WalFenceEvidence {
+    WalFenceEvidence {
+        stream_id: f.stream_id(),
+        previous_epoch: f.previous_epoch(),
+        sealed_epoch: f.sealed_epoch(),
+        committed_end: f.committed_end(),
+        writer_token: f.writer_token(),
+    }
 }
 
 fn encode_recovery<'a>(
@@ -85,6 +114,9 @@ fn encode_recovery<'a>(
             sealed_epoch: r.sealed_epoch,
             committed_end: r.committed_end,
             revision: r.revision,
+            writer_token: r.writer_token,
+            manifest_writer_epoch: r.manifest_writer_epoch,
+            manifest_compactor_epoch: r.manifest_compactor_epoch,
         },
     )
 }
@@ -96,6 +128,9 @@ fn decode_recovery(r: fb::RecoveryInfo<'_>) -> Recovery {
         sealed_epoch: r.sealed_epoch(),
         committed_end: r.committed_end(),
         revision: r.revision(),
+        writer_token: r.writer_token(),
+        manifest_writer_epoch: r.manifest_writer_epoch(),
+        manifest_compactor_epoch: r.manifest_compactor_epoch(),
     }
 }
 
@@ -111,6 +146,7 @@ fn encode_exclusion<'a>(
                 revision: *revision,
                 wal_evidence: None,
                 manifest_evidence: None,
+                writer_token: 0,
             },
         ),
         Exclusion::External {
@@ -126,9 +162,20 @@ fn encode_exclusion<'a>(
                     revision: 0,
                     wal_evidence: Some(wal),
                     manifest_evidence: Some(manifest),
+                    writer_token: 0,
                 },
             )
         }
+        Exclusion::AutoFencing { writer_token } => fb::ExclusionInfo::create(
+            fbb,
+            &fb::ExclusionInfoArgs {
+                kind: fb::ExclusionKind::AutoFencing,
+                revision: 0,
+                wal_evidence: None,
+                manifest_evidence: None,
+                writer_token: *writer_token,
+            },
+        ),
     }
 }
 
@@ -140,6 +187,9 @@ fn decode_exclusion(e: fb::ExclusionInfo<'_>) -> Result<Exclusion> {
         fb::ExclusionKind::External => Ok(Exclusion::External {
             wal_evidence: e.wal_evidence().unwrap_or_default().to_owned(),
             manifest_evidence: e.manifest_evidence().unwrap_or_default().to_owned(),
+        }),
+        fb::ExclusionKind::AutoFencing => Ok(Exclusion::AutoFencing {
+            writer_token: e.writer_token(),
         }),
         _ => Err(invalid("unknown ExclusionKind")),
     }
@@ -155,6 +205,11 @@ fn encode_transfer<'a>(
     let target = encode_assignment(fbb, &t.target);
     let exclusion = t.exclusion.as_ref().map(|e| encode_exclusion(fbb, e));
     let recovery = t.recovery.as_ref().map(|r| encode_recovery(fbb, r));
+    let wal_fence = t.wal_fence.as_ref().map(|w| encode_wal_fence(fbb, w));
+    let kind = match t.kind {
+        TransferKind::Planned => fb::TransferKind::Planned,
+        TransferKind::Failover => fb::TransferKind::Failover,
+    };
     fb::TransferInfo::create(
         fbb,
         &fb::TransferInfoArgs {
@@ -164,13 +219,22 @@ fn encode_transfer<'a>(
             target: Some(target),
             exclusion,
             recovery,
+            kind,
+            target_writer_token: t.target_writer_token,
+            wal_fence,
         },
     )
 }
 
 fn decode_transfer(t: fb::TransferInfo<'_>) -> Result<Transfer> {
+    let kind = match t.kind() {
+        fb::TransferKind::Planned => TransferKind::Planned,
+        fb::TransferKind::Failover => TransferKind::Failover,
+        _ => return Err(invalid("unknown TransferKind")),
+    };
     Ok(Transfer {
         operation: decode_uuid(t.operation())?,
+        kind,
         source: decode_assignment(
             t.source()
                 .ok_or_else(|| invalid("missing TransferInfo.source"))?,
@@ -180,7 +244,9 @@ fn decode_transfer(t: fb::TransferInfo<'_>) -> Result<Transfer> {
             t.target()
                 .ok_or_else(|| invalid("missing TransferInfo.target"))?,
         )?,
+        target_writer_token: t.target_writer_token(),
         exclusion: t.exclusion().map(decode_exclusion).transpose()?,
+        wal_fence: t.wal_fence().map(decode_wal_fence),
         recovery: t.recovery().map(decode_recovery),
     })
 }
@@ -198,6 +264,8 @@ fn encode_pending<'a>(
             operation: Some(operation),
             assignment: Some(assignment),
             session,
+            writer_token: p.writer_token,
+            fencing: p.fencing,
         },
     )
 }
@@ -210,7 +278,40 @@ fn decode_pending(p: fb::PendingInfo<'_>) -> Result<Pending> {
                 .ok_or_else(|| invalid("missing PendingInfo.assignment"))?,
         )?,
         session: decode_opt_uuid(p.session())?,
+        writer_token: p.writer_token(),
+        fencing: p.fencing(),
     })
+}
+
+fn encode_u64_pairs<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    map: &BTreeMap<u64, u64>,
+) -> WIPOffset<flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<fb::U64PairEntry<'a>>>> {
+    let offsets: Vec<_> = map
+        .iter()
+        .map(|(&partition_id, &value)| {
+            fb::U64PairEntry::create(
+                fbb,
+                &fb::U64PairEntryArgs {
+                    partition_id,
+                    value,
+                },
+            )
+        })
+        .collect();
+    fbb.create_vector(&offsets)
+}
+
+fn decode_u64_pairs(
+    vec: Option<flatbuffers::Vector<'_, flatbuffers::ForwardsUOffset<fb::U64PairEntry<'_>>>>,
+) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    if let Some(entries) = vec {
+        for e in entries {
+            out.insert(e.partition_id(), e.value());
+        }
+    }
+    out
 }
 
 fn encode_map<'a>(
@@ -422,6 +523,8 @@ fn encode_directory<'a>(
     let map = encode_map(fbb, &d.map);
     let (pending, sessions, transfers) =
         encode_catalog_maps(fbb, &d.pending, &d.sessions, &d.transfers);
+    let writer_tokens = encode_u64_pairs(fbb, &d.writer_tokens);
+    let recovery_floors = encode_u64_pairs(fbb, &d.recovery_floors);
     fb::Directory::create(
         fbb,
         &fb::DirectoryArgs {
@@ -430,6 +533,8 @@ fn encode_directory<'a>(
             pending: Some(pending),
             sessions: Some(sessions),
             transfers: Some(transfers),
+            writer_tokens: Some(writer_tokens),
+            recovery_floors: Some(recovery_floors),
         },
     )
 }
@@ -438,12 +543,16 @@ fn decode_directory(d: fb::Directory<'_>) -> Result<Directory> {
     let map = decode_map(d.map().ok_or_else(|| invalid("missing Directory.map"))?)?;
     let (pending, sessions, transfers) =
         decode_catalog_maps(d.pending(), d.sessions(), d.transfers())?;
+    let writer_tokens = decode_u64_pairs(d.writer_tokens());
+    let recovery_floors = decode_u64_pairs(d.recovery_floors());
     Ok(Directory {
         term: d.term(),
         map,
         pending,
         sessions,
         transfers,
+        writer_tokens,
+        recovery_floors,
     })
 }
 
@@ -455,6 +564,8 @@ fn encode_view<'a>(fbb: &mut FlatBufferBuilder<'a>, v: &ControlView) -> WIPOffse
         &v.catalog.sessions,
         &v.catalog.transfers,
     );
+    let writer_tokens = encode_u64_pairs(fbb, &v.catalog.writer_tokens);
+    let recovery_floors = encode_u64_pairs(fbb, &v.catalog.recovery_floors);
     let receipt_offsets: Vec<_> = v
         .catalog
         .receipts
@@ -481,6 +592,8 @@ fn encode_view<'a>(fbb: &mut FlatBufferBuilder<'a>, v: &ControlView) -> WIPOffse
             sessions: Some(sessions),
             transfers: Some(transfers),
             receipts: Some(receipts),
+            writer_tokens: Some(writer_tokens),
+            recovery_floors: Some(recovery_floors),
         },
     );
     fb::PmView::create(
@@ -502,6 +615,8 @@ fn decode_view(v: fb::PmView<'_>) -> Result<ControlView> {
     )?;
     let (pending, sessions, transfers) =
         decode_catalog_maps(c.pending(), c.sessions(), c.transfers())?;
+    let writer_tokens = decode_u64_pairs(c.writer_tokens());
+    let recovery_floors = decode_u64_pairs(c.recovery_floors());
     let mut receipts = BTreeMap::new();
     if let Some(entries) = c.receipts() {
         for e in entries {
@@ -522,6 +637,8 @@ fn decode_view(v: fb::PmView<'_>) -> Result<ControlView> {
             pending,
             sessions,
             transfers,
+            writer_tokens,
+            recovery_floors,
             receipts,
         },
     })
@@ -655,6 +772,91 @@ fn encode_command<'a>(
             );
             (fb::ChangeSpec::ChangeConfirmIsolation, c.as_union_value())
         }
+        Change::SetManagedFailover { partition, enabled } => {
+            let c = fb::ChangeSetManagedFailover::create(
+                fbb,
+                &fb::ChangeSetManagedFailoverArgs {
+                    partition_id: partition.0,
+                    enabled: *enabled,
+                },
+            );
+            (fb::ChangeSpec::ChangeSetManagedFailover, c.as_union_value())
+        }
+        Change::BeginFailover {
+            partition,
+            expected_epoch,
+            target,
+            incarnation,
+        } => {
+            let incarnation = encode_uuid(fbb, incarnation);
+            let c = fb::ChangeBeginFailover::create(
+                fbb,
+                &fb::ChangeBeginFailoverArgs {
+                    partition_id: partition.0,
+                    expected_epoch: *expected_epoch,
+                    target: *target,
+                    incarnation: Some(incarnation),
+                },
+            );
+            (fb::ChangeSpec::ChangeBeginFailover, c.as_union_value())
+        }
+        Change::GrantFencing {
+            partition,
+            operation,
+            source_epoch,
+        } => {
+            let operation = encode_uuid(fbb, operation);
+            let c = fb::ChangeGrantFencing::create(
+                fbb,
+                &fb::ChangeGrantFencingArgs {
+                    partition_id: partition.0,
+                    operation: Some(operation),
+                    source_epoch: *source_epoch,
+                },
+            );
+            (fb::ChangeSpec::ChangeGrantFencing, c.as_union_value())
+        }
+        Change::RetargetPending {
+            partition,
+            operation,
+            expected_target,
+            new_target,
+            new_incarnation,
+        } => {
+            let operation = encode_uuid(fbb, operation);
+            let new_incarnation = encode_uuid(fbb, new_incarnation);
+            let c = fb::ChangeRetargetPending::create(
+                fbb,
+                &fb::ChangeRetargetPendingArgs {
+                    partition_id: partition.0,
+                    operation: Some(operation),
+                    expected_target: *expected_target,
+                    new_target: *new_target,
+                    new_incarnation: Some(new_incarnation),
+                },
+            );
+            (fb::ChangeSpec::ChangeRetargetPending, c.as_union_value())
+        }
+        Change::RecordWalFence {
+            partition,
+            operation,
+            session,
+            fence,
+        } => {
+            let operation = encode_uuid(fbb, operation);
+            let session = encode_uuid(fbb, session);
+            let fence = encode_wal_fence(fbb, fence);
+            let c = fb::ChangeRecordWalFence::create(
+                fbb,
+                &fb::ChangeRecordWalFenceArgs {
+                    partition_id: partition.0,
+                    operation: Some(operation),
+                    session: Some(session),
+                    fence: Some(fence),
+                },
+            );
+            (fb::ChangeSpec::ChangeRecordWalFence, c.as_union_value())
+        }
         Change::Ready {
             session,
             recovery,
@@ -781,6 +983,62 @@ fn decode_command(cmd: fb::PmCommand<'_>) -> Result<Command> {
                 manifest_evidence: c.manifest_evidence().unwrap_or_default().to_owned(),
             }
         }
+        fb::ChangeSpec::ChangeSetManagedFailover => {
+            let c = cmd
+                .change_as_change_set_managed_failover()
+                .ok_or_else(|| invalid("missing ChangeSetManagedFailover"))?;
+            Change::SetManagedFailover {
+                partition: PartitionId(c.partition_id()),
+                enabled: c.enabled(),
+            }
+        }
+        fb::ChangeSpec::ChangeBeginFailover => {
+            let c = cmd
+                .change_as_change_begin_failover()
+                .ok_or_else(|| invalid("missing ChangeBeginFailover"))?;
+            Change::BeginFailover {
+                partition: PartitionId(c.partition_id()),
+                expected_epoch: c.expected_epoch(),
+                target: c.target(),
+                incarnation: decode_uuid(c.incarnation())?,
+            }
+        }
+        fb::ChangeSpec::ChangeGrantFencing => {
+            let c = cmd
+                .change_as_change_grant_fencing()
+                .ok_or_else(|| invalid("missing ChangeGrantFencing"))?;
+            Change::GrantFencing {
+                partition: PartitionId(c.partition_id()),
+                operation: decode_uuid(c.operation())?,
+                source_epoch: c.source_epoch(),
+            }
+        }
+        fb::ChangeSpec::ChangeRetargetPending => {
+            let c = cmd
+                .change_as_change_retarget_pending()
+                .ok_or_else(|| invalid("missing ChangeRetargetPending"))?;
+            Change::RetargetPending {
+                partition: PartitionId(c.partition_id()),
+                operation: decode_uuid(c.operation())?,
+                expected_target: c.expected_target(),
+                new_target: c.new_target(),
+                new_incarnation: decode_uuid(c.new_incarnation())?,
+            }
+        }
+        fb::ChangeSpec::ChangeRecordWalFence => {
+            let c = cmd
+                .change_as_change_record_wal_fence()
+                .ok_or_else(|| invalid("missing ChangeRecordWalFence"))?;
+            Change::RecordWalFence {
+                partition: PartitionId(c.partition_id()),
+                operation: decode_uuid(c.operation())?,
+                session: decode_uuid(c.session())?,
+                fence: decode_wal_fence(
+                    c.fence()
+                        .ok_or_else(|| invalid("missing ChangeRecordWalFence.fence"))?,
+                ),
+            }
+        }
         fb::ChangeSpec::ChangeReady => {
             let c = cmd
                 .change_as_change_ready()
@@ -865,6 +1123,94 @@ fn decode_outcome(o: fb::PmOutcome<'_>) -> Result<Outcome> {
     Ok(Err(rej))
 }
 
+fn encode_ps_heartbeat<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    h: &PsHeartbeat,
+) -> WIPOffset<fb::PsHeartbeatInfo<'a>> {
+    let incarnation = encode_uuid(fbb, &h.incarnation);
+    let session = encode_uuid(fbb, &h.session);
+    let endpoint = fbb.create_string(&h.endpoint);
+    let failure_domain = fbb.create_string(&h.failure_domain);
+    let range_offsets: Vec<_> = h
+        .ranges
+        .iter()
+        .map(|r| {
+            let operation = r.operation.as_ref().map(|op| encode_uuid(fbb, op));
+            let error = fbb.create_string(&r.error);
+            let state = match r.state {
+                PsRangeState::Serving => fb::PsRangeStateKind::Serving,
+                PsRangeState::Loading => fb::PsRangeStateKind::Loading,
+                PsRangeState::Failed => fb::PsRangeStateKind::Failed,
+            };
+            fb::PsRangeStatusInfo::create(
+                fbb,
+                &fb::PsRangeStatusInfoArgs {
+                    partition_id: r.partition_id,
+                    epoch: r.epoch,
+                    operation,
+                    state,
+                    error: Some(error),
+                },
+            )
+        })
+        .collect();
+    let ranges = fbb.create_vector(&range_offsets);
+    fb::PsHeartbeatInfo::create(
+        fbb,
+        &fb::PsHeartbeatInfoArgs {
+            server_id: h.server_id,
+            incarnation: Some(incarnation),
+            session: Some(session),
+            endpoint: Some(endpoint),
+            ready: h.ready,
+            draining: h.draining,
+            failure_domain: Some(failure_domain),
+            storage_class: h.storage_class,
+            replication_factor: h.replication_factor,
+            capacity_ranges: h.capacity_ranges,
+            hosted_ranges: h.hosted_ranges,
+            supports_managed_failover: h.supports_managed_failover,
+            ranges: Some(ranges),
+        },
+    )
+}
+
+fn decode_ps_heartbeat(h: fb::PsHeartbeatInfo<'_>) -> Result<PsHeartbeat> {
+    let mut ranges = Vec::new();
+    if let Some(entries) = h.ranges() {
+        for r in entries {
+            let state = match r.state() {
+                fb::PsRangeStateKind::Serving => PsRangeState::Serving,
+                fb::PsRangeStateKind::Loading => PsRangeState::Loading,
+                fb::PsRangeStateKind::Failed => PsRangeState::Failed,
+                _ => return Err(invalid("unknown PsRangeStateKind")),
+            };
+            ranges.push(PsRangeStatus {
+                partition_id: r.partition_id(),
+                epoch: r.epoch(),
+                operation: decode_opt_uuid(r.operation())?,
+                state,
+                error: r.error().unwrap_or_default().to_owned(),
+            });
+        }
+    }
+    Ok(PsHeartbeat {
+        server_id: h.server_id(),
+        incarnation: decode_uuid(h.incarnation())?,
+        session: decode_uuid(h.session())?,
+        endpoint: h.endpoint().unwrap_or_default().to_owned(),
+        ready: h.ready(),
+        draining: h.draining(),
+        failure_domain: h.failure_domain().unwrap_or_default().to_owned(),
+        storage_class: h.storage_class(),
+        replication_factor: h.replication_factor(),
+        capacity_ranges: h.capacity_ranges(),
+        hosted_ranges: h.hosted_ranges(),
+        supports_managed_failover: h.supports_managed_failover(),
+        ranges,
+    })
+}
+
 fn encode_pm_request_body<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     req: &PmRequest,
@@ -892,6 +1238,18 @@ fn encode_pm_request_body<'a>(
             );
             (fb::PmRequestBody::ReqPublish, r.as_union_value())
         }
+        PmRequest::Heartbeat { cluster, report } => {
+            let cluster = fbb.create_string(cluster);
+            let report = encode_ps_heartbeat(fbb, report);
+            let r = fb::ReqHeartbeat::create(
+                fbb,
+                &fb::ReqHeartbeatArgs {
+                    cluster: Some(cluster),
+                    report: Some(report),
+                },
+            );
+            (fb::PmRequestBody::ReqHeartbeat, r.as_union_value())
+        }
         PmRequest::View => {
             let r = fb::ReqView::create(fbb, &fb::ReqViewArgs {});
             (fb::PmRequestBody::ReqView, r.as_union_value())
@@ -918,6 +1276,7 @@ fn decode_pm_request_body(
     as_dir: Option<fb::ReqDirectory<'_>>,
     as_pub: Option<fb::ReqPublish<'_>>,
     as_exec: Option<fb::ReqExecute<'_>>,
+    as_hb: Option<fb::ReqHeartbeat<'_>>,
 ) -> Result<PmRequest> {
     match req_type {
         fb::PmRequestBody::ReqDirectory => {
@@ -939,6 +1298,19 @@ fn decode_pm_request_body(
                 command: decode_command(
                     r.command()
                         .ok_or_else(|| invalid("missing ReqPublish.command"))?,
+                )?,
+            })
+        }
+        fb::PmRequestBody::ReqHeartbeat => {
+            let r = as_hb.ok_or_else(|| invalid("missing ReqHeartbeat"))?;
+            Ok(PmRequest::Heartbeat {
+                cluster: r
+                    .cluster()
+                    .ok_or_else(|| invalid("missing ReqHeartbeat.cluster"))?
+                    .to_owned(),
+                report: decode_ps_heartbeat(
+                    r.report()
+                        .ok_or_else(|| invalid("missing ReqHeartbeat.report"))?,
                 )?,
             })
         }
@@ -990,6 +1362,10 @@ fn encode_pm_reply_table<'a>(
             );
             (fb::PmReplyBody::ReplyOutcome, r.as_union_value())
         }
+        PmReply::HeartbeatAck { term } => {
+            let r = fb::ReplyHeartbeatAck::create(fbb, &fb::ReplyHeartbeatAckArgs { term: *term });
+            (fb::PmReplyBody::ReplyHeartbeatAck, r.as_union_value())
+        }
         PmReply::Unavailable => {
             let r = fb::ReplyUnavailable::create(fbb, &fb::ReplyUnavailableArgs {});
             (fb::PmReplyBody::ReplyUnavailable, r.as_union_value())
@@ -1039,6 +1415,12 @@ fn decode_pm_reply_table(reply: fb::PmControlReply<'_>) -> Result<PmReply> {
                 || invalid("missing ReplyOutcome.outcome"),
             )?)?))
         }
+        fb::PmReplyBody::ReplyHeartbeatAck => {
+            let r = reply
+                .reply_as_reply_heartbeat_ack()
+                .ok_or_else(|| invalid("missing ReplyHeartbeatAck"))?;
+            Ok(PmReply::HeartbeatAck { term: r.term() })
+        }
         fb::PmReplyBody::ReplyUnavailable => Ok(PmReply::Unavailable),
         _ => Err(invalid("unknown PmControlReply.reply_type")),
     }
@@ -1068,6 +1450,7 @@ pub fn decode_control_request(buf: &[u8]) -> Result<PmControlRequest> {
         req.request_as_req_directory(),
         req.request_as_req_publish(),
         req.request_as_req_execute(),
+        req.request_as_req_heartbeat(),
     )?;
     Ok(PmControlRequest {
         deadline_ms: req.has_deadline().then(|| req.deadline_ms()),
@@ -1115,6 +1498,7 @@ pub fn decode_forward(buf: &[u8]) -> Result<PmForward> {
         fwd.request_as_req_directory(),
         fwd.request_as_req_publish(),
         fwd.request_as_req_execute(),
+        fwd.request_as_req_heartbeat(),
     )?;
     Ok(PmForward {
         cluster: fwd

@@ -821,3 +821,184 @@ async fn register_extent_rejects_same_id_from_new_epoch() {
     assert_eq!(response.error_code(), ErrorCode::EpochStale as u16);
     assert_eq!(store.get_replica_info(stream_id).unwrap().epoch, Epoch(1));
 }
+
+#[tokio::test]
+async fn managed_wal_writer_token_enforces_exact_ownership_on_all_append_paths() {
+    use common::types::{EntrySequence, TimestampType};
+    let store = ExtentNodeStore::new();
+    let sid = StreamId(77);
+    let cfg = StreamConfig {
+        stream_id: sid,
+        replication_factor: 1,
+        epoch: Epoch(1),
+        storage_class: StorageClass::S3,
+        timestamp_type: TimestampType::LogAppendTime,
+        policy: ExtentPolicy {
+            cache: 2,
+            min_capacity: 1024 * 1024,
+            max_capacity: 1024 * 1024,
+            scale_factor: 2,
+            enable_extent_pool: false,
+        },
+    };
+    let reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 1,
+                    extent_id: ExtentId(1),
+                    role: 0,
+                    start_offset: Offset(0),
+                    config: cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            )
+            .with_writer_token(5),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!reg.is_error_response());
+
+    // Absent (0), stale (4), and self-promoted (6) tokens must ALL fail with WriterFenced
+    // before mutating the stream or producer state!
+    for bad_token in [0u64, 4, 6] {
+        let resp = store
+            .handle_frame(
+                Frame::new(
+                    VariableHeader::Append {
+                        request_id: 10,
+                        stream_id: sid,
+                        epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence: EntrySequence::NONE,
+                    },
+                    Some(Bytes::from_static(b"bad")),
+                )
+                .with_writer_token(bad_token),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(resp.is_error_response(), "token {bad_token} must fail");
+        assert_eq!(resp.error_code(), ErrorCode::WriterFenced as u16);
+
+        let batch_resp = store
+            .handle_append_batch_inner(
+                &[Frame::new(
+                    VariableHeader::Append {
+                        request_id: 11,
+                        stream_id: sid,
+                        epoch: Epoch(1),
+                        offset_span: 1,
+                        timestamp_ms: 0,
+                        sequence: EntrySequence::NONE,
+                    },
+                    Some(Bytes::from_static(b"bad-batch")),
+                )
+                .with_writer_token(bad_token)],
+                None,
+            )
+            .await;
+        assert_eq!(batch_resp.len(), 1);
+        assert_eq!(batch_resp[0].error_code(), ErrorCode::WriterFenced as u16);
+    }
+
+    // Exact matching token (5) succeeds at offset 0 (proving rejected writes did not mutate!).
+    let ok = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 20,
+                    stream_id: sid,
+                    epoch: Epoch(1),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"good")),
+            )
+            .with_writer_token(5),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ok.is_error_response());
+    assert_eq!(ok.offset(), Offset(0));
+
+    // Regressing writer_token on a newer RegisterExtent epoch must be rejected.
+    let mut next_cfg = cfg;
+    next_cfg.epoch = Epoch(2);
+    let stale_reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 21,
+                    extent_id: ExtentId(2),
+                    role: 0,
+                    start_offset: Offset(1),
+                    config: next_cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            )
+            .with_writer_token(4),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(stale_reg.is_error_response());
+    assert_eq!(stale_reg.error_code(), ErrorCode::WriterFenced as u16);
+
+    // Advancing to epoch 2 with writer_token 6 fences old token 5 immediately!
+    let adv_reg = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::RegisterExtent {
+                    request_id: 22,
+                    extent_id: ExtentId(2),
+                    role: 0,
+                    start_offset: Offset(1),
+                    config: next_cfg,
+                    replica_addrs: Vec::new(),
+                    timestamp_floor_ms: 0,
+                    trim_offset: 0,
+                    producer_state: None,
+                },
+                None,
+            )
+            .with_writer_token(6),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!adv_reg.is_error_response());
+
+    let fenced_old = store
+        .handle_frame(
+            Frame::new(
+                VariableHeader::Append {
+                    request_id: 23,
+                    stream_id: sid,
+                    epoch: Epoch(2),
+                    offset_span: 1,
+                    timestamp_ms: 0,
+                    sequence: EntrySequence::NONE,
+                },
+                Some(Bytes::from_static(b"late-old")),
+            )
+            .with_writer_token(5),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fenced_old.error_code(), ErrorCode::WriterFenced as u16);
+}

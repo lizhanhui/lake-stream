@@ -1177,6 +1177,11 @@ fn apply_create_stream(
         producer_state: None,
         created_at_ms: ctx.now_ms,
         updated_at_ms: ctx.now_ms,
+        writer_token: cmd.writer_token(),
+        wal_data_loss: false,
+        last_fenced_prev_epoch: 0,
+        last_fenced_sealed_epoch: 0,
+        last_fenced_committed_end: 0,
     };
     ctx.put_stream(&stream, true);
 
@@ -1318,6 +1323,11 @@ fn apply_declare_stream(
         producer_state: None,
         created_at_ms: ctx.now_ms,
         updated_at_ms: ctx.now_ms,
+        writer_token: cmd.writer_token(),
+        wal_data_loss: false,
+        last_fenced_prev_epoch: 0,
+        last_fenced_sealed_epoch: 0,
+        last_fenced_committed_end: 0,
     };
     ctx.put_stream(&stream, true);
 
@@ -1435,6 +1445,7 @@ fn apply_allocate_initial_extent(
                 timestamp_floor_ms: 0,
                 trim_offset: stream.trim_offset,
                 producer_state: stream.producer_state.clone().filter(|v| !v.is_empty()),
+                writer_token: stream.writer_token,
             }),
         },
     ))
@@ -1675,6 +1686,28 @@ fn apply_bump_epoch_and_seal_allocate(
             },
         ));
     }
+    let wal_writer_token = cmd.wal_writer_token();
+    if wal_writer_token > 0 {
+        if stream.writer_token == 0 {
+            return Ok(RaftResponse::ErrInternal(format!(
+                "stream {sid} is not a managed WAL stream"
+            )));
+        }
+        if stream.wal_data_loss {
+            return Ok(RaftResponse::ErrInternal(format!(
+                "managed WAL stream {sid} has recorded data loss"
+            )));
+        }
+        if wal_writer_token <= stream.writer_token {
+            return Ok(RaftResponse::ErrWriterFenced {
+                stream_id: sid.0,
+                message: format!(
+                    "stale writer token {wal_writer_token} <= current {}",
+                    stream.writer_token
+                ),
+            });
+        }
+    }
 
     let mut schedule_attempt_id: Option<u64> = None;
     if let Some(raw) = cmd.schedule_guard() {
@@ -1778,6 +1811,15 @@ fn apply_bump_epoch_and_seal_allocate(
 
     let new_epoch = Epoch(expected_epoch.0 + 1);
     stream.epoch = new_epoch;
+    if wal_writer_token > 0 {
+        stream.writer_token = wal_writer_token;
+        stream.last_fenced_prev_epoch = expected_epoch.0;
+        stream.last_fenced_sealed_epoch = new_epoch.0;
+        stream.last_fenced_committed_end = effective_end_offset;
+    }
+    if cmd.wal_mark_data_loss() && stream.writer_token > 0 {
+        stream.wal_data_loss = true;
+    }
     stream.next_extent_id = stream.next_extent_id.max(max_reconciled_eid) + 1;
     stream.updated_at_ms = ctx.now_ms;
     let new_extent_id = ExtentId(stream.next_extent_id);
@@ -1842,6 +1884,7 @@ fn apply_bump_epoch_and_seal_allocate(
             timestamp_floor_ms,
             trim_offset: stream.trim_offset,
             producer_state: stream.producer_state.clone().filter(|v| !v.is_empty()),
+            writer_token: stream.writer_token,
         })
     });
 

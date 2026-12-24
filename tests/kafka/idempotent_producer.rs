@@ -754,7 +754,11 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
     )
     .await
     .unwrap();
-    let (_, _, saved) = meta.get_stream_epoch_bootstrap(wrap_sid).await.unwrap();
+    let saved = meta
+        .get_stream_epoch_bootstrap(wrap_sid)
+        .await
+        .unwrap()
+        .producer_state;
     assert!(saved.is_some());
 
     // (a) Corrupt CRC blob fails bump_epoch_and_seal_allocate!
@@ -816,7 +820,11 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
             ..
         }
     ));
-    let (_, _, cleared) = meta.get_stream_epoch_bootstrap(wrap_sid).await.unwrap();
+    let cleared = meta
+        .get_stream_epoch_bootstrap(wrap_sid)
+        .await
+        .unwrap()
+        .producer_state;
     assert!(
         cleared.is_none(),
         "IDP-002: truncate-to-empty snapshot must clear stream.producer_state to NULL"

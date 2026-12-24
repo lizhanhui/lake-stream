@@ -284,7 +284,8 @@ mod stream_gate_regressions {
                 &[],
                 &common::producer_state::ProducerStateUpdate::Preserve,
                 InitialActivation::Pending,
-                Some(&guard)
+                Some(&guard),
+                crate::metadata::types::WalFenceCommit::default(),
             )
             .await
             .is_err()
@@ -1796,6 +1797,7 @@ mod stream_gate_regressions {
                 StorageClass::S3,
                 &replicas,
                 true,
+                false,
             )
             .await
             .expect("ForceRepair must recover from the single surviving Secondary");
@@ -1863,6 +1865,7 @@ mod stream_gate_regressions {
                 StorageClass::S3,
                 &replicas,
                 true,
+                false,
             )
             .await
             .unwrap();
@@ -1897,6 +1900,7 @@ mod stream_gate_regressions {
                 StorageClass::S3,
                 &replicas,
                 true,
+                false,
             )
             .await
             .unwrap();
@@ -1905,6 +1909,25 @@ mod stream_gate_regressions {
         assert!(
             !res_flushed.data_loss,
             "metadata floor with 0 lost unflushed extents must report data_loss = false"
+        );
+
+        // Regression: managed WAL S3 stream with all-UnknownStream replicas MUST refuse
+        // silent AutoAllUnknownStream truncation (fail closed instead of losing WAL tail!).
+        let err = store
+            .resolve_committed_offset_with_replicas(
+                sid,
+                eid1,
+                0,
+                Epoch(1),
+                StorageClass::S3,
+                &replicas,
+                false,
+                true,
+            )
+            .await;
+        assert!(
+            err.is_err(),
+            "managed WAL S3 stream must fail closed on all-UnknownStream instead of silently truncating"
         );
 
         backend.shutdown().await;

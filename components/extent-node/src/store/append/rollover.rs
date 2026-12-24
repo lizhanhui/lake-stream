@@ -646,6 +646,7 @@ impl ExtentNodeStore {
                 replica_addrs,
                 timestamp_floor_ms,
                 trim_offset,
+                writer_token,
                 decoded_producer_state,
                 reply,
             } => {
@@ -664,6 +665,7 @@ impl ExtentNodeStore {
                     replica_addrs,
                     timestamp_floor_ms,
                     trim_offset,
+                    writer_token,
                     decoded_producer_state,
                 );
                 let _ = reply.send(frame);

@@ -49,11 +49,17 @@ pub(crate) struct Writer {
     progress: watch::Receiver<WalStatus>,
     bytes: Arc<Semaphore>,
     generation: u128,
-    epoch: i16,
+    writer_epoch: u64,
     last_seq: u64,
 }
 impl Writer {
-    pub(crate) fn new(wal: LakeWal, epoch: i16, fence: u64, seq: u64) -> Self {
+    pub(crate) fn new(
+        wal: LakeWal,
+        writer_epoch: u64,
+        producer_epoch: i16,
+        fence: u64,
+        seq: u64,
+    ) -> Self {
         let status = WalStatus {
             closed_reason: None,
             estimated_bytes: 0,
@@ -71,7 +77,7 @@ impl Writer {
         let generation = wal.config.generation;
         let events = observer.clone();
         tokio::spawn(async move {
-            let result = drain(wal, epoch, &mut rx, &events, &notify).await;
+            let result = drain(wal, writer_epoch, producer_epoch, &mut rx, &events, &notify).await;
             let reason = result.err().unwrap_or(WalError::Closed);
             // Publish before waking senders blocked on slots or byte permits.
             publish(&events, &notify, |s| s.closed_reason = Some(reason));
@@ -83,7 +89,7 @@ impl Writer {
             progress,
             bytes: Arc::new(Semaphore::new(16 << 20)),
             generation,
-            epoch,
+            writer_epoch,
             last_seq: seq,
         }
     }
@@ -118,6 +124,7 @@ fn is_sequence_rejection(result: &Result<u64>) -> bool {
 
 async fn drain(
     wal: LakeWal,
+    writer_epoch: u64,
     epoch: i16,
     rx: &mut mpsc::Receiver<Item>,
     events: &Observer,
@@ -126,6 +133,15 @@ async fn drain(
     use common::producer_state::NUM_BATCHES_TO_RETAIN as WINDOW;
     use futures_util::{StreamExt, stream::FuturesOrdered};
     use tokio::sync::oneshot;
+
+    // Gate all new appends and keepalives until writer AND compactor claims are verified.
+    if let Some(mut gate) = wal.write_gate.clone() {
+        while !*gate.borrow_and_update() {
+            if gate.changed().await.is_err() {
+                return Err(WalError::Closed);
+            }
+        }
+    }
 
     let mut requests = FuturesOrdered::new();
     let mut gate: Option<oneshot::Receiver<()>> = None;
@@ -213,7 +229,7 @@ async fn drain(
                     state.reserved = id;
                     (id, next)
                 };
-                let empty = codec::fence(wal.config.generation, epoch as u64);
+                let empty = codec::fence(wal.config.generation, writer_epoch);
                 log.append(id, epoch, sequence, vec![empty], None).await?;
                 sequence = next;
                 publish(events, notify, |s| s.last_flushed_wal_id = id);
@@ -262,7 +278,7 @@ impl WalWriter for Writer {
             .reserved
             .checked_add(1)
             .ok_or_else(|| invalid("WAL exhausted"))?;
-        let mut bytes = codec::encode(self.generation, self.epoch as u64, predicted, rows)?;
+        let mut bytes = codec::encode(self.generation, self.writer_epoch, predicted, rows)?;
         let seq = rows[0].seq;
         if seq <= self.last_seq {
             return Err(invalid("non-increasing batch sequence"));
@@ -292,7 +308,7 @@ impl WalWriter for Writer {
             .checked_add(1)
             .ok_or_else(|| invalid("WAL exhausted"))?;
         if id != predicted {
-            bytes = codec::encode(self.generation, self.epoch as u64, id, rows)?;
+            bytes = codec::encode(self.generation, self.writer_epoch, id, rows)?;
         }
         state.status.estimated_bytes += bytes.len();
         state.status.buffered_wal_entries_count += 1;

@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use bytes::Bytes;
 use common::config::{RaftPeerConfig, StreamManagerConfig};
 use common::errors::{InternalSnafu, StorageError};
 use common::producer_state::ProducerStateUpdate;
@@ -874,6 +873,7 @@ impl RaftMetadataBackend {
             nodes,
             epoch,
             initial_activation.is_ready(),
+            0,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::StreamCreated {
@@ -896,6 +896,7 @@ impl RaftMetadataBackend {
         storage_class: StorageClass,
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
+        writer_token: u64,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
         let cmd = build_cmd_declare_stream(
             self.stamp_now_ms(),
@@ -904,6 +905,7 @@ impl RaftMetadataBackend {
             storage_class,
             timestamp_type,
             policy,
+            writer_token,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::StreamDeclared {
@@ -1305,6 +1307,7 @@ impl RaftMetadataBackend {
             false,
             initial_activation,
             None,
+            crate::metadata::types::WalFenceCommit::default(),
         )
         .await
     }
@@ -1330,6 +1333,7 @@ impl RaftMetadataBackend {
             true,
             InitialActivation::Pending,
             None,
+            crate::metadata::types::WalFenceCommit::default(),
         )
         .await
     }
@@ -1349,6 +1353,7 @@ impl RaftMetadataBackend {
         require_unready: bool,
         initial_activation: InitialActivation,
         schedule: Option<&crate::metadata::schedule::CommitGuard>,
+        wal_fence: crate::metadata::types::WalFenceCommit,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         let cmd = build_cmd_bump_epoch_and_seal_allocate(
             self.stamp_now_ms(),
@@ -1368,6 +1373,7 @@ impl RaftMetadataBackend {
                 .transpose()
                 .map_err(crate::metadata::schedule::invalid)?
                 .as_deref(),
+            wal_fence,
         );
         let response = if schedule.is_some() {
             self.local_schedule_write(cmd).await?
@@ -1548,7 +1554,7 @@ impl RaftMetadataBackend {
     pub async fn get_stream_epoch_bootstrap(
         &self,
         stream_id: StreamId,
-    ) -> Result<(u64, u64, Option<Bytes>), StorageError> {
+    ) -> Result<crate::metadata::types::EpochBootstrap, StorageError> {
         self.read_linearizable(move |r| r.get_stream_epoch_bootstrap(stream_id))
             .await
     }
@@ -1557,8 +1563,8 @@ impl RaftMetadataBackend {
         &self,
         stream_id: StreamId,
     ) -> Result<(u64, u64), StorageError> {
-        let (ts, trim, _) = self.get_stream_epoch_bootstrap(stream_id).await?;
-        Ok((ts, trim))
+        let b = self.get_stream_epoch_bootstrap(stream_id).await?;
+        Ok((b.timestamp_floor_ms, b.trim_offset))
     }
 
     pub async fn seek_timestamp(
