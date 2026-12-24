@@ -20,6 +20,8 @@ listen = "127.0.0.1:7900"
 [metadata]
 backend = "mysql"
 cluster = "pm-dev"
+node_id = 1
+peer_addr = "127.0.0.1:7911"
 url_env = "PM_DATABASE_URL"
 lease_ms = 3000
 ```
@@ -64,8 +66,24 @@ synchronous write batch. Authoritative views require a successful `ReadIndex` ba
 One length-prefixed JSON request and response per TCP connection (unsigned 32-bit big-endian
 length). The [request and reply types](src/lib.rs) and [command types](../partition-api/src/control.rs) are internal.
 `View` returns the controller term and full catalog for reconciliation; `Map` returns the current
-layout and only published routes. On `Unavailable` or an ambiguous connection failure, try another
-configured PM candidate. No automatic forwarding. Read the current term before proposing work.
+layout and only published routes. Send any of the five control operations to any healthy PM
+`listen` address. Followers transparently forward requests to the leader. They never serve local
+catalog reads. Leadership changes can briefly return `Unavailable`; retry after election, keeping
+the command identity intact. Alternate control endpoints cover unreachable ingress nodes.
+
+In MySQL mode, configure a distinct stable nonzero `node_id` and reachable `peer_addr` per PM.
+The bound endpoint is published with the controller lease. Remote hints are cached for 200 ms;
+local execution always validates the process nonce and live lease. The V1 schema was edited in
+place for development. Start with a fresh PM schema; do not reuse or reset a live catalog.
+In Raft mode the existing consensus port also handles forwarding, with separate capacity for
+consensus traffic. Leadership comes from the current voter configuration and Raft metrics.
+
+The ingress uses up to four persistent forwarding connections and at most three attempts.
+Peers return replies or hints, never recursively forward. A timed envelope has `deadline_ms`
+(absolute Unix milliseconds) and `request`. Synchronize clocks. Untimed administrative messages
+receive a five-second ingress budget; deadlines over ten seconds ahead are rejected. Brokers
+allow up to 750 ms per endpoint within a two-second lookup budget. A retry does not grant more
+serving time. A timed-out command might have committed; do not assume rollback.
 Brokers use `Directory` to read the term, map and provisional assignments for the named PM cluster.
 `Publish` accepts a matching cluster and `Claim`, `Release` or `Ready`. Both use the same leader checks
 as administrative requests. See [broker configuration](../broker-kv/README.md).
@@ -134,4 +152,6 @@ retired source can still report its completed drain. Plan moves before stopping 
 `cargo test --locked -p partition-manager` exercises the OpenRaft storage contract, real loopback
 voters, leadership loss and RocksDB restart. Set `PM_TEST_URL` to a **new disposable schema** and
 run `cargo test --locked -p partition-manager mysql_failover -- --ignored` for the same assignment
-history across two SQL candidates. The test leaves its catalog in that schema.
+history across three SQL candidates. The test leaves its catalog in that schema. Both backends
+exercise all five control operations on follower sockets, then stop the leader and verify that
+the surviving follower serves the same endpoint without rewriting command terms or receipts.

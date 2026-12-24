@@ -179,3 +179,11 @@ pub enum ControlReply {
     Outcome(Outcome),
     Unavailable,
 }
+
+/// Absolute deadline shared across ingress and all PM peer attempts.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Timed<T> {
+    pub deadline_ms: u64,
+    pub request: T,
+}

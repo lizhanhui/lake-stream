@@ -1,0 +1,341 @@
+//! Ingress owns the retry budget. Peer requests execute locally or return a hint;
+//! receivers never start another forwarding chain.
+use crate::{Backend, Local, Peer, Reply, Request, Result, raft, wire};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Mutex, Semaphore},
+    task::JoinSet,
+    time::timeout,
+};
+
+// Not a valid length in the consensus protocol. Sent once per persistent connection.
+const FORWARD: u32 = 0x504d_4631;
+const MAX_HOPS: u8 = 3;
+const MAX_MS: u64 = 10_000;
+const REQUEST_LIMIT: usize = 1024 * 1024 + 4096;
+const REPLY_LIMIT: usize = 4 * 1024 * 1024;
+const LANES: usize = 4;
+
+#[derive(Serialize, Deserialize)]
+struct Forward {
+    cluster: String,
+    target: u64,
+    hop: u8,
+    deadline_ms: u64,
+    request: Request,
+}
+#[derive(Serialize, Deserialize)]
+enum Answer {
+    Done(Box<Reply>),
+    Hint(Peer),
+    Unavailable,
+}
+
+fn remaining(deadline: u64) -> Result<Duration> {
+    let now = partition_api::rpc::now_ms()?;
+    let ms = deadline.saturating_sub(now);
+    if ms == 0 || ms > MAX_MS {
+        return Err("invalid PM forwarding deadline".into());
+    }
+    Ok(Duration::from_millis(ms))
+}
+
+impl Local {
+    async fn leader(&self, fresh: bool) -> Result<Option<Peer>> {
+        match &self.backend {
+            Backend::Mysql(s) => s.leader(fresh).await,
+            Backend::Raft(s) => Ok(s.leader()),
+        }
+    }
+    fn invalidate(&self) {
+        if let Backend::Mysql(s) = &self.backend {
+            s.invalidate();
+        }
+    }
+    async fn forwarded(&self, f: Forward) -> Result<Answer> {
+        if f.cluster != self.cluster || f.target != self.peer.id || !(1..=MAX_HOPS).contains(&f.hop)
+        {
+            return Ok(Answer::Unavailable);
+        }
+        let budget = remaining(f.deadline_ms)?;
+        timeout(budget, async {
+            // The storage operations enforce the SQL lease or Raft authority even
+            // if the sender used a stale address or an election just started.
+            if let Ok(reply) = self.handle(f.request).await {
+                return Ok(Answer::Done(Box::new(reply)));
+            }
+            match self.leader(true).await? {
+                Some(peer) if peer != self.peer => Ok(Answer::Hint(peer)),
+                _ => Ok(Answer::Unavailable),
+            }
+        })
+        .await?
+    }
+}
+
+type Lane = Mutex<Option<(Peer, TcpStream)>>;
+#[derive(Default)]
+pub(crate) struct PmRequestRouter {
+    lanes: [Lane; LANES],
+    next: AtomicUsize,
+}
+impl PmRequestRouter {
+    async fn exchange(&self, peer: &Peer, msg: &Forward) -> Result<Answer> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % LANES;
+        // Prefer a free lane with a live connection. Bound fan-out and queueing.
+        let mut slot = match self.lanes.iter().find_map(|lane| {
+            lane.try_lock()
+                .ok()
+                .filter(|g| g.as_ref().is_some_and(|(p, _)| p == peer))
+        }) {
+            Some(g) => g,
+            None => self.lanes[start].lock().await,
+        };
+        // Take before awaiting I/O. Cancellation or framing failures must drop the
+        // socket rather than let the next request consume a late response.
+        let mut io = match slot.take() {
+            Some((p, io)) if p == *peer => io,
+            _ => {
+                let mut io = TcpStream::connect(&peer.addr).await?;
+                io.set_nodelay(true)?;
+                io.write_u32(FORWARD).await?;
+                io
+            }
+        };
+        remaining(msg.deadline_ms)?;
+        wire::send(&mut io, msg, REQUEST_LIMIT).await?;
+        let answer = wire::receive(&mut io, REPLY_LIMIT).await?;
+        *slot = Some((peer.clone(), io));
+        Ok(answer)
+    }
+
+    async fn route(&self, local: &Local, request: Request, deadline_ms: u64) -> Result<Reply> {
+        let mut next = local.leader(false).await?;
+        for hop in 1..=MAX_HOPS {
+            remaining(deadline_ms)?;
+            let Some(peer) = next.take() else {
+                return Ok(Reply::Unavailable);
+            };
+            if peer.id == local.peer.id || peer.addr == local.peer.addr {
+                if peer != local.peer {
+                    return Ok(Reply::Unavailable);
+                }
+                if let Ok(reply) = local.handle(request.clone()).await {
+                    return Ok(reply);
+                }
+            } else {
+                let msg = Forward {
+                    cluster: local.cluster.clone(),
+                    target: peer.id,
+                    hop,
+                    deadline_ms,
+                    request: request.clone(),
+                };
+                match self.exchange(&peer, &msg).await {
+                    Ok(Answer::Done(reply)) => return Ok(*reply),
+                    Ok(Answer::Hint(hint)) if hint != peer => {
+                        local.invalidate();
+                        // A peer may have observed an election before our metrics
+                        // caught up. Never dial an address supplied only by a hint.
+                        next = match &local.backend {
+                            Backend::Raft(store) => store.member(&hint),
+                            Backend::Mysql(store) => store.leader(true).await?,
+                        };
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            local.invalidate();
+            next = local.leader(true).await?;
+        }
+        Ok(Reply::Unavailable)
+    }
+
+    pub(crate) async fn dispatch(
+        &self,
+        local: &Local,
+        request: Request,
+        deadline_ms: u64,
+    ) -> Reply {
+        let Ok(budget) = remaining(deadline_ms) else {
+            return Reply::Unavailable;
+        };
+        match timeout(budget, self.route(local, request, deadline_ms)).await {
+            Ok(Ok(reply)) => reply,
+            _ => {
+                local.invalidate();
+                Reply::Unavailable
+            }
+        }
+    }
+}
+
+async fn connection(mut io: TcpStream, local: Weak<Local>, slots: Arc<Semaphore>) -> Result<()> {
+    let first = timeout(Duration::from_secs(2), io.read_u32()).await??;
+    if first != FORWARD {
+        let local = local.upgrade().ok_or("PM stopped")?;
+        if let Backend::Raft(store) = &local.backend {
+            timeout(
+                Duration::from_secs(10),
+                raft::network::handle(
+                    store.node.clone(),
+                    io,
+                    &local.cluster,
+                    local.peer.id,
+                    first as usize,
+                ),
+            )
+            .await??;
+        }
+        return Ok(());
+    }
+    // Idle forwarded sockets must never monopolize the consensus listener.
+    let _permit = slots.try_acquire()?;
+    io.set_nodelay(true)?;
+    loop {
+        let msg = timeout(
+            Duration::from_secs(15),
+            wire::receive::<Forward>(&mut io, REQUEST_LIMIT),
+        )
+        .await??;
+        let local = local.upgrade().ok_or("PM stopped")?;
+        let reply = local.forwarded(msg).await.unwrap_or(Answer::Unavailable);
+        timeout(
+            Duration::from_secs(2),
+            wire::send(&mut io, &reply, REPLY_LIMIT),
+        )
+        .await??;
+    }
+}
+
+pub(crate) async fn listen(socket: TcpListener, local: Weak<Local>) {
+    let slots = Arc::new(Semaphore::new(32));
+    let mut jobs = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = jobs.join_next() => {},
+            incoming=socket.accept(), if jobs.len()<96 => {
+                match incoming {
+                    Ok((io,_))=>{jobs.spawn(connection(io,local.clone(),slots.clone()));}
+                    Err(_)=>tokio::time::sleep(Duration::from_millis(100)).await,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Manager};
+    use partition_api::rpc::now_ms;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn invalid_peer_frames_do_not_execute_or_recurse() {
+        let dir = tempfile::tempdir().unwrap();
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let pm = Manager::start(Config::Raft {
+            cluster: "guard".into(),
+            node_id: 1,
+            peers: vec![Peer {
+                id: 1,
+                addr: addr.to_string(),
+            }],
+            data_dir: dir.path().into(),
+            bootstrap: true,
+        })
+        .await
+        .unwrap();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_u32(FORWARD).await.unwrap();
+        let end = now_ms().unwrap() + 3000;
+        for (cluster, target, hop, deadline_ms) in [
+            ("other", 1, 1, end),
+            ("guard", 2, 1, end),
+            ("guard", 1, 0, end),
+            ("guard", 1, MAX_HOPS + 1, end),
+            ("guard", 1, 1, 0),
+        ] {
+            let f = Forward {
+                cluster: cluster.into(),
+                target,
+                hop,
+                deadline_ms,
+                request: Request::Map,
+            };
+            wire::send(&mut stream, &f, REQUEST_LIMIT).await.unwrap();
+            let answer: Answer = wire::receive(&mut stream, REPLY_LIMIT).await.unwrap();
+            assert!(matches!(answer, Answer::Unavailable));
+        }
+        pm.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_exchange_reuses_stream_and_discards_cancelled_reply() {
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = Peer {
+            id: 2,
+            addr: socket.local_addr().unwrap().to_string(),
+        };
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut io, _) = socket.accept().await.unwrap();
+            assert_eq!(io.read_u32().await.unwrap(), FORWARD);
+            let _: Forward = wire::receive(&mut io, REQUEST_LIMIT).await.unwrap();
+            wire::send(&mut io, &Answer::Unavailable, REPLY_LIMIT)
+                .await
+                .unwrap();
+            let _: Forward = wire::receive(&mut io, REQUEST_LIMIT).await.unwrap();
+            sent.send(()).unwrap();
+            let (mut fresh, _) = socket.accept().await.unwrap();
+            assert_eq!(fresh.read_u32().await.unwrap(), FORWARD);
+            let _: Forward = wire::receive(&mut fresh, REQUEST_LIMIT).await.unwrap();
+            wire::send(
+                &mut fresh,
+                &Answer::Done(Box::new(Reply::Outcome(Ok(3)))),
+                REPLY_LIMIT,
+            )
+            .await
+            .unwrap();
+        });
+        let router = PmRequestRouter::default();
+        let msg = Forward {
+            cluster: "test".into(),
+            target: 2,
+            hop: 1,
+            deadline_ms: now_ms().unwrap() + 5000,
+            request: Request::Map,
+        };
+        timeout(Duration::from_secs(5), async {
+            assert!(matches!(
+                router.exchange(&peer, &msg).await.unwrap(),
+                Answer::Unavailable
+            ));
+            tokio::select! {
+                done=received=>done.unwrap(),
+                _=router.exchange(&peer,&msg)=>panic!("expected pending reply"),
+            }
+            let Answer::Done(reply) = router.exchange(&peer, &msg).await.unwrap() else {
+                panic!("missing reply")
+            };
+            assert!(matches!(*reply, Reply::Outcome(Ok(3))));
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+}

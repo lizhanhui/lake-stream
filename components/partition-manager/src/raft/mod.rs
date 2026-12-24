@@ -1,11 +1,11 @@
 mod log;
-mod network;
+pub(crate) mod network;
 mod state;
 use crate::{Command, Outcome, Result, View};
 use openraft::{SnapshotPolicy, async_runtime::WatchReceiver, raft::ReadPolicy};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::net::TcpListener;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
@@ -21,11 +21,11 @@ openraft::declare_raft_types!(pub C:
     D=Command, R=Outcome, NodeId=u64, Node=Peer,
     LeaderId=openraft::impls::leader_id_std::LeaderId<u64,u64>,
 );
-type Node = openraft::Raft<C, state::Machine>;
+pub(crate) type Node = openraft::Raft<C, state::Machine>;
 pub struct Store {
-    node: Node,
+    pub(crate) node: Node,
     machine: state::Machine,
-    listener: JoinHandle<()>,
+    members: BTreeMap<u64, Peer>,
 }
 impl Store {
     pub async fn start(
@@ -34,7 +34,7 @@ impl Store {
         peers: Vec<Peer>,
         dir: PathBuf,
         bootstrap: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, TcpListener)> {
         let mut members = BTreeMap::new();
         let mut addresses = std::collections::BTreeSet::new();
         for peer in peers {
@@ -85,16 +85,24 @@ impl Store {
             machine.clone(),
         )
         .await?;
-        let listener = tokio::spawn(network::listen(socket, node.clone(), cluster, id));
-        let store = Self {
-            node,
-            machine,
-            listener,
-        };
-        if bootstrap && !store.node.is_initialized().await? {
-            store.node.initialize(members).await?;
+        if bootstrap && !node.is_initialized().await? {
+            node.initialize(members.clone()).await?;
         }
-        Ok(store)
+        Ok((
+            Self {
+                node,
+                machine,
+                members,
+            },
+            socket,
+        ))
+    }
+    pub fn leader(&self) -> Option<Peer> {
+        let id = self.node.metrics().borrow_watched().current_leader?;
+        self.members.get(&id).cloned()
+    }
+    pub fn member(&self, hint: &Peer) -> Option<Peer> {
+        self.members.get(&hint.id).filter(|p| *p == hint).cloned()
     }
     pub async fn view(&self) -> Result<View> {
         let term = self.node.metrics().borrow_watched().current_term;
@@ -109,13 +117,7 @@ impl Store {
         Ok(self.node.client_write(cmd).await?.data)
     }
     pub async fn stop(&self) -> Result<()> {
-        self.listener.abort();
         self.node.shutdown().await?;
         Ok(())
-    }
-}
-impl Drop for Store {
-    fn drop(&mut self) {
-        self.listener.abort();
     }
 }

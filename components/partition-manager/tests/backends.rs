@@ -266,19 +266,18 @@ async fn leader(nodes: &[Manager]) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires a disposable empty MySQL schema in PM_TEST_URL"]
 async fn mysql_failover() {
-    let cfg = Config::Mysql {
+    let cfg = |node_id| Config::Mysql {
+        node_id,
+        peer_addr: "127.0.0.1:0".into(),
         cluster: "conformance".into(),
         url_env: "PM_TEST_URL".into(),
         lease_ms: 900,
     };
-    let first = Manager::start(cfg.clone()).await.unwrap();
-    let second = Manager::start(cfg).await.unwrap();
-    assert!(second.view().await.is_err());
-    let old = prepare(&first).await;
-    first.stop().await.unwrap();
-    leader(std::slice::from_ref(&second)).await;
-    resume(&second, old).await;
-    second.stop().await.unwrap();
+    let mut nodes = vec![];
+    for id in 1..=3 {
+        nodes.push(Manager::start(cfg(id)).await.unwrap());
+    }
+    through_followers(nodes).await;
 }
 
 fn configs(dir: &std::path::Path, n: u64) -> Vec<Config> {
@@ -311,15 +310,7 @@ async fn raft_failover() {
     for cfg in configs(dir.path(), 3).into_iter().rev() {
         nodes.push(Manager::start(cfg).await.unwrap());
     }
-    let index = leader(&nodes).await;
-    let old = prepare(&nodes[index]).await;
-    assert!(nodes[(index + 1) % 3].view().await.is_err());
-    nodes.remove(index).stop().await.unwrap();
-    let index = leader(&nodes).await;
-    resume(&nodes[index], old).await;
-    for pm in nodes {
-        pm.stop().await.unwrap();
-    }
+    through_followers(nodes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -335,4 +326,199 @@ async fn rocks_reopen_with_pending_operation() {
     leader(std::slice::from_ref(&pm)).await;
     resume(&pm, old).await;
     pm.stop().await.unwrap();
+}
+
+// Bind control listeners only on followers. The client never learns a leader address.
+struct Ingress {
+    addr: std::net::SocketAddr,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+impl Drop for Ingress {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+impl Ingress {
+    async fn start(pm: std::sync::Arc<Manager>) -> Self {
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self {
+            addr: socket.local_addr().unwrap(),
+            task: tokio::spawn(serve(socket, pm)),
+        }
+    }
+    async fn call(&self, request: Request, expired: bool) -> Reply {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let deadline_ms = if expired {
+            0
+        } else {
+            partition_api::rpc::now_ms().unwrap() + 2000
+        };
+        let frame = serde_json::to_vec(&Timed {
+            deadline_ms,
+            request,
+        })
+        .unwrap();
+        timeout(Duration::from_secs(3), async {
+            let mut io = tokio::net::TcpStream::connect(self.addr).await.unwrap();
+            io.write_u32(frame.len() as u32).await.unwrap();
+            io.write_all(&frame).await.unwrap();
+            let n = io.read_u32().await.unwrap() as usize;
+            assert!(n <= 4 * 1024 * 1024);
+            let mut data = vec![0; n];
+            io.read_exact(&mut data).await.unwrap();
+            serde_json::from_slice(&data).unwrap()
+        })
+        .await
+        .unwrap()
+    }
+    async fn view(&self, after: u64) -> View {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Reply::View(v) = self.call(Request::View, false).await
+                    && v.term > after
+                {
+                    return v;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("same PM endpoint did not recover")
+    }
+    async fn check_reads(&self, term: u64, revision: u64) {
+        let Reply::Map(map) = self.call(Request::Map, false).await else {
+            panic!("map unavailable")
+        };
+        let Reply::Directory(d) = self
+            .call(
+                Request::Directory {
+                    cluster: "conformance".into(),
+                },
+                false,
+            )
+            .await
+        else {
+            panic!("directory unavailable")
+        };
+        assert_eq!(map, d.map);
+        assert_eq!(map.revision, revision);
+        assert_eq!(d.term, term);
+        assert!(matches!(
+            self.call(
+                Request::Directory {
+                    cluster: "foreign".into()
+                },
+                false
+            )
+            .await,
+            Reply::Unavailable
+        ));
+    }
+}
+
+async fn through_followers(mut nodes: Vec<Manager>) {
+    use std::sync::Arc;
+    let index = leader(&nodes).await;
+    let original = nodes.remove(index);
+    let old = prepare(&original).await;
+    let mut followers = vec![];
+    for node in nodes {
+        assert!(node.view().await.is_err());
+        let node = Arc::new(node);
+        let ingress = Ingress::start(node.clone()).await;
+        let view = ingress.view(0).await;
+        assert_eq!(view.term, old);
+        ingress.check_reads(old, 3).await;
+        let execute = Request::Execute(command(old, 2, assign()));
+        assert!(matches!(
+            ingress.call(execute.clone(), true).await,
+            Reply::Unavailable
+        ));
+        assert!(matches!(
+            ingress.call(execute, false).await,
+            Reply::Outcome(Ok(3))
+        ));
+        let wrong = Change::Claim {
+            partition: PartitionId(11),
+            operation: Uuid::new_v4(),
+            session: Uuid::new_v4(),
+            incarnation: Uuid::from_u128(44),
+        };
+        let publish = Request::Publish {
+            cluster: "conformance".into(),
+            command: command(old, 3, wrong),
+        };
+        assert!(matches!(
+            ingress.call(publish, false).await,
+            Reply::Outcome(Err(Rejection::StaleAssignment))
+        ));
+        followers.push((node, ingress));
+    }
+    original.stop().await.unwrap();
+    let term = followers[0].1.view(old).await.term;
+    let leader_idx = usize::from(followers[0].0.view().await.is_err());
+    let (new_leader, _) = followers.remove(leader_idx);
+    let (follower, ingress) = followers.pop().unwrap();
+    assert!(follower.view().await.is_err());
+    assert_eq!(ingress.view(old).await.term, term);
+    ingress.check_reads(term, 3).await;
+    assert!(matches!(
+        ingress
+            .call(Request::Execute(command(old, 2, assign())), false)
+            .await,
+        Reply::Outcome(Err(Rejection::StaleTerm))
+    ));
+    resume(&new_leader, old).await;
+    let partition = PartitionId(10);
+    let incarnation = Uuid::from_u128(44);
+    let assign = command(
+        term,
+        10,
+        Change::Assign {
+            partition,
+            expected_epoch: 0,
+            server_id: 7,
+            incarnation,
+        },
+    );
+    let operation = assign.request;
+    let write = Request::Execute(assign);
+    assert!(matches!(
+        ingress.call(write.clone(), true).await,
+        Reply::Unavailable
+    ));
+    ingress.check_reads(term, 10).await;
+    assert!(matches!(
+        ingress.call(write, false).await,
+        Reply::Outcome(Ok(11))
+    ));
+    let session = Uuid::new_v4();
+    let claim = Request::Publish {
+        cluster: "conformance".into(),
+        command: command(
+            term,
+            11,
+            Change::Claim {
+                partition,
+                operation,
+                session,
+                incarnation,
+            },
+        ),
+    };
+    for _ in 0..2 {
+        assert!(matches!(
+            ingress.call(claim.clone(), false).await,
+            Reply::Outcome(Ok(12))
+        ));
+    }
+    ingress.check_reads(term, 12).await;
+    assert_eq!(
+        new_leader.view().await.unwrap().catalog.pending[&10].session,
+        Some(session)
+    );
+    assert!(follower.view().await.is_err());
+    drop(ingress);
+    follower.stop().await.unwrap();
+    new_leader.stop().await.unwrap();
 }
