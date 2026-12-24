@@ -41,8 +41,7 @@ use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use crate::helpers::{
-    RawMqttClient, TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, UnifiedTestCluster,
-    ensure_test_ps_rpc_key,
+    RawMqttClient, TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, UnifiedTestCluster, ensure_test_ps_rpc_key,
 };
 use crate::support;
 
@@ -107,21 +106,17 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
         Some(Packet::ConnAck(_))
     ));
 
-    for (idx, topic) in ["alpha/warm", "factory/warm", "ret/warm"].iter().enumerate() {
+    for (idx, topic) in ["alpha/warm", "factory/warm", "ret/warm"]
+        .iter()
+        .enumerate()
+    {
         assert!(
             pub_qos1_retained(&mut p1, idx as u16 + 1, topic, "init")
                 .await
                 .reason_code
                 < 0x80
         );
-        assert!(
-            b2.mqtt
-                .retained_store()
-                .get(topic)
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(b2.mqtt.retained_store().get(topic).await.unwrap().is_some());
     }
 
     // Record PM map refresh counts after warmup -> subsequent warm operations must do 0 PM calls!
@@ -164,8 +159,22 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
                 .reason_code
                 < 0x80
         );
-        assert!(b2.mqtt.retained_store().get(&t_local).await.unwrap().is_some());
-        assert!(b1.mqtt.retained_store().get(&t_remote).await.unwrap().is_some());
+        assert!(
+            b2.mqtt
+                .retained_store()
+                .get(&t_local)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            b1.mqtt
+                .retained_store()
+                .get(&t_remote)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     let b1_rm = b1.ctx.kv.as_ref().unwrap().router_metrics().unwrap();
@@ -199,7 +208,8 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
             let mut acked = Vec::new();
             for seq in 0..10u16 {
                 let val = format!("w{w}-s{seq}");
-                let ack = pub_qos1_retained(&mut c, seq + 1, "factory/hot-topic", val.clone()).await;
+                let ack =
+                    pub_qos1_retained(&mut c, seq + 1, "factory/hot-topic", val.clone()).await;
                 assert!(
                     ack.reason_code < 0x80,
                     "concurrent hot-topic write failed: {ack:?}"
@@ -328,8 +338,18 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         let v1 = format!("a-val-{i}");
         let t3 = format!("ret/item-{i}");
         let v3 = format!("r-val-{i}");
-        assert!(pub_qos1_retained(&mut cli, i + 1, &t1, v1.clone()).await.reason_code < 0x80);
-        assert!(pub_qos1_retained(&mut cli, i + 100, &t3, v3.clone()).await.reason_code < 0x80);
+        assert!(
+            pub_qos1_retained(&mut cli, i + 1, &t1, v1.clone())
+                .await
+                .reason_code
+                < 0x80
+        );
+        assert!(
+            pub_qos1_retained(&mut cli, i + 100, &t3, v3.clone())
+                .await
+                .reason_code
+                < 0x80
+        );
         ledger.insert(t1, v1);
         ledger.insert(t3, v3);
     }
@@ -382,7 +402,9 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         .plan(&view.catalog, &loads, t0 + Duration::from_secs(1))
         .expect("sustained overload must trigger whole-range BeginMove");
     let moved_pid = match &change {
-        Change::BeginMove { partition, target, .. } => {
+        Change::BeginMove {
+            partition, target, ..
+        } => {
             assert_eq!(*target, cluster.ps_servers[1].id);
             partition.0
         }

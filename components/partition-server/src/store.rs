@@ -77,7 +77,9 @@ impl<'a> PendingGuard<'a> {
 
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
-        self.metrics.pending_requests.fetch_sub(1, Ordering::Relaxed);
+        self.metrics
+            .pending_requests
+            .fetch_sub(1, Ordering::Relaxed);
         if self.bytes > 0 {
             self.metrics
                 .pending_queue_bytes
@@ -378,7 +380,10 @@ async fn run_group_commit_loop(
             let mut receipt_val = BytesMut::with_capacity(40);
             receipt_val.extend_from_slice(&req.prepared.digest);
             receipt_val.put_u64(revision);
-            staged_receipts.insert(req.prepared.receipt.clone(), (req.prepared.digest, revision));
+            staged_receipts.insert(
+                req.prepared.receipt.clone(),
+                (req.prepared.digest, revision),
+            );
             merged_batch.put_bytes(req.prepared.receipt, receipt_val.freeze());
             waiters.push((req.reply, revision, req.batch_bytes));
         }
@@ -670,7 +675,9 @@ impl Partition for PartitionStore {
             .zip(&prepared.keys)
             .map(|(op, k)| (k.len() + op.value.as_ref().map_or(0, Bytes::len)) as u64)
             .sum();
-        let wal_delta_bytes = 26 + prepared.receipt.len() + 40
+        let wal_delta_bytes = 26
+            + prepared.receipt.len()
+            + 40
             + ops
                 .iter()
                 .zip(&prepared.keys)

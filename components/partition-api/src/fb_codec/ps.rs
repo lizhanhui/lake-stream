@@ -1,5 +1,6 @@
 //! FlatBuffers encoder/decoder for PS data-plane [`Request`] and [`Reply`].
 
+use bytes::Bytes;
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use crate::fb::lake_stream::partition as fb;
@@ -29,9 +30,27 @@ fn encode_record<'a>(fbb: &mut FlatBufferBuilder<'a>, r: &Record) -> WIPOffset<f
     )
 }
 
-fn decode_record(r: fb::Record<'_>) -> Record {
+fn decode_payload_bytes(
+    backing: Option<&Bytes>,
+    vec: Option<flatbuffers::Vector<'_, u8>>,
+) -> Bytes {
+    match vec {
+        Some(v) => {
+            let slice = v.bytes();
+            if let Some(buf) = backing
+                && slice.len().saturating_mul(2) >= buf.len()
+            {
+                return buf.slice_ref(slice);
+            }
+            Bytes::copy_from_slice(slice)
+        }
+        None => Bytes::new(),
+    }
+}
+
+fn decode_record(r: fb::Record<'_>, backing: Option<&Bytes>) -> Record {
     Record {
-        value: decode_bytes(r.value()),
+        value: decode_payload_bytes(backing, r.value()),
         revision: r.revision(),
         expires_at_ms: r.has_expires_at().then(|| r.expires_at_ms()),
     }
@@ -62,7 +81,7 @@ fn encode_mutation<'a>(
     )
 }
 
-fn decode_mutation(m: fb::Mutation<'_>) -> Result<Mutation> {
+fn decode_mutation(m: fb::Mutation<'_>, backing: Option<&Bytes>) -> Result<Mutation> {
     let key = decode_key(m.key().ok_or_else(|| invalid("missing Mutation.key"))?)?;
     let condition = match m.condition_kind() {
         fb::ConditionKind::Any => Condition::Any,
@@ -70,7 +89,9 @@ fn decode_mutation(m: fb::Mutation<'_>) -> Result<Mutation> {
         fb::ConditionKind::Revision => Condition::Revision(m.condition_revision()),
         _ => return Err(invalid("unknown Mutation.condition_kind")),
     };
-    let value = m.has_value().then(|| decode_bytes(m.value()));
+    let value = m
+        .has_value()
+        .then(|| decode_payload_bytes(backing, m.value()));
     let expires_at_ms = m.has_expires_at().then(|| m.expires_at_ms());
     Ok(Mutation {
         key,
@@ -335,8 +356,43 @@ fn decode_error(err: fb::PsError<'_>) -> Result<Error> {
     Ok(out)
 }
 
-pub fn encode_request(req: &Request) -> Vec<u8> {
-    let mut fbb = FlatBufferBuilder::with_capacity(256);
+fn estimate_request_capacity(req: &Request) -> usize {
+    let base = 320
+        + req
+            .assignment
+            .range
+            .lower
+            .as_ref()
+            .map_or(0, |k| k.key.len())
+        + req
+            .assignment
+            .range
+            .upper
+            .as_ref()
+            .map_or(0, |k| k.key.len());
+    let op_bytes = match &req.op {
+        Operation::Get(k) => 64 + k.partition.key.len() + k.row.len(),
+        Operation::MultiGet { keys, .. } => keys
+            .iter()
+            .map(|k| 64 + k.partition.key.len() + k.row.len())
+            .sum(),
+        Operation::Write { ops, .. } => ops
+            .iter()
+            .map(|m| {
+                96 + m.key.partition.key.len()
+                    + m.key.row.len()
+                    + m.value.as_ref().map_or(0, Bytes::len)
+            })
+            .sum(),
+        Operation::Scan { .. } => 256,
+    };
+    // Include >= 128 bytes of leading headroom so the 36-byte `[len][hmac]` frame header
+    // fits in-place ahead of `head` with zero reallocation or copy.
+    base + op_bytes + 128
+}
+
+pub fn encode_request_collapsed(req: &Request) -> (Vec<u8>, usize) {
+    let mut fbb = FlatBufferBuilder::with_capacity(estimate_request_capacity(req));
     let exchange = encode_uuid(&mut fbb, &req.exchange);
     let assignment = encode_assignment(&mut fbb, &req.assignment);
     let (op_type, op) = match &req.op {
@@ -408,10 +464,23 @@ pub fn encode_request(req: &Request) -> Vec<u8> {
         },
     );
     fbb.finish(root, Some("LPKV"));
-    fbb.finished_data().to_vec()
+    fbb.collapse()
+}
+
+pub fn encode_request(req: &Request) -> Vec<u8> {
+    let (buf, head) = encode_request_collapsed(req);
+    buf[head..].to_vec()
 }
 
 pub fn decode_request(buf: &[u8]) -> Result<Request> {
+    decode_request_inner(buf, None)
+}
+
+pub fn decode_request_bytes(buf: Bytes) -> Result<Request> {
+    decode_request_inner(&buf, Some(&buf))
+}
+
+fn decode_request_inner(buf: &[u8], backing: Option<&Bytes>) -> Result<Request> {
     let req = flatbuffers::root::<fb::PsRequest<'_>>(buf)
         .map_err(|_| invalid("invalid FlatBuffers PsRequest"))?;
     let exchange = decode_uuid(req.exchange())?;
@@ -447,7 +516,11 @@ pub fn decode_request(buf: &[u8]) -> Result<Request> {
             let id = decode_uuid(op.id())?;
             let ops = op
                 .ops()
-                .map(|vec| vec.iter().map(decode_mutation).collect::<Result<Vec<_>>>())
+                .map(|vec| {
+                    vec.iter()
+                        .map(|m| decode_mutation(m, backing))
+                        .collect::<Result<Vec<_>>>()
+                })
                 .transpose()?
                 .unwrap_or_default();
             Operation::Write { id, ops }
@@ -482,8 +555,30 @@ pub fn decode_request(buf: &[u8]) -> Result<Request> {
     })
 }
 
-pub fn encode_reply(reply: &Reply) -> Vec<u8> {
-    let mut fbb = FlatBufferBuilder::with_capacity(256);
+fn estimate_reply_capacity(reply: &Reply) -> usize {
+    let body = match &reply.result {
+        Ok(Response::Record(Some(r))) => 160 + r.value.len(),
+        Ok(Response::Record(None)) | Ok(Response::Revision(_)) => 160,
+        Ok(Response::Records(recs)) => {
+            160 + recs
+                .iter()
+                .map(|o| 64 + o.as_ref().map_or(0, |r| r.value.len()))
+                .sum::<usize>()
+        }
+        Ok(Response::Page(page)) => {
+            256 + page
+                .rows
+                .iter()
+                .map(|(k, r)| 96 + k.partition.key.len() + k.row.len() + r.value.len())
+                .sum::<usize>()
+        }
+        Err(_) => 256,
+    };
+    body + 128
+}
+
+pub fn encode_reply_collapsed(reply: &Reply) -> (Vec<u8>, usize) {
+    let mut fbb = FlatBufferBuilder::with_capacity(estimate_reply_capacity(reply));
     let exchange = encode_uuid(&mut fbb, &reply.exchange);
     let (ok, response_type, response, error) = match &reply.result {
         Ok(resp) => {
@@ -590,10 +685,23 @@ pub fn encode_reply(reply: &Reply) -> Vec<u8> {
         },
     );
     fbb.finish(root, Some("LPKV"));
-    fbb.finished_data().to_vec()
+    fbb.collapse()
+}
+
+pub fn encode_reply(reply: &Reply) -> Vec<u8> {
+    let (buf, head) = encode_reply_collapsed(reply);
+    buf[head..].to_vec()
 }
 
 pub fn decode_reply(buf: &[u8]) -> Result<Reply> {
+    decode_reply_inner(buf, None)
+}
+
+pub fn decode_reply_bytes(buf: Bytes) -> Result<Reply> {
+    decode_reply_inner(&buf, Some(&buf))
+}
+
+fn decode_reply_inner(buf: &[u8], backing: Option<&Bytes>) -> Result<Reply> {
     let reply = flatbuffers::root::<fb::PsReply<'_>>(buf)
         .map_err(|_| invalid("invalid FlatBuffers PsReply"))?;
     let exchange = decode_uuid(reply.exchange())?;
@@ -607,6 +715,7 @@ pub fn decode_reply(buf: &[u8]) -> Result<Reply> {
                     Some(decode_record(
                         r.record()
                             .ok_or_else(|| invalid("missing RespRecord.record"))?,
+                        backing,
                     ))
                 } else {
                     None
@@ -623,9 +732,12 @@ pub fn decode_reply(buf: &[u8]) -> Result<Reply> {
                         vec.iter()
                             .map(|opt| {
                                 if opt.present() {
-                                    Ok(Some(decode_record(opt.record().ok_or_else(|| {
-                                        invalid("missing OptionalRecord.record")
-                                    })?)))
+                                    Ok(Some(decode_record(
+                                        opt.record().ok_or_else(|| {
+                                            invalid("missing OptionalRecord.record")
+                                        })?,
+                                        backing,
+                                    )))
                                 } else {
                                     Ok(None)
                                 }
@@ -658,6 +770,7 @@ pub fn decode_reply(buf: &[u8]) -> Result<Reply> {
                                 let rec = decode_record(
                                     kr.record()
                                         .ok_or_else(|| invalid("missing KeyRecord.record"))?,
+                                    backing,
                                 );
                                 Ok((k, rec))
                             })

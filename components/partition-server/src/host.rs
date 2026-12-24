@@ -327,26 +327,34 @@ impl PartitionServer {
                 self.0.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        self.metrics.active_rpc_tasks.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .active_rpc_tasks
+            .fetch_add(1, Ordering::Relaxed);
         let _guard = TaskGuard(&self.metrics.active_rpc_tasks);
         let _ = io.set_nodelay(true);
         let (reader, mut writer) = io.into_split();
         let mut reader = BufReader::with_capacity(64 * 1024, reader);
-        let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(512);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<bytes::Bytes>(512);
         let writer_task = tokio::spawn(async move {
             let mut batch = Vec::with_capacity(64 * 1024);
             while let Some(first) = reply_rx.recv().await {
-                batch.clear();
-                batch.extend_from_slice(&first);
-                // Coalesce any already-queued replies into a single write syscall (0us linger).
-                while batch.len() < 256 * 1024 {
-                    match reply_rx.try_recv() {
-                        Ok(next) => batch.extend_from_slice(&next),
-                        Err(_) => break,
+                // Zero-copy direct write when no second frame is queued; coalesce otherwise.
+                let write_res = match reply_rx.try_recv() {
+                    Err(_) => timeout(Duration::from_secs(5), writer.write_all(&first)).await,
+                    Ok(second) => {
+                        batch.clear();
+                        batch.extend_from_slice(&first);
+                        batch.extend_from_slice(&second);
+                        while batch.len() < 256 * 1024 {
+                            match reply_rx.try_recv() {
+                                Ok(next) => batch.extend_from_slice(&next),
+                                Err(_) => break,
+                            }
+                        }
+                        timeout(Duration::from_secs(5), writer.write_all(&batch)).await
                     }
-                }
-                if timeout(Duration::from_secs(5), writer.write_all(&batch))
-                    .await
+                };
+                if write_res
                     .map_err(|_| ())
                     .and_then(|r| r.map_err(|_| ()))
                     .is_err()
@@ -360,15 +368,15 @@ impl PartitionServer {
         let mut res = Ok(());
         while !self.slots.is_closed() {
             while in_flight.try_join_next().is_some() {}
-            let req = match timeout(Duration::from_secs(30), auth.receive_request(&mut reader)).await
-            {
-                Ok(Ok(req)) => req,
-                Ok(Err(e)) => {
-                    res = Err(e);
-                    break;
-                }
-                Err(_) => break,
-            };
+            let req =
+                match timeout(Duration::from_secs(30), auth.receive_request(&mut reader)).await {
+                    Ok(Ok(req)) => req,
+                    Ok(Err(e)) => {
+                        res = Err(e);
+                        break;
+                    }
+                    Err(_) => break,
+                };
             // Fast path: inline point `Get` reads directly on the connection reader task
             // (eliminating per-read task spawn + cross-thread futex wakeups).
             if matches!(req.op, Operation::Get(_)) {

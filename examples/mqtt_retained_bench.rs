@@ -440,9 +440,18 @@ async fn main() {
     // Warm up routes and ATG streams so steady-state numbers reflect warm routing.
     let mut c1 = RawBenchClient::connect(b1_addr, "bench-b1").await;
     let mut c2 = RawBenchClient::connect(b2_addr, "bench-b2").await;
-    assert!(c1.pub_retained(1, "alpha/warm", Bytes::from_static(b"w")).await);
-    assert!(c1.pub_retained(2, "factory/warm", Bytes::from_static(b"w")).await);
-    assert!(c2.pub_retained(3, "alpha/warm", Bytes::from_static(b"w")).await);
+    assert!(
+        c1.pub_retained(1, "alpha/warm", Bytes::from_static(b"w"))
+            .await
+    );
+    assert!(
+        c1.pub_retained(2, "factory/warm", Bytes::from_static(b"w"))
+            .await
+    );
+    assert!(
+        c2.pub_retained(3, "alpha/warm", Bytes::from_static(b"w"))
+            .await
+    );
 
     let pm_refreshes_start = nodes[0]
         .0
@@ -461,7 +470,9 @@ async fn main() {
             .unwrap()
             .pm_map_refreshes_total;
 
-    println!("\n=== Distributed MQTT Retained Benchmark (RF2 JournalS3 WAL, 2 Brokers, 3 Ranges) ===");
+    println!(
+        "\n=== Distributed MQTT Retained Benchmark (RF2 JournalS3 WAL, 2 Brokers, 3 Ranges) ==="
+    );
     println!(
         "| {:<28} | {:>5} | {:>8} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6} |",
         "Workload", "Ops", "ops/s", "p50 ms", "p95 ms", "p99 ms", "p99.9ms", "Err%"
@@ -498,7 +509,11 @@ async fn main() {
         for i in 0..300u16 {
             let s = Instant::now();
             if !c1
-                .pub_retained(400 + i, &format!("factory/{}/temp", i % 32), payload_1k.clone())
+                .pub_retained(
+                    400 + i,
+                    &format!("factory/{}/temp", i % 32),
+                    payload_1k.clone(),
+                )
                 .await
             {
                 errs += 1;
@@ -555,7 +570,10 @@ async fn main() {
         for i in 0..100u16 {
             let topic = format!("factory/churn-{}", i % 8);
             let s1 = Instant::now();
-            if !c2.pub_retained(1000 + i * 2, &topic, payload_1k.clone()).await {
+            if !c2
+                .pub_retained(1000 + i * 2, &topic, payload_1k.clone())
+                .await
+            {
                 errs += 1;
             }
             let _ = h.record(s1.elapsed().as_micros() as u64);
@@ -581,7 +599,10 @@ async fn main() {
                 let mut errs = 0usize;
                 for i in 0..75u16 {
                     let s = Instant::now();
-                    if !cli.pub_retained(1 + i, "factory/hot", payload.clone()).await {
+                    if !cli
+                        .pub_retained(1 + i, "factory/hot", payload.clone())
+                        .await
+                    {
                         errs += 1;
                     }
                     lats.push(s.elapsed().as_micros() as u64);
