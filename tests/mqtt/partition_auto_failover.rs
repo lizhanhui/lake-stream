@@ -23,6 +23,7 @@ use partition_api::control::{Change, Command, Exclusion, PartitionSpec, Server};
 use partition_api::{Assignment, PartitionId, PartitionKey, RangePartition, TableId};
 use partition_manager::PartitionManager;
 use partition_server::{HostConfig, HostedRange, ManagedOpen, OpenMode, WalStorageClass};
+use serial_test::serial;
 use stream_manager::StreamManager;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -493,6 +494,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
 async fn automatic_ps_failover_journal_s3_and_intact_s3_without_confirm_isolation() {
     run_auto_failover_power_loss_e2e(WalStorageClass::JournalS3).await;
     run_auto_failover_power_loss_e2e(WalStorageClass::S3).await;
@@ -506,6 +508,7 @@ async fn automatic_ps_failover_journal_s3_and_intact_s3_without_confirm_isolatio
 /// 3. Delayed WAL appends carrying old `writer_token = 1` are rejected by ExtentNode with `WriterFenced`.
 /// 4. Delayed managed opens attempting stale `writer_token = 1` fail closed against manifest & WAL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
 async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store() {
     ensure_test_ps_rpc_key();
 
@@ -748,6 +751,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
 /// Negative safety tests: legacy generation refusal, StorageClass::Memory managed WAL refusal,
 /// and no-spare blocking telemetry without corrupting routes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
 async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
     let tmp = tempfile::tempdir().unwrap();
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
@@ -903,6 +907,7 @@ async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
 /// `lsctl partition status`, `lsctl partition failover --mode external --wait`,
 /// `lsctl partition set-managed`, and `lsctl partition register-server` to restore KV service.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
 async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     ensure_test_ps_rpc_key();
 
