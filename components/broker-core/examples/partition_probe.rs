@@ -106,7 +106,7 @@ async fn exercise(
         },
         generation: Uuid::new_v4(),
         binding: format!("file://{}/{id}", dir.display()),
-        managed_failover: false,
+        managed_failover: true,
     };
     let bound = |s| Some(PartitionKey::new(1, s));
     bootstrap(

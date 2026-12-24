@@ -39,11 +39,11 @@ raft_addr = "127.0.0.1:7911"    # consensus and leader forwarding
 # mysql_database = "lake_stream"
 # mysql_max_connections = 8
 
-# Opt-in automatic PS failover controller (separate from MySQL lease_ms and Raft
-# intervals). Requires generations explicitly enrolled with managed_failover = true.
+# Automatic PS failover controller (enabled by default; separate from MySQL lease_ms
+# and Raft intervals). Applies to generations with managed_failover = true (default).
 # Monotonic clock drift between PM and PS must stay within grant_expiry_wait_ms - 5000 ms.
 # [failover]
-# enabled = false
+# enabled = true
 # reconcile_interval_ms = 250
 # heartbeat_timeout_ms = 3000
 # grant_expiry_wait_ms = 6000

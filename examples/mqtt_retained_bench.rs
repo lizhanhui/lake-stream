@@ -329,7 +329,7 @@ async fn main() {
             },
             generation: Uuid::new_v4(),
             binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
-            managed_failover: false,
+            managed_failover: true,
         }
     };
     // Range 1 (B1): -inf .. "factory/"

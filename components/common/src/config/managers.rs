@@ -196,9 +196,10 @@ impl StreamManagerConfig {
     }
 }
 
-/// Opt-in automatic Partition Server failover settings for [`PartitionManagerConfig`].
+/// Automatic Partition Server failover settings for [`PartitionManagerConfig`].
 ///
-/// Separate from MySQL `lease_ms` and Raft heartbeat/election intervals.
+/// Enabled by default (`enabled = true`); separate from MySQL `lease_ms` and Raft
+/// heartbeat/election intervals.
 ///
 /// **Clock assumption:** Monotonic clock skew/drift rate between PM and PS nodes
 /// must stay within `grant_expiry_wait_ms - 5000` ms (default 1000 ms margin over
@@ -206,7 +207,7 @@ impl StreamManagerConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct FailoverConfig {
-    /// Enable the leader-only automatic PS failover reconciler (default `false`).
+    /// Enable the leader-only automatic PS failover reconciler (default `true`).
     pub enabled: bool,
     /// Reconciler loop interval in milliseconds (default `250`).
     pub reconcile_interval_ms: u64,
@@ -223,7 +224,7 @@ pub struct FailoverConfig {
 impl Default for FailoverConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             reconcile_interval_ms: 250,
             heartbeat_timeout_ms: 3_000,
             grant_expiry_wait_ms: 6_000,

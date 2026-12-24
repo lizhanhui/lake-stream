@@ -11,14 +11,18 @@ pub struct Server {
     pub endpoint: String,
 }
 
+fn default_managed_failover() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionSpec {
     pub range: RangePartition,
     pub generation: Uuid,
     /// Immutable object prefix containing the partition binding.
     pub binding: String,
-    /// Opt-in flag enabling automatic PS failover with pre-open fencing for this generation.
-    #[serde(default)]
+    /// Enables automatic PS failover with pre-open two-store fencing for this generation (default `true`).
+    #[serde(default = "default_managed_failover")]
     pub managed_failover: bool,
 }
 
