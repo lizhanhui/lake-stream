@@ -7,9 +7,11 @@ use crate::{
     Assignment, DeadlineSnafu, Key, LocalCursor, Mutation, Page, PageLimit, Query, Record, Result,
     UnavailableSnafu, invalid,
 };
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
-use std::time::{SystemTime, UNIX_EPOCH};
+use ring::hmac;
+use std::{
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
@@ -74,8 +76,7 @@ pub trait Dispatch: Send + Sync {
 /// for confidentiality. Never serialize or log the key.
 #[derive(Clone)]
 pub struct Auth {
-    req_mac: Hmac<Sha256>,
-    reply_mac: Hmac<Sha256>,
+    key: Arc<hmac::Key>,
 }
 
 impl Auth {
@@ -83,28 +84,25 @@ impl Auth {
         if key.as_ref().len() < 32 {
             return Err(invalid("PS RPC key must be at least 32 bytes"));
         }
-        let mut req_mac =
-            Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts arbitrary key length");
-        req_mac.update(b"lake-ps-request-v1");
-        let mut reply_mac =
-            Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts arbitrary key length");
-        reply_mac.update(b"lake-ps-reply-v1");
-        Ok(Self { req_mac, reply_mac })
+        Ok(Self {
+            key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, key.as_ref())),
+        })
     }
 
     #[inline]
-    fn mac(&self, body: &[u8], request: bool) -> Hmac<Sha256> {
-        let mut mac = if request {
-            self.req_mac.clone()
+    fn sign(&self, body: &[u8], request: bool) -> hmac::Tag {
+        let mut ctx = hmac::Context::with_key(&self.key);
+        ctx.update(if request {
+            b"lake-ps-request-v1"
         } else {
-            self.reply_mac.clone()
-        };
-        mac.update(body);
-        mac
+            b"lake-ps-reply-v1"
+        });
+        ctx.update(body);
+        ctx.sign()
     }
 
     /// Frame `[len: u32 BE][hmac: 32B][body]` into a single contiguous buffer so multiplexed
-    /// writers issue one syscall per frame.
+    /// writers issue one syscall per frame (or coalesce multiple frames).
     pub fn frame_raw(&self, body: &[u8], request: bool) -> Result<Vec<u8>> {
         let limit = if request {
             REQUEST_LIMIT
@@ -114,10 +112,10 @@ impl Auth {
         if body.is_empty() || body.len() > limit {
             return Err(invalid("invalid or oversized PS message"));
         }
-        let tag = self.mac(body, request).finalize().into_bytes();
+        let tag = self.sign(body, request);
         let mut frame = Vec::with_capacity(36 + body.len());
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(tag.as_ref());
         frame.extend_from_slice(body);
         Ok(frame)
     }
@@ -166,9 +164,10 @@ impl Auth {
         io.read_exact(&mut body)
             .await
             .map_err(|_| UnavailableSnafu.build())?;
-        self.mac(&body, request)
-            .verify_slice(&header[4..36])
-            .map_err(|_| UnavailableSnafu.build())?;
+        let expected = self.sign(&body, request);
+        if !ct_eq_32(expected.as_ref(), &header[4..36]) {
+            return UnavailableSnafu.fail();
+        }
         Ok(body)
     }
 
@@ -199,6 +198,18 @@ impl Auth {
         let body = self.receive_raw(io, false).await?;
         ps::decode_reply(&body)
     }
+}
+
+#[inline]
+fn ct_eq_32(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != 32 || b.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    std::hint::black_box(diff) == 0
 }
 
 #[cfg(test)]

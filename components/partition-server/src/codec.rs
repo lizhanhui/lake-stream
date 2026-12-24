@@ -1,6 +1,6 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use partition_api::*;
-use sha2::{Digest, Sha256};
+use ring::digest;
 use std::collections::HashSet;
 use uuid::Uuid;
 
@@ -94,7 +94,7 @@ pub fn prepare(id: Uuid, ops: &[Mutation], range: &RangePartition) -> Result<Pre
     range.check(first)?;
     let receipt = ordered::receipt(first, id)?;
     let mut budget = FRAME_HEADER + ROW_OVERHEAD * 2 + REVISION.len() + 8 + receipt.len() + 40;
-    let mut hash = Sha256::new();
+    let mut hash = digest::Context::new(&digest::SHA256);
     let mut seen = HashSet::new();
     let mut keys = Vec::with_capacity(ops.len());
     for op in ops {
@@ -115,26 +115,28 @@ pub fn prepare(id: Uuid, ops: &[Mutation], range: &RangePartition) -> Result<Pre
         if budget > slatedb_wal::MAX_FRAME_BYTES {
             return Err(invalid("batch exceeds WAL limit"));
         }
-        hash.update((key.len() as u64).to_be_bytes());
+        hash.update(&(key.len() as u64).to_be_bytes());
         hash.update(&key);
         match op.condition {
-            Condition::Any => hash.update([0]),
-            Condition::Absent => hash.update([1]),
+            Condition::Any => hash.update(&[0]),
+            Condition::Absent => hash.update(&[1]),
             Condition::Revision(n) => {
-                hash.update([2]);
-                hash.update(n.to_be_bytes());
+                hash.update(&[2]);
+                hash.update(&n.to_be_bytes());
             }
         }
-        hash.update(op.expires_at_ms.unwrap_or(0).to_be_bytes());
-        hash.update((len as u64).to_be_bytes());
+        hash.update(&op.expires_at_ms.unwrap_or(0).to_be_bytes());
+        hash.update(&(len as u64).to_be_bytes());
         if let Some(v) = &op.value {
             hash.update(v);
         }
         keys.push(key);
     }
+    let mut digest_bytes = [0u8; 32];
+    digest_bytes.copy_from_slice(hash.finish().as_ref());
     Ok(Prepared {
         keys,
         receipt,
-        digest: hash.finalize().into(),
+        digest: digest_bytes,
     })
 }
