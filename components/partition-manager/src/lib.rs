@@ -165,27 +165,17 @@ impl Local {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-pub enum Request {
-    Directory { cluster: String },
-    Publish { cluster: String, command: Command },
-    View,
-    Map,
-    Execute(Command),
-}
-#[derive(Serialize, Deserialize)]
-pub enum Reply {
-    Directory(Directory),
-    View(View),
-    Map(PartitionMap),
-    Outcome(Outcome),
-    Unavailable,
-}
+pub use partition_api::control::{PmReply as Reply, PmRequest as Request};
 
 impl Local {
     async fn handle(&self, request: Request) -> Result<Reply> {
         match request {
-            Request::View => self.view().await.map(Reply::View),
+            Request::View => self.view().await.map(|v| {
+                Reply::View(ControlView {
+                    term: v.term,
+                    catalog: v.catalog.into(),
+                })
+            }),
             Request::Map => self.view().await.map(|v| Reply::Map(v.catalog.map)),
             Request::Execute(cmd) => self.execute(cmd).await.map(Reply::Outcome),
             Request::Directory { cluster } if cluster == self.cluster => {
@@ -213,23 +203,14 @@ impl Local {
     }
 }
 
-/// Administrative requests may omit the envelope and receive the ingress default.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Incoming {
-    Timed(partition_api::control::Timed<Request>),
-    Plain(Request),
-}
-
 async fn control(mut io: tokio::net::TcpStream, pm: Arc<PartitionManager>) -> Result<()> {
     let start = partition_api::rpc::now_ms()?;
-    let msg = wire::receive(&mut io, 1024 * 1024).await?;
-    let (deadline, request) = match msg {
-        Incoming::Plain(req) => (start + 5000, req),
-        Incoming::Timed(t) => (t.deadline_ms, t.request),
-    };
-    let reply = pm.router.dispatch(&pm.local, request, deadline).await;
-    wire::send(&mut io, &reply, 4 * 1024 * 1024).await
+    let raw = wire::receive_bytes(&mut io, 1024 * 1024).await?;
+    let msg = partition_api::fb_codec::pm::decode_control_request(&raw)?;
+    let deadline = msg.deadline_ms.unwrap_or(start + 5000);
+    let reply = pm.router.dispatch(&pm.local, msg.request, deadline).await;
+    let encoded = partition_api::fb_codec::pm::encode_control_reply(&reply);
+    wire::send_bytes(&mut io, &encoded, 4 * 1024 * 1024).await
 }
 
 /// Trusted control network only. Forwarded requests use a separate peer framing domain.

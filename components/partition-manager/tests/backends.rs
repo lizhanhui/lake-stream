@@ -379,11 +379,12 @@ impl Ingress {
         } else {
             partition_api::rpc::now_ms().unwrap() + 2000
         };
-        let frame = serde_json::to_vec(&Timed {
-            deadline_ms,
-            request,
-        })
-        .unwrap();
+        let frame = partition_api::fb_codec::pm::encode_control_request(
+            &partition_api::control::PmControlRequest {
+                deadline_ms: Some(deadline_ms),
+                request,
+            },
+        );
         timeout(Duration::from_secs(3), async {
             let mut io = tokio::net::TcpStream::connect(self.addr).await.unwrap();
             io.write_u32(frame.len() as u32).await.unwrap();
@@ -392,12 +393,12 @@ impl Ingress {
             assert!(n <= 4 * 1024 * 1024);
             let mut data = vec![0; n];
             io.read_exact(&mut data).await.unwrap();
-            serde_json::from_slice(&data).unwrap()
+            partition_api::fb_codec::pm::decode_control_reply(&data).unwrap()
         })
         .await
         .unwrap()
     }
-    async fn view(&self, after: u64) -> View {
+    async fn view(&self, after: u64) -> ControlView {
         timeout(Duration::from_secs(10), async {
             loop {
                 if let Reply::View(v) = self.call(Request::View, false).await

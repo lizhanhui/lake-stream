@@ -137,3 +137,58 @@ fn error_formats_virtual_stack_and_round_trips_json() {
     assert!(remote_debug.contains("0: invalid KV operation: bad key, at "));
     assert!(remote_debug.contains("errors.rs:"));
 }
+
+#[test]
+fn flatbuffers_pm_control_and_forwarding_round_trip() {
+    use crate::control::*;
+    use crate::fb_codec::pm;
+
+    let cmd = Command {
+        term: 4,
+        request: Uuid::new_v4(),
+        expected_revision: 12,
+        change: Change::Bootstrap {
+            table: TableId(2),
+            partitions: vec![PartitionSpec {
+                range: RangePartition {
+                    id: PartitionId(10),
+                    table: TableId(2),
+                    lower: None,
+                    upper: Some(PartitionKey::new(3, &b"bin\0bound\xff"[..])),
+                },
+                generation: Uuid::new_v4(),
+                binding: "s3://bucket/prefix".into(),
+            }],
+        },
+    };
+    let ctrl_req = PmControlRequest {
+        deadline_ms: Some(987_654),
+        request: PmRequest::Publish {
+            cluster: "pm-dev".into(),
+            command: cmd.clone(),
+        },
+    };
+    let decoded_req = pm::decode_control_request(&pm::encode_control_request(&ctrl_req)).unwrap();
+    assert_eq!(decoded_req.deadline_ms, Some(987_654));
+    assert_eq!(decoded_req.request, ctrl_req.request);
+
+    let fwd = PmForward {
+        cluster: "pm-dev".into(),
+        target: 2,
+        hop: 1,
+        deadline_ms: 987_654,
+        request: PmRequest::Execute(cmd),
+    };
+    let decoded_fwd = pm::decode_forward(&pm::encode_forward(&fwd)).unwrap();
+    assert_eq!(decoded_fwd.cluster, "pm-dev");
+    assert_eq!(decoded_fwd.target, 2);
+    assert_eq!(decoded_fwd.hop, 1);
+    assert_eq!(decoded_fwd.request, fwd.request);
+
+    let ans = PmAnswer::Done(Box::new(PmReply::Outcome(Err(Rejection::StaleRevision))));
+    let decoded_ans = pm::decode_answer(&pm::encode_answer(&ans)).unwrap();
+    assert!(matches!(
+        decoded_ans,
+        PmAnswer::Done(reply) if matches!(*reply, PmReply::Outcome(Err(Rejection::StaleRevision)))
+    ));
+}

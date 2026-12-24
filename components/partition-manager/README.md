@@ -85,8 +85,8 @@ The tuning options do not disable synchronous Raft writes or change the database
 
 ## Control protocol
 
-One length-prefixed JSON request and response per TCP connection (unsigned 32-bit big-endian
-length). The [request and reply types](src/lib.rs) and [command types](../partition-api/src/control.rs) are internal.
+One length-prefixed FlatBuffers request and response per TCP connection (unsigned 32-bit big-endian
+length, schema in [`partition.fbs`](../partition-api/flatbuffers/partition.fbs)). The [request and reply types](src/lib.rs) and [command types](../partition-api/src/control.rs) are internal.
 `View` returns the controller term and full catalog for reconciliation; `Map` returns the current
 layout and only published routes. Send any of the five control operations to any healthy PM
 `listen` address. Followers transparently forward requests to the leader. They never serve local

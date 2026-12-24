@@ -4,7 +4,8 @@ use crate::{
     Backend, InvalidDeadlineSnafu, Local, OverloadedSnafu, Peer, Reply, Request, Result,
     StoppedSnafu, raft, wire,
 };
-use serde::{Deserialize, Serialize};
+use partition_api::control::{PmAnswer, PmForward, PmPeer};
+use partition_api::fb_codec::pm as fb_pm;
 use std::{
     sync::{
         Arc, Weak,
@@ -28,19 +29,18 @@ const REQUEST_LIMIT: usize = 1024 * 1024 + 4096;
 const REPLY_LIMIT: usize = 4 * 1024 * 1024;
 const LANES: usize = 4;
 
-#[derive(Serialize, Deserialize)]
-struct Forward {
-    cluster: String,
-    target: u64,
-    hop: u8,
-    deadline_ms: u64,
-    request: Request,
+fn to_pm_peer(peer: Peer) -> PmPeer {
+    PmPeer {
+        id: peer.id,
+        addr: peer.addr,
+    }
 }
-#[derive(Serialize, Deserialize)]
-enum Answer {
-    Done(Box<Reply>),
-    Hint(Peer),
-    Unavailable,
+
+fn from_pm_peer(peer: PmPeer) -> Peer {
+    Peer {
+        id: peer.id,
+        addr: peer.addr,
+    }
 }
 
 fn remaining(deadline: u64) -> Result<Duration> {
@@ -67,21 +67,21 @@ impl Local {
             s.invalidate();
         }
     }
-    async fn forwarded(&self, f: Forward) -> Result<Answer> {
+    async fn forwarded(&self, f: PmForward) -> Result<PmAnswer> {
         if f.cluster != self.cluster || f.target != self.peer.id || !(1..=MAX_HOPS).contains(&f.hop)
         {
-            return Ok(Answer::Unavailable);
+            return Ok(PmAnswer::Unavailable);
         }
         let budget = remaining(f.deadline_ms)?;
         timeout(budget, async {
             // The storage operations enforce the SQL lease or Raft authority even
             // if the sender used a stale address or an election just started.
             if let Ok(reply) = self.handle(f.request).await {
-                return Ok(Answer::Done(Box::new(reply)));
+                return Ok(PmAnswer::Done(Box::new(reply)));
             }
             match self.leader(true).await? {
-                Some(peer) if peer != self.peer => Ok(Answer::Hint(peer)),
-                _ => Ok(Answer::Unavailable),
+                Some(peer) if peer != self.peer => Ok(PmAnswer::Hint(to_pm_peer(peer))),
+                _ => Ok(PmAnswer::Unavailable),
             }
         })
         .await?
@@ -95,7 +95,7 @@ pub(crate) struct PmRequestRouter {
     next: AtomicUsize,
 }
 impl PmRequestRouter {
-    async fn exchange(&self, peer: &Peer, msg: &Forward) -> Result<Answer> {
+    async fn exchange(&self, peer: &Peer, msg: &PmForward) -> Result<PmAnswer> {
         let start = self.next.fetch_add(1, Ordering::Relaxed) % LANES;
         // Prefer a free lane with a live connection. Bound fan-out and queueing.
         let mut slot = match self.lanes.iter().find_map(|lane| {
@@ -118,8 +118,10 @@ impl PmRequestRouter {
             }
         };
         remaining(msg.deadline_ms)?;
-        wire::send(&mut io, msg, REQUEST_LIMIT).await?;
-        let answer = wire::receive(&mut io, REPLY_LIMIT).await?;
+        let encoded = fb_pm::encode_forward(msg);
+        wire::send_bytes(&mut io, &encoded, REQUEST_LIMIT).await?;
+        let raw = wire::receive_bytes(&mut io, REPLY_LIMIT).await?;
+        let answer = fb_pm::decode_answer(&raw)?;
         *slot = Some((peer.clone(), io));
         Ok(answer)
     }
@@ -139,7 +141,7 @@ impl PmRequestRouter {
                     return Ok(reply);
                 }
             } else {
-                let msg = Forward {
+                let msg = PmForward {
                     cluster: local.cluster.clone(),
                     target: peer.id,
                     hop,
@@ -147,16 +149,19 @@ impl PmRequestRouter {
                     request: request.clone(),
                 };
                 match self.exchange(&peer, &msg).await {
-                    Ok(Answer::Done(reply)) => return Ok(*reply),
-                    Ok(Answer::Hint(hint)) if hint != peer => {
-                        local.invalidate();
-                        // A peer may have observed an election before our metrics
-                        // caught up. Never dial an address supplied only by a hint.
-                        next = match &local.backend {
-                            Backend::Raft(store) => store.member(&hint),
-                            Backend::Mysql(store) => store.leader(true).await?,
-                        };
-                        continue;
+                    Ok(PmAnswer::Done(reply)) => return Ok(*reply),
+                    Ok(PmAnswer::Hint(hint)) => {
+                        let hint = from_pm_peer(hint);
+                        if hint != peer {
+                            local.invalidate();
+                            // A peer may have observed an election before our metrics
+                            // caught up. Never dial an address supplied only by a hint.
+                            next = match &local.backend {
+                                Backend::Raft(store) => store.member(&hint),
+                                Backend::Mysql(store) => store.leader(true).await?,
+                            };
+                            continue;
+                        }
                     }
                     _ => {}
                 }
@@ -209,16 +214,18 @@ async fn connection(mut io: TcpStream, local: Weak<Local>, slots: Arc<Semaphore>
     let _permit = slots.try_acquire().map_err(|_| OverloadedSnafu.build())?;
     io.set_nodelay(true)?;
     loop {
-        let msg = timeout(
+        let raw = timeout(
             Duration::from_secs(15),
-            wire::receive::<Forward>(&mut io, REQUEST_LIMIT),
+            wire::receive_bytes(&mut io, REQUEST_LIMIT),
         )
         .await??;
+        let msg = fb_pm::decode_forward(&raw)?;
         let local = local.upgrade().ok_or_else(|| StoppedSnafu.build())?;
-        let reply = local.forwarded(msg).await.unwrap_or(Answer::Unavailable);
+        let reply = local.forwarded(msg).await.unwrap_or(PmAnswer::Unavailable);
+        let encoded = fb_pm::encode_answer(&reply);
         timeout(
             Duration::from_secs(2),
-            wire::send(&mut io, &reply, REPLY_LIMIT),
+            wire::send_bytes(&mut io, &encoded, REPLY_LIMIT),
         )
         .await??;
     }
@@ -230,10 +237,12 @@ pub(crate) async fn listen(socket: TcpListener, local: Weak<Local>) {
     loop {
         tokio::select! {
             Some(_) = jobs.join_next() => {},
-            incoming=socket.accept(), if jobs.len()<96 => {
+            incoming = socket.accept(), if jobs.len() < 96 => {
                 match incoming {
-                    Ok((io,_))=>{jobs.spawn(connection(io,local.clone(),slots.clone()));}
-                    Err(_)=>tokio::time::sleep(Duration::from_millis(100)).await,
+                    Ok((io, _)) => {
+                        jobs.spawn(connection(io, local.clone(), slots.clone()));
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
             }
         }
@@ -284,16 +293,20 @@ mod tests {
             ("guard", 1, MAX_HOPS + 1, end),
             ("guard", 1, 1, 0),
         ] {
-            let f = Forward {
+            let f = PmForward {
                 cluster: cluster.into(),
                 target,
                 hop,
                 deadline_ms,
                 request: Request::Map,
             };
-            wire::send(&mut stream, &f, REQUEST_LIMIT).await.unwrap();
-            let answer: Answer = wire::receive(&mut stream, REPLY_LIMIT).await.unwrap();
-            assert!(matches!(answer, Answer::Unavailable));
+            let encoded = fb_pm::encode_forward(&f);
+            wire::send_bytes(&mut stream, &encoded, REQUEST_LIMIT)
+                .await
+                .unwrap();
+            let raw = wire::receive_bytes(&mut stream, REPLY_LIMIT).await.unwrap();
+            let answer = fb_pm::decode_answer(&raw).unwrap();
+            assert!(matches!(answer, PmAnswer::Unavailable));
         }
         pm.stop().await.unwrap();
     }
@@ -309,25 +322,28 @@ mod tests {
         let server = tokio::spawn(async move {
             let (mut io, _) = socket.accept().await.unwrap();
             assert_eq!(io.read_u32().await.unwrap(), FORWARD);
-            let _: Forward = wire::receive(&mut io, REQUEST_LIMIT).await.unwrap();
-            wire::send(&mut io, &Answer::Unavailable, REPLY_LIMIT)
+            let raw = wire::receive_bytes(&mut io, REQUEST_LIMIT).await.unwrap();
+            let _ = fb_pm::decode_forward(&raw).unwrap();
+            let encoded = fb_pm::encode_answer(&PmAnswer::Unavailable);
+            wire::send_bytes(&mut io, &encoded, REPLY_LIMIT)
                 .await
                 .unwrap();
-            let _: Forward = wire::receive(&mut io, REQUEST_LIMIT).await.unwrap();
+            let raw = wire::receive_bytes(&mut io, REQUEST_LIMIT).await.unwrap();
+            let _ = fb_pm::decode_forward(&raw).unwrap();
             sent.send(()).unwrap();
             let (mut fresh, _) = socket.accept().await.unwrap();
             assert_eq!(fresh.read_u32().await.unwrap(), FORWARD);
-            let _: Forward = wire::receive(&mut fresh, REQUEST_LIMIT).await.unwrap();
-            wire::send(
-                &mut fresh,
-                &Answer::Done(Box::new(Reply::Outcome(Ok(3)))),
-                REPLY_LIMIT,
-            )
-            .await
-            .unwrap();
+            let raw = wire::receive_bytes(&mut fresh, REQUEST_LIMIT)
+                .await
+                .unwrap();
+            let _ = fb_pm::decode_forward(&raw).unwrap();
+            let encoded = fb_pm::encode_answer(&PmAnswer::Done(Box::new(Reply::Outcome(Ok(3)))));
+            wire::send_bytes(&mut fresh, &encoded, REPLY_LIMIT)
+                .await
+                .unwrap();
         });
         let router = PmRequestRouter::default();
-        let msg = Forward {
+        let msg = PmForward {
             cluster: "test".into(),
             target: 2,
             hop: 1,
@@ -337,13 +353,13 @@ mod tests {
         timeout(Duration::from_secs(5), async {
             assert!(matches!(
                 router.exchange(&peer, &msg).await.unwrap(),
-                Answer::Unavailable
+                PmAnswer::Unavailable
             ));
             tokio::select! {
-                done=received=>done.unwrap(),
-                _=router.exchange(&peer,&msg)=>panic!("expected pending reply"),
+                done = received => done.unwrap(),
+                _ = router.exchange(&peer, &msg) => panic!("expected pending reply"),
             }
-            let Answer::Done(reply) = router.exchange(&peer, &msg).await.unwrap() else {
+            let PmAnswer::Done(reply) = router.exchange(&peer, &msg).await.unwrap() else {
                 panic!("missing reply")
             };
             assert!(matches!(*reply, Reply::Outcome(Ok(3))));

@@ -1,5 +1,6 @@
 use crate::{
-    control::{Change, Command, ControlReply, Directory, Lookup, Rejection},
+    control::{Change, Command, Directory, PmControlRequest, PmReply, PmRequest, Rejection},
+    fb_codec::pm,
     *,
 };
 use serde::Deserialize;
@@ -17,8 +18,9 @@ pub struct Managers {
     pub cluster: String,
     pub endpoints: Vec<String>,
 }
+
 impl Managers {
-    async fn call(&self, req: Lookup) -> Result<ControlReply> {
+    async fn call(&self, request: PmRequest) -> Result<PmReply> {
         if self.endpoints.is_empty() || self.endpoints.len() > 16 || self.cluster.is_empty() {
             return Err(invalid("invalid PM endpoints or cluster"));
         }
@@ -31,42 +33,44 @@ impl Managers {
             if budget_ms == 0 {
                 break;
             }
-            let data = serde_json::to_vec(&control::Timed {
-                deadline_ms: now + budget_ms,
-                request: &req,
-            })
-            .map_err(|_| invalid("invalid PM request"))?;
+            let data = pm::encode_control_request(&PmControlRequest {
+                deadline_ms: Some(now + budget_ms),
+                request: request.clone(),
+            });
             let exchange = async {
                 let mut io = TcpStream::connect(addr).await.ok()?;
+                let _ = io.set_nodelay(true);
                 io.write_u32(data.len() as u32).await.ok()?;
                 io.write_all(&data).await.ok()?;
                 let len = io.read_u32().await.ok()? as usize;
-                if len > 4 * 1024 * 1024 {
+                if len == 0 || len > 4 * 1024 * 1024 {
                     return None;
                 }
                 let mut buf = vec![0; len];
                 io.read_exact(&mut buf).await.ok()?;
-                serde_json::from_slice(&buf).ok()
+                pm::decode_control_reply(&buf).ok()
             };
             if let Ok(Some(reply)) = timeout(Duration::from_millis(budget_ms), exchange).await
-                && !matches!(reply, ControlReply::Unavailable)
+                && !matches!(reply, PmReply::Unavailable)
             {
                 return Ok(reply);
             }
         }
         UnavailableSnafu.fail()
     }
+
     pub async fn directory(&self) -> Result<Directory> {
         match self
-            .call(Lookup::Directory {
+            .call(PmRequest::Directory {
                 cluster: self.cluster.clone(),
             })
             .await?
         {
-            ControlReply::Directory(d) => Ok(d),
+            PmReply::Directory(d) => Ok(d),
             _ => UnavailableSnafu.fail(),
         }
     }
+
     /// Retry a single intent against fresh controller terms and catalog revisions.
     /// The predicate reconciles a lost acknowledgement without resubmitting a
     /// superseded claim, readiness message or release.
@@ -93,14 +97,14 @@ impl Managers {
                 change: change.clone(),
             };
             match self
-                .call(Lookup::Publish {
+                .call(PmRequest::Publish {
                     cluster: self.cluster.clone(),
                     command,
                 })
                 .await
             {
-                Ok(ControlReply::Outcome(Ok(_))) => return Ok(()),
-                Ok(ControlReply::Outcome(Err(Rejection::StaleRevision | Rejection::StaleTerm)))
+                Ok(PmReply::Outcome(Ok(_))) => return Ok(()),
+                Ok(PmReply::Outcome(Err(Rejection::StaleRevision | Rejection::StaleTerm)))
                 | Err(Error::Unavailable { .. }) => continue,
                 _ => return StaleRouteSnafu.fail(),
             }

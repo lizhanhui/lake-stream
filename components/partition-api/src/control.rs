@@ -168,22 +168,66 @@ pub struct Directory {
     pub sessions: BTreeMap<u64, Uuid>,
     pub transfers: BTreeMap<u64, Transfer>,
 }
-#[derive(Serialize, Deserialize)]
-pub enum Lookup {
+
+/// Wire snapshot of the full PM catalog, including retry receipts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogSnapshot {
+    pub map: PartitionMap,
+    pub pending: BTreeMap<u64, Pending>,
+    pub sessions: BTreeMap<u64, Uuid>,
+    pub transfers: BTreeMap<u64, Transfer>,
+    pub receipts: BTreeMap<Uuid, ([u8; 32], u64)>,
+}
+
+/// Wire representation of a PM controller view (`term` + `CatalogSnapshot`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlView {
+    pub term: u64,
+    pub catalog: CatalogSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PmRequest {
     Directory { cluster: String },
     Publish { cluster: String, command: Command },
+    View,
+    Map,
+    Execute(Command),
 }
-#[derive(Serialize, Deserialize)]
-pub enum ControlReply {
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PmControlRequest {
+    pub deadline_ms: Option<u64>,
+    pub request: PmRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PmReply {
     Directory(Directory),
+    View(ControlView),
+    Map(PartitionMap),
     Outcome(Outcome),
     Unavailable,
 }
 
-/// Absolute deadline shared across ingress and all PM peer attempts.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Timed<T> {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmPeer {
+    pub id: u64,
+    pub addr: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PmForward {
+    pub cluster: String,
+    pub target: u64,
+    pub hop: u8,
     pub deadline_ms: u64,
-    pub request: T,
+    pub request: PmRequest,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum PmAnswer {
+    Done(Box<PmReply>),
+    Hint(PmPeer),
+    Unavailable,
 }

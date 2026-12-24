@@ -4,7 +4,14 @@ use crate::{
     rpc::*,
     *,
 };
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     net::TcpStream,
     sync::{Mutex, RwLock},
@@ -12,11 +19,20 @@ use tokio::{
 };
 use uuid::Uuid;
 
+const POOL_LANES: usize = 4;
+
+#[derive(Default)]
+struct EndpointPool {
+    lanes: [Mutex<Option<TcpStream>>; POOL_LANES],
+    next: AtomicUsize,
+}
+
 pub struct Router {
     managers: Managers,
     map: RwLock<Arc<PartitionMap>>,
     refresh: Mutex<()>,
     local: Option<(Server, Arc<dyn Dispatch>)>,
+    pools: RwLock<HashMap<String, Arc<EndpointPool>>>,
     auth: Auth,
     timeout_ms: u64,
 }
@@ -37,6 +53,7 @@ impl PartitionClient {
             map: RwLock::new(Arc::new(map)),
             refresh: Mutex::new(()),
             local,
+            pools: RwLock::default(),
             auth,
             timeout_ms,
         })))
@@ -44,6 +61,91 @@ impl PartitionClient {
 }
 
 impl Router {
+    async fn pool_for(&self, endpoint: &str) -> Arc<EndpointPool> {
+        if let Some(pool) = self.pools.read().await.get(endpoint) {
+            return Arc::clone(pool);
+        }
+        let mut pools = self.pools.write().await;
+        Arc::clone(
+            pools
+                .entry(endpoint.to_owned())
+                .or_insert_with(|| Arc::new(EndpointPool::default())),
+        )
+    }
+
+    async fn exchange_pooled(
+        &self,
+        endpoint: &str,
+        req: &Request,
+        write: bool,
+    ) -> Result<Response> {
+        let pool = self.pool_for(endpoint).await;
+        let start = pool.next.fetch_add(1, Ordering::Relaxed) % POOL_LANES;
+        let mut slot = match pool
+            .lanes
+            .iter()
+            .find_map(|lane| lane.try_lock().ok().filter(|g| g.is_some()))
+        {
+            Some(g) => g,
+            None => pool.lanes[start].lock().await,
+        };
+        // Take before awaiting I/O so cancellation or framing errors always drop
+        // the socket instead of leaking a stale response into the next request.
+        let (mut io, reused) = match slot.take() {
+            Some(io) => (io, true),
+            None => {
+                let io = TcpStream::connect(endpoint)
+                    .await
+                    .map_err(|_| UnavailableSnafu.build())?;
+                let _ = io.set_nodelay(true);
+                (io, false)
+            }
+        };
+        let uncertain = |e| {
+            if write {
+                UnknownOutcomeSnafu.build()
+            } else {
+                e
+            }
+        };
+        let exchange_res = async {
+            self.auth
+                .send_request(&mut io, req)
+                .await
+                .map_err(|e| match e {
+                    Error::Invalid { .. } => e,
+                    _ => uncertain(e),
+                })?;
+            let reply = self.auth.receive_reply(&mut io).await.map_err(uncertain)?;
+            if reply.exchange != req.exchange {
+                return Err(uncertain(UnavailableSnafu.build()));
+            }
+            Ok(reply.result)
+        }
+        .await;
+        match exchange_res {
+            Ok(result) => {
+                *slot = Some(io);
+                result
+            }
+            Err(Error::Unavailable { .. }) if reused && !write => {
+                // Pooled socket went stale while idle; reconnect once for idempotent reads.
+                drop(io);
+                let mut fresh = TcpStream::connect(endpoint)
+                    .await
+                    .map_err(|_| UnavailableSnafu.build())?;
+                let _ = fresh.set_nodelay(true);
+                self.auth.send_request(&mut fresh, req).await?;
+                let reply = self.auth.receive_reply(&mut fresh).await?;
+                if reply.exchange != req.exchange {
+                    return UnavailableSnafu.fail();
+                }
+                *slot = Some(fresh);
+                reply.result
+            }
+            Err(err) => Err(err),
+        }
+    }
     async fn refresh(&self, old: &Arc<PartitionMap>) -> Result<Arc<PartitionMap>> {
         let _lock = self.refresh.lock().await;
         let current = self.map.read().await.clone();
@@ -86,29 +188,8 @@ impl Router {
             }
             return dispatcher.dispatch(req).await;
         }
-        let mut io = TcpStream::connect(&server.endpoint)
-            .await
-            .map_err(|_| UnavailableSnafu.build())?;
         let write = matches!(req.op, Operation::Write { .. });
-        let uncertain = |e| {
-            if write {
-                UnknownOutcomeSnafu.build()
-            } else {
-                e
-            }
-        };
-        self.auth
-            .send(&mut io, &req, true)
-            .await
-            .map_err(|e| match e {
-                Error::Invalid { .. } => e,
-                _ => uncertain(e),
-            })?;
-        let reply: Reply = self.auth.receive(&mut io, false).await.map_err(uncertain)?;
-        if reply.exchange != exchange {
-            return Err(uncertain(UnavailableSnafu.build()));
-        }
-        reply.result
+        self.exchange_pooled(&server.endpoint, &req, write).await
     }
 
     async fn attempt(&self, map: &PartitionMap, op: &Operation, deadline: u64) -> Result<Response> {
@@ -334,5 +415,133 @@ impl Partition for Router {
             Response::Page(page) => Ok(*page),
             _ => UnavailableSnafu.fail(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::{PartitionSpec, Server};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn routed_client_reuses_pooled_ps_connection_and_recovers_on_idle_drop() {
+        let auth = Auth::new(Uuid::new_v4().simple().to_string()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server_accepts = Arc::clone(&accepts);
+        let server_auth = auth.clone();
+        let server_task = tokio::spawn(async move {
+            // Connection 1 handles 2 requests on the same socket, then closes.
+            let (mut io, _) = listener.accept().await.unwrap();
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            for rev in 1..=2u64 {
+                let req = server_auth.receive_request(&mut io).await.unwrap();
+                let resp = match req.op {
+                    Operation::Write { .. } => Response::Revision(rev),
+                    Operation::Get(_) => Response::Record(Some(Record {
+                        value: (&b"pooled-ok"[..]).into(),
+                        revision: rev,
+                        expires_at_ms: None,
+                    })),
+                    _ => unreachable!(),
+                };
+                server_auth
+                    .send_reply(
+                        &mut io,
+                        &Reply {
+                            exchange: req.exchange,
+                            result: Ok(resp),
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            drop(io);
+
+            // Connection 2 handles the post-drop read after transparent reconnect.
+            let (mut io, _) = listener.accept().await.unwrap();
+            server_accepts.fetch_add(1, Ordering::SeqCst);
+            let req = server_auth.receive_request(&mut io).await.unwrap();
+            server_auth
+                .send_reply(
+                    &mut io,
+                    &Reply {
+                        exchange: req.exchange,
+                        result: Ok(Response::Record(Some(Record {
+                            value: (&b"reconnected-ok"[..]).into(),
+                            revision: 3,
+                            expires_at_ms: None,
+                        }))),
+                    },
+                )
+                .await
+                .unwrap();
+        });
+
+        let range = RangePartition {
+            id: PartitionId(1),
+            table: TableId(1),
+            lower: None,
+            upper: None,
+        };
+        let server = Server {
+            id: 1,
+            incarnation: Uuid::new_v4(),
+            endpoint: addr.to_string(),
+        };
+        let assignment = Assignment {
+            range: range.clone(),
+            generation: Uuid::new_v4(),
+            server_id: 1,
+            incarnation: server.incarnation,
+            epoch: 1,
+        };
+        let mut map = PartitionMap {
+            revision: 1,
+            ..Default::default()
+        };
+        map.tables.insert(
+            1,
+            vec![PartitionSpec {
+                range,
+                generation: assignment.generation,
+                binding: "file:///tmp/unused".into(),
+            }],
+        );
+        map.servers.insert(1, server);
+        map.routes.insert(1, assignment);
+
+        let client = PartitionClient::routed(
+            Managers {
+                cluster: "test".into(),
+                endpoints: vec!["127.0.0.1:1".into()],
+            },
+            map,
+            None,
+            auth,
+            2_000,
+        )
+        .unwrap();
+
+        let key = Key::new(TableId(1), 1, "pk", "row");
+        assert_eq!(
+            client
+                .put(Uuid::new_v4(), key.clone(), (&b"v1"[..]).into())
+                .await
+                .unwrap(),
+            1
+        );
+        let rec = client.get(&key).await.unwrap().unwrap();
+        assert_eq!(rec.value.as_ref(), b"pooled-ok");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Give server a moment to close connection 1, then verify transparent reconnect.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let rec = client.get(&key).await.unwrap().unwrap();
+        assert_eq!(rec.value.as_ref(), b"reconnected-ok");
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        server_task.await.unwrap();
     }
 }

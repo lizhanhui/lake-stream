@@ -36,7 +36,10 @@ async fn bootstrap(pm: &Managers, change: Change) {
         expected_revision: d.map.revision,
         change,
     };
-    let data = serde_json::to_vec(&serde_json::json!({"Execute":command})).unwrap();
+    let data = broker_kv::fb_codec::pm::encode_control_request(&control::PmControlRequest {
+        deadline_ms: None,
+        request: control::PmRequest::Execute(command),
+    });
     let mut io = TcpStream::connect(&pm.endpoints[0]).await.unwrap();
     io.write_u32(data.len() as u32).await.unwrap();
     io.write_all(&data).await.unwrap();
@@ -44,8 +47,8 @@ async fn bootstrap(pm: &Managers, change: Change) {
     assert!(n < 4096);
     let mut data = vec![0; n as usize];
     io.read_exact(&mut data).await.unwrap();
-    let reply: control::ControlReply = serde_json::from_slice(&data).unwrap();
-    assert!(matches!(reply, control::ControlReply::Outcome(Ok(_))));
+    let reply = broker_kv::fb_codec::pm::decode_control_reply(&data).unwrap();
+    assert!(matches!(reply, control::PmReply::Outcome(Ok(_))));
 }
 
 async fn broker(pm: &Managers, s: &Server, ids: &[u64], sm: &str, rf: u8) -> Arc<BrokerContext> {
@@ -220,13 +223,13 @@ async fn exercise(
     let relay = tokio::spawn(async move {
         for attempt in 0..2 {
             let (mut from, _) = proxy.accept().await.unwrap();
-            let req: rpc::Request = auth.receive(&mut from, true).await.unwrap();
+            let req = auth.receive_request(&mut from).await.unwrap();
             let mut dest = TcpStream::connect(&endpoint).await.unwrap();
-            auth.send(&mut dest, &req, true).await.unwrap();
-            let reply: rpc::Reply = auth.receive(&mut dest, false).await.unwrap();
+            auth.send_request(&mut dest, &req).await.unwrap();
+            let reply = auth.receive_reply(&mut dest).await.unwrap();
             assert!(matches!(reply.result, Ok(rpc::Response::Revision(2))));
             if attempt == 1 {
-                auth.send(&mut from, &reply, false).await.unwrap();
+                auth.send_reply(&mut from, &reply).await.unwrap();
             }
         }
     });

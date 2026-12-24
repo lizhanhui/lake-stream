@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 tokio.workspace = true
-serde_json.workspace = true
+flatbuffers.workspace = true
 sha2.workspace = true
 hmac = "0.13"
 async-trait = { workspace = true }
@@ -18,3 +18,6 @@ serde = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+serde_json.workspace = true
