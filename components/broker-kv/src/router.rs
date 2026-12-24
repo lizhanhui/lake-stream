@@ -7,19 +7,21 @@ use crate::{
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use tokio::{
+    io::AsyncWriteExt,
     net::TcpStream,
-    sync::{Mutex, RwLock},
+    sync::{Mutex, RwLock, mpsc, oneshot},
     time::timeout,
 };
 use uuid::Uuid;
 
 const POOL_LANES: usize = 4;
+const MUX_WRITE_QUEUE_CAP: usize = 512;
 
 /// Lock-free partition client routing telemetry snapshot (no raw topic labels).
 #[derive(Debug, Clone, Copy, Default)]
@@ -64,9 +66,127 @@ impl RouterMetrics {
     }
 }
 
+type PendingMap = StdMutex<HashMap<Uuid, oneshot::Sender<Result<Response>>>>;
+
+/// Full-duplex multiplexed TCP connection correlating replies by `exchange: Uuid`.
+struct MuxConn {
+    tx: mpsc::Sender<Vec<u8>>,
+    pending: Arc<PendingMap>,
+    alive: Arc<AtomicBool>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct PendingCleanup {
+    pending: Arc<PendingMap>,
+    in_flight: Arc<AtomicUsize>,
+    exchange: Uuid,
+}
+
+impl Drop for PendingCleanup {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.pending.lock() {
+            guard.remove(&self.exchange);
+        }
+    }
+}
+
+impl MuxConn {
+    async fn connect(endpoint: &str, auth: Auth) -> Result<Arc<Self>> {
+        let io = TcpStream::connect(endpoint)
+            .await
+            .map_err(|_| UnavailableSnafu.build())?;
+        let _ = io.set_nodelay(true);
+        let (mut reader, mut writer) = io.into_split();
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MUX_WRITE_QUEUE_CAP);
+        let pending: Arc<PendingMap> = Arc::new(StdMutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        let w_pending = Arc::clone(&pending);
+        let w_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if writer.write_all(&frame).await.is_err() {
+                    break;
+                }
+            }
+            w_alive.store(false, Ordering::Release);
+            if let Ok(mut guard) = w_pending.lock() {
+                guard.clear();
+            }
+        });
+
+        let r_pending = Arc::clone(&pending);
+        let r_alive = Arc::clone(&alive);
+        tokio::spawn(async move {
+            while let Ok(reply) = auth.receive_reply(&mut reader).await {
+                let waiter = r_pending
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.remove(&reply.exchange));
+                if let Some(tx) = waiter {
+                    let _ = tx.send(reply.result);
+                }
+            }
+            r_alive.store(false, Ordering::Release);
+            if let Ok(mut guard) = r_pending.lock() {
+                guard.clear();
+            }
+        });
+
+        Ok(Arc::new(Self {
+            tx,
+            pending,
+            alive,
+            in_flight,
+        }))
+    }
+
+    #[inline]
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire) && !self.tx.is_closed()
+    }
+
+    async fn call(&self, exchange: Uuid, frame: Vec<u8>, write: bool) -> Result<Response> {
+        let uncertain = || {
+            if write {
+                UnknownOutcomeSnafu.build()
+            } else {
+                UnavailableSnafu.build()
+            }
+        };
+        let (resp_tx, resp_rx) = oneshot::channel();
+        {
+            if !self.is_alive() {
+                return Err(UnavailableSnafu.build());
+            }
+            let mut guard = self.pending.lock().map_err(|_| UnavailableSnafu.build())?;
+            guard.insert(exchange, resp_tx);
+        }
+        self.in_flight.fetch_add(1, Ordering::Relaxed);
+        let _cleanup = PendingCleanup {
+            pending: Arc::clone(&self.pending),
+            in_flight: Arc::clone(&self.in_flight),
+            exchange,
+        };
+        if self.tx.send(frame).await.is_err() {
+            self.alive.store(false, Ordering::Release);
+            return Err(uncertain());
+        }
+        match resp_rx.await {
+            Ok(result) => result,
+            Err(_) => {
+                self.alive.store(false, Ordering::Release);
+                Err(uncertain())
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct EndpointPool {
-    lanes: [Mutex<Option<TcpStream>>; POOL_LANES],
+    lanes: [Mutex<Option<Arc<MuxConn>>>; POOL_LANES],
     next: AtomicUsize,
 }
 
@@ -122,75 +242,61 @@ impl Router {
         )
     }
 
+    async fn acquire_lane(
+        &self,
+        pool: &EndpointPool,
+        lane_idx: usize,
+        endpoint: &str,
+        force_reconnect: bool,
+    ) -> Result<(Arc<MuxConn>, bool)> {
+        let mut slot = pool.lanes[lane_idx].lock().await;
+        if !force_reconnect
+            && let Some(conn) = slot.as_ref()
+            && conn.is_alive()
+        {
+            return Ok((Arc::clone(conn), true));
+        }
+        *slot = None;
+        let conn = MuxConn::connect(endpoint, self.auth.clone()).await?;
+        *slot = Some(Arc::clone(&conn));
+        Ok((conn, false))
+    }
+
     async fn exchange_pooled(
         &self,
         endpoint: &str,
         req: &Request,
         write: bool,
     ) -> Result<Response> {
+        let frame = self.auth.frame_request(req)?;
         let pool = self.pool_for(endpoint).await;
-        let start = pool.next.fetch_add(1, Ordering::Relaxed) % POOL_LANES;
-        let mut slot = match pool
-            .lanes
-            .iter()
-            .find_map(|lane| lane.try_lock().ok().filter(|g| g.is_some()))
-        {
-            Some(g) => g,
-            None => pool.lanes[start].lock().await,
-        };
-        // Take before awaiting I/O so cancellation or framing errors always drop
-        // the socket instead of leaking a stale response into the next request.
-        let (mut io, reused) = match slot.take() {
-            Some(io) => (io, true),
-            None => {
-                let io = TcpStream::connect(endpoint)
-                    .await
-                    .map_err(|_| UnavailableSnafu.build())?;
-                let _ = io.set_nodelay(true);
-                (io, false)
+        // Reuse an already-open lane under moderate load; fan out across lanes when busy.
+        let mut chosen = None;
+        for (idx, lane) in pool.lanes.iter().enumerate() {
+            if let Ok(guard) = lane.try_lock()
+                && let Some(conn) = guard.as_ref()
+                && conn.is_alive()
+                && conn.in_flight.load(Ordering::Relaxed) < 16
+            {
+                chosen = Some((idx, Arc::clone(conn), true));
+                break;
             }
-        };
-        let uncertain = |e| {
-            if write {
-                UnknownOutcomeSnafu.build()
-            } else {
-                e
-            }
-        };
-        let exchange_res = async {
-            self.auth
-                .send_request(&mut io, req)
-                .await
-                .map_err(|e| match e {
-                    Error::Invalid { .. } => e,
-                    _ => uncertain(e),
-                })?;
-            let reply = self.auth.receive_reply(&mut io).await.map_err(uncertain)?;
-            if reply.exchange != req.exchange {
-                return Err(uncertain(UnavailableSnafu.build()));
-            }
-            Ok(reply.result)
         }
-        .await;
-        match exchange_res {
-            Ok(result) => {
-                *slot = Some(io);
-                result
+        let (lane_idx, conn, reused) = match chosen {
+            Some(c) => c,
+            None => {
+                let idx = pool.next.fetch_add(1, Ordering::Relaxed) % POOL_LANES;
+                let (conn, reused) = self.acquire_lane(&pool, idx, endpoint, false).await?;
+                (idx, conn, reused)
             }
+        };
+        let res = conn.call(req.exchange, frame.clone(), write).await;
+        match res {
+            Ok(resp) => Ok(resp),
             Err(Error::Unavailable { .. }) if reused && !write => {
                 // Pooled socket went stale while idle; reconnect once for idempotent reads.
-                drop(io);
-                let mut fresh = TcpStream::connect(endpoint)
-                    .await
-                    .map_err(|_| UnavailableSnafu.build())?;
-                let _ = fresh.set_nodelay(true);
-                self.auth.send_request(&mut fresh, req).await?;
-                let reply = self.auth.receive_reply(&mut fresh).await?;
-                if reply.exchange != req.exchange {
-                    return UnavailableSnafu.fail();
-                }
-                *slot = Some(fresh);
-                reply.result
+                let (fresh, _) = self.acquire_lane(&pool, lane_idx, endpoint, true).await?;
+                fresh.call(req.exchange, frame, false).await
             }
             Err(err) => Err(err),
         }
@@ -273,18 +379,25 @@ impl Router {
                 }
                 let mut rows = vec![None; keys.len()];
                 let mut size = 0;
-                for (a, positions) in groups.values() {
+                let sub_futs = groups.values().map(|(a, positions)| {
                     let request = Operation::MultiGet {
                         keys: positions.iter().map(|&i| keys[i].clone()).collect(),
                         read_time: *read_time,
                     };
-                    let Response::Records(values) = self.send(map, a, request, deadline).await?
-                    else {
-                        return UnavailableSnafu.fail();
-                    };
-                    if values.len() != positions.len() {
-                        return UnavailableSnafu.fail();
+                    async move {
+                        let Response::Records(values) =
+                            self.send(map, a, request, deadline).await?
+                        else {
+                            return UnavailableSnafu.fail();
+                        };
+                        if values.len() != positions.len() {
+                            return UnavailableSnafu.fail();
+                        }
+                        Ok::<_, Error>((positions, values))
                     }
+                });
+                let batch_results = futures_util::future::try_join_all(sub_futs).await?;
+                for (positions, values) in batch_results {
                     for (&i, value) in positions.iter().zip(values) {
                         size += value.as_ref().map_or(0, |r| r.value.len());
                         if size > 4 * 1024 * 1024 {

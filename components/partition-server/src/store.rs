@@ -6,13 +6,14 @@ use slatedb_wal::slatedb::{
     config::{DurabilityLevel, FlushOptions, FlushType, ReadOptions, ScanOptions},
 };
 use std::{
+    collections::HashMap,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
 use uuid::Uuid;
 
 /// Lock-free per-range metrics snapshot (no raw topic labels).
@@ -85,16 +86,58 @@ impl Drop for PendingGuard<'_> {
     }
 }
 
-struct State {
-    revision: u64,
-    closed: bool,
+const GROUP_COMMIT_QUEUE_CAP: usize = 1024;
+const GROUP_COMMIT_MAX_REQUESTS: usize = 128;
+const GROUP_COMMIT_MAX_WAL_BYTES: usize = slatedb_wal::MAX_FRAME_BYTES - 4096;
+
+struct WriteRequest {
+    prepared: codec::Prepared,
+    ops: Vec<Mutation>,
+    batch_bytes: u64,
+    wal_delta_bytes: usize,
+    reply: oneshot::Sender<Result<u64>>,
 }
 
-/// Serializes the condition check, commit and durability barrier for one range.
+struct InFlightWriteGuard {
+    in_flight: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
+}
+
+impl InFlightWriteGuard {
+    fn new(in_flight: Arc<AtomicU64>, drain_notify: Arc<Notify>) -> Self {
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        Self {
+            in_flight,
+            drain_notify,
+        }
+    }
+}
+
+impl Drop for InFlightWriteGuard {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.drain_notify.notify_waiters();
+        }
+    }
+}
+
+/// Group-committing range store:
+/// - Durable reads (`get`, `multi_get`, `scan`) run lock-free against SlateDB `DurabilityLevel::Remote`.
+/// - Concurrent writes coalesce inside a dedicated per-range group-commit actor into a single
+///   atomic SlateDB `WriteBatch` (preserving per-request monotonic revisions, conditional CAS
+///   semantics, group-local receipts, and the 1 MiB WAL frame budget) before awaiting durability
+///   concurrently through `LakeWal`.
 pub struct PartitionStore {
     db: Arc<Db>,
-    state: Arc<Mutex<State>>,
+    write_tx: mpsc::Sender<WriteRequest>,
+    close_lock: Arc<Mutex<()>>,
+    closed: Arc<AtomicBool>,
+    durable_revision: Arc<AtomicU64>,
+    durable_tx: Arc<watch::Sender<u64>>,
+    in_flight_writes: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
     pub(crate) grant: Option<Arc<RwLock<Instant>>>,
+    grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
     instance: Uuid,
     range: RangePartition,
     metrics: Arc<ShardMetrics>,
@@ -113,16 +156,339 @@ fn now_ms() -> Result<u64> {
         .map_err(storage_error)?
         .as_millis() as u64)
 }
-async fn read(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
+async fn read_durable(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
     let opts = ReadOptions {
         durability_filter: DurabilityLevel::Remote,
         ..Default::default()
     };
     db.get_with_options(key, &opts).await.map_err(storage_error)
 }
+async fn read_memory(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
+    let opts = ReadOptions {
+        durability_filter: DurabilityLevel::Memory,
+        ..Default::default()
+    };
+    db.get_with_options(key, &opts).await.map_err(storage_error)
+}
+
+async fn get_memory_meta(db: &Db, key: &[u8]) -> Result<Option<(u64, Option<u64>)>> {
+    match read_memory(db, key).await? {
+        Some(raw) => {
+            let rev = codec::decode_revision(&raw)?;
+            let exp = codec::decode_expiry(&raw)?;
+            Ok(Some((rev, exp)))
+        }
+        None => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_group_commit_loop(
+    db: Arc<Db>,
+    mut rx: mpsc::Receiver<WriteRequest>,
+    mut next_revision: u64,
+    closed: Arc<AtomicBool>,
+    durable_revision: Arc<AtomicU64>,
+    durable_tx: Arc<watch::Sender<u64>>,
+    in_flight_writes: Arc<AtomicU64>,
+    drain_notify: Arc<Notify>,
+    grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
+    metrics: Arc<ShardMetrics>,
+) {
+    let mut carry: Option<WriteRequest> = None;
+
+    while let Some(first) = match carry.take() {
+        Some(req) => Some(req),
+        None => rx.recv().await,
+    } {
+        let grant = grant_cell.read().unwrap().clone();
+        if check_grant(grant.as_ref()).is_err() {
+            let _ = first.reply.send(StaleRouteSnafu.fail());
+            continue;
+        }
+        if closed.load(Ordering::Acquire) {
+            let _ = first.reply.send(ClosedSnafu.fail());
+            continue;
+        }
+
+        // Gather all immediately queued writes up to the group-commit request & WAL frame budget
+        // with zero artificial linger delay at QD = 1.
+        let mut wave = vec![first];
+        let mut est_wal_bytes = 52 + 26 + codec::REVISION.len() + 8 + wave[0].wal_delta_bytes;
+        while wave.len() < GROUP_COMMIT_MAX_REQUESTS {
+            let Ok(next) = rx.try_recv() else { break };
+            if est_wal_bytes.saturating_add(next.wal_delta_bytes) > GROUP_COMMIT_MAX_WAL_BYTES {
+                carry = Some(next);
+                break;
+            }
+            est_wal_bytes = est_wal_bytes.saturating_add(next.wal_delta_bytes);
+            wave.push(next);
+        }
+
+        let now = match now_ms() {
+            Ok(t) => t,
+            Err(e) => {
+                for req in wave {
+                    let _ = req.reply.send(Err(storage_error(&e)));
+                }
+                continue;
+            }
+        };
+
+        let mut merged_batch = WriteBatch::new();
+        let mut staged_overlay: HashMap<Bytes, Option<(u64, Option<u64>)>> = HashMap::new();
+        let mut staged_receipts: HashMap<Bytes, ([u8; 32], u64)> = HashMap::new();
+        let mut waiters: Vec<(oneshot::Sender<Result<u64>>, u64, u64)> =
+            Vec::with_capacity(wave.len());
+        let mut highest_rev = next_revision;
+        let mut total_batch_bytes = 0u64;
+        let mut accepted_count = 0u64;
+
+        for req in wave {
+            if check_grant(grant.as_ref()).is_err() {
+                let _ = req.reply.send(StaleRouteSnafu.fail());
+                continue;
+            }
+            if closed.load(Ordering::Acquire) {
+                let _ = req.reply.send(ClosedSnafu.fail());
+                continue;
+            }
+
+            // 1. Receipt dedup (check staged wave first, then MemTable/LSM).
+            if let Some(&(saved_digest, saved_rev)) = staged_receipts.get(&req.prepared.receipt) {
+                if saved_digest != req.prepared.digest {
+                    let _ = req.reply.send(RequestMismatchSnafu.fail());
+                } else {
+                    metrics
+                        .idempotent_replays_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    waiters.push((req.reply, saved_rev, 0));
+                }
+                continue;
+            }
+            match read_memory(&db, &req.prepared.receipt).await {
+                Ok(Some(mut saved)) => {
+                    if saved.len() != 40 {
+                        let _ = req.reply.send(
+                            CorruptSnafu {
+                                reason: "invalid request receipt",
+                            }
+                            .fail(),
+                        );
+                        continue;
+                    }
+                    if saved.split_to(32).as_ref() != req.prepared.digest {
+                        let _ = req.reply.send(RequestMismatchSnafu.fail());
+                        continue;
+                    }
+                    let saved_rev = saved.get_u64();
+                    let dur = durable_revision.clone();
+                    let tx = durable_tx.clone();
+                    let cls = closed.clone();
+                    let g = grant.clone();
+                    let m = metrics.clone();
+                    tokio::spawn(async move {
+                        match wait_durable_inner(&dur, &tx, &cls, g.as_ref(), saved_rev).await {
+                            Ok(()) => {
+                                m.idempotent_replays_total.fetch_add(1, Ordering::Relaxed);
+                                let _ = req.reply.send(Ok(saved_rev));
+                            }
+                            Err(e) => {
+                                let _ = req.reply.send(Err(e));
+                            }
+                        }
+                    });
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = req.reply.send(Err(e));
+                    continue;
+                }
+            }
+
+            // 2. Evaluate all conditions atomically against `staged_overlay` + MemTable.
+            let mut conflict: Option<usize> = None;
+            let mut storage_err: Option<Error> = None;
+            for (index, (op, key)) in req.ops.iter().zip(&req.prepared.keys).enumerate() {
+                if matches!(op.condition, Condition::Any) {
+                    continue;
+                }
+                let current = match staged_overlay.get(key) {
+                    Some(entry) => *entry,
+                    None => match get_memory_meta(&db, key).await {
+                        Ok(entry) => entry,
+                        Err(e) => {
+                            storage_err = Some(e);
+                            break;
+                        }
+                    },
+                };
+                let is_live = |entry: Option<(u64, Option<u64>)>| {
+                    entry.filter(|(_, exp)| exp.is_none_or(|e| e > now))
+                };
+                let allowed = match op.condition {
+                    Condition::Any => true,
+                    Condition::Absent => is_live(current).is_none(),
+                    Condition::Revision(n) => {
+                        if op.value.is_none() {
+                            current.is_some_and(|(r, _)| r == n)
+                        } else {
+                            is_live(current).is_some_and(|(r, _)| r == n)
+                        }
+                    }
+                };
+                if !allowed {
+                    conflict = Some(index);
+                    break;
+                }
+            }
+            if let Some(err) = storage_err {
+                let _ = req.reply.send(Err(err));
+                continue;
+            }
+            if let Some(index) = conflict {
+                metrics.conflicts_total.fetch_add(1, Ordering::Relaxed);
+                let _ = req.reply.send(ConflictSnafu { index }.fail());
+                continue;
+            }
+
+            // 3. Allocate monotonic revision and fold mutations + receipt into `merged_batch`.
+            let Some(revision) = next_revision.checked_add(1) else {
+                let _ = req.reply.send(Err(invalid("revision exhausted")));
+                continue;
+            };
+            next_revision = revision;
+            highest_rev = revision;
+            accepted_count += 1;
+            total_batch_bytes += req.batch_bytes;
+
+            for (op, key) in req.ops.into_iter().zip(req.prepared.keys) {
+                match op.value {
+                    Some(v) => {
+                        staged_overlay.insert(key.clone(), Some((revision, op.expires_at_ms)));
+                        merged_batch.put_bytes(key, codec::encode(&v, revision, op.expires_at_ms));
+                    }
+                    None => {
+                        staged_overlay.insert(key.clone(), None);
+                        merged_batch.delete(&key);
+                    }
+                }
+            }
+            let mut receipt_val = BytesMut::with_capacity(40);
+            receipt_val.extend_from_slice(&req.prepared.digest);
+            receipt_val.put_u64(revision);
+            staged_receipts.insert(req.prepared.receipt.clone(), (req.prepared.digest, revision));
+            merged_batch.put_bytes(req.prepared.receipt, receipt_val.freeze());
+            waiters.push((req.reply, revision, req.batch_bytes));
+        }
+
+        if accepted_count == 0 {
+            continue;
+        }
+        merged_batch.put(codec::REVISION, highest_rev.to_be_bytes());
+
+        // 4. Submit merged WriteBatch to SlateDB (updates MemTable + queues 1 WAL frame).
+        let write_started = Instant::now();
+        let handle = match db.write(merged_batch).await {
+            Ok(h) => h,
+            Err(e) => {
+                closed.store(true, Ordering::Release);
+                durable_tx.send_modify(|_| {});
+                let msg = e.to_string();
+                for (reply, _, _) in waiters {
+                    let _ = reply.send(
+                        StorageSnafu {
+                            message: msg.clone(),
+                        }
+                        .fail(),
+                    );
+                }
+                continue;
+            }
+        };
+
+        // 5. Await WAL durability directly inside the group-commit leader (classic zero-linger
+        //    group commit):
+        //    - At QD=1, submits immediately with 0us artificial delay.
+        //    - Under concurrency (QD=8..128), all writers arriving during the active `JournalS3`
+        //      fsync accumulate in `rx` and coalesce into ONE single `WriteBatch` -> ONE single
+        //      `LakeWal` frame -> ONE single fsync on the next iteration (bypassing `LakeWal`'s
+        //      5-entry per-producer sequence window!).
+        let _inflight_guard =
+            InFlightWriteGuard::new(in_flight_writes.clone(), drain_notify.clone());
+        if let Err(e) = handle.await_durable().await {
+            closed.store(true, Ordering::Release);
+            durable_tx.send_modify(|_| {});
+            let msg = e.to_string();
+            for (reply, _, _) in waiters {
+                let _ = reply.send(
+                    StorageSnafu {
+                        message: msg.clone(),
+                    }
+                    .fail(),
+                );
+            }
+            continue;
+        }
+        let durable_us = write_started.elapsed().as_micros() as u64;
+        metrics
+            .writes_total
+            .fetch_add(accepted_count, Ordering::Relaxed);
+        metrics
+            .write_bytes_total
+            .fetch_add(total_batch_bytes, Ordering::Relaxed);
+        metrics
+            .await_durable_us_total
+            .fetch_add(durable_us, Ordering::Relaxed);
+        metrics.await_durable_count.fetch_add(1, Ordering::Relaxed);
+        metrics
+            .await_durable_max_us
+            .fetch_max(durable_us, Ordering::Relaxed);
+        metrics
+            .current_revision
+            .fetch_max(highest_rev, Ordering::AcqRel);
+        durable_revision.fetch_max(highest_rev, Ordering::AcqRel);
+        durable_tx.send_modify(|r| *r = (*r).max(highest_rev));
+        let grant_ok = check_grant(grant.as_ref());
+        for (reply, rev, _) in waiters {
+            let _ = reply.send(match &grant_ok {
+                Ok(()) => Ok(rev),
+                Err(_) => StaleRouteSnafu.fail(),
+            });
+        }
+    }
+}
+
+async fn wait_durable_inner(
+    durable_revision: &AtomicU64,
+    durable_tx: &watch::Sender<u64>,
+    closed: &AtomicBool,
+    grant: Option<&Arc<RwLock<Instant>>>,
+    target_rev: u64,
+) -> Result<()> {
+    if durable_revision.load(Ordering::Acquire) >= target_rev {
+        check_grant(grant)?;
+        return Ok(());
+    }
+    let mut rx = durable_tx.subscribe();
+    loop {
+        if durable_revision.load(Ordering::Acquire) >= target_rev {
+            check_grant(grant)?;
+            return Ok(());
+        }
+        if closed.load(Ordering::Acquire) {
+            return ClosedSnafu.fail();
+        }
+        if rx.changed().await.is_err() {
+            return ClosedSnafu.fail();
+        }
+    }
+}
+
 impl PartitionStore {
     pub async fn from_db(db: Db, range: RangePartition) -> Result<Self> {
-        let revision = match read(&db, codec::REVISION).await {
+        let revision = match read_durable(&db, codec::REVISION).await {
             Ok(Some(mut v)) if v.len() == 8 => v.get_u64(),
             Ok(None) => 0,
             other => {
@@ -135,22 +501,54 @@ impl PartitionStore {
                 }));
             }
         };
+        let db = Arc::new(db);
         let metrics = Arc::new(ShardMetrics::default());
         metrics.current_revision.store(revision, Ordering::Relaxed);
         metrics
             .last_flushed_revision
             .store(revision, Ordering::Relaxed);
+        let closed = Arc::new(AtomicBool::new(false));
+        let durable_revision = Arc::new(AtomicU64::new(revision));
+        let (durable_tx, _) = watch::channel(revision);
+        let durable_tx = Arc::new(durable_tx);
+        let in_flight_writes = Arc::new(AtomicU64::new(0));
+        let drain_notify = Arc::new(Notify::new());
+        let grant_cell = Arc::new(RwLock::new(None));
+        let (write_tx, write_rx) = mpsc::channel(GROUP_COMMIT_QUEUE_CAP);
+
+        tokio::spawn(run_group_commit_loop(
+            Arc::clone(&db),
+            write_rx,
+            revision,
+            Arc::clone(&closed),
+            Arc::clone(&durable_revision),
+            Arc::clone(&durable_tx),
+            Arc::clone(&in_flight_writes),
+            Arc::clone(&drain_notify),
+            Arc::clone(&grant_cell),
+            Arc::clone(&metrics),
+        ));
+
         Ok(Self {
-            db: Arc::new(db),
-            state: Arc::new(Mutex::new(State {
-                revision,
-                closed: false,
-            })),
+            db,
+            write_tx,
+            close_lock: Arc::new(Mutex::new(())),
+            closed,
+            durable_revision,
+            durable_tx,
+            in_flight_writes,
+            drain_notify,
             grant: None,
+            grant_cell,
             instance: Uuid::new_v4(),
             range,
             metrics,
         })
+    }
+
+    pub(crate) fn set_grant(&mut self, until: Arc<RwLock<Instant>>) {
+        *self.grant_cell.write().unwrap() = Some(Arc::clone(&until));
+        self.grant = Some(until);
     }
 
     pub(crate) fn record_recovery_stats(&self, duration_ms: u64, wal_committed_end: u64) {
@@ -213,29 +611,37 @@ impl PartitionStore {
             .fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
-    async fn lock(&self) -> Result<MutexGuard<'_, State>> {
-        let state = self.state.lock().await;
+    #[inline]
+    fn check_open(&self) -> Result<()> {
         check_grant(self.grant.as_ref())?;
-        if state.closed {
+        if self.closed.load(Ordering::Acquire) {
             return ClosedSnafu.fail();
         }
-        Ok(state)
+        Ok(())
     }
+
     pub fn range(&self) -> &RangePartition {
         &self.range
     }
-    async fn get_at(&self, key: &Bytes, now: u64) -> Result<Option<Record>> {
-        match read(&self.db, key).await? {
+
+    async fn get_durable_at(&self, key: &Bytes, now: u64) -> Result<Option<Record>> {
+        match read_durable(&self.db, key).await? {
             Some(b) => codec::decode(b, now),
             None => Ok(None),
         }
     }
+
     pub(crate) async fn revision(&self) -> u64 {
-        self.state.lock().await.revision
+        self.durable_revision.load(Ordering::Acquire)
     }
+
     pub async fn close(&self) -> Result<()> {
-        let mut state = self.state.lock().await;
-        state.closed = true;
+        let _guard = self.close_lock.lock().await;
+        self.closed.store(true, Ordering::Release);
+        self.durable_tx.send_modify(|_| {});
+        while self.in_flight_writes.load(Ordering::Acquire) > 0 {
+            self.drain_notify.notified().await;
+        }
         self.db.close().await.map_err(storage_error)
     }
 }
@@ -246,8 +652,8 @@ impl Partition for PartitionStore {
         let key = codec::key_bytes(key, &self.range)?;
         let _pending = PendingGuard::new(&self.metrics, 0);
         self.metrics.reads_total.fetch_add(1, Ordering::Relaxed);
-        let _guard = self.lock().await?;
-        self.get_at(&key, now_ms()?).await
+        self.check_open()?;
+        self.get_durable_at(&key, now_ms()?).await
     }
     async fn multi_get(&self, keys: &[Key]) -> Result<Vec<Option<Record>>> {
         self.multi_get_at(keys, now_ms()?).await
@@ -257,107 +663,32 @@ impl Partition for PartitionStore {
         if id.is_nil() {
             return Err(invalid("nil request ID"));
         }
-        let codec::Prepared {
-            keys,
-            receipt,
-            digest,
-        } = codec::prepare(id, ops, &self.range)?;
+        self.check_open()?;
+        let prepared = codec::prepare(id, ops, &self.range)?;
         let batch_bytes: u64 = ops
             .iter()
-            .zip(&keys)
+            .zip(&prepared.keys)
             .map(|(op, k)| (k.len() + op.value.as_ref().map_or(0, Bytes::len)) as u64)
             .sum();
+        let wal_delta_bytes = 26 + prepared.receipt.len() + 40
+            + ops
+                .iter()
+                .zip(&prepared.keys)
+                .map(|(op, k)| 26 + k.len() + op.value.as_ref().map_or(0, |b| b.len() + 17))
+                .sum::<usize>();
         let _pending = PendingGuard::new(&self.metrics, batch_bytes);
-        let mut state = self.state.clone().lock_owned().await;
-        check_grant(self.grant.as_ref())?;
-        if state.closed {
-            return ClosedSnafu.fail();
-        }
-        if let Some(mut saved) = read(&self.db, &receipt).await? {
-            if saved.len() != 40 {
-                return CorruptSnafu {
-                    reason: "invalid request receipt",
-                }
-                .fail();
-            }
-            if saved.split_to(32).as_ref() != digest {
-                return RequestMismatchSnafu.fail();
-            }
-            self.metrics
-                .idempotent_replays_total
-                .fetch_add(1, Ordering::Relaxed);
-            return Ok(saved.get_u64());
-        }
-        let now = now_ms()?;
-        let revision = state
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| invalid("revision exhausted"))?;
-        let mut batch = WriteBatch::new();
-        for (index, (op, key)) in ops.iter().zip(keys).enumerate() {
-            let allowed = match op.condition {
-                Condition::Any => true,
-                Condition::Absent => self.get_at(&key, now).await?.is_none(),
-                Condition::Revision(n) => {
-                    if op.value.is_none() {
-                        match read(&self.db, &key).await? {
-                            Some(raw) => codec::decode_revision(&raw)? == n,
-                            None => false,
-                        }
-                    } else {
-                        self.get_at(&key, now)
-                            .await?
-                            .is_some_and(|r| r.revision == n)
-                    }
-                }
-            };
-            if !allowed {
-                self.metrics.conflicts_total.fetch_add(1, Ordering::Relaxed);
-                return ConflictSnafu { index }.fail();
-            }
-            match &op.value {
-                Some(v) => batch.put_bytes(key, codec::encode(v, revision, op.expires_at_ms)),
-                None => batch.delete(&key),
-            }
-        }
-        batch.put(codec::REVISION, revision.to_be_bytes());
-        let mut result = BytesMut::with_capacity(40);
-        result.extend_from_slice(&digest);
-        result.put_u64(revision);
-        batch.put_bytes(receipt, result.freeze());
-        // Keep the lock through the durability barrier even if the RPC caller disappears.
-        let db = self.db.clone();
-        let grant = self.grant.clone();
-        let metrics = self.metrics.clone();
-        tokio::spawn(async move {
-            check_grant(grant.as_ref())?;
-            state.closed = true;
-            let write_started = Instant::now();
-            db.write(batch)
-                .await
-                .map_err(storage_error)?
-                .await_durable()
-                .await
-                .map_err(storage_error)?;
-            let durable_us = write_started.elapsed().as_micros() as u64;
-            metrics.writes_total.fetch_add(1, Ordering::Relaxed);
-            metrics
-                .write_bytes_total
-                .fetch_add(batch_bytes, Ordering::Relaxed);
-            metrics
-                .await_durable_us_total
-                .fetch_add(durable_us, Ordering::Relaxed);
-            metrics.await_durable_count.fetch_add(1, Ordering::Relaxed);
-            metrics
-                .await_durable_max_us
-                .fetch_max(durable_us, Ordering::Relaxed);
-            metrics.current_revision.store(revision, Ordering::Relaxed);
-            state.revision = revision;
-            state.closed = false;
-            Ok(revision)
-        })
-        .await
-        .map_err(storage_error)?
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.write_tx
+            .send(WriteRequest {
+                prepared,
+                ops: ops.to_vec(),
+                batch_bytes,
+                wal_delta_bytes,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| ClosedSnafu.build())?;
+        reply_rx.await.map_err(|_| ClosedSnafu.build())?
     }
 
     async fn scan(&self, query: Query, limit: PageLimit, cursor: Option<Cursor>) -> Result<Page> {
@@ -378,12 +709,12 @@ impl PartitionStore {
         self.metrics
             .reads_total
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
-        let _guard = self.lock().await?;
+        self.check_open()?;
         let mut result = Vec::with_capacity(keys.len());
         let mut bytes = 0;
         for key in keys {
             let k = codec::key_bytes(key, &self.range)?;
-            let record = self.get_at(&k, now).await?;
+            let record = self.get_durable_at(&k, now).await?;
             bytes += record.as_ref().map_or(0, |r| r.value.len());
             if bytes > 4 * 1024 * 1024 {
                 return Err(invalid("multi-get response exceeds 4 MiB"));
@@ -407,11 +738,12 @@ impl PartitionStore {
         }
         let _pending = PendingGuard::new(&self.metrics, 0);
         self.metrics.scans_total.fetch_add(1, Ordering::Relaxed);
-        let state = self.lock().await?;
+        self.check_open()?;
+        let current_rev = self.durable_revision.load(Ordering::Acquire);
         let mut pos = match cursor {
             Some(c)
                 if c.instance == self.instance
-                    && c.revision == state.revision
+                    && c.revision == current_rev
                     && c.query == query
                     && span.contains(&c.resume) =>
             {
@@ -420,7 +752,7 @@ impl PartitionStore {
             Some(_) => return StaleCursorSnafu.fail(),
             None => LocalCursor {
                 instance: self.instance,
-                revision: state.revision,
+                revision: current_rev,
                 resume: span.start,
                 query,
                 read_time,

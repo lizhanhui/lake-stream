@@ -343,6 +343,7 @@ dependencies = [
  "async-trait",
  "client",
  "common",
+ "futures-util",
  "partition-api",
  "partition-server",
  "serde",
