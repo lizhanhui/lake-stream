@@ -94,7 +94,7 @@ impl StreamManager {
         let effective_peer_port = if config.effective_raft_bind_port() == 0 {
             peer_local_addr.port()
         } else {
-            config.raft_port
+            config.raft.raft_port
         };
         let peer_advertise_addr = config.raft_advertise_addr(effective_peer_port);
         info!("StreamManager node-id={node_id}, peer-addr={peer_advertise_addr}");
@@ -108,17 +108,17 @@ impl StreamManager {
             MetadataBackendKind::Mysql => {
                 let store = MetadataStore::connect_with_max_connections(
                     &config.mysql_url(),
-                    config.mysql_max_connections,
+                    config.mysql.mysql_max_connections,
                 )
                 .await
                 .expect("failed to connect to MySQL");
                 store.migrate().await.expect("failed to run migrations");
                 info!(
                     "StreamManager connected to MySQL: {}:{} (database={}, max_connections={})",
-                    config.mysql_host,
-                    config.mysql_port,
-                    config.mysql_database,
-                    config.mysql_max_connections
+                    config.mysql.mysql_host,
+                    config.mysql.mysql_port,
+                    config.mysql.mysql_database,
+                    config.mysql.mysql_max_connections
                 );
                 (store, PathBuf::from("/tmp/lake-stream-sm-unused-staging"))
             }
@@ -133,7 +133,7 @@ impl StreamManager {
                 let staging_dir = raft_backend.snapshot_staging_dir();
                 info!(
                     "StreamManager initialized OpenRaft + RocksDB backend (raft_node_id={}, data_dir={})",
-                    config.raft_node_id, config.raft_data_dir
+                    config.raft.raft_node_id, config.raft.raft_data_dir
                 );
                 (MetadataStore::from_raft(raft_backend), staging_dir)
             }
@@ -178,7 +178,7 @@ impl StreamManager {
         if let Some(raft_backend) = store.raft_backend() {
             raft_backend
                 .bootstrap_if_needed(
-                    &config.raft_peers,
+                    &config.raft.raft_peers,
                     SmPeerNode {
                         raft_addr: peer_advertise_addr.clone(),
                         rpc_addr: node_id.clone(),

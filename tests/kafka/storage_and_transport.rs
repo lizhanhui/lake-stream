@@ -44,7 +44,7 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
 
     let bucket = std::env::var("S3_BUCKET").unwrap_or_else(|_| "lake-stream-test".to_string());
     let namespace = format!("kafka-s3-test-{}", std::process::id());
-    let probe_cfg = ExtentNodeConfig {
+    let probe_cfg = common::config::ObjectStorageConfig {
         s3_bucket: bucket.clone(),
         s3_namespace: namespace.clone(),
         s3_path_style: true,
@@ -84,10 +84,13 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         metrics_port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         heartbeat_interval_ms: 500,
-        s3_bucket: bucket,
-        s3_namespace: namespace,
-        s3_path_style: true,
-        s3_compression: "lz4".into(),
+        object_storage: common::config::ObjectStorageConfig {
+            s3_bucket: bucket,
+            s3_namespace: namespace,
+            s3_path_style: true,
+            s3_compression: "lz4".into(),
+            ..Default::default()
+        },
         flushed_cache_ttl_secs: 1,
         ..Default::default()
     })

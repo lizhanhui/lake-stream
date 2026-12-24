@@ -67,10 +67,10 @@ pub(crate) fn s3_test_config() -> (String, String, bool) {
 }
 
 pub(crate) async fn ensure_s3_bucket(cfg: &ExtentNodeConfig) {
-    let s3 = S3Client::new(cfg)
+    let s3 = S3Client::new(&cfg.object_storage)
         .await
         .expect("S3 client init failed — ensure local Silo/MinIO or AWS env is configured");
-    let check_key = format!("{}/__connectivity_check__", cfg.s3_namespace);
+    let check_key = format!("{}/__connectivity_check__", cfg.object_storage.s3_namespace);
     s3.put_object(&check_key, b"ok".to_vec())
         .await
         .expect("S3 connectivity check failed");
@@ -93,11 +93,11 @@ pub(crate) fn make_en_cfg(
     };
     if let Some((bucket, ns, path_style)) = s3 {
         let (s3_endpoint, s3_region) = s3_test_endpoint_and_region();
-        cfg.s3_bucket = bucket.clone();
-        cfg.s3_endpoint = s3_endpoint;
-        cfg.s3_region = s3_region;
-        cfg.s3_namespace = ns.clone();
-        cfg.s3_path_style = *path_style;
+        cfg.object_storage.s3_bucket = bucket.clone();
+        cfg.object_storage.s3_endpoint = s3_endpoint;
+        cfg.object_storage.s3_region = s3_region;
+        cfg.object_storage.s3_namespace = ns.clone();
+        cfg.object_storage.s3_path_style = *path_style;
     }
     cfg
 }

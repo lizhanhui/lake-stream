@@ -20,8 +20,11 @@ async fn start_single_raft_sm() -> (StreamManager, TempDir) {
         bind_ip: "127.0.0.1".into(),
         port: 0,
         metadata_backend: MetadataBackendKind::Raft,
-        raft_node_id: 1,
-        raft_data_dir: dir.path().to_string_lossy().to_string(),
+        raft: common::config::RaftConfig {
+            raft_node_id: 1,
+            raft_data_dir: dir.path().to_string_lossy().to_string(),
+            ..Default::default()
+        },
         controller_interval_ms: 60_000, // don't race manual assertions
         ..StreamManagerConfig::default()
     };

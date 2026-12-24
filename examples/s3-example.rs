@@ -18,7 +18,7 @@
 // Example (Local in-memory smoke run):
 //   OBJECT_STORE_URL=memory:// cargo run --example s3-example
 
-use common::config::ExtentNodeConfig;
+use common::config::ObjectStorageConfig;
 use extent_node::s3::S3Client;
 
 #[tokio::main]
@@ -39,7 +39,7 @@ async fn main() {
                 .unwrap_or(false)
         });
 
-    let cfg = ExtentNodeConfig {
+    let cfg = ObjectStorageConfig {
         object_store_url,
         s3_path_style,
         ..Default::default()

@@ -30,16 +30,24 @@ pub struct Store {
 impl Store {
     pub async fn start(
         cluster: String,
-        id: u64,
-        peers: Vec<Peer>,
-        dir: PathBuf,
+        raft: &common::config::RaftConfig,
         bootstrap: bool,
         rocksdb: &common::config::RocksDbConfig,
     ) -> Result<(Self, TcpListener)> {
+        let id = raft.raft_node_id;
+        if raft.raft_data_dir.is_empty() {
+            return Err("raft_data_dir must be non-empty".into());
+        }
+        let dir = PathBuf::from(&raft.raft_data_dir);
         let mut members = BTreeMap::new();
         let mut addresses = std::collections::BTreeSet::new();
-        for peer in peers {
+        for p in &raft.raft_peers {
+            let peer = Peer {
+                id: p.node_id,
+                addr: p.raft_addr.clone(),
+            };
             if peer.id == 0
+                || peer.addr.is_empty()
                 || !addresses.insert(peer.addr.clone())
                 || members.insert(peer.id, peer).is_some()
             {
@@ -76,10 +84,14 @@ impl Store {
         }
         let cfg = openraft::Config {
             cluster_name: format!("lake-pm-{cluster}"),
-            heartbeat_interval: 100,
-            election_timeout_min: 350,
-            election_timeout_max: 700,
-            snapshot_policy: SnapshotPolicy::LogsSinceLast(128),
+            heartbeat_interval: raft.raft_heartbeat_interval_ms.max(20),
+            election_timeout_min: raft.raft_election_timeout_min_ms.max(60),
+            election_timeout_max: raft
+                .raft_election_timeout_max_ms
+                .max(raft.raft_election_timeout_min_ms + 50),
+            snapshot_policy: SnapshotPolicy::LogsSinceLast(
+                raft.raft_snapshot_logs_threshold.max(100),
+            ),
             max_in_snapshot_log_to_keep: 16,
             max_payload_entries: 8,
             enable_pre_vote: Some(true),

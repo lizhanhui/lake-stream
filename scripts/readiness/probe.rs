@@ -44,7 +44,7 @@ async fn cold(sm: &StreamClient, sid: StreamId, size: usize) -> Value {
         &std::env::var("PROBE_CONFIG").unwrap(),
     )
     .unwrap();
-    let store = S3Client::new(&cfg).await.unwrap();
+    let store = S3Client::new(&cfg.object_storage).await.unwrap();
     let reader = S3ReadCache::default();
     let mut exts = sm
         .describe_stream(sid, 10000, sm.request_timeout())

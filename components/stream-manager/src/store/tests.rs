@@ -52,18 +52,21 @@ mod stream_gate_regressions {
         let cfg = StreamManagerConfig {
             bind_ip: "127.0.0.1".into(),
             port: 0,
-            raft_port: 0,
             metadata_backend: MetadataBackendKind::Raft,
-            raft_node_id: 1,
-            raft_data_dir: dir.path().to_string_lossy().to_string(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: "127.0.0.1:0".into(),
-                rpc_addr: "127.0.0.1:0".into(),
-            }],
-            raft_heartbeat_interval_ms: 50,
-            raft_election_timeout_min_ms: 150,
-            raft_election_timeout_max_ms: 300,
+            raft: common::config::RaftConfig {
+                raft_node_id: 1,
+                raft_port: 0,
+                raft_data_dir: dir.path().to_string_lossy().to_string(),
+                raft_peers: vec![RaftPeerConfig {
+                    node_id: 1,
+                    raft_addr: "127.0.0.1:0".into(),
+                    rpc_addr: "127.0.0.1:0".into(),
+                }],
+                raft_heartbeat_interval_ms: 50,
+                raft_election_timeout_min_ms: 150,
+                raft_election_timeout_max_ms: 300,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let peer_client = PeerClientPool::new(Duration::from_millis(500));
@@ -72,7 +75,7 @@ mod stream_gate_regressions {
             .expect("start raft backend");
         backend
             .bootstrap_if_needed(
-                &cfg.raft_peers,
+                &cfg.raft.raft_peers,
                 SmPeerNode {
                     raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: "127.0.0.1:0".into(),

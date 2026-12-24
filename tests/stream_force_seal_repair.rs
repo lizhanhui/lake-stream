@@ -40,17 +40,20 @@ async fn start_raft_sm(dir: &Path, controller_interval_ms: u32) -> (StreamManage
         port: rpc_port,
         advertise_ip: "127.0.0.1".into(),
         metadata_backend: MetadataBackendKind::Raft,
-        raft_node_id: 1,
-        raft_port,
-        raft_data_dir: dir.join("sm-raft").to_string_lossy().to_string(),
-        raft_peers: vec![RaftPeerConfig {
-            node_id: 1,
-            raft_addr: format!("127.0.0.1:{raft_port}"),
-            rpc_addr: format!("127.0.0.1:{rpc_port}"),
-        }],
-        raft_heartbeat_interval_ms: 100,
-        raft_election_timeout_min_ms: 300,
-        raft_election_timeout_max_ms: 600,
+        raft: common::config::RaftConfig {
+            raft_node_id: 1,
+            raft_port,
+            raft_data_dir: dir.join("sm-raft").to_string_lossy().to_string(),
+            raft_peers: vec![RaftPeerConfig {
+                node_id: 1,
+                raft_addr: format!("127.0.0.1:{raft_port}"),
+                rpc_addr: format!("127.0.0.1:{rpc_port}"),
+            }],
+            raft_heartbeat_interval_ms: 100,
+            raft_election_timeout_min_ms: 300,
+            raft_election_timeout_max_ms: 600,
+            ..Default::default()
+        },
         controller_interval_ms,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
@@ -80,9 +83,12 @@ fn make_en_config(
         stream_manager_addrs: vec![sm_addr.to_string()],
         heartbeat_interval_ms,
         replication_timeout_ms: 2000,
-        object_store_url: format!("file://{}", s3_dir.display()),
-        s3_namespace: "repair-test".into(),
-        s3_compression: "none".into(),
+        object_storage: common::config::ObjectStorageConfig {
+            object_store_url: format!("file://{}", s3_dir.display()),
+            s3_namespace: "repair-test".into(),
+            s3_compression: "none".into(),
+            ..Default::default()
+        },
         flush_interval_secs: 300,
         journal_path: journal_path
             .map(|p| p.to_string_lossy().to_string())

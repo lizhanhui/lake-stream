@@ -380,14 +380,15 @@ async fn main() {
     fs::write(
         &cfg,
         format!(
-            r#"listen="{}"
-[metadata]
-cluster="partition-test"
-backend="raft"
-node_id=1
-bootstrap=true
-data_dir="{}/pm"
-peers=[{{id=1,addr="{}"}}]
+            r#"listen = "{}"
+cluster = "partition-test"
+metadata_backend = "raft"
+raft_node_id = 1
+raft_bootstrap = true
+raft_data_dir = "{}/pm"
+[[raft_peers]]
+node_id = 1
+raft_addr = "{}"
 "#,
             addr(0),
             dir.display(),

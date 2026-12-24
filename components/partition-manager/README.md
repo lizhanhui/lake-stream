@@ -13,26 +13,25 @@ use loopback or an isolated trusted network only. No external KV listener is pro
 
 ## MySQL
 
-MySQL settings align with StreamManager (`mysql_host`, `mysql_port`, `mysql_username`,
-`mysql_password`, `mysql_database`, `mysql_max_connections`). Omitted fields read `MYSQL_HOST`,
-`MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and `MYSQL_DATABASE`, defaulting to
-`mysql://root:password@localhost:3306/lake_stream`. Each candidate uses the same cluster name and
-database and a distinct listen address.
+`PartitionManagerConfig` shares `MysqlConfig` with `StreamManagerConfig` (`mysql_host`,
+`mysql_port`, `mysql_username`, `mysql_password`, `mysql_database`, `mysql_max_connections`).
+Omitted fields read `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and
+`MYSQL_DATABASE`, defaulting to `mysql://root:password@localhost:3306/lake_stream`. Each
+candidate uses the same cluster name and database and a distinct listen address.
 
 ```toml
 listen = "127.0.0.1:7900"
-[metadata]
-backend = "mysql"
 cluster = "pm-dev"
+metadata_backend = "mysql"
 node_id = 1
 peer_addr = "127.0.0.1:7911"
+lease_ms = 3000
 mysql_host = "localhost"
 mysql_port = 3306
 mysql_username = "root"
 mysql_password = "password"
 mysql_database = "lake_stream"
 mysql_max_connections = 8
-lease_ms = 3000
 ```
 
 The PM applies its own [V1 schema](migrations/V1__initial_schema.sql). Give it permissions to
@@ -44,24 +43,29 @@ Stopping a candidate leaves the next candidate to wait for lease expiry.
 
 ## OpenRaft + RocksDB
 
+`PartitionManagerConfig` shares `RaftConfig` and `RocksDbConfig` with `StreamManagerConfig`:
+
 ```toml
 listen = "127.0.0.1:7900"
-[metadata]
-backend = "raft"
 cluster = "pm-dev"
+metadata_backend = "raft"
+raft_node_id = 1
+raft_data_dir = "./pm-1"
+raft_bootstrap = true
+[[raft_peers]]
 node_id = 1
-data_dir = "./pm-1"
-bootstrap = true
-peers = [
-  { id = 1, addr = "127.0.0.1:7911" },
-  { id = 2, addr = "127.0.0.1:7912" },
-  { id = 3, addr = "127.0.0.1:7913" }
-]
+raft_addr = "127.0.0.1:7911"
+[[raft_peers]]
+node_id = 2
+raft_addr = "127.0.0.1:7912"
+[[raft_peers]]
+node_id = 3
+raft_addr = "127.0.0.1:7913"
 ```
 
 Run three processes with identical peer lists, distinct node IDs, control ports and persistent
 directories. Each voter binds its configured peer address. Only the lowest ID initializes a new
-group. Start the others with `bootstrap = false`. Set it to false on subsequent starts. Never
+group. Start the others with `raft_bootstrap = false`. Set it to false on subsequent starts. Never
 bootstrap a replacement group after losing a voter directory. For a local single-voter exercise,
 keep just the first peer. Membership is static; the data directory is bound to cluster, voter and
 peer list. Use a different directory, group name and ports from StreamManager.
@@ -72,7 +76,7 @@ synchronous write batch. Authoritative views require a successful `ReadIndex` ba
 
 ### RocksDB tuning
 
-Set a top-level `[rocksdb]` table alongside `[metadata]` and restart the voter to apply changes.
+Set a top-level `[rocksdb]` table and restart the voter to apply changes.
 The [sample](../../conf/partition-manager.toml) lists the supported memory, cache, compression,
 compaction, WAL, logging and statistics options. Omitted keys use the same defaults as SM.
 MySQL mode does not open RocksDB. PM's single column family uses `write_buffer_size_bytes`

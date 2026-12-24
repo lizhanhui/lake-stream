@@ -455,7 +455,9 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
         &namespace,
         path_style,
     );
-    let s3 = S3Client::new(&en_cfg).await.expect("S3Client");
+    let s3 = S3Client::new(&en_cfg.object_storage)
+        .await
+        .expect("S3Client");
     verify_s3_connectivity(&s3, &namespace).await;
 
     let en = ExtentNode::start(en_cfg).await;

@@ -75,14 +75,16 @@ fn make_raft_sm_config(
         advertise_ip: "127.0.0.1".into(),
         health_port,
         metadata_backend: MetadataBackendKind::Raft,
-        raft_node_id: node_id,
-        raft_port,
-        raft_data_dir: data_dir.to_string_lossy().to_string(),
-        raft_peers: peers.to_vec(),
-        raft_heartbeat_interval_ms: 100,
-        raft_election_timeout_min_ms: 300,
-        raft_election_timeout_max_ms: 600,
-        raft_snapshot_logs_threshold: 100,
+        raft: common::config::RaftConfig {
+            raft_node_id: node_id,
+            raft_port,
+            raft_data_dir: data_dir.to_string_lossy().to_string(),
+            raft_peers: peers.to_vec(),
+            raft_heartbeat_interval_ms: 100,
+            raft_election_timeout_min_ms: 300,
+            raft_election_timeout_max_ms: 600,
+            raft_snapshot_logs_threshold: 100,
+        },
         controller_interval_ms: 500,
         leadership_lease_duration_secs: 3,
         ..StreamManagerConfig::default()
@@ -95,7 +97,10 @@ fn make_en_config(sm_addrs: &[String], object_store_url: &str) -> ExtentNodeConf
         port: 0,
         stream_manager_addrs: sm_addrs.to_vec(),
         heartbeat_interval_ms: 1000,
-        object_store_url: object_store_url.to_string(),
+        object_storage: common::config::ObjectStorageConfig {
+            object_store_url: object_store_url.to_string(),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }

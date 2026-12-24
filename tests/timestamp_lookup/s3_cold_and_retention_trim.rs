@@ -35,7 +35,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
 
     let (bucket, namespace, path_style) = s3_test_config();
     let (s3_endpoint, s3_region) = s3_test_endpoint_and_region();
-    let probe_cfg = ExtentNodeConfig {
+    let probe_cfg = common::config::ObjectStorageConfig {
         s3_bucket: bucket.clone(),
         s3_endpoint: s3_endpoint.clone(),
         s3_region: s3_region.clone(),
@@ -77,12 +77,15 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
             port: 0,
             stream_manager_addrs: vec![sm_addr.clone()],
             heartbeat_interval_ms: 500,
-            s3_bucket: bucket.clone(),
-            s3_endpoint: s3_endpoint.clone(),
-            s3_region: s3_region.clone(),
-            s3_namespace: namespace.clone(),
-            s3_compression: "zstd".into(),
-            s3_path_style: path_style,
+            object_storage: common::config::ObjectStorageConfig {
+                s3_bucket: bucket.clone(),
+                s3_endpoint: s3_endpoint.clone(),
+                s3_region: s3_region.clone(),
+                s3_namespace: namespace.clone(),
+                s3_compression: "zstd".into(),
+                s3_path_style: path_style,
+                ..Default::default()
+            },
             flushed_cache_ttl_secs: 1,
             ..Default::default()
         })
@@ -276,7 +279,7 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
     let mysql_url = sm_cfg.mysql_url();
     let meta = support::clean_database(&mysql_url).await;
 
-    let probe_cfg = ExtentNodeConfig {
+    let probe_cfg = common::config::ObjectStorageConfig {
         s3_bucket: bucket.clone(),
         s3_endpoint: s3_endpoint.clone(),
         s3_region: s3_region.clone(),
@@ -298,12 +301,15 @@ async fn trimmed_sealed_history_old_timestamp_returns_earliest_retained_offset()
         port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         heartbeat_interval_ms: 500,
-        s3_bucket: bucket,
-        s3_endpoint,
-        s3_region,
-        s3_namespace: namespace,
-        s3_path_style: path_style,
-        s3_compression: "lz4".to_string(),
+        object_storage: common::config::ObjectStorageConfig {
+            s3_bucket: bucket,
+            s3_endpoint,
+            s3_region,
+            s3_namespace: namespace,
+            s3_path_style: path_style,
+            s3_compression: "lz4".to_string(),
+            ..Default::default()
+        },
         flushed_cache_ttl_secs: 1,
         ..Default::default()
     })
