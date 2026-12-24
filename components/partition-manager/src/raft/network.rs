@@ -11,12 +11,7 @@ use openraft::{
     type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::time::Duration;
-use tokio::{
-    net::{TcpListener, TcpStream},
-    task::JoinSet,
-    time::timeout,
-};
+use tokio::{net::TcpStream, time::timeout};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
@@ -101,8 +96,14 @@ impl RaftNetworkV2<C> for Remote {
         }
     }
 }
-async fn handle(node: Node, mut io: TcpStream, cluster: String, id: u64) -> crate::Result<()> {
-    let (group, target, rpc): (String, u64, Rpc) = wire::receive(&mut io, LIMIT).await?;
+pub(crate) async fn handle(
+    node: Node,
+    mut io: TcpStream,
+    cluster: &str,
+    id: u64,
+    size: usize,
+) -> crate::Result<()> {
+    let (group, target, rpc): (String, u64, Rpc) = wire::receive_body(&mut io, size, LIMIT).await?;
     if group != cluster || target != id {
         return Err("wrong PM group or peer".into());
     }
@@ -131,22 +132,6 @@ async fn handle(node: Node, mut io: TcpStream, cluster: String, id: u64) -> crat
                 LIMIT,
             )
             .await
-        }
-    }
-}
-pub async fn listen(socket: TcpListener, node: Node, cluster: String, id: u64) {
-    let mut jobs = JoinSet::new();
-    loop {
-        tokio::select! {
-            Some(_) = jobs.join_next() => {},
-            incoming = socket.accept(), if jobs.len() < 64 => {
-                let Ok((io, _)) = incoming else {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
-                };
-                let request = handle(node.clone(), io, cluster.clone(), id);
-                jobs.spawn(timeout(Duration::from_secs(10), request));
-            }
         }
     }
 }

@@ -165,6 +165,31 @@ Use fixed owners and at least two ranges. Verify warm calls bypass PM. No automa
 Verify a partitioned former owner cannot report new success. Document and exercise the controlled
 recovery procedure. Unattended takeover requires separate evidence of cross-store exclusion.
 
+### M3.1 — Transparent PM leader forwarding
+
+Any healthy PM control endpoint must accept `View`, `Map`, `Directory`, `Execute` and `Publish`.
+Follow the [SM router](../../components/stream-manager/src/router.rs) pattern: the ingress PM
+executes locally only with authority, otherwise forwards to the leader. PSs and brokers keep
+alternate addresses for connectivity failures, not for discovering the controller. No follower
+reads, including for session renewal. The KV data path is unchanged.
+
+- **MySQL:** edit the initial V1 schema in place. Publish stable node ID and reachable peer
+  address atomically with the process nonce, term and database-time lease. Cache only remote
+  leader hints briefly. Invalidate on redirects or I/O failure. Verify authority in SQL on every
+  local execution; a self-hint is not permission to serve.
+- **OpenRaft:** discover the current leader from metrics and the configured voting membership.
+  Reuse the existing PM consensus listener for control forwarding, without a new Raft-mode port.
+  Preserve ReadIndex for reads and committed state-machine application for writes.
+- **Transport:** reuse bounded peer connections. Carry cluster, destination, hop count and a
+  non-extending deadline. Only ingress follows hints, with a small hop limit. Never recurse from
+  a forwarded request. Discard broken or timed-out sockets. Preserve the operation UUID, term,
+  expected revision and typed reply exactly. On election gaps or exhausted budget return
+  `Unavailable`; do not rewrite a stale command or extend a PS grant.
+
+**Exit:** connect only to a follower on both backends. Verify all five operations, retries,
+rejection fidelity and leader changes without switching the client endpoint. Exercise expired
+budgets and loop bounds. Keep existing ownership and recovery regressions green.
+
 ### M4 — MQTT retained messages
 
 Replace the retained operations in [`MqttStateStore`](../../components/protocol-mqtt/src/store.rs):
@@ -246,7 +271,7 @@ limits. Passing M5 is not proof of unlimited retention, automatic takeover or ha
 
 ## 5. Implementation order and deferred work
 
-Deliver M1, M1.5, M2.1–M2.2, then M3–M5. Capture the SQL reference workload before removing retained SQL.
+Deliver M1, M1.5, M2.1–M2.2, then M3, M3.1 and M4–M5. Capture the SQL reference workload before removing retained SQL.
 Before M2, settle RPC framing and shard sizing. Before M3, review ownership transitions and the
 specific mechanism that excludes the old writer. Before M4, review the retained command state
 machine, wildcard scan semantics and large-object lifetime. These decisions do not expand scope.
@@ -497,6 +522,11 @@ uses a durable per-range process claim, local serving deadlines and a persisted 
 Withdrawal precedes release. The target seals the WAL epoch and checks the committed replay floor
 before activation. An expired grant cannot authorize a replacement. After a crash, require actual
 external isolation of both stores and explicit operator confirmation. No unattended takeover.
+
+**M3.1 implementation:** the [PM router](../../components/partition-manager/src/router.rs) accepts
+all five control operations at any healthy PM endpoint. MySQL publishes the leader's peer address
+with its lease. OpenRaft reuses the voter port. Both [failover tests](../../components/partition-manager/tests/backends.rs)
+verify that a surviving follower continues serving the same client endpoint after leadership changes.
 
 **Next implementation unit:** M4 — MQTT retained messages. Capture the SQL reference workload
 before removing retained SQL.

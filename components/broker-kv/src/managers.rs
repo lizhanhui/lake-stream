@@ -22,8 +22,20 @@ impl Managers {
         if self.endpoints.is_empty() || self.endpoints.len() > 16 || self.cluster.is_empty() {
             return Err(invalid("invalid PM endpoints or cluster"));
         }
-        let data = serde_json::to_vec(&req).map_err(|_| invalid("invalid PM request"))?;
+        // Endpoint failover is for outages, not routine leader discovery. Keep
+        // all attempts inside the supervisor's two-second renewal budget.
+        let end = rpc::now_ms()? + 2_000;
         for addr in &self.endpoints {
+            let now = rpc::now_ms()?;
+            let budget_ms = end.saturating_sub(now).min(750);
+            if budget_ms == 0 {
+                break;
+            }
+            let data = serde_json::to_vec(&control::Timed {
+                deadline_ms: now + budget_ms,
+                request: &req,
+            })
+            .map_err(|_| invalid("invalid PM request"))?;
             let exchange = async {
                 let mut io = TcpStream::connect(addr).await.ok()?;
                 io.write_u32(data.len() as u32).await.ok()?;
@@ -36,7 +48,7 @@ impl Managers {
                 io.read_exact(&mut buf).await.ok()?;
                 serde_json::from_slice(&buf).ok()
             };
-            if let Ok(Some(reply)) = timeout(Duration::from_millis(750), exchange).await
+            if let Ok(Some(reply)) = timeout(Duration::from_millis(budget_ms), exchange).await
                 && !matches!(reply, ControlReply::Unavailable)
             {
                 return Ok(reply);
