@@ -22,8 +22,6 @@ env:
 
 jobs:
   build:
-    env:
-      MYSQL_PWD: password
 
     runs-on: ubuntu-latest
 
@@ -54,9 +52,13 @@ jobs:
     - uses: shogo82148/actions-setup-mysql@v1
       with:
         mysql-version: "8.4"
-        root-password: ${{ env.MYSQL_PWD }}
-    - run: mysql -uroot -e 'SELECT version()'
-    - run: mysql -uroot -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
+        root-password: password
+    - name: Initialize test database
+      env:
+        MYSQL_PWD: password
+      run: |
+        mysql -uroot -e 'SELECT version()'
+        mysql -uroot -e 'CREATE DATABASE IF NOT EXISTS lake_stream; SET GLOBAL innodb_flush_log_at_trx_commit = 0; SET GLOBAL sync_binlog = 0;'
     - name: Restore Cargo registry & debug target cache
       id: cache-debug
       uses: ./.github/actions/rust-cache-restore
@@ -76,16 +78,9 @@ jobs:
         cargo fmt --all -- --check
         cargo clippy --locked --workspace --all-targets -- -D warnings
     - name: Build
-      run: cargo build --locked --verbose
+      run: cargo build --locked --workspace --verbose
     - name: Run tests
-      run: cargo test --locked --verbose
-    - name: Run SlateDB WAL and broker KV regressions
-      run: cargo test --locked -p slatedb-wal -p partition-api -p partition-server -p broker-kv -p broker-core
-    - name: Run partition manager backend regressions
-      run: |
-        cargo test --locked -p partition-manager
-        mysql -uroot -e 'CREATE DATABASE lake_pm_test'
-        PM_TEST_URL="mysql://root:${MYSQL_PWD}@127.0.0.1:3306/lake_pm_test" cargo test --locked -p partition-manager mysql_failover -- --ignored
+      run: cargo test --locked --workspace --verbose
     - name: Run Benchmarks
       env:
         RUST_LOG: "warn"

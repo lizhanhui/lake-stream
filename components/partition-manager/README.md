@@ -13,9 +13,11 @@ use loopback or an isolated trusted network only. No external KV listener is pro
 
 ## MySQL
 
-Create an empty, dedicated PM database on the authoritative MySQL primary. Set `PM_DATABASE_URL`
-to its SQL connection URL in the service environment. Supply the variable name, not the URL, in
-TOML. Each candidate uses the same cluster name and database and a distinct listen address.
+MySQL settings align with StreamManager (`mysql_host`, `mysql_port`, `mysql_username`,
+`mysql_password`, `mysql_database`, `mysql_max_connections`). Omitted fields read `MYSQL_HOST`,
+`MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD`, and `MYSQL_DATABASE`, defaulting to
+`mysql://root:password@localhost:3306/lake_stream`. Each candidate uses the same cluster name and
+database and a distinct listen address.
 
 ```toml
 listen = "127.0.0.1:7900"
@@ -24,7 +26,12 @@ backend = "mysql"
 cluster = "pm-dev"
 node_id = 1
 peer_addr = "127.0.0.1:7911"
-url_env = "PM_DATABASE_URL"
+mysql_host = "localhost"
+mysql_port = 3306
+mysql_username = "root"
+mysql_password = "password"
+mysql_database = "lake_stream"
+mysql_max_connections = 8
 lease_ms = 3000
 ```
 
@@ -161,8 +168,7 @@ retired source can still report its completed drain. Plan moves before stopping 
 ## Verification
 
 `cargo test --locked -p partition-manager` exercises the OpenRaft storage contract, real loopback
-voters, leadership loss and RocksDB restart. Set `PM_TEST_URL` to a **new disposable schema** and
-run `cargo test --locked -p partition-manager mysql_failover -- --ignored` for the same assignment
-history across three SQL candidates. The test leaves its catalog in that schema. Both backends
-exercise all five control operations on follower sockets, then stop the leader and verify that
-the surviving follower serves the same endpoint without rewriting command terms or receipts.
+voters, leadership loss, RocksDB restart, and three-candidate MySQL failover (using the same
+`MYSQL_*` / `lake_stream` defaults as StreamManager). Both backends exercise all five control
+operations on follower sockets, then stop the leader and verify that the surviving follower serves
+the same endpoint without rewriting command terms or receipts.

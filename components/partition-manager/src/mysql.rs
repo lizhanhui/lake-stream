@@ -33,9 +33,15 @@ async fn campaign(pool: &MySqlPool, id: Uuid, peer: &Peer, lease: Duration) -> R
 }
 
 impl Store {
-    pub async fn start(cluster: String, url: &str, peer: Peer, lease: Duration) -> Result<Self> {
+    pub async fn start(
+        cluster: String,
+        url: &str,
+        max_connections: u32,
+        peer: Peer,
+        lease: Duration,
+    ) -> Result<Self> {
         let pool = MySqlPoolOptions::new()
-            .max_connections(8)
+            .max_connections(max_connections)
             .connect(url)
             .await?;
         sqlx::query(include_str!("../migrations/V1__initial_schema.sql"))

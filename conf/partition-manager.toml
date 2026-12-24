@@ -18,11 +18,16 @@ peers = [
   # { id = 3, addr = "127.0.0.1:7913" },
 ]
 
-# MySQL alternative: replace the Raft block above with the following four lines.
-# Use a dedicated PM schema and set the connection URL in the environment.
+# MySQL alternative: replace the Raft block above with the lines below.
+# Omitted MySQL fields use the same defaults and MYSQL_* env fallbacks as SM.
 # backend = "mysql"
 # peer_addr = "127.0.0.1:7911"
-# url_env = "PM_DATABASE_URL"
+# mysql_host = "localhost"
+# mysql_port = 3306
+# mysql_username = "root"
+# mysql_password = "password"
+# mysql_database = "lake_stream"
+# mysql_max_connections = 8
 # lease_ms = 3000
 
 # Embedded RocksDB (Raft only; ignored in MySQL mode). Omitted keys use SM defaults.
