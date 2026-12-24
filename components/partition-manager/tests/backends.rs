@@ -83,7 +83,24 @@ async fn resume(pm: &Manager, old: u64) {
         Err(Rejection::StaleTerm)
     );
     assert_eq!(pm.execute(command(term, 2, assign())).await.unwrap(), Ok(3));
+    let session = Uuid::new_v4();
+    let claim = Change::Claim {
+        partition: PartitionId(11),
+        session,
+        operation: pending.operation,
+        incarnation: Uuid::from_u128(44),
+    };
+    assert_eq!(
+        pm.execute(command(term, 3, claim.clone())).await.unwrap(),
+        Ok(4)
+    );
+    assert_eq!(
+        pm.execute(command(term, 4, claim)).await.unwrap(),
+        Err(Rejection::Busy)
+    );
     let ready = |epoch| Change::Ready {
+        session,
+        recovery: None,
         partition: PartitionId(11),
         operation: pending.operation,
         server_id: 7,
@@ -91,20 +108,20 @@ async fn resume(pm: &Manager, old: u64) {
         epoch,
     };
     assert_eq!(
-        pm.execute(command(term, 3, ready(2))).await.unwrap(),
+        pm.execute(command(term, 4, ready(2))).await.unwrap(),
         Err(Rejection::StaleAssignment)
     );
-    let cmd = command(term, 3, ready(1));
+    let cmd = command(term, 4, ready(1));
     let mut stale = cmd.clone();
     stale.request = Uuid::new_v4();
-    assert_eq!(pm.execute(cmd.clone()).await.unwrap(), Ok(4));
-    assert_eq!(pm.execute(cmd).await.unwrap(), Ok(4));
+    assert_eq!(pm.execute(cmd.clone()).await.unwrap(), Ok(5));
+    assert_eq!(pm.execute(cmd).await.unwrap(), Ok(5));
     assert_eq!(
         pm.execute(stale).await.unwrap(),
         Err(Rejection::StaleRevision)
     );
     assert_eq!(
-        pm.execute(command(term, 4, assign())).await.unwrap(),
+        pm.execute(command(term, 5, assign())).await.unwrap(),
         Err(Rejection::Busy)
     );
     let catalog = pm.view().await.unwrap().catalog;
@@ -118,6 +135,117 @@ async fn resume(pm: &Manager, old: u64) {
     assert_eq!(
         catalog.map.lookup(TableId(1), &PartitionKey::new(1, "m")),
         Some(&pending.assignment)
+    );
+    let partition = PartitionId(11);
+    let incarnation = Uuid::new_v4();
+    let target = Server {
+        id: 8,
+        incarnation,
+        endpoint: "127.0.0.1:9881".into(),
+    };
+    assert_eq!(
+        pm.execute(command(term, 5, Change::Register(target)))
+            .await
+            .unwrap(),
+        Ok(6)
+    );
+    let begin = command(
+        term,
+        6,
+        Change::BeginMove {
+            partition,
+            expected_epoch: 1,
+            target: 8,
+            incarnation,
+        },
+    );
+    let operation = begin.request;
+    assert_eq!(pm.execute(begin.clone()).await.unwrap(), Ok(7));
+    assert_eq!(pm.execute(begin).await.unwrap(), Ok(7));
+    let withdrawn = pm.view().await.unwrap().catalog;
+    assert!(withdrawn.pending.is_empty() && withdrawn.map.routes.is_empty());
+    assert_eq!(
+        pm.execute(command(term, 7, assign())).await.unwrap(),
+        Err(Rejection::Busy)
+    );
+    let isolate = Change::ConfirmIsolation {
+        partition,
+        operation,
+        source_epoch: 1,
+        wal_evidence: "old WAL isolated".into(),
+        manifest_evidence: String::new(),
+    };
+    assert_eq!(
+        pm.execute(command(term, 7, isolate)).await.unwrap(),
+        Err(Rejection::InvalidRequest)
+    );
+    let release = |session| Change::Release {
+        partition,
+        operation,
+        session,
+        revision: 12,
+    };
+    assert_eq!(
+        pm.execute(command(term, 7, release(Uuid::new_v4())))
+            .await
+            .unwrap(),
+        Err(Rejection::StaleAssignment)
+    );
+    assert_eq!(
+        pm.execute(command(term, 7, release(session)))
+            .await
+            .unwrap(),
+        Ok(8)
+    );
+    assert_eq!(
+        pm.execute(command(term, 8, ready(1))).await.unwrap(),
+        Err(Rejection::StaleAssignment)
+    );
+    let new_session = Uuid::new_v4();
+    let claim = Change::Claim {
+        partition,
+        operation,
+        session: new_session,
+        incarnation,
+    };
+    assert_eq!(pm.execute(command(term, 8, claim)).await.unwrap(), Ok(9));
+    let finish = |revision| Change::Ready {
+        partition,
+        operation,
+        session: new_session,
+        server_id: 8,
+        epoch: 2,
+        incarnation,
+        recovery: Some(Recovery {
+            stream_id: 9,
+            previous_epoch: 3,
+            sealed_epoch: 4,
+            committed_end: 40,
+            revision,
+        }),
+    };
+    assert_eq!(
+        pm.execute(command(term, 9, finish(11))).await.unwrap(),
+        Err(Rejection::InvalidRequest)
+    );
+    assert_eq!(
+        pm.execute(command(term, 9, finish(12))).await.unwrap(),
+        Ok(10)
+    );
+    let final_state = pm.view().await.unwrap().catalog;
+    assert_eq!(final_state.map.routes[&11].epoch, 2);
+    assert_eq!(
+        final_state.map.routes[&11].generation,
+        pending.assignment.generation
+    );
+    assert_eq!(final_state.sessions[&11], new_session);
+    assert_eq!(
+        final_state.transfers[&11]
+            .recovery
+            .as_ref()
+            .unwrap()
+            .revision,
+        12
     );
 }
 async fn leader(nodes: &[Manager]) -> usize {

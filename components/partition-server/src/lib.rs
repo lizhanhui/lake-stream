@@ -1,6 +1,6 @@
-//! Fixed, externally isolated range owners. No automatic takeover.
+//! Controlled partition handoff. No automatic takeover.
 mod host;
-pub use host::{HostConfig, HostedRange, PartitionServer};
+pub use host::{GRANT, HostConfig, HostedRange, Loaded, PartitionServer, Retiring};
 mod codec;
 mod storage;
 mod store;

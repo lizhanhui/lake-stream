@@ -484,14 +484,19 @@ sharing only after reference tracking and cleanup are specified.
 one externally isolated local range.
 
 **M2.1 implementation:** [Partition Manager](../../components/partition-manager/README.md) selects
-MySQL or an independent OpenRaft + RocksDB group. For static assignments the logical metadata
-records in section 8 share one bounded, atomically persisted catalog. A PM leader change does not
-change the serving PS. The PM does not yet issue PS leases or move assigned ranges.
+MySQL or an independent OpenRaft + RocksDB group. The logical metadata records in section 8
+share one bounded, atomically persisted catalog. A PM leader change does not change the serving PS.
 
 **M2.2 implementation:** [broker wiring](../../components/broker-core/src/partition.rs),
 [range host](../../components/partition-server/src/host.rs) and
-[cached client](../../components/broker-kv/src/router.rs). Assignments are fixed and externally
-isolated. Distributed scans visit one intersecting range per page. The PM is not on the warm path.
+[cached client](../../components/broker-kv/src/router.rs). Distributed scans visit one intersecting
+range per page. A warm request does not call PM.
 
-**Next implementation unit:** M3 — ownership, transfer and recovery. Do not enable automatic
-transfer until cross-store exclusion has been demonstrated.
+**M3 implementation:** [controlled handoff](../../components/partition-manager/README.md#controlled-handoff)
+uses a durable per-range process claim, local serving deadlines and a persisted transfer operation.
+Withdrawal precedes release. The target seals the WAL epoch and checks the committed replay floor
+before activation. An expired grant cannot authorize a replacement. After a crash, require actual
+external isolation of both stores and explicit operator confirmation. No unattended takeover.
+
+**Next implementation unit:** M4 — MQTT retained messages. Capture the SQL reference workload
+before removing retained SQL.

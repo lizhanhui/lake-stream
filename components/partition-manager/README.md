@@ -2,8 +2,8 @@
 
 The independent `partition-manager` binary owns the static partition catalog. Choose **one**
 backend per PM cluster. The StreamManager backend and lifecycle are independent. PM does not
-store user records, provision WAL streams, or grant storage leases. It cannot transfer a range
-away from an existing owner. See the [partition plan](../../docs/plan/partition-layer.md).
+store user records or provision WAL streams. It coordinates controlled transfers but does not
+independently fence storage writers. See the [partition plan](../../docs/plan/partition-layer.md).
 
 Run `cargo run --locked -p partition-manager -- pm.toml`. Use separate internal addresses for
 control requests and consensus. These endpoints are **unauthenticated development endpoints**;
@@ -67,7 +67,7 @@ length). The [request and reply types](src/lib.rs) and [command types](../partit
 layout and only published routes. On `Unavailable` or an ambiguous connection failure, try another
 configured PM candidate. No automatic forwarding. Read the current term before proposing work.
 Brokers use `Directory` to read the term, map and provisional assignments for the named PM cluster.
-`Publish` accepts only a matching cluster and a `Ready` command. Both use the same leader checks
+`Publish` accepts a matching cluster and `Claim`, `Release` or `Ready`. Both use the same leader checks
 as administrative requests. See [broker configuration](../broker-kv/README.md).
 
 1. `Bootstrap` installs a table's complete ordered half-open range cover with explicit storage
@@ -85,6 +85,49 @@ leader can enumerate pending operations in `View` and complete them without allo
 M2.1 bounds commands at 512 KiB and the serialized catalog (including retry receipts) at 2 MiB.
 Both backends rewrite the catalog as a unit. This is for static maps, not high-rate heartbeats.
 There is no receipt GC, online resharding, automatic PS reassignment or backend migration.
+
+## Controlled handoff
+
+The PS generates a fresh process session on every start. `Claim` binds it to one pending
+assignment **before** opening storage. `Ready` must include that session. An assignment is not
+an expiring storage lock: the PM will never replace its claimant on a missed heartbeat alone.
+
+1. Read `View`. Record the current term, map revision, source epoch and target registration.
+   Start the target with the same broker cluster, RF and access to the original object prefix
+   and WAL. A registered PS with `partitions = []` can accept incoming transfers.
+2. Submit `Execute` with a new request UUID, the current term and expected map revision. Use
+   `BeginMove { partition, expected_epoch, target, incarnation }`, with the target ID and its
+   registered incarnation. The UUID is the transfer operation ID. Do not submit a new move on
+   an ambiguous reply: read `View` and reconcile by that ID. Both backends persist the latest
+   transfer per partition, including source session and target assignment at epoch + 1.
+3. PM withdraws the route. A previously cached route may still reach the source until its
+   next observation. The PS removes the range from admission, drains accepted operations and
+   closes SlateDB and its WAL. Only a successful close permits `Release` with the source session,
+   operation ID and final revision. Other ranges remain independent. Wait for `exclusion`.
+4. **Crash or unreachable source:** keep the range offline unless an operator has independently
+   stopped the old process and prevented restart, excluded it from both the WAL and object store,
+   and resolved any outstanding manifest writes. Check the exact source session and operation
+   again. Only then send `Execute` with `ConfirmIsolation { partition, operation, source_epoch,
+   wal_evidence, manifest_evidence }` at a fresh revision. Supply nonempty audit references to
+   both checks, never credentials. These are operator attestations, **not** machine-verified
+   fencing. A timeout, network partition or routing change is insufficient. Restrict administrative
+   access: the development control endpoint does not authenticate callers.
+5. Once excluded, the target claims the pending operation, validates the binding, seals the stream
+   through SM, reads the successor primary's committed end and opens the existing SlateDB. It
+   cannot create a replacement database. Check `transfers[id].recovery`, the new published epoch
+   and the target session. A failed load remains unavailable: isolate the provisional claimant
+   and begin a new move from its pending epoch to another registered target. Missing or partially
+   provisioned storage requires separate reconciliation. Never delete or reset the catalog to
+   retry a transfer. Retry uncertain user writes with the original UUID and input.
+
+The PS checks its session and assignment against an authoritative PM directory every 400 ms.
+A local serving deadline is five seconds from the **start** of a successful read. Delays consume
+that budget. Expired grants cannot be renewed. Local monotonic time must advance through process
+pauses; suspend or clock anomalies require external isolation. The PS rejects new operations at
+expiry and suppresses late successes. The supervisor initiates close on observing expiry; in-flight
+I/O and background cleanup may outlast the deadline. Never treat that deadline as proof of release.
+If PM returns after a prolonged outage, use a controlled move for each retired range. A live
+retired source can still report its completed drain. Plan moves before stopping a broker.
 
 ## Verification
 

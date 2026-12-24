@@ -524,6 +524,28 @@ impl ClusterClient {
         Ok(stream_id)
     }
 
+    /// Resolve the current epoch after external writer isolation. Never fall back
+    /// to an SM estimate when reporting the successor's committed boundary.
+    pub async fn seal_for_recovery(
+        &self,
+        stream_id: StreamId,
+    ) -> Result<(Epoch, Epoch, Offset), StorageError> {
+        let wait = Duration::from_secs(15);
+        let (_, previous, _) = self.wait_stream_ready(stream_id, wait).await?;
+        let sm = self.get_sm_client(None).await?;
+        let (sealed, _) = sm.seal(stream_id, previous).await?;
+        let (_, current, primary) = self.wait_stream_ready(stream_id, wait).await?;
+        if sealed.0 <= previous.0 || current != sealed {
+            return Err(InternalSnafu {
+                message: format!("unresolved stream epoch for {stream_id}"),
+            }
+            .build());
+        }
+        let owner = self.get_extent_node_client(&primary).await?;
+        let tail = owner.query_primary_offset(stream_id).await?;
+        Ok((previous, current, tail))
+    }
+
     /// Request a seal on `stream_id` at `epoch` from StreamManager and update (or
     /// invalidate) the cached route accordingly. Returns `Ok((route_advanced, err))`
     /// where `route_advanced` is `true` iff SM returned a non-empty successor route

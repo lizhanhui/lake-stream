@@ -225,6 +225,7 @@ impl Log for Native {
 /// Clone for the independent reader and GC hooks. Use exactly one writer.
 #[derive(Clone)]
 pub struct LakeWal {
+    recovery_floor: u64,
     log: Arc<dyn Log>,
     config: Config,
     id: StreamId,
@@ -244,6 +245,7 @@ impl LakeWal {
             .await
             .map_err(unavailable)?;
         let wal = Self {
+            recovery_floor: 0,
             log: Arc::new(Native { client, id }),
             id,
             config,
@@ -256,6 +258,11 @@ impl LakeWal {
             .await?;
         wal.verify().await?;
         Ok(wal)
+    }
+    /// Reject a regressed tail between SM seal and SlateDB writer initialization.
+    pub fn with_recovery_floor(mut self, committed_end: u64) -> Self {
+        self.recovery_floor = committed_end;
+        self
     }
     pub fn stream_id(&self) -> StreamId {
         self.id
@@ -272,6 +279,7 @@ impl LakeWal {
             return Err(invalid("stream identity changed"));
         }
         let wal = Self {
+            recovery_floor: 0,
             log: Arc::new(Native { client, id }),
             config,
             id,
@@ -306,7 +314,10 @@ impl WriterInit for LakeWal {
         self.verify().await?;
         let next = self.log.tail().await?;
         let state = manifest.manifest();
-        if next <= state.replay_after_wal_id() || next < state.next_wal_sst_id() {
+        if next < self.recovery_floor
+            || next <= state.replay_after_wal_id()
+            || next < state.next_wal_sst_id()
+        {
             return Err(WalError::WalTruncated(next));
         }
         // The old producer may still commit before the server accepts our

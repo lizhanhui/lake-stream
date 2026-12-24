@@ -1,18 +1,23 @@
 use crate::{LocalConfig, OpenMode, PartitionStore};
 use partition_api::{
-    control::{PartitionMap, Server},
+    control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
     *,
 };
 use serde::Deserialize;
 use slatedb_wal::ClusterClient;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
+use uuid::Uuid;
 
 /// Range identity, bounds, generation and object prefix come from PM, not broker TOML.
 #[derive(Clone, Deserialize)]
@@ -34,91 +39,160 @@ pub struct HostedRange {
     pub mode: OpenMode,
 }
 
+/// Renewed by authoritative PM reads. A delayed response cannot revive an
+/// expired grant. Losing the grant never authorizes another writer.
+pub const GRANT: Duration = Duration::from_secs(5);
+pub struct Retiring(Arc<Hosted>);
+impl Retiring {
+    pub async fn drain(self) -> Result<(Assignment, u64)> {
+        self.0.store.close().await?;
+        Ok((self.0.assignment.clone(), self.0.store.revision().await))
+    }
+}
+struct Hosted {
+    assignment: Assignment,
+    store: PartitionStore,
+    until: Arc<RwLock<Instant>>,
+}
+impl Hosted {
+    fn valid(&self) -> bool {
+        Instant::now() < *self.until.read().unwrap()
+    }
+}
+
 pub struct PartitionServer {
-    stores: BTreeMap<u64, (Assignment, PartitionStore)>,
+    stores: RwLock<BTreeMap<u64, Arc<Hosted>>>,
     slots: Semaphore,
 }
 
-impl PartitionServer {
-    /// Open only explicitly selected, preassigned ranges. The caller publishes
-    /// readiness and checks the resulting map before accepting requests.
-    pub async fn open(
-        config: &HostConfig,
+pub struct Loaded {
+    pub assignment: Assignment,
+    pub store: PartitionStore,
+    pub recovery: Option<Recovery>,
+}
+
+impl HostConfig {
+    pub async fn load(
+        &self,
         map: &PartitionMap,
-        assignments: &[Assignment],
+        a: Assignment,
         cluster: &str,
         client: Arc<ClusterClient>,
-    ) -> Result<Self> {
-        if !(1..=256).contains(&config.concurrency)
-            || assignments.is_empty()
-            || assignments.len() != config.partitions.len()
-            || map.servers.get(&config.server.id) != Some(&config.server)
+    ) -> Result<Loaded> {
+        let spec = map
+            .tables
+            .get(&a.range.table.0)
+            .and_then(|t| {
+                t.iter()
+                    .find(|p| p.range == a.range && p.generation == a.generation)
+            })
+            .ok_or(Error::StaleRoute)?;
+        if a.server_id != self.server.id
+            || a.incarnation != self.server.incarnation
+            || map.servers.get(&self.server.id) != Some(&self.server)
         {
-            return Err(invalid("invalid PS configuration or registration"));
+            return Err(Error::StaleRoute);
         }
-        let mut host = Self {
-            stores: BTreeMap::new(),
-            slots: Semaphore::new(config.concurrency),
-        };
-        let mut specs = BTreeMap::new();
-        let modes: BTreeMap<_, _> = config.partitions.iter().map(|p| (p.id, p.mode)).collect();
-        for a in assignments {
-            let id = a.range.id.0;
-            let spec = map
-                .tables
-                .get(&a.range.table.0)
-                .and_then(|t| {
-                    t.iter()
-                        .find(|p| p.range == a.range && p.generation == a.generation)
-                })
-                .ok_or(Error::StaleRoute)?;
-            if a.server_id != config.server.id
-                || a.incarnation != config.server.incarnation
-                || a.epoch == 0
-                || !modes.contains_key(&id)
-                || specs.insert(id, (a, spec)).is_some()
-            {
-                return Err(Error::StaleRoute);
-            }
-        }
-        for (id, (a, spec)) in specs {
-            let cfg = LocalConfig {
-                mode: modes[&id],
-                object_store_url: spec.binding.clone(),
-                generation: a.generation.to_string(),
-                range: a.range.clone(),
-                replication_factor: config.replication_factor,
-                max_in_flight: config.max_in_flight,
-                keepalive_ms: config.keepalive_ms,
-            };
-            match PartitionStore::start(&cfg, cluster, client.clone()).await {
-                Ok(store) => {
-                    host.stores.insert(id, (a.clone(), store));
-                }
-                Err(e) => {
-                    let _ = host.close().await;
-                    return Err(e);
-                }
-            }
-        }
-        Ok(host)
-    }
-    pub fn verify(&self, map: &PartitionMap) -> Result<()> {
-        if self
-            .stores
-            .iter()
-            .all(|(id, (a, _))| map.routes.get(id) == Some(a))
-        {
-            Ok(())
+        let mode = if a.epoch > 1 {
+            OpenMode::Open
         } else {
-            Err(Error::StaleRoute)
+            self.partitions
+                .iter()
+                .find(|p| p.id == a.range.id.0)
+                .ok_or(Error::StaleRoute)?
+                .mode
+        };
+        let cfg = LocalConfig {
+            mode,
+            object_store_url: spec.binding.clone(),
+            generation: a.generation.to_string(),
+            range: a.range.clone(),
+            replication_factor: self.replication_factor,
+            max_in_flight: self.max_in_flight,
+            keepalive_ms: self.keepalive_ms,
+        };
+        let (store, recovery) = PartitionStore::load(&cfg, cluster, client, a.epoch > 1).await?;
+        Ok(Loaded {
+            assignment: a,
+            store,
+            recovery,
+        })
+    }
+}
+impl PartitionServer {
+    pub fn new(concurrency: usize) -> Result<Self> {
+        if !(1..=256).contains(&concurrency) {
+            return Err(invalid("invalid PS concurrency"));
         }
+        Ok(Self {
+            stores: RwLock::default(),
+            slots: Semaphore::new(concurrency),
+        })
+    }
+    pub async fn activate(&self, loaded: Loaded, until: Instant) -> Result<()> {
+        let id = loaded.assignment.range.id.0;
+        {
+            let mut stores = self.stores.write().unwrap();
+            if !self.slots.is_closed()
+                && until > Instant::now()
+                && let std::collections::btree_map::Entry::Vacant(slot) = stores.entry(id)
+            {
+                let until = Arc::new(RwLock::new(until));
+                let mut store = loaded.store;
+                store.grant = Some(until.clone());
+                slot.insert(Arc::new(Hosted {
+                    assignment: loaded.assignment,
+                    store,
+                    until,
+                }));
+                return Ok(());
+            }
+        }
+        loaded.store.close().await?;
+        Err(Error::StaleRoute)
+    }
+    pub fn contains(&self, id: u64) -> bool {
+        self.stores.read().unwrap().contains_key(&id)
+    }
+    /// Remove expired/withdrawn owners from admission synchronously. The
+    /// caller must finish close before notifying PM of a voluntary release.
+    pub fn renew(&self, session: Uuid, snapshot: Option<(&Directory, Instant)>) -> Vec<Retiring> {
+        let mut stores = self.stores.write().unwrap();
+        let mut retire = vec![];
+        stores.retain(|id, host| {
+            let mut until = host.until.write().unwrap();
+            if *until > Instant::now() {
+                match snapshot {
+                    None => return true,
+                    // A poll started before this range was activated may still
+                    // describe its provisional state. Ignore that older sample.
+                    Some((_, start)) if start + GRANT < *until => return true,
+                    Some((d, start))
+                        if d.sessions.get(id) == Some(&session)
+                            && d.map.routes.get(id) == Some(&host.assignment)
+                            && start + GRANT > Instant::now() =>
+                    {
+                        *until = start + GRANT;
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+            *until = Instant::now();
+            retire.push(Retiring(host.clone()));
+            false
+        });
+        retire
     }
     pub async fn close(&self) -> Result<()> {
         self.slots.close();
+        let entries = std::mem::take(&mut *self.stores.write().unwrap());
+        for host in entries.values() {
+            *host.until.write().unwrap() = Instant::now();
+        }
         let mut result = Ok(());
-        for (_, store) in self.stores.values() {
-            result = result.and(store.close().await);
+        for host in entries.into_values() {
+            result = result.and(host.store.close().await);
         }
         result
     }
@@ -148,11 +222,15 @@ impl PartitionServer {
 #[async_trait::async_trait]
 impl Dispatch for PartitionServer {
     async fn dispatch(&self, req: Request) -> Result<Response> {
-        let (owner, store) = self
+        let host = self
             .stores
+            .read()
+            .unwrap()
             .get(&req.assignment.range.id.0)
+            .cloned()
             .ok_or(Error::StaleRoute)?;
-        if *owner != req.assignment {
+        let store = &host.store;
+        if !host.valid() || host.assignment != req.assignment {
             return Err(Error::StaleRoute);
         }
         let remaining = req.deadline_ms.saturating_sub(now_ms()?);
@@ -193,7 +271,7 @@ impl Dispatch for PartitionServer {
                 }
             }
         };
-        timeout(Duration::from_millis(remaining), run)
+        let result = timeout(Duration::from_millis(remaining), run)
             .await
             .map_err(|_| {
                 if write {
@@ -201,7 +279,16 @@ impl Dispatch for PartitionServer {
                 } else {
                     Error::Deadline
                 }
-            })?
+            })?;
+        // Never return new success after the old grant expired during I/O.
+        if !host.valid() {
+            return Err(if write {
+                Error::UnknownOutcome
+            } else {
+                Error::StaleRoute
+            });
+        }
+        result
     }
 }
 
@@ -225,10 +312,17 @@ mod tests {
             epoch: 1,
             server_id: 3,
         };
-        let host = PartitionServer {
-            stores: BTreeMap::from([(1, (assignment.clone(), store))]),
-            slots: Semaphore::new(1),
-        };
+        let host = PartitionServer::new(1).unwrap();
+        host.activate(
+            Loaded {
+                assignment: assignment.clone(),
+                store,
+                recovery: None,
+            },
+            Instant::now() + GRANT,
+        )
+        .await
+        .unwrap();
         let key = Key::new(TableId(1), 1, "a", "b");
         let req = Request {
             exchange: Uuid::new_v4(),
@@ -259,12 +353,38 @@ mod tests {
             Err(Error::Overloaded)
         ));
         drop(permit);
-        assert!(host.stores[&1].1.get(&key).await.unwrap().is_none());
+        let entry = host.stores.read().unwrap()[&1].clone();
+        assert!(entry.store.get(&key).await.unwrap().is_none());
         assert!(matches!(
             host.dispatch(req.clone()).await,
             Ok(Response::Revision(1))
         ));
+        // Even a matching reply from PM must not revive an expired grant.
+        let session = Uuid::new_v4();
+        let directory = Directory {
+            term: 2,
+            map: PartitionMap {
+                routes: BTreeMap::from([(1, req.assignment.clone())]),
+                ..Default::default()
+            },
+            pending: BTreeMap::new(),
+            sessions: BTreeMap::from([(1, session)]),
+            transfers: BTreeMap::new(),
+        };
+        *entry.until.write().unwrap() = Instant::now();
+        let mut retiring = host.renew(session, Some((&directory, Instant::now())));
+        assert_eq!(retiring.len(), 1);
+        assert!(matches!(
+            entry.store.get(&key).await,
+            Err(Error::StaleRoute)
+        ));
+        assert!(matches!(host.dispatch(req).await, Err(Error::StaleRoute)));
+        assert_eq!(retiring.pop().unwrap().drain().await.unwrap().1, 1);
+        assert!(
+            host.renew(session, Some((&directory, Instant::now())))
+                .is_empty()
+        );
+        assert!(!host.contains(1));
         host.close().await.unwrap();
-        assert!(matches!(host.dispatch(req).await, Err(Error::Closed)));
     }
 }
