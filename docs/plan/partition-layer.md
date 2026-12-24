@@ -554,4 +554,48 @@ Large-value (> 1 MiB) external object offload is deferred (AWS IoT Core caps pay
 and LakeStream plans larger extent / `RecordBatch` capacity); oversized retained publishes return
 `PACKET_TOO_LARGE` without harming the shard.
 
-**Next implementation unit:** M5 — Qualification and operational readiness.
+**M5 implementation & qualification:**
+- **WAL retention & replay:** [`slatedb-wal`](../../components/slatedb-wal/src/lib.rs) recovers and
+  replays strictly from `manifest.replay_after_wal_id + 1`, tolerates `trim_offset > 0` once
+  flushed extents age out under StreamManager's standard age-based retention, and fails closed with
+  `WalError::WalTruncated` if `trim_offset` ever passes `replay_after_wal_id + 1` or any pinned
+  checkpoint range. [`PartitionServer`](../../components/partition-server/src/host.rs) runs
+  dirty-only periodic L0 memtable flushes (`HostConfig::l0_flush_interval_secs`, default `300s`)
+  and flushes dirty memtables on graceful drain (`Retiring::drain`), keeping idle shards at zero
+  L0 SST writes while bounding replay and advancing `replay_after_wal_id` well ahead of
+  `metadata_retention_secs`. Keep `metadata_retention_secs` well above `l0_flush_interval_secs`
+  plus the maximum offline recovery window.
+- **Load-driven reassignment & observability:** [`RangeBalancer`](../../components/partition-manager/src/scheduler.rs)
+  plans guarded whole-range `Change::BeginMove` transitions with concurrency limits, per-range
+  cooldowns, sustained-sample gating, anti-oscillation improvement thresholds, and failure-domain
+  preference. [`BrokerContext::render_prometheus`](../../components/broker-core/src/lib.rs)
+  exports lock-free client routing, embedded PS, per-shard `await_durable` vs client-visible
+  retained latency, recovery duration/WAL floor, queue bytes, scan fan-out, and ownership metrics
+  without raw topic labels.
+- **Qualification suites:** PM backend parity across controller leader changes at every move phase
+  (`BeginMove`, `Release`, `Claim`) plus multi-table isolation on both MySQL and 5-voter OpenRaft
+  ([`backends.rs`](../../components/partition-manager/tests/backends.rs)); multi-broker MQTT
+  qualification ([`partition_qualification.rs`](../../tests/mqtt/partition_qualification.rs))
+  covering warm zero-PM routing, 6-way concurrent hot-topic writes, `Receive Maximum` backpressure,
+  load-driven reassignment, PM outage + serving-grant expiry fencing, shared-node business producer
+  expiry vs WAL keepalive, and pre-L0 ExtentNode journal restart + fenced recovery against an
+  independent ledger; Eclipse Paho v3.1.1 (11/11), Paho v5.0 (27/27), and Rust MBT suites green.
+- **Measured distributed release benchmark** ([`mqtt_retained_bench.rs`](../../examples/mqtt_retained_bench.rs),
+  2 brokers, 3 ranges, RF2 `JournalS3` WAL, 0.00% errors, 0 warm PM refreshes, 0 idle L0 flushes):
+  - Local / remote QoS 1 retained `PUBLISH` (1 KiB): `267.4` / `239.6 ops/s`, `p50 = 2.71 / 2.89 ms`
+    (separated `await_durable` avg `2.80–2.88 ms`, remote RPC delta `~0.17 ms`).
+  - Exact local / remote `SUBSCRIBE` (1 KiB): `10,909` / `6,413 ops/s`, `p50 = 0.090 / 0.149 ms`,
+    `p99 = 0.128 / 0.216 ms`.
+  - Wildcard `SUBSCRIBE` (`factory/+/temp` 32 topics / `factory/#` 34 topics across 2 ranges):
+    `950` / `921 ops/s`, `p50 = 1.03 / 1.07 ms`, `p99 = 1.39 / 1.36 ms`.
+  - 4-way hot-topic contention (1 KiB): `387.2 ops/s`, `p50 = 9.47 ms`; 64 KiB / 128 KiB remote
+    writes: `p50 = 5.14 / 6.95 ms`, `p99 < 10 ms`.
+- **Recovery procedure & production limits:** Planned moves use `Change::BeginMove` (drain + L0
+  flush -> `Release` -> `Claim` -> WAL seal + replay -> `Ready`). Abrupt PS failure requires
+  external isolation of both WAL and object-store writers followed by explicit
+  `Change::ConfirmIsolation` (never automatic timeout takeover). Process-restart journal tests do
+  not prove hardware power-cut durability or unlimited offline retention beyond
+  `metadata_retention_secs`. Large retained values (`> 1 MiB` WAL frame) and online split/merge
+  remain deferred.
+
+**Approved M1–M5 branch scope complete.** Follow-up work: M6 (MQTT session state) and M7 (Kafka/queue state).

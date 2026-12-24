@@ -73,11 +73,13 @@ and fencing across the change.
 - Recovery snapshots an active primary's committed tail, appends the fence and verifies the new
   tail. It streams complete frames from `replay_after_wal_id + 1` through the fence. Reads are
   primary-bounded on mutable extents. Gaps, foreign frames and sequence regressions fail closed.
-- Retention is deliberately **retain all**. Set SM `metadata_retention_secs = 0` and disable bucket
-  expiry. `WalGc` checks the header and bounded references but never deletes history, including in
-  dry runs. `unreferenced_through` is an advisory floor, not deletion authority. The native client
-  lacks conditional prefix trim. Monitor growth and stop before exhausting capacity. Local journal
-  ring reuse after extent upload is independent of logical WAL retention.
+- Retention relies on dirty-only periodic L0 memtable flushes (`HostConfig::l0_flush_interval_secs`,
+  default 300s) combined with StreamManager's standard age-based retention (`metadata_retention_secs`).
+  `LakeWal::fence_and_init` replays from `manifest.replay_after_wal_id + 1`, tolerates `trim_offset > 0`
+  once old extents have aged out after L0 flush, and fails closed with `WalError::WalTruncated` if
+  `trim_offset` ever exceeds `replay_after_wal_id + 1` or any pinned checkpoint range. Keep
+  `metadata_retention_secs` well above `l0_flush_interval_secs` plus the maximum offline recovery
+  window. Local journal ring reuse after extent upload is independent of logical WAL retention.
 
 ## Verification
 

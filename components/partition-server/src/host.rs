@@ -1,4 +1,4 @@
-use crate::{LocalConfig, OpenMode, PartitionStore};
+use crate::{LocalConfig, OpenMode, PartitionStore, ShardMetricsSnapshot};
 use partition_api::{
     control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
@@ -8,7 +8,10 @@ use serde::Deserialize;
 use slatedb_wal::ClusterClient;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -18,6 +21,10 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
+
+fn default_l0_flush_interval_secs() -> u64 {
+    300
+}
 
 /// Range identity, bounds, generation and object prefix come from PM, not broker TOML.
 #[derive(Clone, Deserialize)]
@@ -30,6 +37,11 @@ pub struct HostConfig {
     pub max_in_flight: usize,
     pub keepalive_ms: u64,
     pub concurrency: usize,
+    /// Periodic dirty-only L0 memtable flush interval in seconds (`0` disables; default `300`).
+    /// Keeps `manifest.replay_after_wal_id` advancing well ahead of StreamManager's age-based
+    /// retention window without writing empty SSTs for idle shards.
+    #[serde(default = "default_l0_flush_interval_secs")]
+    pub l0_flush_interval_secs: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -45,6 +57,8 @@ pub const GRANT: Duration = Duration::from_secs(5);
 pub struct Retiring(Arc<Hosted>);
 impl Retiring {
     pub async fn drain(self) -> Result<(Assignment, u64)> {
+        // Best-effort dirty memtable flush to L0 before closing so the target replays minimal WAL.
+        let _ = self.0.store.flush_memtable_if_dirty().await;
         self.0.store.close().await?;
         Ok((self.0.assignment.clone(), self.0.store.revision().await))
     }
@@ -60,9 +74,33 @@ impl Hosted {
     }
 }
 
+/// Lock-free PartitionServer and per-shard telemetry snapshot.
+#[derive(Debug, Clone, Default)]
+pub struct ServerMetricsSnapshot {
+    pub hosted_ranges: u64,
+    pub active_rpc_tasks: u64,
+    pub ownership_activations_total: u64,
+    pub ownership_retirements_total: u64,
+    pub stale_route_rejections_total: u64,
+    pub deadline_rejections_total: u64,
+    pub throttled_overloaded_total: u64,
+    pub shards: Vec<ShardMetricsSnapshot>,
+}
+
+#[derive(Default)]
+struct ServerMetrics {
+    active_rpc_tasks: AtomicU64,
+    ownership_activations_total: AtomicU64,
+    ownership_retirements_total: AtomicU64,
+    stale_route_rejections_total: AtomicU64,
+    deadline_rejections_total: AtomicU64,
+    throttled_overloaded_total: AtomicU64,
+}
+
 pub struct PartitionServer {
     stores: RwLock<BTreeMap<u64, Arc<Hosted>>>,
     slots: Semaphore,
+    metrics: ServerMetrics,
 }
 
 pub struct Loaded {
@@ -127,7 +165,40 @@ impl PartitionServer {
         Ok(Self {
             stores: RwLock::default(),
             slots: Semaphore::new(concurrency),
+            metrics: ServerMetrics::default(),
         })
+    }
+    pub fn metrics_snapshot(&self) -> ServerMetricsSnapshot {
+        let stores = self.stores.read().unwrap();
+        let shards: Vec<ShardMetricsSnapshot> = stores
+            .values()
+            .map(|h| h.store.metrics_snapshot())
+            .collect();
+        ServerMetricsSnapshot {
+            hosted_ranges: shards.len() as u64,
+            active_rpc_tasks: self.metrics.active_rpc_tasks.load(Ordering::Relaxed),
+            ownership_activations_total: self
+                .metrics
+                .ownership_activations_total
+                .load(Ordering::Relaxed),
+            ownership_retirements_total: self
+                .metrics
+                .ownership_retirements_total
+                .load(Ordering::Relaxed),
+            stale_route_rejections_total: self
+                .metrics
+                .stale_route_rejections_total
+                .load(Ordering::Relaxed),
+            deadline_rejections_total: self
+                .metrics
+                .deadline_rejections_total
+                .load(Ordering::Relaxed),
+            throttled_overloaded_total: self
+                .metrics
+                .throttled_overloaded_total
+                .load(Ordering::Relaxed),
+            shards,
+        }
     }
     pub async fn activate(&self, loaded: Loaded, until: Instant) -> Result<()> {
         let id = loaded.assignment.range.id.0;
@@ -145,6 +216,9 @@ impl PartitionServer {
                     store,
                     until,
                 }));
+                self.metrics
+                    .ownership_activations_total
+                    .fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -153,6 +227,28 @@ impl PartitionServer {
     }
     pub fn contains(&self, id: u64) -> bool {
         self.stores.read().unwrap().contains_key(&id)
+    }
+
+    /// Flush dirty memtables to L0 across all currently valid hosted ranges.
+    pub async fn flush_dirty_memtables(&self) -> usize {
+        let hosts: Vec<Arc<Hosted>> = self
+            .stores
+            .read()
+            .unwrap()
+            .values()
+            .filter(|h| h.valid())
+            .cloned()
+            .collect();
+        let mut flushed = 0usize;
+        for host in hosts {
+            if !host.valid() {
+                continue;
+            }
+            if matches!(host.store.flush_memtable_if_dirty().await, Ok(true)) {
+                flushed += 1;
+            }
+        }
+        flushed
     }
     /// Remove expired/withdrawn owners from admission synchronously. The
     /// caller must finish close before notifying PM of a voluntary release.
@@ -182,6 +278,11 @@ impl PartitionServer {
             retire.push(Retiring(host.clone()));
             false
         });
+        if !retire.is_empty() {
+            self.metrics
+                .ownership_retirements_total
+                .fetch_add(retire.len() as u64, Ordering::Relaxed);
+        }
         retire
     }
     pub async fn close(&self) -> Result<()> {
@@ -215,6 +316,14 @@ impl PartitionServer {
         })
     }
     async fn handle(self: Arc<Self>, mut io: TcpStream, auth: Auth) -> Result<()> {
+        struct TaskGuard<'a>(&'a AtomicU64);
+        impl Drop for TaskGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.metrics.active_rpc_tasks.fetch_add(1, Ordering::Relaxed);
+        let _guard = TaskGuard(&self.metrics.active_rpc_tasks);
         let _ = io.set_nodelay(true);
         while !self.slots.is_closed() {
             let Ok(req) = timeout(Duration::from_secs(30), auth.receive_request(&mut io)).await
@@ -244,19 +353,33 @@ impl Dispatch for PartitionServer {
             .unwrap()
             .get(&req.assignment.range.id.0)
             .cloned()
-            .ok_or_else(|| StaleRouteSnafu.build())?;
+            .ok_or_else(|| {
+                self.metrics
+                    .stale_route_rejections_total
+                    .fetch_add(1, Ordering::Relaxed);
+                StaleRouteSnafu.build()
+            })?;
         let store = &host.store;
         if !host.valid() || host.assignment != req.assignment {
+            self.metrics
+                .stale_route_rejections_total
+                .fetch_add(1, Ordering::Relaxed);
             return StaleRouteSnafu.fail();
         }
         let remaining = req.deadline_ms.saturating_sub(now_ms()?);
         if remaining == 0 || remaining > MAX_TIMEOUT_MS {
+            self.metrics
+                .deadline_rejections_total
+                .fetch_add(1, Ordering::Relaxed);
             return DeadlineSnafu.fail();
         }
         let _permit = self.slots.try_acquire().map_err(|_| {
             if self.slots.is_closed() {
                 ClosedSnafu.build()
             } else {
+                self.metrics
+                    .throttled_overloaded_total
+                    .fetch_add(1, Ordering::Relaxed);
                 OverloadedSnafu.build()
             }
         })?;

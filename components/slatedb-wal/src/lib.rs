@@ -227,7 +227,7 @@ impl Log for Native {
             || (!fence && ack.base_offset.0 != start)
             || ack.entry_count as usize != items.len()
             || ack.offset_span != ack.entry_count
-            || ack.trim_offset != 0
+            || ack.trim_offset > ack.base_offset.0
         {
             return Err(invalid("unexpected ACK offset, span or retention floor"));
         }
@@ -306,19 +306,25 @@ impl LakeWal {
         wal.verify().await?;
         Ok(wal)
     }
-    async fn verify(&self) -> Result<()> {
-        if self.log.trim_offset().await? != 0 {
-            return Err(WalError::WalTruncated(0));
+    /// Verify stream binding header when offset 0 is still retained, and return the current
+    /// `trim_offset` so callers can enforce `trim_offset <= required_replay_start`.
+    ///
+    /// When StreamManager age-based retention has trimmed old extents (`trim_offset > 0`),
+    /// offset 0 is no longer readable; identity is anchored by `binding.json` + stream name/ID
+    /// verified in `open()`, and every decoded WAL frame verifies `config.generation` + CRC32.
+    async fn verify(&self) -> Result<u64> {
+        let trim = self.log.trim_offset().await?;
+        if trim == 0 {
+            let header = self.log.page(0, 1).await?;
+            if !matches!(
+                &header[..],
+                [r] if r.offset.0 == 0 && r.offset_span == 1
+                    && r.payload == codec::header(&self.config, self.id.0)
+            ) {
+                return Err(invalid("missing or mismatched stream header"));
+            }
         }
-        let header = self.log.page(0, 1).await?;
-        if !matches!(
-            &header[..],
-            [r] if r.offset.0 == 0 && r.offset_span == 1
-                && r.payload == codec::header(&self.config, self.id.0)
-        ) {
-            return Err(invalid("missing or mismatched stream header"));
-        }
-        Ok(())
+        Ok(trim)
     }
 }
 
@@ -330,9 +336,13 @@ impl WriterInit for LakeWal {
         if token == 0 {
             return Err(invalid("zero writer epoch"));
         }
-        self.verify().await?;
+        let trim = self.verify().await?;
         let next = self.log.tail().await?;
         let state = manifest.manifest();
+        let replay_start = state.replay_after_wal_id() + 1;
+        if trim > replay_start {
+            return Err(WalError::WalTruncated(replay_start));
+        }
         if next < self.recovery_floor
             || next <= state.replay_after_wal_id()
             || next < state.next_wal_sst_id()
@@ -358,12 +368,7 @@ impl WriterInit for LakeWal {
         if manifest.epoch() != epoch || self.log.tail().await? != end {
             return Err(WalError::Fenced);
         }
-        let replay = replay::Cursor::new(
-            self.clone(),
-            state.replay_after_wal_id() + 1,
-            Some(end),
-            epoch,
-        );
+        let replay = replay::Cursor::new(self.clone(), replay_start, Some(end), epoch);
         Ok(WriterInitResult {
             replay_iterator: Box::new(replay),
             wal_writer: Box::new(writer::Writer::new(

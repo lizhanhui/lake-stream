@@ -4,6 +4,7 @@ mod model;
 mod mysql;
 mod raft;
 mod router;
+pub mod scheduler;
 use router::PmRequestRouter;
 use std::sync::Arc;
 use tokio::net::TcpListener;

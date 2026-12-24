@@ -26,3 +26,6 @@ mod spec_conformance;
 
 #[path = "mqtt/retained_kv.rs"]
 mod retained_kv;
+
+#[path = "mqtt/partition_qualification.rs"]
+mod partition_qualification;

@@ -52,6 +52,7 @@ async fn idle_record_serializes_with_data_and_flush_without_advancing_user_seq()
 #[derive(Default)]
 struct Fake {
     entries: Mutex<Vec<Bytes>>,
+    trim_floor: std::sync::atomic::AtomicU64,
     gate: Option<Notify>,
     enqueue_third: Option<Notify>,
     gate_third: Option<Notify>,
@@ -293,7 +294,7 @@ impl Log for Fake {
         Ok(start)
     }
     async fn trim_offset(&self) -> Result<u64> {
-        Ok(0)
+        Ok(self.trim_floor.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 fn fixture(fake: Fake) -> (LakeWal, Arc<Fake>) {
@@ -531,6 +532,64 @@ async fn changed_binding_and_missing_checkpoint_fail_closed() {
     wal.config.replication_factor = 3;
     wal.config.generation += 1;
     assert!(wal.verify().await.is_err());
+}
+
+#[tokio::test]
+async fn trimmed_flushed_prefix_reopens_and_unflushed_truncation_fails_closed() {
+    use slatedb::config::{FlushOptions, FlushType};
+
+    let (wal, log) = fixture(Fake::default());
+    let store = Arc::new(InMemory::new());
+    let open = || {
+        Db::builder("trim-test", store.clone())
+            .with_settings(Settings {
+                garbage_collector_options: None,
+                flush_interval: None,
+                ..Settings::default()
+            })
+            .with_wal_writer(Box::new(wal.clone()))
+            .build()
+    };
+
+    // 1. Write 2 keys and eagerly flush memtable to L0 SST so replay_after_wal_id advances!
+    let db = open().await.unwrap();
+    db.put(b"k1", b"v1").await.unwrap();
+    db.put(b"k2", b"v2").await.unwrap();
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await
+    .unwrap();
+    let flushed_tail = log.tail().await.unwrap();
+    // Write k3 AFTER flush and drop `db` without graceful close (crash before L0 publication of k3).
+    db.put(b"k3", b"v3").await.unwrap();
+    let crash_tail = log.tail().await.unwrap();
+    assert!(crash_tail > flushed_tail);
+    drop(db);
+
+    // 2. If age-based retention trims PAST the flushed boundary into unflushed k3, reopen MUST
+    //    fail closed with WalTruncated instead of silently losing k3!
+    log.trim_floor
+        .store(crash_tail, std::sync::atomic::Ordering::Relaxed);
+    assert!(open().await.is_err());
+
+    // 3. Trimming ONLY the already-flushed prefix (including offset 0 header!) up to `flushed_tail`
+    //    lets reopen recover k1/k2 from L0 SSTs and replay k3 from `replay_after_wal_id + 1`!
+    log.trim_floor
+        .store(flushed_tail, std::sync::atomic::Ordering::Relaxed);
+    assert!(wal.iterator((1..flushed_tail).into()).await.is_err());
+    assert!(
+        wal.collect(vec![(1..flushed_tail).into()], Duration::ZERO, true)
+            .await
+            .is_err()
+    );
+
+    let db = open().await.unwrap();
+    assert_eq!(db.get(b"k1").await.unwrap().as_deref(), Some(&b"v1"[..]));
+    assert_eq!(db.get(b"k2").await.unwrap().as_deref(), Some(&b"v2"[..]));
+    assert_eq!(db.get(b"k3").await.unwrap().as_deref(), Some(&b"v3"[..]));
+    db.put(b"k4", b"v4").await.unwrap();
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

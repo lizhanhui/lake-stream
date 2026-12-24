@@ -1,6 +1,8 @@
 //! Controlled partition handoff. No automatic takeover.
 mod host;
-pub use host::{GRANT, HostConfig, HostedRange, Loaded, PartitionServer, Retiring};
+pub use host::{
+    GRANT, HostConfig, HostedRange, Loaded, PartitionServer, Retiring, ServerMetricsSnapshot,
+};
 mod codec;
 mod storage;
 mod store;
@@ -9,7 +11,7 @@ mod tests;
 
 use partition_api::*;
 pub use storage::{LocalConfig, OpenMode};
-pub use store::PartitionStore;
+pub use store::{PartitionStore, ShardMetricsSnapshot};
 
 #[track_caller]
 fn storage_error(error: impl std::fmt::Display) -> Error {
