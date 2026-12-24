@@ -14,6 +14,28 @@ use std::{path::PathBuf, time::Duration};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+fn default_mysql_host() -> String {
+    common::config::StreamManagerConfig::default().mysql_host
+}
+fn default_mysql_port() -> u16 {
+    common::config::StreamManagerConfig::default().mysql_port
+}
+fn default_mysql_username() -> String {
+    common::config::StreamManagerConfig::default().mysql_username
+}
+fn default_mysql_password() -> String {
+    common::config::StreamManagerConfig::default().mysql_password
+}
+fn default_mysql_database() -> String {
+    common::config::StreamManagerConfig::default().mysql_database
+}
+fn default_mysql_max_connections() -> u32 {
+    8
+}
+fn default_lease_ms() -> u64 {
+    3000
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(tag = "backend", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Config {
@@ -21,7 +43,19 @@ pub enum Config {
         node_id: u64,
         peer_addr: String,
         cluster: String,
-        url_env: String,
+        #[serde(default = "default_mysql_host")]
+        mysql_host: String,
+        #[serde(default = "default_mysql_port")]
+        mysql_port: u16,
+        #[serde(default = "default_mysql_username")]
+        mysql_username: String,
+        #[serde(default = "default_mysql_password")]
+        mysql_password: String,
+        #[serde(default = "default_mysql_database")]
+        mysql_database: String,
+        #[serde(default = "default_mysql_max_connections")]
+        mysql_max_connections: u32,
+        #[serde(default = "default_lease_ms")]
         lease_ms: u64,
     },
     Raft {
@@ -72,16 +106,24 @@ impl Manager {
             Config::Mysql {
                 node_id,
                 peer_addr,
-                url_env,
+                mysql_host,
+                mysql_port,
+                mysql_username,
+                mysql_password,
+                mysql_database,
+                mysql_max_connections,
                 lease_ms,
                 ..
             } => {
                 if node_id == 0
                     || peer_addr.is_empty()
                     || peer_addr.len() > 512
+                    || mysql_host.is_empty()
+                    || mysql_database.is_empty()
+                    || mysql_max_connections == 0
                     || !(500..=60000).contains(&lease_ms)
                 {
-                    return Err("invalid PM node_id, peer_addr or lease_ms".into());
+                    return Err("invalid PM node_id, peer_addr, MySQL settings or lease_ms".into());
                 }
                 let socket = TcpListener::bind(&peer_addr).await?;
                 let addr = socket.local_addr()?;
@@ -92,9 +134,19 @@ impl Manager {
                     id: node_id,
                     addr: addr.to_string(),
                 };
+                let mysql_url = common::config::StreamManagerConfig {
+                    mysql_host,
+                    mysql_port,
+                    mysql_username,
+                    mysql_password,
+                    mysql_database,
+                    ..Default::default()
+                }
+                .mysql_url();
                 let store = mysql::Store::start(
                     cluster.clone(),
-                    &std::env::var(url_env)?,
+                    &mysql_url,
+                    mysql_max_connections,
                     peer.clone(),
                     Duration::from_millis(lease_ms),
                 )

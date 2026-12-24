@@ -52,6 +52,41 @@ mod tests {
         assert_eq!(settings.rocksdb, RocksDbConfig::default());
     }
 
+    #[test]
+    fn mysql_omitted_settings_align_with_stream_manager_defaults() {
+        let toml = r#"
+listen = "127.0.0.1:7900"
+[metadata]
+backend = "mysql"
+cluster = "pm-dev"
+node_id = 1
+peer_addr = "127.0.0.1:7911"
+"#;
+        let settings: Settings = toml::from_str(toml).unwrap();
+        let sm = common::config::StreamManagerConfig::default();
+        match settings.metadata {
+            Config::Mysql {
+                mysql_host,
+                mysql_port,
+                mysql_username,
+                mysql_password,
+                mysql_database,
+                mysql_max_connections,
+                lease_ms,
+                ..
+            } => {
+                assert_eq!(mysql_host, sm.mysql_host);
+                assert_eq!(mysql_port, sm.mysql_port);
+                assert_eq!(mysql_username, sm.mysql_username);
+                assert_eq!(mysql_password, sm.mysql_password);
+                assert_eq!(mysql_database, sm.mysql_database);
+                assert_eq!(mysql_max_connections, 8);
+                assert_eq!(lease_ms, 3000);
+            }
+            Config::Raft { .. } => unreachable!(),
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn raft_validates_and_applies_partial_rocksdb_settings() {
         let dir = tempfile::tempdir().unwrap();

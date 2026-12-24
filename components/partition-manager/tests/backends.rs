@@ -264,13 +264,29 @@ async fn leader(nodes: &[Manager]) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires a disposable empty MySQL schema in PM_TEST_URL"]
 async fn mysql_failover() {
+    let sm = common::config::StreamManagerConfig::default();
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&sm.mysql_url())
+        .await
+        .expect("failed to connect to MySQL for PM test cleanup");
+    sqlx::query("DROP TABLE IF EXISTS partition_manager")
+        .execute(&pool)
+        .await
+        .expect("drop partition_manager");
+    pool.close().await;
+
     let cfg = |node_id| Config::Mysql {
         node_id,
         peer_addr: "127.0.0.1:0".into(),
         cluster: "conformance".into(),
-        url_env: "PM_TEST_URL".into(),
+        mysql_host: sm.mysql_host.clone(),
+        mysql_port: sm.mysql_port,
+        mysql_username: sm.mysql_username.clone(),
+        mysql_password: sm.mysql_password.clone(),
+        mysql_database: sm.mysql_database.clone(),
+        mysql_max_connections: 8,
         lease_ms: 900,
     };
     let mut nodes = vec![];
