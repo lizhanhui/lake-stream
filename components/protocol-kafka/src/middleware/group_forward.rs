@@ -108,15 +108,15 @@ pin_project! {
     #[project = GroupForwardFutureProj]
     pub enum GroupForwardFuture<F> {
         PassThrough { #[pin] fut: F },
-        Async { #[pin] fut: Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>> },
+        Async { #[pin] fut: Pin<Box<dyn Future<Output = Result<KafkaResponse, crate::errors::KafkaError>> + Send>> },
     }
 }
 
 impl<F> Future for GroupForwardFuture<F>
 where
-    F: Future<Output = Result<KafkaResponse, anyhow::Error>>,
+    F: Future<Output = Result<KafkaResponse, crate::errors::KafkaError>>,
 {
-    type Output = Result<KafkaResponse, anyhow::Error>;
+    type Output = Result<KafkaResponse, crate::errors::KafkaError>;
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -129,14 +129,14 @@ where
 
 impl<S> Service<KafkaRequest> for GroupForwardService<S>
 where
-    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>
+    S: Service<KafkaRequest, Response = KafkaResponse, Error = crate::errors::KafkaError>
         + Clone
         + Send
         + 'static,
     S::Future: Send + 'static,
 {
     type Response = KafkaResponse;
-    type Error = anyhow::Error;
+    type Error = crate::errors::KafkaError;
     type Future = GroupForwardFuture<S::Future>;
 
     #[inline]

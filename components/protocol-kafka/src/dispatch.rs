@@ -32,8 +32,9 @@ impl KafkaRouterService {
 
 impl Service<KafkaRequest> for KafkaRouterService {
     type Response = KafkaResponse;
-    type Error = anyhow::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<KafkaResponse, anyhow::Error>> + Send>>;
+    type Error = crate::errors::KafkaError;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<KafkaResponse, crate::errors::KafkaError>> + Send>>;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))

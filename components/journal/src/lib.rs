@@ -221,18 +221,20 @@ impl JournalEngine {
         sink: Arc<C>,
     ) -> Result<(Self, Vec<ReplayedBatch>), JournalError> {
         if config.path.as_os_str().is_empty() {
-            return Err(JournalError::InvalidConfig {
-                message: "journal_path must not be empty".to_string(),
-            });
+            return error::InvalidConfigSnafu {
+                message: "journal_path must not be empty",
+            }
+            .fail();
         }
         let io_depth = config.io_depth.clamp(1, 256);
         let max_batch_bytes = format::align_up_4k(config.max_batch_bytes.max(BLOCK_SIZE * 2));
         if max_batch_bytes > MAX_JOURNAL_BATCH_BYTES {
-            return Err(JournalError::InvalidConfig {
+            return error::InvalidConfigSnafu {
                 message: format!(
                     "journal max_batch_bytes ({max_batch_bytes}) exceeds format limit ({MAX_JOURNAL_BATCH_BYTES})"
                 ),
-            });
+            }
+            .fail();
         }
 
         let dev = replay::open_device(&config.path, config.size_bytes, config.direct_io)?;
@@ -431,16 +433,18 @@ impl JournalEngine {
         max_single_record_bytes: usize,
     ) -> Result<JournalReservation<'_>, JournalError> {
         if self.is_impaired() {
-            return Err(JournalError::ReactorClosed {
-                message: "journal engine is impaired by a prior disk I/O error".to_string(),
-            });
+            return error::ReactorClosedSnafu {
+                message: "journal engine is impaired by a prior disk I/O error",
+            }
+            .fail();
         }
         let max_payload = self.max_record_encoded_bytes();
         if max_single_record_bytes > max_payload {
-            return Err(JournalError::RecordTooLarge {
+            return error::RecordTooLargeSnafu {
                 record_bytes: max_single_record_bytes,
                 max_bytes: max_payload,
-            });
+            }
+            .fail();
         }
         let needed = format::align_up_4k(BATCH_HEADER_SIZE + total_encoded_bytes) as u64;
         // PadWrap plus one dedicated marker-cleaning block. Application
@@ -456,11 +460,12 @@ impl JournalEngine {
             if used.saturating_add(safety_needed) > self.ring_data_bytes {
                 let _ = self.tx.try_send(EngineCmd::TriggerReclaim);
                 self.wake_reactor();
-                return Err(JournalError::RingFull {
+                return error::RingFullSnafu {
                     used_bytes: used,
                     capacity_bytes: self.ring_data_bytes,
                     needed_bytes: needed,
-                });
+                }
+                .fail();
             }
             if self
                 .queued_bytes
@@ -502,9 +507,10 @@ impl JournalEngine {
         records: impl IntoIterator<Item = JournalRecord>,
     ) -> Result<(), JournalError> {
         if self.is_impaired() {
-            return Err(JournalError::ReactorClosed {
-                message: "journal engine is impaired by a prior disk I/O error".to_string(),
-            });
+            return error::ReactorClosedSnafu {
+                message: "journal engine is impaired by a prior disk I/O error",
+            }
+            .fail();
         }
         let max_payload = self.max_record_encoded_bytes();
         let recs: Vec<JournalRecord> = records.into_iter().collect();
@@ -514,10 +520,11 @@ impl JournalEngine {
         for rec in &recs {
             let rec_len = rec.encoded_len();
             if rec_len > max_payload {
-                return Err(JournalError::RecordTooLarge {
+                return error::RecordTooLargeSnafu {
                     record_bytes: rec_len,
                     max_bytes: max_payload,
-                });
+                }
+                .fail();
             }
         }
 
@@ -540,9 +547,10 @@ impl JournalEngine {
                 .is_err()
             {
                 reservation.reserved_bytes = remaining_reserved.saturating_add(share);
-                return Err(JournalError::ReactorClosed {
-                    message: "journal reactor channel closed".to_string(),
-                });
+                return error::ReactorClosedSnafu {
+                    message: "journal reactor channel closed",
+                }
+                .fail();
             }
             if idx == last_idx {
                 remaining_reserved = 0;
@@ -589,18 +597,20 @@ impl JournalEngine {
     /// Block until all previously submitted records are durably on disk.
     pub fn flush_sync(&self) -> Result<(), JournalError> {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
-        self.tx
-            .send(EngineCmd::FlushSync(reply_tx))
-            .map_err(|_| JournalError::ReactorClosed {
-                message: "journal reactor channel closed".to_string(),
-            })?;
+        self.tx.send(EngineCmd::FlushSync(reply_tx)).map_err(|_| {
+            error::ReactorClosedSnafu {
+                message: "journal reactor channel closed",
+            }
+            .build()
+        })?;
         self.wake_reactor();
         match reply_rx.recv() {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(JournalError::ReactorClosed { message }),
-            Err(_) => Err(JournalError::ReactorClosed {
-                message: "journal reactor dropped before flush_sync completed".to_string(),
-            }),
+            Ok(Err(message)) => error::ReactorClosedSnafu { message }.fail(),
+            Err(_) => error::ReactorClosedSnafu {
+                message: "journal reactor dropped before flush_sync completed",
+            }
+            .fail(),
         }
     }
 

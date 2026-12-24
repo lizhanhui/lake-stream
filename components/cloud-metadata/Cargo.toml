@@ -13,4 +13,5 @@ log = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 snafu = { workspace = true }
+snafu-virtstack = { workspace = true }
 tokio = { workspace = true }

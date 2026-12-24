@@ -110,7 +110,7 @@ pub async fn forward_typed_sub_request<Req: Encodable, Resp: Decodable>(
     req: &Req,
     max_frame_bytes: usize,
     io_timeout: Duration,
-) -> anyhow::Result<Resp> {
+) -> crate::errors::Result<Resp> {
     let req_hdr_ver = api_key.request_header_version(api_version);
     let resp_hdr_ver = api_key.response_header_version(api_version);
 
@@ -125,14 +125,17 @@ pub async fn forward_typed_sub_request<Req: Encodable, Resp: Decodable>(
         });
 
     let mut raw = BytesMut::with_capacity(128);
-    hdr.encode(&mut raw, req_hdr_ver)?;
-    req.encode(&mut raw, api_version)?;
+    hdr.encode(&mut raw, req_hdr_ver)
+        .map_err(crate::errors::wire_codec_error)?;
+    req.encode(&mut raw, api_version)
+        .map_err(crate::errors::wire_codec_error)?;
     let raw_bytes = raw.freeze();
 
     let (_, mut resp_body) =
         forward_raw_kafka_frame(target_addr, &raw_bytes, max_frame_bytes, io_timeout).await?;
-    let _resp_hdr = ResponseHeader::decode(&mut resp_body, resp_hdr_ver)?;
-    Resp::decode(&mut resp_body, api_version)
+    let _resp_hdr = ResponseHeader::decode(&mut resp_body, resp_hdr_ver)
+        .map_err(crate::errors::wire_codec_error)?;
+    Resp::decode(&mut resp_body, api_version).map_err(crate::errors::wire_codec_error)
 }
 
 async fn forward_raw_kafka_frame(
@@ -140,10 +143,16 @@ async fn forward_raw_kafka_frame(
     raw_request: &Bytes,
     max_frame_bytes: usize,
     io_timeout: Duration,
-) -> anyhow::Result<(Bytes, Bytes)> {
+) -> crate::errors::Result<(Bytes, Bytes)> {
     let mut stream = tokio::time::timeout(FORWARD_CONNECT_TIMEOUT, TcpStream::connect(target_addr))
         .await
-        .map_err(|_| anyhow::anyhow!("connect timeout forwarding to {target_addr}"))??;
+        .map_err(|_| {
+            crate::errors::ForwardTimeoutSnafu {
+                target_addr: target_addr.to_owned(),
+                op: "connect",
+            }
+            .build()
+        })??;
     let _ = stream.set_nodelay(true);
 
     let mut wire = BytesMut::with_capacity(8 + raw_request.len());
@@ -168,7 +177,13 @@ async fn forward_raw_kafka_frame(
         Ok::<(Bytes, Bytes), std::io::Error>((framed.freeze(), resp_body))
     })
     .await
-    .map_err(|_| anyhow::anyhow!("I/O timeout ({io_timeout:?}) forwarding to {target_addr}"))?
+    .map_err(|_| {
+        crate::errors::ForwardTimeoutSnafu {
+            target_addr: target_addr.to_owned(),
+            op: "I/O",
+        }
+        .build()
+    })?
     .map_err(Into::into)
 }
 

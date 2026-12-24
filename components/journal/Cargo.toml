@@ -15,6 +15,7 @@ log = { workspace = true }
 quanta = { workspace = true }
 smallvec = { workspace = true }
 snafu = { workspace = true }
+snafu-virtstack = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7"

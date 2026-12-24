@@ -201,7 +201,7 @@ impl KafkaResponse {
     }
 
     /// Encode this response into a length-prefixed Kafka wire frame (`None` for `Produce acks=0`).
-    pub fn into_wire_bytes(self) -> anyhow::Result<Option<Bytes>> {
+    pub fn into_wire_bytes(self) -> crate::errors::Result<Option<Bytes>> {
         let c = self.correlation_id;
         let h = self.resp_hdr_ver;
         let v = self.api_version;
@@ -374,18 +374,6 @@ impl KafkaResponseBody {
     }
 }
 
-/// Decode error distinguishing unsupported API versions (for clean metric recording).
-pub enum DecodeError {
-    UnsupportedVersion { api_key: ApiKey, api_version: i16 },
-    Malformed(anyhow::Error),
-}
-
-impl From<anyhow::Error> for DecodeError {
-    fn from(e: anyhow::Error) -> Self {
-        Self::Malformed(e)
-    }
-}
-
 /// Decode a raw Kafka request frame into a typed [`KafkaRequest`].
 ///
 /// Preserves KIP-511 behavior for `ApiVersions` (allowing unsupported versions through to
@@ -397,20 +385,28 @@ pub fn decode_kafka_request(
     allow_forward: bool,
     fetch_rotation: usize,
     produce_gate: Option<ProduceEnqueueGate>,
-) -> Result<KafkaRequest, DecodeError> {
+) -> crate::errors::Result<KafkaRequest> {
+    use crate::errors::{
+        MalformedFrameSnafu, UnsupportedApiKeySnafu, UnsupportedVersionSnafu, wire_codec_error,
+    };
+
     if raw.len() < 8 {
-        return Err(DecodeError::Malformed(anyhow::anyhow!(
-            "kafka request shorter than 8 bytes ({} bytes)",
-            raw.len()
-        )));
+        return MalformedFrameSnafu {
+            message: format!("kafka request shorter than 8 bytes ({} bytes)", raw.len()),
+        }
+        .fail();
     }
 
     let api_key_num = i16::from_be_bytes([raw[0], raw[1]]);
     let api_version = i16::from_be_bytes([raw[2], raw[3]]);
     let correlation_id_peek = i32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
 
-    let api_key = ApiKey::try_from(api_key_num)
-        .map_err(|_| anyhow::anyhow!("unsupported kafka api_key {api_key_num}"))?;
+    let api_key = ApiKey::try_from(api_key_num).map_err(|_| {
+        UnsupportedApiKeySnafu {
+            api_key: api_key_num,
+        }
+        .build()
+    })?;
 
     // KIP-511: ApiVersions must always be answered using response header v0 even when the
     // client asks for an unsupported ApiVersions version.
@@ -436,79 +432,84 @@ pub fn decode_kafka_request(
         .find(|&&(k, _, _)| k == api_key)
         .is_some_and(|&(_, min_v, max_v)| api_version >= min_v && api_version <= max_v);
     if !version_supported {
-        return Err(DecodeError::UnsupportedVersion {
+        return UnsupportedVersionSnafu {
             api_key,
             api_version,
-        });
+        }
+        .fail();
     }
 
     let raw_original = raw.clone();
     let req_hdr_ver = api_key.request_header_version(api_version);
     let resp_hdr_ver = api_key.response_header_version(api_version);
-    let header = RequestHeader::decode(&mut raw, req_hdr_ver)?;
+    let header = RequestHeader::decode(&mut raw, req_hdr_ver).map_err(wire_codec_error)?;
     let correlation_id = header.correlation_id;
     let client_id = header.client_id;
 
     let body = match api_key {
-        ApiKey::Metadata => {
-            KafkaRequestBody::Metadata(MetadataRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::CreateTopics => {
-            KafkaRequestBody::CreateTopics(CreateTopicsRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::DeleteTopics => {
-            KafkaRequestBody::DeleteTopics(DeleteTopicsRequest::decode(&mut raw, api_version)?)
-        }
+        ApiKey::Metadata => KafkaRequestBody::Metadata(
+            MetadataRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::CreateTopics => KafkaRequestBody::CreateTopics(
+            CreateTopicsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::DeleteTopics => KafkaRequestBody::DeleteTopics(
+            DeleteTopicsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
         ApiKey::DescribeConfigs => KafkaRequestBody::DescribeConfigs(
-            DescribeConfigsRequest::decode(&mut raw, api_version)?,
+            DescribeConfigsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
         ),
-        ApiKey::AlterConfigs => {
-            KafkaRequestBody::AlterConfigs(AlterConfigsRequest::decode(&mut raw, api_version)?)
-        }
+        ApiKey::AlterConfigs => KafkaRequestBody::AlterConfigs(
+            AlterConfigsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
         ApiKey::IncrementalAlterConfigs => KafkaRequestBody::IncrementalAlterConfigs(
-            IncrementalAlterConfigsRequest::decode(&mut raw, api_version)?,
+            IncrementalAlterConfigsRequest::decode(&mut raw, api_version)
+                .map_err(wire_codec_error)?,
         ),
-        ApiKey::InitProducerId => {
-            KafkaRequestBody::InitProducerId(InitProducerIdRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::Produce => {
-            KafkaRequestBody::Produce(ProduceRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::Fetch => KafkaRequestBody::Fetch(FetchRequest::decode(&mut raw, api_version)?),
-        ApiKey::ListOffsets => {
-            KafkaRequestBody::ListOffsets(ListOffsetsRequest::decode(&mut raw, api_version)?)
-        }
+        ApiKey::InitProducerId => KafkaRequestBody::InitProducerId(
+            InitProducerIdRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::Produce => KafkaRequestBody::Produce(
+            ProduceRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::Fetch => KafkaRequestBody::Fetch(
+            FetchRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::ListOffsets => KafkaRequestBody::ListOffsets(
+            ListOffsetsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
         ApiKey::FindCoordinator => KafkaRequestBody::FindCoordinator(
-            FindCoordinatorRequest::decode(&mut raw, api_version)?,
+            FindCoordinatorRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
         ),
-        ApiKey::JoinGroup => {
-            KafkaRequestBody::JoinGroup(JoinGroupRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::SyncGroup => {
-            KafkaRequestBody::SyncGroup(SyncGroupRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::Heartbeat => {
-            KafkaRequestBody::Heartbeat(HeartbeatRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::LeaveGroup => {
-            KafkaRequestBody::LeaveGroup(LeaveGroupRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::OffsetCommit => {
-            KafkaRequestBody::OffsetCommit(OffsetCommitRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::OffsetFetch => {
-            KafkaRequestBody::OffsetFetch(OffsetFetchRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::DescribeGroups => {
-            KafkaRequestBody::DescribeGroups(DescribeGroupsRequest::decode(&mut raw, api_version)?)
-        }
-        ApiKey::ListGroups => {
-            KafkaRequestBody::ListGroups(ListGroupsRequest::decode(&mut raw, api_version)?)
-        }
+        ApiKey::JoinGroup => KafkaRequestBody::JoinGroup(
+            JoinGroupRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::SyncGroup => KafkaRequestBody::SyncGroup(
+            SyncGroupRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::Heartbeat => KafkaRequestBody::Heartbeat(
+            HeartbeatRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::LeaveGroup => KafkaRequestBody::LeaveGroup(
+            LeaveGroupRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::OffsetCommit => KafkaRequestBody::OffsetCommit(
+            OffsetCommitRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::OffsetFetch => KafkaRequestBody::OffsetFetch(
+            OffsetFetchRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::DescribeGroups => KafkaRequestBody::DescribeGroups(
+            DescribeGroupsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
+        ApiKey::ListGroups => KafkaRequestBody::ListGroups(
+            ListGroupsRequest::decode(&mut raw, api_version).map_err(wire_codec_error)?,
+        ),
         other => {
-            return Err(DecodeError::Malformed(anyhow::anyhow!(
-                "unsupported kafka api_key {other:?} v{api_version}"
-            )));
+            return MalformedFrameSnafu {
+                message: format!("unsupported kafka api_key {other:?} v{api_version}"),
+            }
+            .fail();
         }
     };
 

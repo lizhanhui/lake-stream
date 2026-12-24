@@ -24,15 +24,34 @@ use common::types::{
 };
 pub use common::types::{StorageClass, StreamId};
 use slatedb::wal::{WalError, WriterInit, WriterInitResult, WriterManifest};
+use snafu::{Location, Snafu};
+use snafu_virtstack::stack_trace_debug;
 use std::sync::Arc;
 use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, WalError>;
+
+/// Structured WAL validation/corruption cause wrapped inside [`WalError::DataError`]
+/// so SlateDB logs and callers receive SNAFU virtual stack locations.
+#[derive(Snafu)]
+#[stack_trace_debug]
+pub enum LakeWalError {
+    #[snafu(display("invalid Lake Stream WAL state: {message}"))]
+    InvalidData {
+        message: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
+}
+
+#[track_caller]
 fn invalid(s: &str) -> WalError {
-    WalError::DataError(Arc::new(std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        s.to_owned(),
-    )))
+    WalError::DataError(Arc::new(
+        InvalidDataSnafu {
+            message: s.to_owned(),
+        }
+        .build(),
+    ))
 }
 fn unavailable(e: impl std::error::Error + Send + Sync + 'static) -> WalError {
     WalError::Unavailable(Arc::new(e))

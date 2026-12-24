@@ -83,10 +83,12 @@ impl ReactorWakeup {
         // SAFETY: creating a non-blocking CLOEXEC eventfd has no memory safety hazards.
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
         if fd < 0 {
-            return Err(JournalError::Io {
-                op: "create eventfd",
-                source: std::io::Error::last_os_error(),
-            });
+            return Err(snafu::IntoError::into_error(
+                crate::error::IoSnafu {
+                    op: "create eventfd",
+                },
+                std::io::Error::last_os_error(),
+            ));
         }
         Ok(Self {
             eventfd: fd,
@@ -319,9 +321,13 @@ pub(crate) fn spawn_uring_reactor<C: CompletionSink>(
         .spawn(move || {
             run_reactor(prepared, params);
         })
-        .map_err(|e| JournalError::Io {
-            op: "spawn en-journal-uring thread",
-            source: e,
+        .map_err(|e| {
+            snafu::IntoError::into_error(
+                crate::error::IoSnafu {
+                    op: "spawn en-journal-uring thread",
+                },
+                e,
+            )
         })?;
     Ok(handle)
 }

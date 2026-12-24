@@ -564,6 +564,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snafu",
+ "snafu-virtstack",
  "tokio",
 ]
 
@@ -2064,6 +2065,7 @@ dependencies = [
  "quanta",
  "smallvec",
  "snafu",
+ "snafu-virtstack",
  "tempfile",
 ]
 
@@ -3260,7 +3262,6 @@ dependencies = [
 name = "protocol-kafka"
 version = "0.28.0"
 dependencies = [
- "anyhow",
  "broker-core",
  "bytes",
  "common",
@@ -3271,6 +3272,8 @@ dependencies = [
  "pin-project-lite",
  "quanta",
  "serde",
+ "snafu",
+ "snafu-virtstack",
  "tokio",
  "tower",
  "tower-layer",
@@ -4261,6 +4264,8 @@ dependencies = [
  "futures-util",
  "parking_lot 0.13.0",
  "slatedb",
+ "snafu",
+ "snafu-virtstack",
  "tokio",
 ]
 

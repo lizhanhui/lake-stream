@@ -51,7 +51,7 @@ async fn metrics_and_trace_layers_record_request_and_error_code() {
         .layer(TraceLayer::new())
         .layer(MetricsLayer::new(metrics.clone()))
         .service(service_fn(|req: KafkaRequest| async move {
-            Ok::<_, anyhow::Error>(KafkaResponse::from_body(
+            Ok::<_, crate::errors::KafkaError>(KafkaResponse::from_body(
                 &req,
                 KafkaResponseBody::JoinGroup(
                     JoinGroupResponse::default().with_error_code(error_codes::NOT_COORDINATOR),
@@ -82,7 +82,7 @@ async fn authn_layer_rejects_anonymous_when_disabled_and_records_audit() {
     let svc = ServiceBuilder::new()
         .layer(AuthnLayer::new(authn, audit.clone()))
         .service(service_fn(|req: KafkaRequest| async move {
-            Ok::<_, anyhow::Error>(KafkaResponse::from_body(
+            Ok::<_, crate::errors::KafkaError>(KafkaResponse::from_body(
                 &req,
                 KafkaResponseBody::JoinGroup(JoinGroupResponse::default()),
             ))
@@ -161,7 +161,7 @@ async fn authz_layer_handles_partial_multi_topic_produce_and_fetch_with_audit() 
                         .with_error_code(0)
                         .with_base_offset(7),
                 ]);
-            Ok::<_, anyhow::Error>(KafkaResponse::from_body(
+            Ok::<_, crate::errors::KafkaError>(KafkaResponse::from_body(
                 &req,
                 KafkaResponseBody::Produce(
                     ProduceResponse::default().with_responses(vec![ok_topic]),
@@ -222,7 +222,7 @@ async fn authz_layer_handles_partial_multi_topic_produce_and_fetch_with_audit() 
                         .with_error_code(0)
                         .with_high_watermark(10),
                 ]);
-            Ok::<_, anyhow::Error>(KafkaResponse::from_body(
+            Ok::<_, crate::errors::KafkaError>(KafkaResponse::from_body(
                 &req,
                 KafkaResponseBody::Fetch(FetchResponse::default().with_responses(vec![ok_topic])),
             ))
@@ -271,7 +271,7 @@ async fn audit_layer_records_allowed_admin_mutations() {
     let svc = ServiceBuilder::new()
         .layer(AuditLayer::new(audit.clone()))
         .service(service_fn(|req: KafkaRequest| async move {
-            Ok::<_, anyhow::Error>(KafkaResponse::from_body(
+            Ok::<_, crate::errors::KafkaError>(KafkaResponse::from_body(
                 &req,
                 KafkaResponseBody::CreateTopics(CreateTopicsResponse::default().with_topics(vec![
                     CreatableTopicResult::default()

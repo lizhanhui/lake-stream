@@ -15,7 +15,8 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 use crate::codec::{DecodedItem, KafkaFrameReader, write_kafka_frame};
-use crate::envelope::{DecodeError, ProduceEnqueueGate, api_key_label, decode_kafka_request};
+use crate::envelope::{ProduceEnqueueGate, api_key_label, decode_kafka_request};
+use crate::errors::KafkaError;
 use crate::middleware::{KafkaService, build_kafka_service};
 
 /// Maximum concurrent pipelined requests in flight per Kafka TCP connection.
@@ -177,7 +178,7 @@ impl KafkaServer {
     }
 }
 
-type InFlightFuture = Pin<Box<dyn Future<Output = anyhow::Result<Option<Bytes>>> + Send>>;
+type InFlightFuture = Pin<Box<dyn Future<Output = crate::errors::Result<Option<Bytes>>> + Send>>;
 
 /// Serve one Kafka client TCP connection using a cancellation-safe [`KafkaFrameReader`]
 /// (`KBC-001`), incremental read buffer + partial-frame timeout + in-flight byte budget
@@ -240,10 +241,7 @@ async fn serve_connection(
             let _permit = byte_permit;
             let decoded = match decode_kafka_request(raw, host, allow_fwd, rotation, produce_gate) {
                 Ok(req) => req,
-                Err(DecodeError::UnsupportedVersion {
-                    api_key,
-                    api_version,
-                }) => {
+                Err(err @ KafkaError::UnsupportedVersion { api_key, .. }) => {
                     req_ctx
                         .metrics
                         .add_ticker(&req_ctx.metrics.kafka_requests_total, 1);
@@ -252,11 +250,9 @@ async fn serve_connection(
                         crate::error_codes::UNSUPPORTED_VERSION,
                         None,
                     );
-                    anyhow::bail!(
-                        "unsupported kafka version for {api_key:?}: v{api_version} (not in SUPPORTED_APIS)"
-                    );
+                    return Err(err);
                 }
-                Err(DecodeError::Malformed(e)) => return Err(e),
+                Err(err) => return Err(err),
             };
             let resp = req_svc.oneshot(decoded).await?;
             resp.into_wire_bytes()

@@ -105,10 +105,10 @@ where
 
 impl<S> Service<KafkaRequest> for TraceService<S>
 where
-    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>,
+    S: Service<KafkaRequest, Response = KafkaResponse, Error = crate::errors::KafkaError>,
 {
     type Response = KafkaResponse;
-    type Error = anyhow::Error;
+    type Error = crate::errors::KafkaError;
     type Future = TraceFuture<S::Future>;
 
     #[inline]
