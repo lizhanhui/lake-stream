@@ -1,6 +1,6 @@
-use super::{Error, PartitionStore, Result, invalid, storage_error};
+use super::{PartitionStore, Result, invalid, storage_error};
 use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
-use partition_api::{RangePartition, control::Recovery, ordered};
+use partition_api::{CorruptSnafu, RangePartition, control::Recovery, ordered};
 use serde::{Deserialize, Serialize};
 use slatedb_wal::{
     ClusterClient, Config, LakeWal, StreamId,
@@ -158,10 +158,12 @@ impl PartitionStore {
                     .bytes()
                     .await
                     .map_err(storage_error)?;
-                let binding: Binding =
-                    serde_json::from_slice(&raw).map_err(|_| Error::Corrupt {
-                        reason: "invalid partition binding".into(),
-                    })?;
+                let binding: Binding = serde_json::from_slice(&raw).map_err(|_| {
+                    CorruptSnafu {
+                        reason: "invalid partition binding",
+                    }
+                    .build()
+                })?;
                 if binding != config.binding(cluster, binding.stream_id) {
                     return Err(invalid("partition binding mismatch"));
                 }

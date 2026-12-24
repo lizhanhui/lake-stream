@@ -1,4 +1,5 @@
 //! Independent control plane for static partition maps. Never grants storage leases.
+pub mod errors;
 mod model;
 mod mysql;
 mod raft;
@@ -11,12 +12,11 @@ pub use common::config::{
     MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig, RaftPeerConfig,
     RocksDbConfig,
 };
+pub use errors::*;
 pub use model::*;
 pub use raft::Peer;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-
-pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct View {
@@ -48,22 +48,34 @@ impl PartitionManager {
     pub async fn start(config: PartitionManagerConfig) -> Result<Self> {
         let cluster = config.cluster.clone();
         if cluster.is_empty() || cluster.len() > 128 {
-            return Err("invalid PM cluster name".into());
+            return InvalidConfigSnafu {
+                message: "invalid PM cluster name",
+            }
+            .fail();
         }
         let (backend, peer, socket) = match config.metadata_backend {
             MetadataBackendKind::Mysql => {
-                config.mysql.validate()?;
+                config
+                    .mysql
+                    .validate()
+                    .map_err(|message| InvalidConfigSnafu { message }.build())?;
                 if config.node_id == 0
                     || config.peer_addr.is_empty()
                     || config.peer_addr.len() > 512
                     || !(500..=60000).contains(&config.lease_ms)
                 {
-                    return Err("invalid PM node_id, peer_addr or lease_ms".into());
+                    return InvalidConfigSnafu {
+                        message: "invalid PM node_id, peer_addr or lease_ms",
+                    }
+                    .fail();
                 }
                 let socket = TcpListener::bind(&config.peer_addr).await?;
                 let addr = socket.local_addr()?;
                 if addr.ip().is_unspecified() {
-                    return Err("PM peer_addr must be reachable".into());
+                    return InvalidConfigSnafu {
+                        message: "PM peer_addr must be reachable",
+                    }
+                    .fail();
                 }
                 let peer = Peer {
                     id: config.node_id,
@@ -89,7 +101,12 @@ impl PartitionManager {
                         id: p.node_id,
                         addr: p.raft_addr.clone(),
                     })
-                    .ok_or("PM node absent from peer list")?;
+                    .ok_or_else(|| {
+                        InvalidConfigSnafu {
+                            message: "PM node absent from peer list",
+                        }
+                        .build()
+                    })?;
                 let (store, socket) = raft::Store::start(
                     cluster.clone(),
                     &config.raft,

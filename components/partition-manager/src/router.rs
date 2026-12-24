@@ -1,6 +1,9 @@
 //! Ingress owns the retry budget. Peer requests execute locally or return a hint;
 //! receivers never start another forwarding chain.
-use crate::{Backend, Local, Peer, Reply, Request, Result, raft, wire};
+use crate::{
+    Backend, InvalidDeadlineSnafu, Local, OverloadedSnafu, Peer, Reply, Request, Result,
+    StoppedSnafu, raft, wire,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::{
@@ -44,7 +47,10 @@ fn remaining(deadline: u64) -> Result<Duration> {
     let now = partition_api::rpc::now_ms()?;
     let ms = deadline.saturating_sub(now);
     if ms == 0 || ms > MAX_MS {
-        return Err("invalid PM forwarding deadline".into());
+        return InvalidDeadlineSnafu {
+            deadline_ms: deadline,
+        }
+        .fail();
     }
     Ok(Duration::from_millis(ms))
 }
@@ -183,7 +189,7 @@ impl PmRequestRouter {
 async fn connection(mut io: TcpStream, local: Weak<Local>, slots: Arc<Semaphore>) -> Result<()> {
     let first = timeout(Duration::from_secs(2), io.read_u32()).await??;
     if first != FORWARD {
-        let local = local.upgrade().ok_or("PM stopped")?;
+        let local = local.upgrade().ok_or_else(|| StoppedSnafu.build())?;
         if let Backend::Raft(store) = &local.backend {
             timeout(
                 Duration::from_secs(10),
@@ -200,7 +206,7 @@ async fn connection(mut io: TcpStream, local: Weak<Local>, slots: Arc<Semaphore>
         return Ok(());
     }
     // Idle forwarded sockets must never monopolize the consensus listener.
-    let _permit = slots.try_acquire()?;
+    let _permit = slots.try_acquire().map_err(|_| OverloadedSnafu.build())?;
     io.set_nodelay(true)?;
     loop {
         let msg = timeout(
@@ -208,7 +214,7 @@ async fn connection(mut io: TcpStream, local: Weak<Local>, slots: Arc<Semaphore>
             wire::receive::<Forward>(&mut io, REQUEST_LIMIT),
         )
         .await??;
-        let local = local.upgrade().ok_or("PM stopped")?;
+        let local = local.upgrade().ok_or_else(|| StoppedSnafu.build())?;
         let reply = local.forwarded(msg).await.unwrap_or(Answer::Unavailable);
         timeout(
             Duration::from_secs(2),

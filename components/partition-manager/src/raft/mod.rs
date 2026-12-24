@@ -1,7 +1,10 @@
 mod log;
 pub(crate) mod network;
 mod state;
-use crate::{Command, Outcome, Result, View};
+use crate::{
+    ClusterMismatchSnafu, Command, InvalidConfigSnafu, NotLeaderSnafu, Outcome, Result, View,
+    errors::{raft_error, storage_error},
+};
 use openraft::{SnapshotPolicy, async_runtime::WatchReceiver, raft::ReadPolicy};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
@@ -36,7 +39,10 @@ impl Store {
     ) -> Result<(Self, TcpListener)> {
         let id = raft.raft_node_id;
         if raft.raft_data_dir.is_empty() {
-            return Err("raft_data_dir must be non-empty".into());
+            return InvalidConfigSnafu {
+                message: "raft_data_dir must be non-empty",
+            }
+            .fail();
         }
         let dir = PathBuf::from(&raft.raft_data_dir);
         let mut members = BTreeMap::new();
@@ -51,12 +57,23 @@ impl Store {
                 || !addresses.insert(peer.addr.clone())
                 || members.insert(peer.id, peer).is_some()
             {
-                return Err("invalid PM peers".into());
+                return InvalidConfigSnafu {
+                    message: "invalid PM peers",
+                }
+                .fail();
             }
         }
-        let local = members.get(&id).ok_or("PM node absent from peer list")?;
+        let local = members.get(&id).ok_or_else(|| {
+            InvalidConfigSnafu {
+                message: "PM node absent from peer list",
+            }
+            .build()
+        })?;
         if bootstrap && members.keys().next() != Some(&id) {
-            return Err("only the smallest voter ID can bootstrap".into());
+            return InvalidConfigSnafu {
+                message: "only the smallest voter ID can bootstrap",
+            }
+            .fail();
         }
         let socket = TcpListener::bind(&local.addr).await?;
         // Preserve PM's single column family for log entries, votes, snapshots and catalog.
@@ -66,18 +83,25 @@ impl Store {
                 rocksdb,
                 &[rocksdb::DEFAULT_COLUMN_FAMILY_NAME],
                 None,
-            )?
+            )
+            .map_err(storage_error)?
             .db,
         );
         let identity = (cluster.clone(), id, members.clone());
         match db.read::<(String, u64, BTreeMap<u64, Peer>)>(b"pm_identity")? {
             Some(prior) if prior != identity => {
-                return Err("PM directory belongs to a different group or voter".into());
+                return ClusterMismatchSnafu {
+                    message: "PM directory belongs to a different group or voter",
+                }
+                .fail();
             }
             Some(_) => (),
             None => {
                 if db.0.iterator(rocksdb::IteratorMode::Start).next().is_some() {
-                    return Err("unrecognized PM directory".into());
+                    return ClusterMismatchSnafu {
+                        message: "unrecognized PM directory",
+                    }
+                    .fail();
                 }
                 db.put(b"pm_identity", &identity).await?;
             }
@@ -97,7 +121,8 @@ impl Store {
             enable_pre_vote: Some(true),
             ..Default::default()
         }
-        .validate()?;
+        .validate()
+        .map_err(raft_error)?;
         let machine = state::Machine::new(db.clone());
         let node = Node::new(
             id,
@@ -106,9 +131,10 @@ impl Store {
             db,
             machine.clone(),
         )
-        .await?;
-        if bootstrap && !node.is_initialized().await? {
-            node.initialize(members.clone()).await?;
+        .await
+        .map_err(raft_error)?;
+        if bootstrap && !node.is_initialized().await.map_err(raft_error)? {
+            node.initialize(members.clone()).await.map_err(raft_error)?;
         }
         Ok((
             Self {
@@ -128,18 +154,21 @@ impl Store {
     }
     pub async fn view(&self) -> Result<View> {
         let term = self.node.metrics().borrow_watched().current_term;
-        self.node.ensure_linearizable(ReadPolicy::ReadIndex).await?;
+        self.node
+            .ensure_linearizable(ReadPolicy::ReadIndex)
+            .await
+            .map_err(raft_error)?;
         let catalog = self.machine.image()?.catalog;
         if term != self.node.metrics().borrow_watched().current_term {
-            return Err("PM term changed".into());
+            return NotLeaderSnafu.fail();
         }
         Ok(View { term, catalog })
     }
     pub async fn execute(&self, cmd: Command) -> Result<Outcome> {
-        Ok(self.node.client_write(cmd).await?.data)
+        Ok(self.node.client_write(cmd).await.map_err(raft_error)?.data)
     }
     pub async fn stop(&self) -> Result<()> {
-        self.node.shutdown().await?;
+        self.node.shutdown().await.map_err(raft_error)?;
         Ok(())
     }
 }

@@ -164,7 +164,7 @@ async fn exercise(
     assert_eq!(right.get(&key("g")).await.unwrap().unwrap().value, "middle");
     assert!(matches!(
         left.delete(id, key("g")).await,
-        Err(Error::RequestMismatch)
+        Err(Error::RequestMismatch { .. })
     ));
     for topic in ["a", "b", "q"] {
         right

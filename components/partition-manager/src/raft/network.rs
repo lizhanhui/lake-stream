@@ -1,5 +1,5 @@
 use super::{C, Node, Peer, state::Image};
-use crate::wire;
+use crate::{ClusterMismatchSnafu, errors::raft_error, wire};
 use openraft::{
     OptionalSend, Snapshot,
     errors::{RPCError, ReplicationClosed, StreamingError, Unreachable},
@@ -105,17 +105,38 @@ pub(crate) async fn handle(
 ) -> crate::Result<()> {
     let (group, target, rpc): (String, u64, Rpc) = wire::receive_body(&mut io, size, LIMIT).await?;
     if group != cluster || target != id {
-        return Err("wrong PM group or peer".into());
+        return ClusterMismatchSnafu {
+            message: "wrong PM group or peer",
+        }
+        .fail();
     }
     match rpc {
         Rpc::Append(req) => {
-            let res: StreamAppendResult<C> = node.append_entries(req).await?.map_err(Into::into);
+            let res: StreamAppendResult<C> = node
+                .append_entries(req)
+                .await
+                .map_err(raft_error)?
+                .map_err(Into::into);
             wire::send(&mut io, &res, LIMIT).await
         }
-        Rpc::Vote(req) => wire::send(&mut io, &node.vote(req).await?, LIMIT).await,
-        Rpc::PreVote(req) => wire::send(&mut io, &node.pre_vote(req).await?, LIMIT).await,
+        Rpc::Vote(req) => {
+            wire::send(&mut io, &node.vote(req).await.map_err(raft_error)?, LIMIT).await
+        }
+        Rpc::PreVote(req) => {
+            wire::send(
+                &mut io,
+                &node.pre_vote(req).await.map_err(raft_error)?,
+                LIMIT,
+            )
+            .await
+        }
         Rpc::Transfer(req) => {
-            wire::send(&mut io, &node.handle_transfer_leader(req).await?, LIMIT).await
+            wire::send(
+                &mut io,
+                &node.handle_transfer_leader(req).await.map_err(raft_error)?,
+                LIMIT,
+            )
+            .await
         }
         Rpc::Snapshot(vote, meta, image) => {
             wire::send(
@@ -128,7 +149,8 @@ pub(crate) async fn handle(
                             snapshot: *image,
                         },
                     )
-                    .await?,
+                    .await
+                    .map_err(raft_error)?,
                 LIMIT,
             )
             .await

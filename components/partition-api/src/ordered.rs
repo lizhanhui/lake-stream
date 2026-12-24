@@ -50,8 +50,11 @@ pub fn encode(key: &Key) -> Result<Bytes> {
 }
 
 pub fn decode(mut raw: Bytes) -> Result<Key> {
-    let malformed = || Error::Corrupt {
-        reason: "invalid ordered data key".into(),
+    let malformed = || {
+        CorruptSnafu {
+            reason: "invalid ordered data key",
+        }
+        .build()
     };
     if raw.len() < 10 || raw.get_u8() != VERSION || raw.get_u8() != DATA {
         return Err(malformed());
@@ -94,8 +97,11 @@ fn prefixed(start: BytesMut) -> Range<Bytes> {
 /// Return only the local intersection. A disjoint query is not a successful empty lookup.
 pub fn bounds(query: &Query, range: &RangePartition) -> Result<Range<Bytes>> {
     let table = query.table;
-    let wrong = || Error::WrongPartition {
-        partition: range.id,
+    let wrong = || {
+        WrongPartitionSnafu {
+            partition: range.id,
+        }
+        .build()
     };
     if table != range.table {
         return Err(wrong());

@@ -54,7 +54,7 @@ impl Managers {
                 return Ok(reply);
             }
         }
-        Err(Error::Unavailable)
+        UnavailableSnafu.fail()
     }
     pub async fn directory(&self) -> Result<Directory> {
         match self
@@ -64,7 +64,7 @@ impl Managers {
             .await?
         {
             ControlReply::Directory(d) => Ok(d),
-            _ => Err(Error::Unavailable),
+            _ => UnavailableSnafu.fail(),
         }
     }
     /// Retry a single intent against fresh controller terms and catalog revisions.
@@ -101,10 +101,10 @@ impl Managers {
             {
                 Ok(ControlReply::Outcome(Ok(_))) => return Ok(()),
                 Ok(ControlReply::Outcome(Err(Rejection::StaleRevision | Rejection::StaleTerm)))
-                | Err(Error::Unavailable) => continue,
-                _ => return Err(Error::StaleRoute),
+                | Err(Error::Unavailable { .. }) => continue,
+                _ => return StaleRouteSnafu.fail(),
             }
         }
-        Err(Error::Unavailable)
+        UnavailableSnafu.fail()
     }
 }

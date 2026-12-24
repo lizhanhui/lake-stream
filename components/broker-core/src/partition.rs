@@ -2,7 +2,7 @@
 use crate::config::BrokerConfig;
 use broker_kv::control::{Change, Directory, Pending};
 use broker_kv::{
-    Error, Managers, PartitionClient, Result, invalid,
+    Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid,
     rpc::{Auth, MAX_TIMEOUT_MS},
 };
 use client::ClusterClient;
@@ -85,11 +85,12 @@ pub(crate) async fn start(
         let kv = PartitionClient::routed(pm.clone(), directory.map, None, auth, cfg.timeout_ms)?;
         return Ok((Some(kv), None));
     };
-    let listener = TcpListener::bind(&host.listen)
-        .await
-        .map_err(|e| Error::Storage {
+    let listener = TcpListener::bind(&host.listen).await.map_err(|e| {
+        StorageSnafu {
             message: e.to_string(),
-        })?;
+        }
+        .build()
+    })?;
     if directory.map.servers.get(&host.server.id) != Some(&host.server) {
         return Err(invalid("PS registration mismatch"));
     }
@@ -104,9 +105,12 @@ pub(crate) async fn start(
     });
     let mut ids = std::collections::BTreeSet::new();
     for spec in &host.partitions {
-        let p = directory.pending.get(&spec.id).ok_or(Error::StaleRoute)?;
+        let p = directory
+            .pending
+            .get(&spec.id)
+            .ok_or_else(|| StaleRouteSnafu.build())?;
         if !ids.insert(spec.id) || !supervisor.mine(p) || p.session.is_some() {
-            return Err(Error::StaleRoute);
+            return StaleRouteSnafu.fail();
         }
     }
     let (stop, rx) = watch::channel(false);
@@ -173,9 +177,9 @@ impl Supervisor {
         };
         self.pm
             .reconcile(claim, |d| {
-                let current = d.pending.get(&id).ok_or(Error::StaleRoute)?;
+                let current = d.pending.get(&id).ok_or_else(|| StaleRouteSnafu.build())?;
                 if current.operation != p.operation || current.assignment != *a {
-                    return Err(Error::StaleRoute);
+                    return StaleRouteSnafu.fail();
                 }
                 Ok(current.session == Some(session))
             })
@@ -189,7 +193,7 @@ impl Supervisor {
         };
         let d = self.pm.directory().await?;
         if !check(&d) {
-            return Err(Error::StaleRoute);
+            return StaleRouteSnafu.fail();
         }
         let loaded = self
             .config
@@ -215,13 +219,13 @@ impl Supervisor {
                     } else if check(d) {
                         Ok(false)
                     } else {
-                        Err(Error::StaleRoute)
+                        StaleRouteSnafu.fail()
                     }
                 })
                 .await?;
             let start = Instant::now();
             if !granted(&self.pm.directory().await?) {
-                return Err(Error::StaleRoute);
+                return StaleRouteSnafu.fail();
             }
             Ok(start + GRANT)
         }
@@ -249,12 +253,15 @@ impl Supervisor {
         };
         self.pm
             .reconcile(action, |d| {
-                let movement = d.transfers.get(&a.range.id.0).ok_or(Error::StaleRoute)?;
+                let movement = d
+                    .transfers
+                    .get(&a.range.id.0)
+                    .ok_or_else(|| StaleRouteSnafu.build())?;
                 if movement.operation != operation
                     || movement.source != *a
                     || movement.source_session != self.session
                 {
-                    return Err(Error::StaleRoute);
+                    return StaleRouteSnafu.fail();
                 }
                 Ok(movement.exclusion.is_some())
             })

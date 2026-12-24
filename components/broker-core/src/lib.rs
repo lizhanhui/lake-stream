@@ -160,13 +160,10 @@ impl BrokerContext {
 
         let (kv, local_partition) = match partition::start(&config, cluster_client.clone()).await {
             Ok(runtime) => runtime,
-            Err(e) => {
+            Err(source) => {
                 mesh.stop().await;
                 registry.stop().await;
-                return Err(crate::errors::InternalSnafu {
-                    message: format!("cannot start broker KV: {e}"),
-                }
-                .build());
+                return Err(source.into());
             }
         };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));

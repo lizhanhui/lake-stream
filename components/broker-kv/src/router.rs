@@ -52,7 +52,7 @@ impl Router {
         }
         let fresh = self.managers.directory().await?.map;
         if fresh.revision < current.revision {
-            return Err(Error::StaleRoute);
+            return StaleRouteSnafu.fail();
         }
         let fresh = Arc::new(fresh);
         *self.map.write().await = fresh.clone();
@@ -70,7 +70,7 @@ impl Router {
             .servers
             .get(&a.server_id)
             .filter(|s| s.incarnation == a.incarnation)
-            .ok_or(Error::StaleRoute)?;
+            .ok_or_else(|| StaleRouteSnafu.build())?;
         let exchange = Uuid::new_v4();
         let req = Request {
             exchange,
@@ -82,15 +82,21 @@ impl Router {
             && identity.id == a.server_id
         {
             if identity != server {
-                return Err(Error::StaleRoute);
+                return StaleRouteSnafu.fail();
             }
             return dispatcher.dispatch(req).await;
         }
         let mut io = TcpStream::connect(&server.endpoint)
             .await
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| UnavailableSnafu.build())?;
         let write = matches!(req.op, Operation::Write { .. });
-        let uncertain = |e| if write { Error::UnknownOutcome } else { e };
+        let uncertain = |e| {
+            if write {
+                UnknownOutcomeSnafu.build()
+            } else {
+                e
+            }
+        };
         self.auth
             .send(&mut io, &req, true)
             .await
@@ -100,13 +106,16 @@ impl Router {
             })?;
         let reply: Reply = self.auth.receive(&mut io, false).await.map_err(uncertain)?;
         if reply.exchange != exchange {
-            return Err(uncertain(Error::Unavailable));
+            return Err(uncertain(UnavailableSnafu.build()));
         }
         reply.result
     }
 
     async fn attempt(&self, map: &PartitionMap, op: &Operation, deadline: u64) -> Result<Response> {
-        let route = |k: &Key| map.lookup(k.table, &k.partition).ok_or(Error::StaleRoute);
+        let route = |k: &Key| {
+            map.lookup(k.table, &k.partition)
+                .ok_or_else(|| StaleRouteSnafu.build())
+        };
         match op {
             Operation::Get(key) => self.send(map, route(key)?, op.clone(), deadline).await,
             Operation::Write { ops, .. } => {
@@ -132,10 +141,10 @@ impl Router {
                     };
                     let Response::Records(values) = self.send(map, a, request, deadline).await?
                     else {
-                        return Err(Error::Unavailable);
+                        return UnavailableSnafu.fail();
                     };
                     if values.len() != positions.len() {
-                        return Err(Error::Unavailable);
+                        return UnavailableSnafu.fail();
                     }
                     for (&i, value) in positions.iter().zip(values) {
                         size += value.as_ref().map_or(0, |r| r.value.len());
@@ -166,11 +175,18 @@ impl Router {
         else {
             return Err(invalid("expected scan"));
         };
-        let ranges = map.tables.get(&query.table.0).ok_or(Error::StaleRoute)?;
+        let ranges = map
+            .tables
+            .get(&query.table.0)
+            .ok_or_else(|| StaleRouteSnafu.build())?;
         let mut owners = Vec::new();
         for spec in ranges {
             match ordered::bounds(query, &spec.range) {
-                Ok(_) => owners.push(map.routes.get(&spec.range.id.0).ok_or(Error::StaleRoute)?),
+                Ok(_) => owners.push(
+                    map.routes
+                        .get(&spec.range.id.0)
+                        .ok_or_else(|| StaleRouteSnafu.build())?,
+                ),
                 Err(Error::WrongPartition { .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -179,14 +195,14 @@ impl Router {
             Some(a) => owners
                 .iter()
                 .position(|owner| *owner == a)
-                .ok_or(Error::StaleCursor)?,
+                .ok_or_else(|| StaleCursorSnafu.build())?,
             None => 0,
         };
         let Some(&owner) = owners.get(index) else {
-            return Err(Error::Unavailable);
+            return UnavailableSnafu.fail();
         };
         let Response::Page(mut page) = self.send(map, owner, op.clone(), deadline).await? else {
-            return Err(Error::Unavailable);
+            return UnavailableSnafu.fail();
         };
         let continuation = |a: &Assignment, local| Cursor::Routed {
             assignment: a.clone(),
@@ -197,7 +213,7 @@ impl Router {
         page.next = match page.next {
             Some(Cursor::Local(c)) => Some(continuation(owner, Some(Box::new(c)))),
             None => owners.get(index + 1).map(|a| continuation(a, None)),
-            _ => return Err(Error::StaleCursor),
+            _ => return StaleCursorSnafu.fail(),
         };
         Ok(Response::Page(page))
     }
@@ -215,31 +231,31 @@ impl Router {
                     self.attempt(&map, &op, deadline).await
                 };
                 match res {
-                    Err(Error::UnknownOutcome) if attempt == 0 => {
+                    Err(Error::UnknownOutcome { .. }) if attempt == 0 => {
                         uncertain = true;
                     }
                     Err(
-                        Error::StaleRoute
-                        | Error::Unavailable
-                        | Error::Closed
+                        Error::StaleRoute { .. }
+                        | Error::Unavailable { .. }
+                        | Error::Closed { .. }
                         | Error::WrongPartition { .. },
                     ) if attempt == 0 => {
                         map = self.refresh(&map).await?;
                     }
-                    Err(_) if uncertain => return Err(Error::UnknownOutcome),
-                    Err(Error::StaleRoute) => return Err(Error::Unavailable),
+                    Err(_) if uncertain => return UnknownOutcomeSnafu.fail(),
+                    Err(Error::StaleRoute { .. }) => return UnavailableSnafu.fail(),
                     other => return other,
                 }
             }
-            Err(Error::Unavailable)
+            UnavailableSnafu.fail()
         };
         timeout(Duration::from_millis(self.timeout_ms), run)
             .await
             .map_err(|_| {
                 if write {
-                    Error::UnknownOutcome
+                    UnknownOutcomeSnafu.build()
                 } else {
-                    Error::Deadline
+                    DeadlineSnafu.build()
                 }
             })?
     }
@@ -250,7 +266,7 @@ impl Partition for Router {
     async fn get(&self, key: &Key) -> Result<Option<Record>> {
         match self.run(Operation::Get(key.clone()), None).await? {
             Response::Record(v) => Ok(v),
-            _ => Err(Error::Unavailable),
+            _ => UnavailableSnafu.fail(),
         }
     }
     async fn multi_get(&self, keys: &[Key]) -> Result<Vec<Option<Record>>> {
@@ -268,7 +284,7 @@ impl Partition for Router {
             .await?
         {
             Response::Records(v) => Ok(v),
-            _ => Err(Error::Unavailable),
+            _ => UnavailableSnafu.fail(),
         }
     }
     async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> Result<u64> {
@@ -276,7 +292,7 @@ impl Partition for Router {
             return Err(invalid("invalid write request"));
         }
         if ops.iter().any(|op| !op.key.same_group(&ops[0].key)) {
-            return Err(Error::MixedGroups);
+            return MixedGroupsSnafu.fail();
         }
         match self
             .run(
@@ -289,7 +305,7 @@ impl Partition for Router {
             .await?
         {
             Response::Revision(r) => Ok(r),
-            _ => Err(Error::UnknownOutcome),
+            _ => UnknownOutcomeSnafu.fail(),
         }
     }
     async fn scan(&self, query: Query, limit: PageLimit, cursor: Option<Cursor>) -> Result<Page> {
@@ -301,7 +317,7 @@ impl Partition for Router {
                 read_time,
                 local,
             }) if q == query => (Some(assignment), read_time, local.map(|c| *c)),
-            _ => return Err(Error::StaleCursor),
+            _ => return StaleCursorSnafu.fail(),
         };
         match self
             .run(
@@ -316,7 +332,7 @@ impl Partition for Router {
             .await?
         {
             Response::Page(page) => Ok(*page),
-            _ => Err(Error::Unavailable),
+            _ => UnavailableSnafu.fail(),
         }
     }
 }
