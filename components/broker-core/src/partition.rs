@@ -34,6 +34,20 @@ pub(crate) enum Engine {
     ),
 }
 impl Engine {
+    pub fn metrics_snapshot(&self) -> partition_server::ServerMetricsSnapshot {
+        match self {
+            Self::Local(store) => {
+                let shard = store.metrics_snapshot();
+                partition_server::ServerMetricsSnapshot {
+                    hosted_ranges: 1,
+                    shards: vec![shard],
+                    ..Default::default()
+                }
+            }
+            Self::Hosted(server, _, _, _) => server.metrics_snapshot(),
+        }
+    }
+
     pub async fn close(&self) -> Result<()> {
         match self {
             Self::Local(store) => store.close().await,
@@ -275,6 +289,10 @@ impl Supervisor {
         let mut retired = std::collections::BTreeMap::new();
         let mut loading = std::collections::BTreeSet::new();
         let mut releasing = std::collections::BTreeSet::new();
+        let mut flushing = false;
+        let mut last_l0_flush = Instant::now();
+        let l0_flush_interval = (self.config.l0_flush_interval_secs > 0)
+            .then(|| Duration::from_secs(self.config.l0_flush_interval_secs));
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -293,9 +311,24 @@ impl Supervisor {
                     Ok(Work::Loaded(op)) => {
                         loading.remove(&op);
                     }
+                    Ok(Work::Flushed) => {
+                        flushing = false;
+                    }
                     Ok(Work::Failed) => {}
                     Err(e) => log::error!("partition lifecycle task failed: {e}"),
                 }
+            }
+            if !flushing
+                && let Some(interval) = l0_flush_interval
+                && last_l0_flush.elapsed() >= interval
+            {
+                flushing = true;
+                last_l0_flush = Instant::now();
+                let server = self.server.clone();
+                jobs.spawn(async move {
+                    let _ = server.flush_dirty_memtables().await;
+                    Work::Flushed
+                });
             }
             let start = Instant::now();
             let snapshot = tokio::time::timeout(Duration::from_secs(2), self.pm.directory())
@@ -368,5 +401,6 @@ enum Work {
     Drained(broker_kv::Assignment, u64),
     Released(u64),
     Loaded(Uuid),
+    Flushed,
     Failed,
 }

@@ -93,6 +93,7 @@ impl PartitionStore {
         client: Arc<ClusterClient>,
         recover: bool,
     ) -> Result<(Self, Option<Recovery>)> {
+        let load_started = std::time::Instant::now();
         if recover && !matches!(config.mode, OpenMode::Open) {
             return Err(invalid("transfer requires an existing range"));
         }
@@ -212,6 +213,9 @@ impl PartitionStore {
         // The WAL initializer verifies the manifest and replays the committed
         // prefix through its own fence before Db::build returns.
         let store = Self::from_db(db, config.range.clone()).await?;
+        let recovery_ms = load_started.elapsed().as_millis() as u64;
+        let wal_end = boundary.as_ref().map_or(0, |b| b.committed_end);
+        store.record_recovery_stats(recovery_ms, wal_end);
         if let Some(report) = boundary.as_mut() {
             report.revision = store.revision().await;
         }

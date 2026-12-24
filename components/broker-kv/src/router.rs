@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -20,6 +20,49 @@ use tokio::{
 use uuid::Uuid;
 
 const POOL_LANES: usize = 4;
+
+/// Lock-free partition client routing telemetry snapshot (no raw topic labels).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RouterMetricsSnapshot {
+    pub local_requests_total: u64,
+    pub remote_requests_total: u64,
+    pub pm_map_refreshes_total: u64,
+    pub retries_total: u64,
+    pub stale_route_retries_total: u64,
+    pub unknown_outcome_total: u64,
+    pub unavailable_total: u64,
+    pub scan_pages_total: u64,
+    pub scan_range_fanout_total: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct RouterMetrics {
+    local_requests_total: AtomicU64,
+    remote_requests_total: AtomicU64,
+    pm_map_refreshes_total: AtomicU64,
+    retries_total: AtomicU64,
+    stale_route_retries_total: AtomicU64,
+    unknown_outcome_total: AtomicU64,
+    unavailable_total: AtomicU64,
+    scan_pages_total: AtomicU64,
+    scan_range_fanout_total: AtomicU64,
+}
+
+impl RouterMetrics {
+    pub(crate) fn snapshot(&self) -> RouterMetricsSnapshot {
+        RouterMetricsSnapshot {
+            local_requests_total: self.local_requests_total.load(Ordering::Relaxed),
+            remote_requests_total: self.remote_requests_total.load(Ordering::Relaxed),
+            pm_map_refreshes_total: self.pm_map_refreshes_total.load(Ordering::Relaxed),
+            retries_total: self.retries_total.load(Ordering::Relaxed),
+            stale_route_retries_total: self.stale_route_retries_total.load(Ordering::Relaxed),
+            unknown_outcome_total: self.unknown_outcome_total.load(Ordering::Relaxed),
+            unavailable_total: self.unavailable_total.load(Ordering::Relaxed),
+            scan_pages_total: self.scan_pages_total.load(Ordering::Relaxed),
+            scan_range_fanout_total: self.scan_range_fanout_total.load(Ordering::Relaxed),
+        }
+    }
+}
 
 #[derive(Default)]
 struct EndpointPool {
@@ -35,6 +78,7 @@ pub struct Router {
     pools: RwLock<HashMap<String, Arc<EndpointPool>>>,
     auth: Auth,
     timeout_ms: u64,
+    metrics: Arc<RouterMetrics>,
 }
 
 impl PartitionClient {
@@ -48,15 +92,20 @@ impl PartitionClient {
         if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
             return Err(invalid("invalid partition request timeout"));
         }
-        Ok(Self::local(Arc::new(Router {
-            managers,
-            map: RwLock::new(Arc::new(map)),
-            refresh: Mutex::new(()),
-            local,
-            pools: RwLock::default(),
-            auth,
-            timeout_ms,
-        })))
+        let metrics = Arc::new(RouterMetrics::default());
+        Ok(Self::with_metrics(
+            Arc::new(Router {
+                managers,
+                map: RwLock::new(Arc::new(map)),
+                refresh: Mutex::new(()),
+                local,
+                pools: RwLock::default(),
+                auth,
+                timeout_ms,
+                metrics: Arc::clone(&metrics),
+            }),
+            metrics,
+        ))
     }
 }
 
@@ -152,6 +201,9 @@ impl Router {
         if !Arc::ptr_eq(&current, old) {
             return Ok(current);
         }
+        self.metrics
+            .pm_map_refreshes_total
+            .fetch_add(1, Ordering::Relaxed);
         let fresh = self.managers.directory().await?.map;
         if fresh.revision < current.revision {
             return StaleRouteSnafu.fail();
@@ -186,8 +238,14 @@ impl Router {
             if identity != server {
                 return StaleRouteSnafu.fail();
             }
+            self.metrics
+                .local_requests_total
+                .fetch_add(1, Ordering::Relaxed);
             return dispatcher.dispatch(req).await;
         }
+        self.metrics
+            .remote_requests_total
+            .fetch_add(1, Ordering::Relaxed);
         let write = matches!(req.op, Operation::Write { .. });
         self.exchange_pooled(&server.endpoint, &req, write).await
     }
@@ -282,6 +340,14 @@ impl Router {
         let Some(&owner) = owners.get(index) else {
             return UnavailableSnafu.fail();
         };
+        if after.is_none() {
+            self.metrics
+                .scan_range_fanout_total
+                .fetch_add(owners.len() as u64, Ordering::Relaxed);
+        }
+        self.metrics
+            .scan_pages_total
+            .fetch_add(1, Ordering::Relaxed);
         let Response::Page(mut page) = self.send(map, owner, op.clone(), deadline).await? else {
             return UnavailableSnafu.fail();
         };
@@ -313,6 +379,10 @@ impl Router {
                 };
                 match res {
                     Err(Error::UnknownOutcome { .. }) if attempt == 0 => {
+                        self.metrics.retries_total.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .unknown_outcome_total
+                            .fetch_add(1, Ordering::Relaxed);
                         uncertain = true;
                     }
                     Err(
@@ -321,10 +391,30 @@ impl Router {
                         | Error::Closed { .. }
                         | Error::WrongPartition { .. },
                     ) if attempt == 0 => {
+                        self.metrics.retries_total.fetch_add(1, Ordering::Relaxed);
+                        self.metrics
+                            .stale_route_retries_total
+                            .fetch_add(1, Ordering::Relaxed);
                         map = self.refresh(&map).await?;
                     }
-                    Err(_) if uncertain => return UnknownOutcomeSnafu.fail(),
-                    Err(Error::StaleRoute { .. }) => return UnavailableSnafu.fail(),
+                    Err(_) if uncertain => {
+                        self.metrics
+                            .unknown_outcome_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return UnknownOutcomeSnafu.fail();
+                    }
+                    Err(Error::StaleRoute { .. }) => {
+                        self.metrics
+                            .unavailable_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return UnavailableSnafu.fail();
+                    }
+                    Err(e @ Error::Unavailable { .. }) => {
+                        self.metrics
+                            .unavailable_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(e);
+                    }
                     other => return other,
                 }
             }

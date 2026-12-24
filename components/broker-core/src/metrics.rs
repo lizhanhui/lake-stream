@@ -147,9 +147,19 @@ pub struct BrokerMetrics {
     pub mqtt_subscribes_total: AtomicU64,
     pub mqtt_session_takeovers_total: AtomicU64,
     pub mqtt_wills_fired_total: AtomicU64,
+    pub mqtt_retained_puts_total: AtomicU64,
+    pub mqtt_retained_deletes_total: AtomicU64,
+    pub mqtt_retained_gets_total: AtomicU64,
+    pub mqtt_retained_scans_total: AtomicU64,
+    pub mqtt_retained_scan_pages_total: AtomicU64,
+    pub mqtt_retained_conflicts_total: AtomicU64,
+    pub mqtt_retained_stale_cursor_restarts_total: AtomicU64,
+    pub mqtt_retained_errors_total: AtomicU64,
     level: AtomicStatsLevel,
     success_by_api: CoreLocal<[AtomicU64; KafkaApiKind::COUNT]>,
     latency_by_api: CoreLocal<[LogHistogram; KafkaApiKind::COUNT]>,
+    /// Client-visible MQTT retained op latencies: 0 = put, 1 = delete, 2 = get, 3 = scan.
+    retained_latency: CoreLocal<[LogHistogram; 4]>,
     /// Non-zero Kafka error codes only. The success path stays on `success_by_api`.
     errors_by_api: Mutex<HashMap<(KafkaApiKind, i16), u64>>,
     slow: SlowEventTracker,
@@ -216,6 +226,24 @@ impl BrokerMetrics {
         if matches!(kind, KafkaApiKind::Produce | KafkaApiKind::Fetch) {
             self.slow.maybe_record(0, 0, kind.as_str(), error_code, us);
         }
+    }
+
+    /// Record a client-visible MQTT retained operation latency without raw topic labels.
+    /// `op_idx`: `0 = put`, `1 = delete`, `2 = get`, `3 = scan`.
+    pub fn record_mqtt_retained_latency(&self, op_idx: usize, duration: Duration) {
+        if !self.level.histograms_enabled() || op_idx >= 4 {
+            return;
+        }
+        let us = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        self.retained_latency.get()[op_idx].add(us);
+    }
+
+    fn retained_latency_snapshot(&self, op_idx: usize) -> LogHistogramSnapshot {
+        let mut snap = LogHistogramSnapshot::default();
+        for shard in self.retained_latency.iter() {
+            shard[op_idx].merge_into(&mut snap);
+        }
+        snap
     }
 
     pub fn format_slow_events(&self) -> String {
@@ -355,6 +383,75 @@ impl BrokerMetrics {
             "lake_broker_mqtt_wills_fired_total {}",
             self.mqtt_wills_fired_total.load(Ordering::Relaxed)
         );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_ops_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_ops_total{{op=\"put\"}} {}",
+            self.mqtt_retained_puts_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_ops_total{{op=\"delete\"}} {}",
+            self.mqtt_retained_deletes_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_ops_total{{op=\"get\"}} {}",
+            self.mqtt_retained_gets_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_ops_total{{op=\"scan\"}} {}",
+            self.mqtt_retained_scans_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_scan_pages_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_scan_pages_total {}",
+            self.mqtt_retained_scan_pages_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_conflicts_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_conflicts_total {}",
+            self.mqtt_retained_conflicts_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_mqtt_retained_stale_cursor_restarts_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_stale_cursor_restarts_total {}",
+            self.mqtt_retained_stale_cursor_restarts_total
+                .load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_errors_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_retained_errors_total {}",
+            self.mqtt_retained_errors_total.load(Ordering::Relaxed)
+        );
+        let retained_ops = [(0, "put"), (1, "delete"), (2, "get"), (3, "scan")];
+        let retained_snaps: Vec<(&str, LogHistogramSnapshot)> = retained_ops
+            .into_iter()
+            .map(|(idx, name)| (name, self.retained_latency_snapshot(idx)))
+            .filter(|(_, snap)| !snap.is_empty())
+            .collect();
+        if !retained_snaps.is_empty() {
+            let _ = writeln!(
+                out,
+                "# TYPE lake_broker_mqtt_retained_duration_us histogram"
+            );
+            for (name, snap) in &retained_snaps {
+                let labels = format!("op=\"{name}\"");
+                snap.write_prometheus_histogram(
+                    &mut out,
+                    "lake_broker_mqtt_retained_duration_us",
+                    &labels,
+                );
+            }
+        }
 
         let _ = writeln!(out, "# TYPE lake_broker_kafka_api_responses_total counter");
         for kind in KafkaApiKind::ALL {
@@ -419,6 +516,200 @@ impl BrokerMetrics {
         );
 
         out
+    }
+}
+
+/// Render partition client routing and embedded PartitionServer / per-shard metrics in
+/// Prometheus exposition format. Uses only low-cardinality IDs (`partition_id`, `table_id`,
+/// `route`), never raw topic labels.
+pub fn append_partition_prometheus(
+    out: &mut String,
+    router: Option<broker_kv::RouterMetricsSnapshot>,
+    server: Option<&partition_server::ServerMetricsSnapshot>,
+) {
+    if let Some(r) = router {
+        let _ = writeln!(out, "# TYPE lake_broker_kv_requests_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_requests_total{{route=\"local\"}} {}",
+            r.local_requests_total
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_requests_total{{route=\"remote\"}} {}",
+            r.remote_requests_total
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_kv_pm_map_refreshes_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_pm_map_refreshes_total {}",
+            r.pm_map_refreshes_total
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_kv_retries_total counter");
+        let _ = writeln!(out, "lake_broker_kv_retries_total {}", r.retries_total);
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_kv_stale_route_retries_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_stale_route_retries_total {}",
+            r.stale_route_retries_total
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_kv_unknown_outcome_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_unknown_outcome_total {}",
+            r.unknown_outcome_total
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_kv_unavailable_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_unavailable_total {}",
+            r.unavailable_total
+        );
+        let _ = writeln!(out, "# TYPE lake_broker_kv_scan_pages_total counter");
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_scan_pages_total {}",
+            r.scan_pages_total
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_kv_scan_range_fanout_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_scan_range_fanout_total {}",
+            r.scan_range_fanout_total
+        );
+    }
+
+    if let Some(s) = server {
+        let _ = writeln!(out, "# TYPE lake_ps_hosted_ranges gauge");
+        let _ = writeln!(out, "lake_ps_hosted_ranges {}", s.hosted_ranges);
+        let _ = writeln!(out, "# TYPE lake_ps_active_rpc_tasks gauge");
+        let _ = writeln!(out, "lake_ps_active_rpc_tasks {}", s.active_rpc_tasks);
+        let _ = writeln!(out, "# TYPE lake_ps_ownership_activations_total counter");
+        let _ = writeln!(
+            out,
+            "lake_ps_ownership_activations_total {}",
+            s.ownership_activations_total
+        );
+        let _ = writeln!(out, "# TYPE lake_ps_ownership_retirements_total counter");
+        let _ = writeln!(
+            out,
+            "lake_ps_ownership_retirements_total {}",
+            s.ownership_retirements_total
+        );
+        let _ = writeln!(out, "# TYPE lake_ps_stale_route_rejections_total counter");
+        let _ = writeln!(
+            out,
+            "lake_ps_stale_route_rejections_total {}",
+            s.stale_route_rejections_total
+        );
+        let _ = writeln!(out, "# TYPE lake_ps_deadline_rejections_total counter");
+        let _ = writeln!(
+            out,
+            "lake_ps_deadline_rejections_total {}",
+            s.deadline_rejections_total
+        );
+        let _ = writeln!(out, "# TYPE lake_ps_throttled_overloaded_total counter");
+        let _ = writeln!(
+            out,
+            "lake_ps_throttled_overloaded_total {}",
+            s.throttled_overloaded_total
+        );
+        if !s.shards.is_empty() {
+            let _ = writeln!(out, "# TYPE lake_ps_shard_reads_total counter");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_reads_total{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.reads_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_writes_total counter");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_writes_total{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.writes_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_conflicts_total counter");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_conflicts_total{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.conflicts_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_pending_queue_bytes gauge");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_pending_queue_bytes{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.pending_queue_bytes
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_await_durable_us_total counter");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_await_durable_us_total{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.await_durable_us_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_await_durable_count counter");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_await_durable_count{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.await_durable_count
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_await_durable_max_us gauge");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_await_durable_max_us{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.await_durable_max_us
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_recovery_duration_ms gauge");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_recovery_duration_ms{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.recovery_duration_ms
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_recovery_wal_committed_end gauge");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_recovery_wal_committed_end{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.recovery_wal_committed_end
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_l0_flushes_total counter");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_l0_flushes_total{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.l0_flushes_total
+                );
+            }
+            let _ = writeln!(out, "# TYPE lake_ps_shard_revision gauge");
+            for sh in &s.shards {
+                let _ = writeln!(
+                    out,
+                    "lake_ps_shard_revision{{partition_id=\"{}\",table_id=\"{}\"}} {}",
+                    sh.partition_id, sh.table_id, sh.current_revision
+                );
+            }
+        }
     }
 }
 
@@ -491,7 +782,7 @@ pub async fn spawn_health_server(
                             "/metrics" => (
                                 "200 OK",
                                 "text/plain; version=0.0.4; charset=utf-8",
-                                req_ctx.metrics.render_prometheus(),
+                                req_ctx.render_prometheus(),
                             ),
                             "/debug/slow" => (
                                 "200 OK",

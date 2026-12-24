@@ -23,11 +23,13 @@
 //! than returning silent partial results.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use broker_core::BrokerContext;
 use broker_core::config::BrokerConfig;
 use broker_core::errors::{BrokerError, InternalSnafu, InvalidConfigSnafu, MessageTooLargeSnafu};
+use broker_core::metrics::BrokerMetrics;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::TopicFilter;
 use broker_kv::{
@@ -244,6 +246,7 @@ pub fn estimate_single_put_wal_bytes(key: &Key, encoded_value_len: usize) -> usi
 pub struct RetainedStore {
     kv: Option<PartitionClient>,
     config: RetainedConfig,
+    metrics: Option<Arc<BrokerMetrics>>,
 }
 
 impl RetainedStore {
@@ -252,6 +255,7 @@ impl RetainedStore {
         Arc::new(Self {
             kv: Some(kv),
             config,
+            metrics: None,
         })
     }
 
@@ -272,6 +276,7 @@ impl RetainedStore {
         Ok(Arc::new(Self {
             kv: ctx.kv.clone(),
             config: RetainedConfig::from_broker_config(&ctx.config),
+            metrics: Some(ctx.metrics.clone()),
         }))
     }
 
@@ -296,12 +301,22 @@ impl RetainedStore {
         topic: &str,
         read_time_ms: u64,
     ) -> Result<Option<ResolvedRetained>, BrokerError> {
+        let started = Instant::now();
         let kv = self.require_kv()?;
         let key = topic_key(self.config.table_id, topic);
-        let Some(rec) = kv.get(&key).await? else {
-            return Ok(None);
+        let res = match kv.get(&key).await {
+            Ok(Some(rec)) => self.decode_live_record(topic, rec, read_time_ms).await,
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.into()),
         };
-        self.decode_live_record(topic, rec, read_time_ms).await
+        if let Some(ref m) = self.metrics {
+            m.mqtt_retained_gets_total.fetch_add(1, Ordering::Relaxed);
+            m.record_mqtt_retained_latency(2, started.elapsed());
+            if res.is_err() {
+                m.mqtt_retained_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        res
     }
 
     /// Conditionally delete an expired retained record ONLY if the topic is still at
@@ -348,10 +363,29 @@ impl RetainedStore {
         meta: MqttRecordMetadata,
         timestamp_ms: u64,
     ) -> Result<u64, BrokerError> {
+        let started = Instant::now();
+        let is_delete =
+            payload.is_empty() || meta.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
         let kv = self.require_kv()?;
         let mutation = self.build_mutation(topic, payload, meta, timestamp_ms, Condition::Any)?;
-        let rev = kv.write_batch(op_id, &[mutation]).await?;
-        Ok(rev)
+        let res = kv
+            .write_batch(op_id, &[mutation])
+            .await
+            .map_err(BrokerError::from);
+        if let Some(ref m) = self.metrics {
+            if is_delete {
+                m.mqtt_retained_deletes_total
+                    .fetch_add(1, Ordering::Relaxed);
+                m.record_mqtt_retained_latency(1, started.elapsed());
+            } else {
+                m.mqtt_retained_puts_total.fetch_add(1, Ordering::Relaxed);
+                m.record_mqtt_retained_latency(0, started.elapsed());
+            }
+            if res.is_err() {
+                m.mqtt_retained_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        res
     }
 
     /// Prepare a durable [`RetainedIntent`] by observing the topic's current KV revision.
@@ -388,6 +422,11 @@ impl RetainedStore {
         meta: MqttRecordMetadata,
         intent: &RetainedIntent,
     ) -> Result<ApplyIntentOutcome, BrokerError> {
+        let started = Instant::now();
+        let is_delete = payload.is_empty()
+            || meta
+                .expiry_at_ms
+                .is_some_and(|exp| exp <= intent.timestamp_ms);
         let kv = self.require_kv()?;
         let condition = if intent.observed_rev == 0 {
             Condition::Absent
@@ -395,11 +434,30 @@ impl RetainedStore {
             Condition::Revision(intent.observed_rev)
         };
         let mutation = self.build_mutation(topic, payload, meta, intent.timestamp_ms, condition)?;
-        match kv.write_batch(intent.op_id, &[mutation]).await {
+        let res = match kv.write_batch(intent.op_id, &[mutation]).await {
             Ok(rev) => Ok(ApplyIntentOutcome::Applied(rev)),
-            Err(KvError::Conflict { .. }) => Ok(ApplyIntentOutcome::Superseded),
+            Err(KvError::Conflict { .. }) => {
+                if let Some(ref m) = self.metrics {
+                    m.mqtt_retained_conflicts_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(ApplyIntentOutcome::Superseded)
+            }
             Err(e) => Err(e.into()),
+        };
+        if let Some(ref m) = self.metrics {
+            if is_delete {
+                m.mqtt_retained_deletes_total.fetch_add(1, Ordering::Relaxed);
+                m.record_mqtt_retained_latency(1, started.elapsed());
+            } else {
+                m.mqtt_retained_puts_total.fetch_add(1, Ordering::Relaxed);
+                m.record_mqtt_retained_latency(0, started.elapsed());
+            }
+            if res.is_err() {
+                m.mqtt_retained_errors_total.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        res
     }
 
     /// Open a paginated, backpressure-friendly retained query stream for `filter` using a single
@@ -810,8 +868,17 @@ impl RetainedScanStream {
 
                     let kv = self.store.require_kv()?;
                     let limit = self.store.config.page_limit();
+                    let page_started = Instant::now();
                     match kv.scan(query, limit, cursor.clone()).await {
                         Ok(page) => {
+                            if let Some(ref m) = self.store.metrics {
+                                if !*started_prefix_scan {
+                                    m.mqtt_retained_scans_total.fetch_add(1, Ordering::Relaxed);
+                                }
+                                m.mqtt_retained_scan_pages_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                m.record_mqtt_retained_latency(3, page_started.elapsed());
+                            }
                             *started_prefix_scan = true;
                             *consecutive_stale = 0;
                             let mut matched = Vec::new();
@@ -845,6 +912,10 @@ impl RetainedScanStream {
                             // rows in one range before advancing to the next intersecting range).
                         }
                         Err(KvError::StaleCursor { .. }) => {
+                            if let Some(ref m) = self.store.metrics {
+                                m.mqtt_retained_stale_cursor_restarts_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             *consecutive_stale += 1;
                             *total_stale += 1;
                             if *consecutive_stale > MAX_STALE_CURSOR_CONSECUTIVE_RETRIES

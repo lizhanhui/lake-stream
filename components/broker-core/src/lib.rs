@@ -227,6 +227,20 @@ impl BrokerContext {
         Ok(ctx)
     }
 
+    /// Snapshot embedded PartitionServer + per-shard metrics (if this broker hosts ranges).
+    pub fn partition_server_metrics(&self) -> Option<partition_server::ServerMetricsSnapshot> {
+        self.local_partition.as_ref().map(|e| e.metrics_snapshot())
+    }
+
+    /// Render broker + partition client + embedded PartitionServer Prometheus metrics.
+    pub fn render_prometheus(&self) -> String {
+        let mut out = self.metrics.render_prometheus();
+        let router = self.kv.as_ref().and_then(|kv| kv.router_metrics());
+        let server = self.partition_server_metrics();
+        metrics::append_partition_prometheus(&mut out, router, server.as_ref());
+        out
+    }
+
     /// Gracefully stop background loops, coordinator sweepers, `BrokerMesh`, and deregister
     /// this broker from MySQL.
     pub async fn stop(&self) {

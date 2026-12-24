@@ -107,6 +107,9 @@ impl WalReader for LakeWal {
         if first == 0 {
             return Err(invalid("offset zero is reserved"));
         }
+        if first < self.log.trim_offset().await? {
+            return Err(WalError::WalTruncated(first));
+        }
         if let Some(stop) = end
             && stop > first
             && stop > self.log.tail().await?
@@ -143,21 +146,25 @@ impl WalGc for LakeWal {
         _min_age: Duration,
         _dry_run: bool,
     ) -> Result<()> {
-        // The client has no atomic trim-if-unreferenced operation. Retain all
-        // entries, including the binding. Verify independent retention did not
-        // already remove history required by a checkpoint.
-        self.verify().await?;
+        // Verify that StreamManager's age-based retention has not pruned any WAL range still
+        // required by the active manifest or checkpoints.
+        let trim = self.verify().await?;
         let high = self.log.tail().await?;
         for range in ranges {
+            let lower = match range.0 {
+                Bound::Included(x) => x,
+                Bound::Excluded(x) => x.saturating_add(1),
+                Bound::Unbounded => 0,
+            };
+            if lower < trim {
+                return Err(WalError::WalTruncated(lower));
+            }
             let required = match range.1 {
                 Bound::Included(x) => x,
                 Bound::Excluded(x) => x.saturating_sub(1),
                 // The latest manifest protects the compaction boundary even
                 // when its successor does not exist yet.
-                Bound::Unbounded => match range.0 {
-                    Bound::Included(x) | Bound::Excluded(x) => x,
-                    Bound::Unbounded => 0,
-                },
+                Bound::Unbounded => lower,
             };
             if required >= high {
                 return Err(WalError::WalTruncated(high));
