@@ -1,6 +1,6 @@
 # ScheduleController: rebalancing live writes after Extent Node scale-out
 
-**Status: Implemented (default `off`; canary allowlist required for `enforce`).** Baseline: `feat/schedule-controller`. Enable `observe` first to verify telemetry and proposed moves before enabling `enforce` on an allowlisted S3 cohort.
+**Status: Implemented (default `observe`; optional `stream_ids` allowlist for `enforce`).** Baseline: `feat/schedule-controller`. Runs in read-only `observe` mode by default to collect telemetry and log proposed moves; switch to `enforce` (for all eligible S3 streams or an optional `stream_ids` allowlist) to execute scheduled rebalances.
 
 ## 1. Decision in brief
 
@@ -127,7 +127,7 @@ Add a validated, defaulted scheduling subsection to [`StreamManagerConfig`](../.
 
 | Proposed setting | Starting value or rule |
 | --- | --- |
-| `mode` | `off` / `observe` / `enforce`; default `off`. In observe, no new intents, prepare, placement writes or epoch bumps. |
+| `mode` | `off` / `observe` / `enforce`; default `observe`. In observe, no new intents, prepare, placement writes or epoch bumps. |
 | Evaluation and freshness | Every 10 s; 60 s stable join/leader warm-up and at least 3 distinct fresh windows. Expire samples after 2 missed periods and a plan after 1 period. Do not count the same sample twice. |
 | Start / stop | Start when the highest utilization ≥ 60% and spread ≥ 25 percentage points for 3 consecutive windows. Stop when spread ≤ 12 points, the peak falls below 50%, or no safe improving move exists. Reset evidence after a move or membership change. |
 | Minimum benefit | Reduce the selected pair's maximum by ≥ 5 percentage points; projected target ≤ 75%; projected arena and outbound usage ≤ 80% of their respective budgets. Ingest and network budgets must be explicit; use measured outbound traffic including reads. |

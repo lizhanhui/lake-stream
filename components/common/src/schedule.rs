@@ -12,8 +12,8 @@ const STREAM_ENTRY_LEN: usize = 45;
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ScheduleMode {
-    #[default]
     Off,
+    #[default]
     Observe,
     Enforce,
 }
@@ -28,7 +28,8 @@ pub struct ScheduleConfig {
     /// Optional cluster-wide fallback outbound budget (bytes/s) used for nodes
     /// that do not report their own per-node outbound limit or NIC bandwidth.
     pub outbound_bytes_per_sec: u64,
-    /// Empty means all eligible S3 streams in observe mode only.
+    /// Optional stream allowlist; empty means all eligible S3 streams in both
+    /// `observe` and `enforce` modes.
     pub stream_ids: Vec<u32>,
 }
 
@@ -41,9 +42,6 @@ impl ScheduleConfig {
             return Err(
                 "scheduling fallback budgets must specify both ingest and outbound, or leave both 0 to use per-node budgets",
             );
-        }
-        if self.mode == ScheduleMode::Enforce && self.stream_ids.is_empty() {
-            return Err("schedule.enforce requires an explicit stream_ids allowlist");
         }
         Ok(())
     }
@@ -247,24 +245,25 @@ mod tests {
     }
 
     #[test]
-    fn enforce_requires_consistent_budgets_and_canary_streams() {
+    fn default_observe_and_enforce_budget_validation() {
         let mut cfg = ScheduleConfig::default();
-        assert_eq!(cfg.mode, ScheduleMode::Off);
+        assert_eq!(cfg.mode, ScheduleMode::Observe);
         assert!(cfg.validate().is_ok());
 
-        // Zero fallback budgets are valid when ENs advertise per-node specs/NIC limits.
-        cfg.mode = ScheduleMode::Observe;
-        assert!(cfg.validate().is_ok());
-
-        // Half-specified fallback budgets are rejected.
+        // Off ignores half-specified fallback budgets.
+        cfg.mode = ScheduleMode::Off;
         cfg.ingest_bytes_per_sec = 100;
+        assert!(cfg.validate().is_ok());
+
+        // Half-specified fallback budgets are rejected in observe and enforce.
+        cfg.mode = ScheduleMode::Observe;
         assert!(cfg.validate().is_err());
         cfg.outbound_bytes_per_sec = 100;
         assert!(cfg.validate().is_ok());
 
-        // Enforce always requires an explicit stream allowlist.
+        // Enforce allows both empty stream_ids (all eligible streams) and explicit allowlists.
         cfg.mode = ScheduleMode::Enforce;
-        assert!(cfg.validate().is_err());
+        assert!(cfg.validate().is_ok());
         cfg.stream_ids.push(1);
         assert!(cfg.validate().is_ok());
     }

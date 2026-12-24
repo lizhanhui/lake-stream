@@ -20,6 +20,15 @@ mysql_database = "lake_stream"
 # Controller reconciliation interval (ms)
 controller_interval_ms = 3000
 
+# ScheduleController load-balancing settings.
+# mode: "off" | "observe" (default; telemetry & dry-run planning) | "enforce"
+# stream_ids: optional allowlist; empty targets all eligible S3 (RF >= 2, N > RF) streams.
+# [schedule]
+# mode = "observe"
+# ingest_bytes_per_sec = 0
+# outbound_bytes_per_sec = 0
+# stream_ids = []
+
 # RPC TCP connect timeout for ExtentNode calls (ms). Default: 500
 # connect_timeout_ms = 500
 
