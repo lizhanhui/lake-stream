@@ -110,25 +110,28 @@ impl fmt::Debug for AuthCredentials {
     }
 }
 
-/// Authentication failure reason.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Authentication failure reason with SNAFU virtual stack trace formatting.
+#[derive(snafu::Snafu)]
+#[snafu(visibility(pub))]
+#[snafu_virtstack::stack_trace_debug]
 pub enum AuthError {
-    AnonymousNotAllowed,
-    InvalidCredentials,
-    Internal(String),
+    #[snafu(display("anonymous access is disabled"))]
+    AnonymousNotAllowed {
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    #[snafu(display("invalid credentials"))]
+    InvalidCredentials {
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
+    #[snafu(display("authentication error: {message}"))]
+    Internal {
+        message: String,
+        #[snafu(implicit)]
+        location: snafu::Location,
+    },
 }
-
-impl fmt::Display for AuthError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AnonymousNotAllowed => f.write_str("anonymous access is disabled"),
-            Self::InvalidCredentials => f.write_str("invalid credentials"),
-            Self::Internal(msg) => write!(f, "authentication error: {msg}"),
-        }
-    }
-}
-
-impl std::error::Error for AuthError {}
 
 /// Canonical resource target for cross-protocol ACL evaluation.
 ///

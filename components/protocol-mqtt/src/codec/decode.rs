@@ -25,14 +25,14 @@ pub fn peek_varint(src: &[u8]) -> Result<Option<(usize, usize)>, MqttCodecError>
         value += ((byte & 0x7F) as usize) * multiplier;
         if (byte & 0x80) == 0 {
             if i > 0 && byte == 0 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "non-minimal variable byte integer encoding",
                 ));
             }
             return Ok(Some((value, i + 1)));
         }
         if i == 3 {
-            return Err(MqttCodecError::Malformed("variable byte integer > 4 bytes"));
+            return Err(MqttCodecError::malformed("variable byte integer > 4 bytes"));
         }
         multiplier *= 128;
     }
@@ -64,77 +64,78 @@ pub fn decode_frame_with_options(
     match packet_type {
         1 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("CONNECT reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("CONNECT reserved flags non-zero"));
             }
             decode_connect(body, reject_disallowed_unicode).map(Packet::Connect)
         }
         2 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("CONNACK reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("CONNACK reserved flags non-zero"));
             }
             let ver = version.unwrap_or(ProtocolVersion::V311);
             decode_connack(body, ver, reject_disallowed_unicode).map(Packet::ConnAck)
         }
         3 => {
-            let ver = version.ok_or(MqttCodecError::ProtocolError("PUBLISH before CONNECT"))?;
+            let ver = version.ok_or(MqttCodecError::protocol_error("PUBLISH before CONNECT"))?;
             decode_publish(flags, body, ver, reject_disallowed_unicode).map(Packet::Publish)
         }
         4 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("PUBACK reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("PUBACK reserved flags non-zero"));
             }
-            let ver = version.ok_or(MqttCodecError::ProtocolError("PUBACK before CONNECT"))?;
+            let ver = version.ok_or(MqttCodecError::protocol_error("PUBACK before CONNECT"))?;
             decode_ack(body, ver, reject_disallowed_unicode).map(Packet::PubAck)
         }
         5 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("PUBREC reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("PUBREC reserved flags non-zero"));
             }
-            let ver = version.ok_or(MqttCodecError::ProtocolError("PUBREC before CONNECT"))?;
+            let ver = version.ok_or(MqttCodecError::protocol_error("PUBREC before CONNECT"))?;
             decode_ack(body, ver, reject_disallowed_unicode).map(Packet::PubRec)
         }
         6 => {
             if flags != 0x02 {
-                return Err(MqttCodecError::Malformed("PUBREL fixed flags must be 0x02"));
+                return Err(MqttCodecError::malformed("PUBREL fixed flags must be 0x02"));
             }
-            let ver = version.ok_or(MqttCodecError::ProtocolError("PUBREL before CONNECT"))?;
+            let ver = version.ok_or(MqttCodecError::protocol_error("PUBREL before CONNECT"))?;
             decode_ack(body, ver, reject_disallowed_unicode).map(Packet::PubRel)
         }
         7 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("PUBCOMP reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("PUBCOMP reserved flags non-zero"));
             }
-            let ver = version.ok_or(MqttCodecError::ProtocolError("PUBCOMP before CONNECT"))?;
+            let ver = version.ok_or(MqttCodecError::protocol_error("PUBCOMP before CONNECT"))?;
             decode_ack(body, ver, reject_disallowed_unicode).map(Packet::PubComp)
         }
         8 => {
             if flags != 0x02 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "SUBSCRIBE fixed flags must be 0x02",
                 ));
             }
-            let ver = version.ok_or(MqttCodecError::ProtocolError("SUBSCRIBE before CONNECT"))?;
+            let ver = version.ok_or(MqttCodecError::protocol_error("SUBSCRIBE before CONNECT"))?;
             decode_subscribe(body, ver, reject_disallowed_unicode).map(Packet::Subscribe)
         }
         9 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("SUBACK reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("SUBACK reserved flags non-zero"));
             }
             let ver = version.unwrap_or(ProtocolVersion::V311);
             decode_suback(body, ver, reject_disallowed_unicode).map(Packet::SubAck)
         }
         10 => {
             if flags != 0x02 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "UNSUBSCRIBE fixed flags must be 0x02",
                 ));
             }
-            let ver = version.ok_or(MqttCodecError::ProtocolError("UNSUBSCRIBE before CONNECT"))?;
+            let ver =
+                version.ok_or(MqttCodecError::protocol_error("UNSUBSCRIBE before CONNECT"))?;
             decode_unsubscribe(body, ver, reject_disallowed_unicode).map(Packet::Unsubscribe)
         }
         11 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "UNSUBACK reserved flags non-zero",
                 ));
             }
@@ -143,19 +144,19 @@ pub fn decode_frame_with_options(
         }
         12 => {
             if flags != 0 || !body.is_empty() {
-                return Err(MqttCodecError::Malformed("invalid PINGREQ"));
+                return Err(MqttCodecError::malformed("invalid PINGREQ"));
             }
             Ok(Packet::PingReq)
         }
         13 => {
             if flags != 0 || !body.is_empty() {
-                return Err(MqttCodecError::Malformed("invalid PINGRESP"));
+                return Err(MqttCodecError::malformed("invalid PINGRESP"));
             }
             Ok(Packet::PingResp)
         }
         14 => {
             if flags != 0 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "DISCONNECT reserved flags non-zero",
                 ));
             }
@@ -165,14 +166,14 @@ pub fn decode_frame_with_options(
         15 => {
             // [MQTT-3.15.1-1]: AUTH fixed-header reserved flags MUST be 0; AUTH is v5.0 only.
             if flags != 0 {
-                return Err(MqttCodecError::Malformed("AUTH reserved flags non-zero"));
+                return Err(MqttCodecError::malformed("AUTH reserved flags non-zero"));
             }
             if version == Some(ProtocolVersion::V311) {
-                return Err(MqttCodecError::Malformed("AUTH packet invalid in v3.1.1"));
+                return Err(MqttCodecError::malformed("AUTH packet invalid in v3.1.1"));
             }
             decode_auth(body, reject_disallowed_unicode).map(Packet::Auth)
         }
-        _ => Err(MqttCodecError::Malformed(
+        _ => Err(MqttCodecError::malformed(
             "unknown MQTT control packet type",
         )),
     }
@@ -191,7 +192,7 @@ fn is_disallowed_unicode(ch: char) -> bool {
 /// Reject duplicate single-occurrence MQTT 5.0 property (§2.2.2.2).
 fn set_once<T>(slot: &mut Option<T>, val: T, msg: &'static str) -> Result<(), MqttCodecError> {
     if slot.is_some() {
-        return Err(MqttCodecError::ProtocolError(msg));
+        return Err(MqttCodecError::protocol_error(msg));
     }
     *slot = Some(val);
     Ok(())
@@ -218,14 +219,14 @@ impl SliceReader {
 
     fn ensure_exhausted(&self, msg: &'static str) -> Result<(), MqttCodecError> {
         if self.remaining() > 0 {
-            return Err(MqttCodecError::Malformed(msg));
+            return Err(MqttCodecError::malformed(msg));
         }
         Ok(())
     }
 
     fn read_u8(&mut self) -> Result<u8, MqttCodecError> {
         if self.remaining() < 1 {
-            return Err(MqttCodecError::Malformed("unexpected EOF reading u8"));
+            return Err(MqttCodecError::malformed("unexpected EOF reading u8"));
         }
         let v = self.buf[self.pos];
         self.pos += 1;
@@ -234,7 +235,7 @@ impl SliceReader {
 
     fn read_u16(&mut self) -> Result<u16, MqttCodecError> {
         if self.remaining() < 2 {
-            return Err(MqttCodecError::Malformed("unexpected EOF reading u16"));
+            return Err(MqttCodecError::malformed("unexpected EOF reading u16"));
         }
         let v = u16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
         self.pos += 2;
@@ -243,7 +244,7 @@ impl SliceReader {
 
     fn read_u32(&mut self) -> Result<u32, MqttCodecError> {
         if self.remaining() < 4 {
-            return Err(MqttCodecError::Malformed("unexpected EOF reading u32"));
+            return Err(MqttCodecError::malformed("unexpected EOF reading u32"));
         }
         let v = u32::from_be_bytes(self.buf[self.pos..self.pos + 4].try_into().unwrap());
         self.pos += 4;
@@ -252,7 +253,7 @@ impl SliceReader {
 
     fn read_varint(&mut self) -> Result<usize, MqttCodecError> {
         let Some((val, consumed)) = peek_varint(&self.buf[self.pos..])? else {
-            return Err(MqttCodecError::Malformed("unexpected EOF reading varint"));
+            return Err(MqttCodecError::malformed("unexpected EOF reading varint"));
         };
         self.pos += consumed;
         Ok(val)
@@ -261,7 +262,7 @@ impl SliceReader {
     fn read_bytes(&mut self) -> Result<Bytes, MqttCodecError> {
         let len = self.read_u16()? as usize;
         if self.remaining() < len {
-            return Err(MqttCodecError::Malformed(
+            return Err(MqttCodecError::malformed(
                 "unexpected EOF reading length-prefixed bytes",
             ));
         }
@@ -273,12 +274,12 @@ impl SliceReader {
     fn read_string(&mut self) -> Result<String, MqttCodecError> {
         let raw = self.read_bytes()?;
         let s = std::str::from_utf8(&raw)
-            .map_err(|_| MqttCodecError::Malformed("invalid UTF-8 string"))?;
+            .map_err(|_| MqttCodecError::malformed("invalid UTF-8 string"))?;
         if s.contains('\0') {
-            return Err(MqttCodecError::Malformed("UTF-8 string contains NUL"));
+            return Err(MqttCodecError::malformed("UTF-8 string contains NUL"));
         }
         if self.reject_disallowed_unicode && s.chars().any(is_disallowed_unicode) {
-            return Err(MqttCodecError::Malformed(
+            return Err(MqttCodecError::malformed(
                 "UTF-8 string contains disallowed Unicode control/non-character",
             ));
         }
@@ -293,7 +294,7 @@ impl SliceReader {
 
     fn read_slice_sub(&mut self, len: usize) -> Result<SliceReader, MqttCodecError> {
         if self.remaining() < len {
-            return Err(MqttCodecError::Malformed(
+            return Err(MqttCodecError::malformed(
                 "properties length exceeds remaining packet",
             ));
         }
@@ -305,7 +306,7 @@ impl SliceReader {
 
 fn validate_response_topic(rt: &str) -> Result<(), MqttCodecError> {
     if rt.contains('+') || rt.contains('#') {
-        return Err(MqttCodecError::ProtocolError(
+        return Err(MqttCodecError::protocol_error(
             "response topic MUST NOT contain wildcard characters",
         ));
     }
@@ -319,15 +320,15 @@ fn decode_connect(
     let mut r = SliceReader::new(body, reject_disallowed_unicode);
     let proto_name = r.read_string()?;
     if proto_name != "MQTT" {
-        return Err(MqttCodecError::Malformed("invalid protocol name"));
+        return Err(MqttCodecError::malformed("invalid protocol name"));
     }
     let level = r.read_u8()?;
     let version = ProtocolVersion::from_level(level)
-        .ok_or(MqttCodecError::UnsupportedProtocolVersion(level))?;
+        .ok_or(MqttCodecError::unsupported_protocol_version(level))?;
 
     let connect_flags = r.read_u8()?;
     if (connect_flags & 0x01) != 0 {
-        return Err(MqttCodecError::Malformed(
+        return Err(MqttCodecError::malformed(
             "CONNECT reserved bit 0 must be 0",
         ));
     }
@@ -339,16 +340,16 @@ fn decode_connect(
     let username_flag = (connect_flags & 0x80) != 0;
     // [MQTT-3.1.2-22]: In MQTT 3.1.1, if the User Name Flag is 0, the Password Flag MUST be 0.
     if version == ProtocolVersion::V311 && password_flag && !username_flag {
-        return Err(MqttCodecError::Malformed(
+        return Err(MqttCodecError::malformed(
             "v3.1.1 password flag set without username flag",
         ));
     }
 
     let will_qos = if will_flag {
-        QoS::from_u8(will_qos_raw).ok_or(MqttCodecError::Malformed("invalid will QoS"))?
+        QoS::from_u8(will_qos_raw).ok_or(MqttCodecError::malformed("invalid will QoS"))?
     } else {
         if will_qos_raw != 0 || will_retain {
-            return Err(MqttCodecError::Malformed(
+            return Err(MqttCodecError::malformed(
                 "will QoS/retain must be 0 when will flag is 0",
             ));
         }
@@ -384,14 +385,16 @@ fn decode_connect(
                 prop_id::RECEIVE_MAXIMUM => {
                     let rm = pr.read_u16()?;
                     if rm == 0 {
-                        return Err(MqttCodecError::ProtocolError("receive maximum cannot be 0"));
+                        return Err(MqttCodecError::protocol_error(
+                            "receive maximum cannot be 0",
+                        ));
                     }
                     set_once(&mut receive_maximum, rm, "duplicate receive maximum")?;
                 }
                 prop_id::MAXIMUM_PACKET_SIZE => {
                     let mp = pr.read_u32()?;
                     if mp == 0 {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "maximum packet size cannot be 0",
                         ));
                     }
@@ -415,7 +418,7 @@ fn decode_connect(
                         0 => false,
                         1 => true,
                         _ => {
-                            return Err(MqttCodecError::ProtocolError(
+                            return Err(MqttCodecError::protocol_error(
                                 "request problem information must be 0 or 1",
                             ));
                         }
@@ -432,7 +435,7 @@ fn decode_connect(
                         0 => false,
                         1 => true,
                         _ => {
-                            return Err(MqttCodecError::ProtocolError(
+                            return Err(MqttCodecError::protocol_error(
                                 "request response information must be 0 or 1",
                             ));
                         }
@@ -456,12 +459,12 @@ fn decode_connect(
                     let v = pr.read_string()?;
                     user_properties.push((k, v));
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown CONNECT v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown CONNECT v5 property")),
             }
         }
         // §3.1.2.11.10: Authentication Data without Authentication Method is a Protocol Error.
         if auth_data.is_some() && auth_method.is_none() {
-            return Err(MqttCodecError::ProtocolError(
+            return Err(MqttCodecError::protocol_error(
                 "authentication data without authentication method",
             ));
         }
@@ -502,7 +505,7 @@ fn decode_connect(
                     prop_id::PAYLOAD_FORMAT_INDICATOR => {
                         let pfi = wr.read_u8()?;
                         if pfi > 1 {
-                            return Err(MqttCodecError::Malformed(
+                            return Err(MqttCodecError::malformed(
                                 "will payload format indicator must be 0 or 1",
                             ));
                         }
@@ -538,7 +541,7 @@ fn decode_connect(
                         let v = wr.read_string()?;
                         will_user_props.push((k, v));
                     }
-                    _ => return Err(MqttCodecError::Malformed("unknown Will v5 property")),
+                    _ => return Err(MqttCodecError::malformed("unknown Will v5 property")),
                 }
             }
         }
@@ -602,7 +605,7 @@ fn decode_connack(
     let mut r = SliceReader::new(body, reject_disallowed_unicode);
     let ack_flags = r.read_u8()?;
     if (ack_flags & 0xFE) != 0 {
-        return Err(MqttCodecError::Malformed(
+        return Err(MqttCodecError::malformed(
             "CONNACK reserved acknowledge flags non-zero",
         ));
     }
@@ -636,7 +639,7 @@ fn decode_connack(
                 prop_id::RECEIVE_MAXIMUM => {
                     let rm = pr.read_u16()?;
                     if rm == 0 {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "CONNACK receive maximum cannot be 0",
                         ));
                     }
@@ -649,7 +652,7 @@ fn decode_connack(
                 prop_id::MAXIMUM_QOS => {
                     let q = pr.read_u8()?;
                     if q > 1 {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "CONNACK maximum QoS must be 0 or 1",
                         ));
                     }
@@ -657,21 +660,21 @@ fn decode_connack(
                 }
                 prop_id::RETAIN_AVAILABLE => {
                     if seen_retain {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "duplicate CONNACK retain available",
                         ));
                     }
                     seen_retain = true;
                     let v = pr.read_u8()?;
                     if v > 1 {
-                        return Err(MqttCodecError::Malformed("retain available must be 0/1"));
+                        return Err(MqttCodecError::malformed("retain available must be 0/1"));
                     }
                     pkt.retain_available = v != 0;
                 }
                 prop_id::MAXIMUM_PACKET_SIZE => {
                     let mp = pr.read_u32()?;
                     if mp == 0 {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "CONNACK maximum packet size cannot be 0",
                         ));
                     }
@@ -736,40 +739,40 @@ fn decode_connack(
                 }
                 prop_id::WILDCARD_SUBSCRIPTION_AVAILABLE => {
                     if seen_wildcard {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "duplicate CONNACK wildcard available",
                         ));
                     }
                     seen_wildcard = true;
                     let v = pr.read_u8()?;
                     if v > 1 {
-                        return Err(MqttCodecError::Malformed("wildcard available must be 0/1"));
+                        return Err(MqttCodecError::malformed("wildcard available must be 0/1"));
                     }
                     pkt.wildcard_subscription_available = v != 0;
                 }
                 prop_id::SUBSCRIPTION_IDENTIFIER_AVAILABLE => {
                     if seen_sub_id {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "duplicate CONNACK sub id available",
                         ));
                     }
                     seen_sub_id = true;
                     let v = pr.read_u8()?;
                     if v > 1 {
-                        return Err(MqttCodecError::Malformed("sub id available must be 0/1"));
+                        return Err(MqttCodecError::malformed("sub id available must be 0/1"));
                     }
                     pkt.subscription_identifiers_available = v != 0;
                 }
                 prop_id::SHARED_SUBSCRIPTION_AVAILABLE => {
                     if seen_shared {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "duplicate CONNACK shared sub available",
                         ));
                     }
                     seen_shared = true;
                     let v = pr.read_u8()?;
                     if v > 1 {
-                        return Err(MqttCodecError::Malformed(
+                        return Err(MqttCodecError::malformed(
                             "shared sub available must be 0/1",
                         ));
                     }
@@ -783,7 +786,7 @@ fn decode_connack(
                         "duplicate CONNACK server keep alive",
                     )?;
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown CONNACK v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown CONNACK v5 property")),
             }
         }
     }
@@ -799,10 +802,10 @@ fn decode_publish(
 ) -> Result<PublishPacket, MqttCodecError> {
     let dup = (flags & 0x08) != 0;
     let qos = QoS::from_u8((flags >> 1) & 0x03)
-        .ok_or(MqttCodecError::Malformed("invalid PUBLISH QoS 3"))?;
+        .ok_or(MqttCodecError::malformed("invalid PUBLISH QoS 3"))?;
     let retain = (flags & 0x01) != 0;
     if qos == QoS::AtMostOnce && dup {
-        return Err(MqttCodecError::Malformed(
+        return Err(MqttCodecError::malformed(
             "DUP flag must be 0 for QoS 0 PUBLISH",
         ));
     }
@@ -812,7 +815,7 @@ fn decode_publish(
     let packet_id = if qos != QoS::AtMostOnce {
         let pid = r.read_u16()?;
         if pid == 0 {
-            return Err(MqttCodecError::Malformed("PUBLISH packet_id cannot be 0"));
+            return Err(MqttCodecError::malformed("PUBLISH packet_id cannot be 0"));
         }
         Some(pid)
     } else {
@@ -828,7 +831,7 @@ fn decode_publish(
                 prop_id::PAYLOAD_FORMAT_INDICATOR => {
                     let pfi = pr.read_u8()?;
                     if pfi > 1 {
-                        return Err(MqttCodecError::Malformed(
+                        return Err(MqttCodecError::malformed(
                             "PUBLISH payload format indicator must be 0 or 1",
                         ));
                     }
@@ -870,7 +873,7 @@ fn decode_publish(
                 prop_id::SUBSCRIPTION_IDENTIFIER => {
                     let sub_id = pr.read_varint()? as u32;
                     if sub_id == 0 {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "subscription identifier cannot be 0",
                         ));
                     }
@@ -889,7 +892,7 @@ fn decode_publish(
                     let v = pr.read_string()?;
                     properties.user_properties.push((k, v));
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown PUBLISH v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown PUBLISH v5 property")),
             }
         }
     }
@@ -914,7 +917,7 @@ fn decode_ack(
     let mut r = SliceReader::new(body, reject_disallowed_unicode);
     let packet_id = r.read_u16()?;
     if packet_id == 0 {
-        return Err(MqttCodecError::Malformed("ACK packet_id cannot be 0"));
+        return Err(MqttCodecError::malformed("ACK packet_id cannot be 0"));
     }
     let mut reason_string = None;
     let reason_code = if version == ProtocolVersion::V5 && r.remaining() > 0 {
@@ -932,7 +935,7 @@ fn decode_ack(
                         let _ = pr.read_string()?;
                         let _ = pr.read_string()?;
                     }
-                    _ => return Err(MqttCodecError::Malformed("unknown ACK v5 property")),
+                    _ => return Err(MqttCodecError::malformed("unknown ACK v5 property")),
                 }
             }
         }
@@ -956,7 +959,7 @@ fn decode_subscribe(
     let mut r = SliceReader::new(body, reject_disallowed_unicode);
     let packet_id = r.read_u16()?;
     if packet_id == 0 {
-        return Err(MqttCodecError::Malformed("SUBSCRIBE packet_id cannot be 0"));
+        return Err(MqttCodecError::malformed("SUBSCRIBE packet_id cannot be 0"));
     }
 
     let mut subscription_identifier = None;
@@ -968,7 +971,7 @@ fn decode_subscribe(
                 prop_id::SUBSCRIPTION_IDENTIFIER => {
                     let id = pr.read_varint()? as u32;
                     if id == 0 {
-                        return Err(MqttCodecError::ProtocolError(
+                        return Err(MqttCodecError::protocol_error(
                             "subscription identifier cannot be 0",
                         ));
                     }
@@ -982,7 +985,7 @@ fn decode_subscribe(
                     let _ = pr.read_string()?;
                     let _ = pr.read_string()?;
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown SUBSCRIBE v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown SUBSCRIBE v5 property")),
             }
         }
     }
@@ -992,21 +995,21 @@ fn decode_subscribe(
         let filter = r.read_string()?;
         let opts = r.read_u8()?;
         let max_qos =
-            QoS::from_u8(opts & 0x03).ok_or(MqttCodecError::Malformed("invalid SUBSCRIBE QoS"))?;
+            QoS::from_u8(opts & 0x03).ok_or(MqttCodecError::malformed("invalid SUBSCRIBE QoS"))?;
         let (no_local, retain_as_published, retain_handling) = if version == ProtocolVersion::V5 {
             if (opts & 0xC0) != 0 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "SUBSCRIBE reserved option bits non-zero",
                 ));
             }
             let rh = (opts >> 4) & 0x03;
             if rh > 2 {
-                return Err(MqttCodecError::Malformed("invalid retain handling option"));
+                return Err(MqttCodecError::malformed("invalid retain handling option"));
             }
             ((opts & 0x04) != 0, (opts & 0x08) != 0, rh)
         } else {
             if (opts & 0xFC) != 0 {
-                return Err(MqttCodecError::Malformed(
+                return Err(MqttCodecError::malformed(
                     "SUBSCRIBE v3.1.1 reserved bits non-zero",
                 ));
             }
@@ -1021,7 +1024,7 @@ fn decode_subscribe(
         });
     }
     if filters.is_empty() {
-        return Err(MqttCodecError::ProtocolError(
+        return Err(MqttCodecError::protocol_error(
             "SUBSCRIBE must contain >= 1 filter",
         ));
     }
@@ -1054,7 +1057,7 @@ fn decode_suback(
                     let _ = pr.read_string()?;
                     let _ = pr.read_string()?;
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown SUBACK v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown SUBACK v5 property")),
             }
         }
     }
@@ -1074,7 +1077,7 @@ fn decode_unsubscribe(
     let mut r = SliceReader::new(body, reject_disallowed_unicode);
     let packet_id = r.read_u16()?;
     if packet_id == 0 {
-        return Err(MqttCodecError::Malformed(
+        return Err(MqttCodecError::malformed(
             "UNSUBSCRIBE packet_id cannot be 0",
         ));
     }
@@ -1087,7 +1090,7 @@ fn decode_unsubscribe(
                     let _ = pr.read_string()?;
                     let _ = pr.read_string()?;
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown UNSUBSCRIBE v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown UNSUBSCRIBE v5 property")),
             }
         }
     }
@@ -1096,7 +1099,7 @@ fn decode_unsubscribe(
         filters.push(r.read_string()?);
     }
     if filters.is_empty() {
-        return Err(MqttCodecError::ProtocolError(
+        return Err(MqttCodecError::protocol_error(
             "UNSUBSCRIBE must contain >= 1 filter",
         ));
     }
@@ -1124,7 +1127,7 @@ fn decode_unsuback(
                     let _ = pr.read_string()?;
                     let _ = pr.read_string()?;
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown UNSUBACK v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown UNSUBACK v5 property")),
             }
         }
         r.read_rest().to_vec()
@@ -1181,7 +1184,7 @@ fn decode_disconnect(
 ) -> Result<DisconnectPacket, MqttCodecError> {
     if version == ProtocolVersion::V311 {
         if !body.is_empty() {
-            return Err(MqttCodecError::Malformed(
+            return Err(MqttCodecError::malformed(
                 "v3.1.1 DISCONNECT must have empty body",
             ));
         }
@@ -1191,7 +1194,7 @@ fn decode_disconnect(
     let reason_code = if r.remaining() > 0 {
         let rc = r.read_u8()?;
         if !is_valid_disconnect_reason_code(rc) {
-            return Err(MqttCodecError::Malformed("invalid DISCONNECT reason code"));
+            return Err(MqttCodecError::malformed("invalid DISCONNECT reason code"));
         }
         rc
     } else {
@@ -1231,7 +1234,7 @@ fn decode_disconnect(
                     let v = pr.read_string()?;
                     user_properties.push((k, v));
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown DISCONNECT v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown DISCONNECT v5 property")),
             }
         }
     }
@@ -1255,7 +1258,7 @@ fn decode_auth(body: Bytes, reject_disallowed_unicode: bool) -> Result<AuthPacke
         reason_code,
         reason::SUCCESS | reason::CONTINUE_AUTHENTICATION | reason::RE_AUTHENTICATE
     ) {
-        return Err(MqttCodecError::Malformed("invalid AUTH reason code"));
+        return Err(MqttCodecError::malformed("invalid AUTH reason code"));
     }
     let mut auth_method = None;
     let mut auth_data = None;
@@ -1283,7 +1286,7 @@ fn decode_auth(body: Bytes, reject_disallowed_unicode: bool) -> Result<AuthPacke
                     let v = pr.read_string()?;
                     user_properties.push((k, v));
                 }
-                _ => return Err(MqttCodecError::Malformed("unknown AUTH v5 property")),
+                _ => return Err(MqttCodecError::malformed("unknown AUTH v5 property")),
             }
         }
     }

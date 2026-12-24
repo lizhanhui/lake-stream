@@ -259,7 +259,7 @@ pub async fn serve_mqtt_stream<S>(
 
     let connect = match read_initial_connect(&mut reader, &mut frame_reader).await {
         Ok(c) => c,
-        Err(MqttCodecError::UnsupportedProtocolVersion(level)) => {
+        Err(MqttCodecError::UnsupportedProtocolVersion { version: level, .. }) => {
             // [MQTT-3.1.2-2]: v3.1.1 MUST send CONNACK(0x01) before closing; v5 sends CONNACK(0x84).
             let (resp_ver, rc) = if level > 5 {
                 (ProtocolVersion::V5, reason::UNSUPPORTED_PROTOCOL_VERSION)
@@ -1183,14 +1183,14 @@ async fn read_next_handshake_packet<R: AsyncRead + Unpin>(
         }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
-            return Err(MqttCodecError::Io("AUTH handshake timeout".into()));
+            return Err(MqttCodecError::io("AUTH handshake timeout"));
         }
         let n = tokio::time::timeout(rem, frame_reader.read_more(reader))
             .await
-            .map_err(|_| MqttCodecError::Io("AUTH handshake timeout".into()))?
-            .map_err(|e| MqttCodecError::Io(e.to_string()))?;
+            .map_err(|_| MqttCodecError::io("AUTH handshake timeout"))?
+            .map_err(|e| MqttCodecError::io(e.to_string()))?;
         if n == 0 {
-            return Err(MqttCodecError::Io("EOF during AUTH handshake".into()));
+            return Err(MqttCodecError::io("EOF during AUTH handshake"));
         }
     }
 }
@@ -1204,21 +1204,21 @@ async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
         if let Some(pkt) = frame_reader.try_decode(None)? {
             return match pkt {
                 Packet::Connect(c) => Ok(c),
-                _ => Err(MqttCodecError::ProtocolError(
+                _ => Err(MqttCodecError::protocol_error(
                     "first packet must be CONNECT",
                 )),
             };
         }
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
         if rem.is_zero() {
-            return Err(MqttCodecError::Io("CONNECT handshake timeout".into()));
+            return Err(MqttCodecError::io("CONNECT handshake timeout"));
         }
         let n = tokio::time::timeout(rem, frame_reader.read_more(reader))
             .await
-            .map_err(|_| MqttCodecError::Io("CONNECT handshake timeout".into()))?
-            .map_err(|e| MqttCodecError::Io(e.to_string()))?;
+            .map_err(|_| MqttCodecError::io("CONNECT handshake timeout"))?
+            .map_err(|e| MqttCodecError::io(e.to_string()))?;
         if n == 0 {
-            return Err(MqttCodecError::Io("EOF before CONNECT".into()));
+            return Err(MqttCodecError::io("EOF before CONNECT"));
         }
     }
 }

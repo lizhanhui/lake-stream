@@ -293,10 +293,10 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     // 1. Non-minimal Variable Byte Integer (0x80 0x00 for 0) MUST be rejected (§1.5.5).
     assert!(matches!(
         peek_varint(&[0x80, 0x00]),
-        Err(MqttCodecError::Malformed(_))
+        Err(MqttCodecError::Malformed { .. })
     ));
-    assert_eq!(peek_varint(&[0x00]), Ok(Some((0, 1))));
-    assert_eq!(peek_varint(&[0x80, 0x01]), Ok(Some((128, 2))));
+    assert_eq!(peek_varint(&[0x00]).unwrap(), Some((0, 1)));
+    assert_eq!(peek_varint(&[0x80, 0x01]).unwrap(), Some((128, 2)));
 
     // 2. Duplicate single-value property in CONNECT (two SESSION_EXPIRY_INTERVAL) -> ProtocolError.
     let dup_connect = Bytes::from_static(&[
@@ -308,7 +308,7 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     ]);
     assert!(matches!(
         decode_frame(dup_connect, 2, None),
-        Err(MqttCodecError::ProtocolError(_))
+        Err(MqttCodecError::ProtocolError { .. })
     ));
 
     // 3. Authentication Data without Authentication Method in CONNECT -> ProtocolError (§3.1.2.11.10).
@@ -320,7 +320,7 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     ]);
     assert!(matches!(
         decode_frame(auth_data_no_method, 2, None),
-        Err(MqttCodecError::ProtocolError(_))
+        Err(MqttCodecError::ProtocolError { .. })
     ));
 
     // 4. Wildcard in PUBLISH Response Topic ([MQTT-3.3.2-14]) -> ProtocolError.
@@ -330,14 +330,14 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     ]);
     assert!(matches!(
         decode_frame(bad_resp_topic, 2, Some(ProtocolVersion::V5)),
-        Err(MqttCodecError::ProtocolError(_))
+        Err(MqttCodecError::ProtocolError { .. })
     ));
 
     // 5. Payload Format Indicator = 2 -> Malformed.
     let bad_pfi = Bytes::from_static(&[0x30, 0x06, 0x00, 0x01, b'a', 0x02, 0x01, 0x02]);
     assert!(matches!(
         decode_frame(bad_pfi, 2, Some(ProtocolVersion::V5)),
-        Err(MqttCodecError::Malformed(_))
+        Err(MqttCodecError::Malformed { .. })
     ));
 
     // 6. Trailing bytes in CONNECT -> Malformed.
@@ -347,14 +347,14 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     ]);
     assert!(matches!(
         decode_frame(trailing_connect, 2, None),
-        Err(MqttCodecError::Malformed(_))
+        Err(MqttCodecError::Malformed { .. })
     ));
 
     // 7. AUTH with non-zero reserved flags ([MQTT-3.15.1-1]) -> Malformed.
     let bad_auth_flags = Bytes::from_static(&[0xF1, 0x00]);
     assert!(matches!(
         decode_frame(bad_auth_flags, 2, Some(ProtocolVersion::V5)),
-        Err(MqttCodecError::Malformed(_))
+        Err(MqttCodecError::Malformed { .. })
     ));
 
     // 8. UNSUBSCRIBE with unknown v5 property ID -> Malformed (not silently skipped).
@@ -365,7 +365,7 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     ]);
     assert!(matches!(
         decode_frame(bad_unsub, 2, Some(ProtocolVersion::V5)),
-        Err(MqttCodecError::Malformed(_))
+        Err(MqttCodecError::Malformed { .. })
     ));
 
     // 9. Strict disallowed Unicode control character check (§1.5.4 / §5.4.9).
@@ -375,7 +375,7 @@ fn strict_v5_varints_duplicates_trailing_bytes_and_unicode_rules() {
     );
     assert!(matches!(
         decode_frame_with_options(ctrl_pub, 2, Some(ProtocolVersion::V5), true),
-        Err(MqttCodecError::Malformed(_))
+        Err(MqttCodecError::Malformed { .. })
     ));
 }
 
