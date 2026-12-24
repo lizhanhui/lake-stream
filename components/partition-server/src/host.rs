@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
@@ -330,11 +330,22 @@ impl PartitionServer {
         self.metrics.active_rpc_tasks.fetch_add(1, Ordering::Relaxed);
         let _guard = TaskGuard(&self.metrics.active_rpc_tasks);
         let _ = io.set_nodelay(true);
-        let (mut reader, mut writer) = io.into_split();
-        let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (reader, mut writer) = io.into_split();
+        let mut reader = BufReader::with_capacity(64 * 1024, reader);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(512);
         let writer_task = tokio::spawn(async move {
-            while let Some(frame) = reply_rx.recv().await {
-                if timeout(Duration::from_secs(5), writer.write_all(&frame))
+            let mut batch = Vec::with_capacity(64 * 1024);
+            while let Some(first) = reply_rx.recv().await {
+                batch.clear();
+                batch.extend_from_slice(&first);
+                // Coalesce any already-queued replies into a single write syscall (0us linger).
+                while batch.len() < 256 * 1024 {
+                    match reply_rx.try_recv() {
+                        Ok(next) => batch.extend_from_slice(&next),
+                        Err(_) => break,
+                    }
+                }
+                if timeout(Duration::from_secs(5), writer.write_all(&batch))
                     .await
                     .map_err(|_| ())
                     .and_then(|r| r.map_err(|_| ()))
@@ -358,16 +369,34 @@ impl PartitionServer {
                 }
                 Err(_) => break,
             };
-            let host = Arc::clone(&self);
-            let auth = auth.clone();
-            let tx = reply_tx.clone();
-            in_flight.spawn(async move {
+            // Fast path: inline point `Get` reads directly on the connection reader task
+            // (eliminating per-read task spawn + cross-thread futex wakeups).
+            if matches!(req.op, Operation::Get(_)) {
                 let exchange = req.exchange;
-                let result = host.dispatch(req).await;
+                let result = self.dispatch(req).await;
                 if let Ok(frame) = auth.frame_reply(&Reply { exchange, result }) {
-                    let _ = tx.send(frame).await;
+                    match reply_tx.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(f)) => {
+                            if reply_tx.send(f).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
                 }
-            });
+            } else {
+                let host = Arc::clone(&self);
+                let auth = auth.clone();
+                let tx = reply_tx.clone();
+                in_flight.spawn(async move {
+                    let exchange = req.exchange;
+                    let result = host.dispatch(req).await;
+                    if let Ok(frame) = auth.frame_reply(&Reply { exchange, result }) {
+                        let _ = tx.send(frame).await;
+                    }
+                });
+            }
         }
         while in_flight.join_next().await.is_some() {}
         drop(reply_tx);

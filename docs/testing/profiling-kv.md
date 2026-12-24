@@ -157,11 +157,29 @@ Collected on `tx2` (`kv_cluster_bench server`, 8 vCPU Xeon Platinum 8255C) with 
 | `libc::__memmove_avx_unaligned_erms` | **4.85%** | **6.31%** | Request/reply framing copies and SlateDB MemTable buffer copies (`slatedb::utils::clamp_allocated_size_bytes`) |
 | `[kernel] finish_task_switch` | **3.99%** | — | Context-switch overhead under high per-request task spawning |
 
-### Prioritized Optimization Candidates
+### Prioritized Optimization Candidates & Follow-Up Pass Results
 
-1. **Hardware-accelerated SHA-256 / HMAC (`~10–14%` PS & client CPU):** Replace pure-Rust scalar `sha2` in `partition-api::rpc::Auth` and `partition-server::codec::prepare` with runtime-dispatched AVX2/SHA-NI assembly (`ring::hmac` / `ring::digest`, already in `Cargo.lock`, or `sha2/asm`).
-2. **Inline fast-path reads in `PartitionServer::handle` (`~5–7%` CPU):** Dispatch lock-free `Operation::Get` inline or on a bounded worker pool rather than calling `JoinSet::spawn` for every single read frame, reducing `futex_wake` and task-switch overhead.
-3. **Zero-copy frame assembly (`~3–5%` CPU):** Encode FlatBuffers directly into a pre-sized buffer with a reserved 36-byte `[len][hmac]` prefix header instead of encoding into a separate `Vec<u8>` and copying into `frame_raw`.
+Follow-up optimization pass implemented and re-profiled on the exact same 3-host cluster (`tx1`/`tx2`/`tx3`, RF=3, 6 ranges):
+1. **Hardware-accelerated SHA-256 / HMAC (`ring` AVX2 assembly):** Replaced scalar `sha2::soft::unroll` with `ring::hmac` (`partition-api::rpc::Auth`) and `ring::digest::SHA256` (`partition-server::codec::prepare`).
+2. **Inline fast-path `Operation::Get` + zero-linger coalescing writers + 64 KiB `BufReader`:** Inlined point `Get` dispatch directly on `PartitionServer::handle`, added `BufReader(64 KiB)` to both `PartitionServer` and `broker-kv::MuxConn`, and coalesced already-queued frames in both writer loops (0 µs linger).
+
+#### 3-Host Before vs. After Re-Profile (`RF=3`, `StorageClass::S3`, 6 Ranges)
+
+| Metric | Before (`cccf221`) | After (`ring` AVX2 + inline `Get` + coalesced TCP) | Delta |
+| --- | ---: | ---: | --- |
+| `get` `tx1` TCP / `tx3` remote (1-thread) | 8,162 / 4,431 ops/s | **9,301 / 4,796 ops/s** (p50 0.104 / 0.205 ms) | **+14.0% / +8.2%** |
+| `multi_get` 18-key 3-host fanout | 2,200 ops/s (p50 0.442 ms) | **2,768 ops/s (p50 0.358 ms)** | **+25.8% ops/s, -19% p50** |
+| `scan` 1-range `tx2` (64 keys) | 485 ops/s (p50 2.026 ms) | **576 ops/s (p50 1.712 ms)** | **+18.8% ops/s, -15.5% p50** |
+| `scan` all 6 ranges 3-host (384 keys) | 121.0 ops/s (p50 8.199 ms) | **158.4 ops/s (p50 6.275 ms)** | **+30.9% ops/s, -23.5% p50** |
+| `hot-range put tx2` (64w, `S3`) | 29,534 ops/s (p50 1.991 ms) | **35,562 ops/s (p50 1.766 ms)** | **+20.4% ops/s, -11.3% p50** |
+| `concurrent put` (128w, 6r, `S3`) | 56,719 ops/s (p50 2.157 ms) | **60,799 ops/s (59.4 MiB/s, p50 2.004 ms)** | **+7.2% ops/s** |
+| `concurrent 80/20 R/W` (128w, `S3`) | 139,363 ops/s (p50 0.660 ms) | **151,756 ops/s (148.2 MiB/s, p50 0.587 ms)** | **+8.9% ops/s, -11% p50** |
+| `profile_put` (64w, 10 s, `S3`) | 29,167 ops/s (12.92B CPU-clock ns) | **30,337 ops/s (12.03B CPU-clock ns)** | **+4.0% ops/s, -6.9% CPU** |
+| `profile_rw` (64w, 10 s, `S3`) | 68,844 ops/s (24.98B CPU-clock ns) | **70,956 ops/s (20.69B CPU-clock ns)** | **+3.1% ops/s, -17.2% CPU** |
+| SHA-256 self-CPU on `tx2` PS | `sha2::soft::unroll` 14.46% / 10.59% (1.87B / 2.65B ns) | `ring::sha256_avx` **8.98% / 8.30% (1.08B / 1.72B ns)** | **-42% / -35% SHA-256 CPU** |
+
+Remaining candidate for future work:
+- **Zero-copy frame assembly (`~3–5%` CPU):** Encode FlatBuffers directly into a pre-sized buffer with a reserved 36-byte `[len][hmac]` prefix header instead of encoding into a separate `Vec<u8>` and copying into `frame_raw`.
 
 ---
 

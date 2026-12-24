@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::{Mutex, RwLock, mpsc, oneshot},
     time::timeout,
@@ -97,7 +97,8 @@ impl MuxConn {
             .await
             .map_err(|_| UnavailableSnafu.build())?;
         let _ = io.set_nodelay(true);
-        let (mut reader, mut writer) = io.into_split();
+        let (reader, mut writer) = io.into_split();
+        let mut reader = BufReader::with_capacity(64 * 1024, reader);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MUX_WRITE_QUEUE_CAP);
         let pending: Arc<PendingMap> = Arc::new(StdMutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
@@ -106,8 +107,18 @@ impl MuxConn {
         let w_pending = Arc::clone(&pending);
         let w_alive = Arc::clone(&alive);
         tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if writer.write_all(&frame).await.is_err() {
+            let mut batch = Vec::with_capacity(64 * 1024);
+            while let Some(first) = rx.recv().await {
+                batch.clear();
+                batch.extend_from_slice(&first);
+                // Coalesce any already-queued request frames into one write syscall (0us linger).
+                while batch.len() < 256 * 1024 {
+                    match rx.try_recv() {
+                        Ok(next) => batch.extend_from_slice(&next),
+                        Err(_) => break,
+                    }
+                }
+                if writer.write_all(&batch).await.is_err() {
                     break;
                 }
             }
