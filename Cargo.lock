@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "broker-core"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "broker-kv"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -542,7 +542,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "client"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "bytes",
  "common",
@@ -557,7 +557,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-metadata"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -592,7 +592,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "common"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1118,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "extent-node"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "journal"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "bytes",
  "common",
@@ -2109,7 +2109,7 @@ dependencies = [
 
 [[package]]
 name = "lake-stream"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3005,7 +3005,7 @@ dependencies = [
 
 [[package]]
 name = "partition-api"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3021,7 +3021,7 @@ dependencies = [
 
 [[package]]
 name = "partition-manager"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "common",
  "futures-util",
@@ -3042,7 +3042,7 @@ dependencies = [
 
 [[package]]
 name = "partition-server"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-kafka"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "broker-core",
  "bytes",
@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "protocol-mqtt"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -3705,7 +3705,7 @@ dependencies = [
 
 [[package]]
 name = "rpc"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "bytes",
  "common",
@@ -4050,7 +4050,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "bytes",
  "common",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "slatedb-wal"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4317,14 +4317,14 @@ dependencies = [
 
 [[package]]
 name = "snafu-virtstack"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "snafu-virtstack-macro",
 ]
 
 [[package]]
 name = "snafu-virtstack-macro"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4547,7 +4547,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stream-manager"
-version = "0.29.0"
+version = "0.30.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
