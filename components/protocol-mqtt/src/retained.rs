@@ -447,7 +447,8 @@ impl RetainedStore {
         };
         if let Some(ref m) = self.metrics {
             if is_delete {
-                m.mqtt_retained_deletes_total.fetch_add(1, Ordering::Relaxed);
+                m.mqtt_retained_deletes_total
+                    .fetch_add(1, Ordering::Relaxed);
                 m.record_mqtt_retained_latency(1, started.elapsed());
             } else {
                 m.mqtt_retained_puts_total.fetch_add(1, Ordering::Relaxed);

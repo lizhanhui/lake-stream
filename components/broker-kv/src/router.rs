@@ -70,7 +70,7 @@ type PendingMap = StdMutex<HashMap<Uuid, oneshot::Sender<Result<Response>>>>;
 
 /// Full-duplex multiplexed TCP connection correlating replies by `exchange: Uuid`.
 struct MuxConn {
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<bytes::Bytes>,
     pending: Arc<PendingMap>,
     alive: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
@@ -99,7 +99,7 @@ impl MuxConn {
         let _ = io.set_nodelay(true);
         let (reader, mut writer) = io.into_split();
         let mut reader = BufReader::with_capacity(64 * 1024, reader);
-        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(MUX_WRITE_QUEUE_CAP);
+        let (tx, mut rx) = mpsc::channel::<bytes::Bytes>(MUX_WRITE_QUEUE_CAP);
         let pending: Arc<PendingMap> = Arc::new(StdMutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let in_flight = Arc::new(AtomicUsize::new(0));
@@ -109,16 +109,23 @@ impl MuxConn {
         tokio::spawn(async move {
             let mut batch = Vec::with_capacity(64 * 1024);
             while let Some(first) = rx.recv().await {
-                batch.clear();
-                batch.extend_from_slice(&first);
-                // Coalesce any already-queued request frames into one write syscall (0us linger).
-                while batch.len() < 256 * 1024 {
-                    match rx.try_recv() {
-                        Ok(next) => batch.extend_from_slice(&next),
-                        Err(_) => break,
+                // Zero-copy direct write when no second frame is queued; coalesce otherwise.
+                let ok = match rx.try_recv() {
+                    Err(_) => writer.write_all(&first).await.is_ok(),
+                    Ok(second) => {
+                        batch.clear();
+                        batch.extend_from_slice(&first);
+                        batch.extend_from_slice(&second);
+                        while batch.len() < 256 * 1024 {
+                            match rx.try_recv() {
+                                Ok(next) => batch.extend_from_slice(&next),
+                                Err(_) => break,
+                            }
+                        }
+                        writer.write_all(&batch).await.is_ok()
                     }
-                }
-                if writer.write_all(&batch).await.is_err() {
+                };
+                if !ok {
                     break;
                 }
             }
@@ -159,7 +166,7 @@ impl MuxConn {
         self.alive.load(Ordering::Acquire) && !self.tx.is_closed()
     }
 
-    async fn call(&self, exchange: Uuid, frame: Vec<u8>, write: bool) -> Result<Response> {
+    async fn call(&self, exchange: Uuid, frame: bytes::Bytes, write: bool) -> Result<Response> {
         let uncertain = || {
             if write {
                 UnknownOutcomeSnafu.build()

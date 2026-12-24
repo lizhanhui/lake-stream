@@ -159,27 +159,26 @@ Collected on `tx2` (`kv_cluster_bench server`, 8 vCPU Xeon Platinum 8255C) with 
 
 ### Prioritized Optimization Candidates & Follow-Up Pass Results
 
-Follow-up optimization pass implemented and re-profiled on the exact same 3-host cluster (`tx1`/`tx2`/`tx3`, RF=3, 6 ranges):
-1. **Hardware-accelerated SHA-256 / HMAC (`ring` AVX2 assembly):** Replaced scalar `sha2::soft::unroll` with `ring::hmac` (`partition-api::rpc::Auth`) and `ring::digest::SHA256` (`partition-server::codec::prepare`).
-2. **Inline fast-path `Operation::Get` + zero-linger coalescing writers + 64 KiB `BufReader`:** Inlined point `Get` dispatch directly on `PartitionServer::handle`, added `BufReader(64 KiB)` to both `PartitionServer` and `broker-kv::MuxConn`, and coalesced already-queued frames in both writer loops (0 µs linger).
+Two follow-up optimization passes were implemented and re-profiled on the exact same 3-host cluster (`tx1`/`tx2`/`tx3`, RF=3, 6 ranges):
+1. **Pass 1 (`0ca65eb`) — Hardware AVX2 SHA-256/HMAC + inline `Get` + coalesced TCP I/O:** Replaced scalar `sha2` with `ring::hmac` / `ring::digest::SHA256`, inlined `Operation::Get` on `PartitionServer::handle`, added 64 KiB `BufReader`s, and added zero-linger frame coalescing in writer loops.
+2. **Pass 2 — Zero-copy frame assembly & payload slicing:** Pre-sized `FlatBufferBuilder` with >=128 B leading headroom, collapsed `(buf, head)` in-place to write the 36-byte `[len][hmac]` prefix at `buf[head - 36..head]` returning `Bytes::slice(head - 36..)` with zero `to_vec()`/`frame_raw` copy, zero-copy direct single-frame socket writes, and zero-copy `Bytes::slice_ref` payload decoding for dominant single-value frames (`slice.len() * 2 >= buf.len()`).
 
-#### 3-Host Before vs. After Re-Profile (`RF=3`, `StorageClass::S3`, 6 Ranges)
+#### 3-Host Progression Across Passes (`RF=3`, `StorageClass::S3`, 6 Ranges)
 
-| Metric | Before (`cccf221`) | After (`ring` AVX2 + inline `Get` + coalesced TCP) | Delta |
-| --- | ---: | ---: | --- |
-| `get` `tx1` TCP / `tx3` remote (1-thread) | 8,162 / 4,431 ops/s | **9,301 / 4,796 ops/s** (p50 0.104 / 0.205 ms) | **+14.0% / +8.2%** |
-| `multi_get` 18-key 3-host fanout | 2,200 ops/s (p50 0.442 ms) | **2,768 ops/s (p50 0.358 ms)** | **+25.8% ops/s, -19% p50** |
-| `scan` 1-range `tx2` (64 keys) | 485 ops/s (p50 2.026 ms) | **576 ops/s (p50 1.712 ms)** | **+18.8% ops/s, -15.5% p50** |
-| `scan` all 6 ranges 3-host (384 keys) | 121.0 ops/s (p50 8.199 ms) | **158.4 ops/s (p50 6.275 ms)** | **+30.9% ops/s, -23.5% p50** |
-| `hot-range put tx2` (64w, `S3`) | 29,534 ops/s (p50 1.991 ms) | **35,562 ops/s (p50 1.766 ms)** | **+20.4% ops/s, -11.3% p50** |
-| `concurrent put` (128w, 6r, `S3`) | 56,719 ops/s (p50 2.157 ms) | **60,799 ops/s (59.4 MiB/s, p50 2.004 ms)** | **+7.2% ops/s** |
-| `concurrent 80/20 R/W` (128w, `S3`) | 139,363 ops/s (p50 0.660 ms) | **151,756 ops/s (148.2 MiB/s, p50 0.587 ms)** | **+8.9% ops/s, -11% p50** |
-| `profile_put` (64w, 10 s, `S3`) | 29,167 ops/s (12.92B CPU-clock ns) | **30,337 ops/s (12.03B CPU-clock ns)** | **+4.0% ops/s, -6.9% CPU** |
-| `profile_rw` (64w, 10 s, `S3`) | 68,844 ops/s (24.98B CPU-clock ns) | **70,956 ops/s (20.69B CPU-clock ns)** | **+3.1% ops/s, -17.2% CPU** |
-| SHA-256 self-CPU on `tx2` PS | `sha2::soft::unroll` 14.46% / 10.59% (1.87B / 2.65B ns) | `ring::sha256_avx` **8.98% / 8.30% (1.08B / 1.72B ns)** | **-42% / -35% SHA-256 CPU** |
+| Metric | Baseline (`cccf221`) | Pass 1 (`0ca65eb`) | Pass 2 (Zero-Copy) | Total Delta |
+| --- | ---: | ---: | ---: | --- |
+| `get` `tx1` TCP / `tx3` remote (1-thread) | 8,162 / 4,431 ops/s | 9,301 / 4,796 ops/s | **9,106 / 4,966 ops/s** (p50 0.107 / 0.198 ms) | **+11.6% / +12.1%** |
+| `multi_get` 18-key 3-host fanout | 2,200 ops/s (p50 0.442 ms) | 2,768 ops/s (p50 0.358 ms) | **2,813 ops/s (p50 0.352 ms)** | **+27.9% ops/s, -20.4% p50** |
+| `scan` 1-range `tx2` (64 keys) | 485 ops/s (p50 2.026 ms) | 576 ops/s (p50 1.712 ms) | **613 ops/s (p50 1.606 ms)** | **+26.4% ops/s, -20.7% p50** |
+| `scan` all 6 ranges 3-host (384 keys) | 121.0 ops/s (p50 8.199 ms) | 158.4 ops/s (p50 6.275 ms) | **163.7 ops/s (p50 6.059 ms)** | **+35.3% ops/s, -26.1% p50** |
+| `hot-range put tx2` (128w, `S3`) | 44,662 ops/s (p50 2.699 ms) | 44,822 ops/s (p50 2.661 ms) | **47,966 ops/s (p50 2.565 ms)** | **+7.4% ops/s, -5.0% p50** |
+| `concurrent put` (128w, 6r, `S3`) | 56,719 ops/s (p50 2.157 ms) | 60,799 ops/s (p50 2.004 ms) | **62,072 ops/s (60.6 MiB/s, p50 1.958 ms)** | **+9.4% ops/s, -9.2% p50** |
+| `concurrent 80/20 R/W` (128w, `S3`) | 139,363 ops/s (p50 0.660 ms) | 151,756 ops/s (p50 0.587 ms) | **165,129 ops/s (161.3 MiB/s, p50 0.549 ms)** | **+18.5% ops/s, -16.8% p50** |
+| `profile_put` (64w, 10 s, `S3`) | 29,167 ops/s (12.92B ns) | 30,337 ops/s (12.03B ns) | **30,492 ops/s (12.18B ns, p50 1.681 ms)** | **+4.5% ops/s, -5.7% CPU** |
+| `profile_rw` (64w, 10 s, `S3`) | 68,844 ops/s (24.98B ns) | 70,956 ops/s (20.69B ns) | **72,906 ops/s (21.14B ns, p50 0.427 ms)** | **+5.9% ops/s, -15.4% CPU** |
+| SHA-256 self-CPU on `tx2` PS | `sha2::soft` 14.46% / 10.59% | `ring::avx` 8.98% / 8.30% | `ring::avx` **6.47% / 7.55%** | **-58% / -40% SHA-256 CPU** |
 
-Remaining candidate for future work:
-- **Zero-copy frame assembly (`~3–5%` CPU):** Encode FlatBuffers directly into a pre-sized buffer with a reserved 36-byte `[len][hmac]` prefix header instead of encoding into a separate `Vec<u8>` and copying into `frame_raw`.
+After Pass 2, `Bytes::copy_from_slice` disappeared from the top `perf` call stacks entirely, leaving only SlateDB MemTable copies (`__memmove_avx_unaligned_erms`), AVX2 SHA-256 (`ring`), and kernel scheduler/socket wakeups.
 
 ---
 

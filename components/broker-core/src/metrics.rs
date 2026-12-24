@@ -404,13 +404,19 @@ impl BrokerMetrics {
             "lake_broker_mqtt_retained_ops_total{{op=\"scan\"}} {}",
             self.mqtt_retained_scans_total.load(Ordering::Relaxed)
         );
-        let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_scan_pages_total counter");
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_mqtt_retained_scan_pages_total counter"
+        );
         let _ = writeln!(
             out,
             "lake_broker_mqtt_retained_scan_pages_total {}",
             self.mqtt_retained_scan_pages_total.load(Ordering::Relaxed)
         );
-        let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_conflicts_total counter");
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_mqtt_retained_conflicts_total counter"
+        );
         let _ = writeln!(
             out,
             "lake_broker_mqtt_retained_conflicts_total {}",
@@ -574,10 +580,7 @@ pub fn append_partition_prometheus(
             "lake_broker_kv_scan_pages_total {}",
             r.scan_pages_total
         );
-        let _ = writeln!(
-            out,
-            "# TYPE lake_broker_kv_scan_range_fanout_total counter"
-        );
+        let _ = writeln!(out, "# TYPE lake_broker_kv_scan_range_fanout_total counter");
         let _ = writeln!(
             out,
             "lake_broker_kv_scan_range_fanout_total {}",

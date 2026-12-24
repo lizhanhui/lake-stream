@@ -49,7 +49,9 @@ use common::config::{
 use extent_node::ExtentNode;
 use hdrhistogram::Histogram;
 use partition_manager::PartitionManager;
-use partition_server::{GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass};
+use partition_server::{
+    GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass,
+};
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -227,7 +229,10 @@ async fn main() {
     let sm_meta = sm.metadata_store();
     let deadline = Instant::now() + Duration::from_secs(15);
     while !matches!(sm_meta.get_leader().await, Ok(Some(_))) {
-        assert!(Instant::now() < deadline, "SM Raft leader election timed out");
+        assert!(
+            Instant::now() < deadline,
+            "SM Raft leader election timed out"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -345,7 +350,12 @@ async fn main() {
     )
     .await;
 
-    let auth = Auth::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())).unwrap();
+    let auth = Auth::new(format!(
+        "{}{}",
+        Uuid::new_v4().simple(),
+        Uuid::new_v4().simple()
+    ))
+    .unwrap();
     let cluster_client = Arc::new(ClusterClient::new(vec![sm_addr.clone()]));
     let managers = Managers {
         cluster: BENCH_CLUSTER.into(),
@@ -500,20 +510,36 @@ async fn main() {
     );
     println!(
         "| {:<32} | {:>6} | {:>9} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6} |",
-        "Workload", "Ops", "ops/s", "MB/s", "p50 ms", "p95 ms", "p99 ms", "p99.9ms", "max ms", "Err%"
+        "Workload",
+        "Ops",
+        "ops/s",
+        "MB/s",
+        "p50 ms",
+        "p95 ms",
+        "p99 ms",
+        "p99.9ms",
+        "max ms",
+        "Err%"
     );
     println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
     // 1. Point PUT (local vs remote)
     if params.run_section("put") {
-        for (label, range_idx) in [("put local (1-thread)", 0usize), ("put remote (1-thread)", 1usize)] {
+        for (label, range_idx) in [
+            ("put local (1-thread)", 0usize),
+            ("put remote (1-thread)", 1usize),
+        ] {
             let mut h = Histogram::<u64>::new(3).unwrap();
             let mut errs = 0usize;
             let t0 = Instant::now();
             for i in 0..params.ops {
                 let s = Instant::now();
                 if client
-                    .put(Uuid::new_v4(), key_in_range(range_idx, i % 64), payload.clone())
+                    .put(
+                        Uuid::new_v4(),
+                        key_in_range(range_idx, i % 64),
+                        payload.clone(),
+                    )
                     .await
                     .is_err()
                 {
@@ -544,7 +570,10 @@ async fn main() {
     // 2. Point GET (local vs remote)
     if params.run_section("get") {
         let read_ops = params.ops * 4;
-        for (label, range_idx) in [("get local (1-thread)", 0usize), ("get remote (1-thread)", 1usize)] {
+        for (label, range_idx) in [
+            ("get local (1-thread)", 0usize),
+            ("get remote (1-thread)", 1usize),
+        ] {
             let mut h = Histogram::<u64>::new(3).unwrap();
             let mut errs = 0usize;
             let t0 = Instant::now();
@@ -597,7 +626,10 @@ async fn main() {
     // 4. Compare-And-Set (local vs remote)
     if params.run_section("cas") {
         let cas_ops = params.ops / 2;
-        for (label, range_idx) in [("cas local (1-thread)", 0usize), ("cas remote (1-thread)", 1usize)] {
+        for (label, range_idx) in [
+            ("cas local (1-thread)", 0usize),
+            ("cas remote (1-thread)", 1usize),
+        ] {
             let k = key_in_range(range_idx, 999);
             let mut rev = client
                 .put(Uuid::new_v4(), k.clone(), payload.clone())
@@ -632,8 +664,16 @@ async fn main() {
     if params.run_section("scan") {
         let scan_ops = (params.ops / 5).max(20);
         for (label, prefix, expected_rows) in [
-            ("scan 1-range remote (64 keys)", Bytes::from(range_prefix(1)), 64usize),
-            ("scan all-ranges (full table)", Bytes::new(), params.ranges * 64),
+            (
+                "scan 1-range remote (64 keys)",
+                Bytes::from(range_prefix(1)),
+                64usize,
+            ),
+            (
+                "scan all-ranges (full table)",
+                Bytes::new(),
+                params.ranges * 64,
+            ),
         ] {
             let query = Query {
                 table: TABLE,
@@ -712,9 +752,13 @@ async fn main() {
                     for i in 0..per_worker {
                         let r = (w + i) % n_ranges;
                         let s = Instant::now();
-                        if c.put(Uuid::new_v4(), key_in_range(r, 1000 + w * 100 + (i % 16)), val.clone())
-                            .await
-                            .is_err()
+                        if c.put(
+                            Uuid::new_v4(),
+                            key_in_range(r, 1000 + w * 100 + (i % 16)),
+                            val.clone(),
+                        )
+                        .await
+                        .is_err()
                         {
                             errs += 1;
                         }
@@ -733,7 +777,10 @@ async fn main() {
                 }
             }
             print_row(
-                &format!("concurrent put ({}w, {} ranges)", params.concurrency, params.ranges),
+                &format!(
+                    "concurrent put ({}w, {} ranges)",
+                    params.concurrency, params.ranges
+                ),
                 total_ops,
                 total_ops * params.value_bytes,
                 errs,

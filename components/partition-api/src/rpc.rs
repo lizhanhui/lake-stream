@@ -7,6 +7,7 @@ use crate::{
     Assignment, DeadlineSnafu, Key, LocalCursor, Mutation, Page, PageLimit, Query, Record, Result,
     UnavailableSnafu, invalid,
 };
+use bytes::Bytes;
 use ring::hmac;
 use std::{
     sync::Arc,
@@ -101,9 +102,36 @@ impl Auth {
         ctx.sign()
     }
 
+    /// Zero-copy frame assembly: write `[len: u32 BE][hmac: 32B]` directly into the 36 bytes
+    /// immediately preceding `head` in a collapsed FlatBuffers buffer whenever `head >= 36`.
+    pub fn frame_collapsed(&self, mut buf: Vec<u8>, head: usize, request: bool) -> Result<Bytes> {
+        let body = &buf[head..];
+        let limit = if request {
+            REQUEST_LIMIT
+        } else {
+            RESPONSE_LIMIT
+        };
+        if body.is_empty() || body.len() > limit {
+            return Err(invalid("invalid or oversized PS message"));
+        }
+        let body_len = body.len() as u32;
+        let tag = self.sign(body, request);
+        if head >= 36 {
+            let start = head - 36;
+            buf[start..start + 4].copy_from_slice(&body_len.to_be_bytes());
+            buf[start + 4..head].copy_from_slice(tag.as_ref());
+            return Ok(Bytes::from(buf).slice(start..));
+        }
+        let mut frame = Vec::with_capacity(36 + body.len());
+        frame.extend_from_slice(&body_len.to_be_bytes());
+        frame.extend_from_slice(tag.as_ref());
+        frame.extend_from_slice(body);
+        Ok(Bytes::from(frame))
+    }
+
     /// Frame `[len: u32 BE][hmac: 32B][body]` into a single contiguous buffer so multiplexed
     /// writers issue one syscall per frame (or coalesce multiple frames).
-    pub fn frame_raw(&self, body: &[u8], request: bool) -> Result<Vec<u8>> {
+    pub fn frame_raw(&self, body: &[u8], request: bool) -> Result<Bytes> {
         let limit = if request {
             REQUEST_LIMIT
         } else {
@@ -117,17 +145,17 @@ impl Auth {
         frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(tag.as_ref());
         frame.extend_from_slice(body);
-        Ok(frame)
+        Ok(Bytes::from(frame))
     }
 
-    pub fn frame_request(&self, req: &Request) -> Result<Vec<u8>> {
-        let body = ps::encode_request(req);
-        self.frame_raw(&body, true)
+    pub fn frame_request(&self, req: &Request) -> Result<Bytes> {
+        let (buf, head) = ps::encode_request_collapsed(req);
+        self.frame_collapsed(buf, head, true)
     }
 
-    pub fn frame_reply(&self, reply: &Reply) -> Result<Vec<u8>> {
-        let body = ps::encode_reply(reply);
-        self.frame_raw(&body, false)
+    pub fn frame_reply(&self, reply: &Reply) -> Result<Bytes> {
+        let (buf, head) = ps::encode_reply_collapsed(reply);
+        self.frame_collapsed(buf, head, false)
     }
 
     pub async fn send_raw<W: AsyncWrite + Unpin>(
@@ -146,7 +174,7 @@ impl Auth {
         &self,
         io: &mut R,
         request: bool,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Bytes> {
         let mut header = [0u8; 36];
         io.read_exact(&mut header)
             .await
@@ -168,7 +196,7 @@ impl Auth {
         if !ct_eq_32(expected.as_ref(), &header[4..36]) {
             return UnavailableSnafu.fail();
         }
-        Ok(body)
+        Ok(Bytes::from(body))
     }
 
     pub async fn send_request<W: AsyncWrite + Unpin>(
@@ -176,27 +204,27 @@ impl Auth {
         io: &mut W,
         req: &Request,
     ) -> Result<()> {
-        let body = ps::encode_request(req);
-        self.send_raw(io, &body, true).await
+        let frame = self.frame_request(req)?;
+        io.write_all(&frame)
+            .await
+            .map_err(|_| UnavailableSnafu.build())
     }
 
     pub async fn receive_request<R: AsyncRead + Unpin>(&self, io: &mut R) -> Result<Request> {
         let body = self.receive_raw(io, true).await?;
-        ps::decode_request(&body)
+        ps::decode_request_bytes(body)
     }
 
-    pub async fn send_reply<W: AsyncWrite + Unpin>(
-        &self,
-        io: &mut W,
-        reply: &Reply,
-    ) -> Result<()> {
-        let body = ps::encode_reply(reply);
-        self.send_raw(io, &body, false).await
+    pub async fn send_reply<W: AsyncWrite + Unpin>(&self, io: &mut W, reply: &Reply) -> Result<()> {
+        let frame = self.frame_reply(reply)?;
+        io.write_all(&frame)
+            .await
+            .map_err(|_| UnavailableSnafu.build())
     }
 
     pub async fn receive_reply<R: AsyncRead + Unpin>(&self, io: &mut R) -> Result<Reply> {
         let body = self.receive_raw(io, false).await?;
-        ps::decode_reply(&body)
+        ps::decode_reply_bytes(body)
     }
 }
 
@@ -287,6 +315,26 @@ mod tests {
             exchange: req.exchange,
             result: Ok(Response::Revision(6)),
         };
+        // Verify zero-copy prefix headroom (`head >= 36`) and bit-for-bit parity with `frame_raw`.
+        let (req_buf, req_head) = ps::encode_request_collapsed(&req);
+        assert!(
+            req_head >= 36,
+            "expected >=36B leading headroom, got {req_head}"
+        );
+        assert_eq!(
+            auth.frame_request(&req).unwrap(),
+            auth.frame_raw(&req_buf[req_head..], true).unwrap()
+        );
+        let (rep_buf, rep_head) = ps::encode_reply_collapsed(&reply);
+        assert!(
+            rep_head >= 36,
+            "expected >=36B leading headroom, got {rep_head}"
+        );
+        assert_eq!(
+            auth.frame_reply(&reply).unwrap(),
+            auth.frame_raw(&rep_buf[rep_head..], false).unwrap()
+        );
+
         auth.send_reply(&mut server, &reply).await.unwrap();
         let decoded_reply = auth.receive_reply(&mut client).await.unwrap();
         assert_eq!(decoded_reply.exchange, req.exchange);

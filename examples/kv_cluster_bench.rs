@@ -18,7 +18,9 @@ use std::time::{Duration, Instant};
 use broker_kv::{
     Key, Managers, PageLimit, PartitionClient, PartitionId, PartitionKey, Query, RangePartition,
     Scan, TableId,
-    control::{Change, Command, Directory, PartitionSpec, PmControlRequest, PmReply, PmRequest, Server},
+    control::{
+        Change, Command, Directory, PartitionSpec, PmControlRequest, PmReply, PmRequest, Server,
+    },
     fb_codec::pm as pm_codec,
     rpc::Auth,
 };
@@ -26,7 +28,9 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use client::ClusterClient;
 use hdrhistogram::Histogram;
-use partition_server::{GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass};
+use partition_server::{
+    GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -202,7 +206,11 @@ async fn main() {
             let mut parsed_servers = Vec::new();
             for entry in servers.split(',').filter(|s| !s.is_empty()) {
                 let parts: Vec<&str> = entry.split('=').collect();
-                assert_eq!(parts.len(), 3, "server entry must be id=incarnation=host:port");
+                assert_eq!(
+                    parts.len(),
+                    3,
+                    "server entry must be id=incarnation=host:port"
+                );
                 parsed_servers.push(Server {
                     id: parts[0].parse().expect("server id"),
                     incarnation: Uuid::parse_str(parts[1]).expect("incarnation UUID"),
@@ -497,7 +505,16 @@ async fn main() {
             );
             println!(
                 "| {:<34} | {:>7} | {:>9} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>7} | {:>6} |",
-                "Workload", "Ops", "ops/s", "MB/s", "p50 ms", "p95 ms", "p99 ms", "p99.9ms", "max ms", "Err%"
+                "Workload",
+                "Ops",
+                "ops/s",
+                "MB/s",
+                "p50 ms",
+                "p95 ms",
+                "p99 ms",
+                "p99.9ms",
+                "max ms",
+                "Err%"
             );
             println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
 
@@ -527,7 +544,13 @@ async fn main() {
             }
 
             // Ensure 64 keys/range exist for get / multi_get / scan / profile_rw.
-            if wl == "all" || wl == "get" || wl == "multi_get" || wl == "scan" || wl == "concurrent" || wl == "profile_rw" {
+            if wl == "all"
+                || wl == "get"
+                || wl == "multi_get"
+                || wl == "scan"
+                || wl == "concurrent"
+                || wl == "profile_rw"
+            {
                 let mut seed_futs = Vec::new();
                 for r in 0..ranges {
                     let c = client.clone();
@@ -561,7 +584,14 @@ async fn main() {
                         }
                         let _ = h.record(s.elapsed().as_micros() as u64);
                     }
-                    print_row(label, read_ops, read_ops * value_bytes, errs, t0.elapsed(), &h);
+                    print_row(
+                        label,
+                        read_ops,
+                        read_ops * value_bytes,
+                        errs,
+                        t0.elapsed(),
+                        &h,
+                    );
                 }
             }
 
@@ -622,7 +652,11 @@ async fn main() {
             if run_sec("scan") {
                 let scan_ops = (ops / 5).max(30);
                 for (label, prefix, expected) in [
-                    ("scan 1-range tx2 (64 keys)", Bytes::from(range_prefix(1)), 64usize),
+                    (
+                        "scan 1-range tx2 (64 keys)",
+                        Bytes::from(range_prefix(1)),
+                        64usize,
+                    ),
                     ("scan all 6 ranges 3-host", Bytes::new(), ranges * 64),
                 ] {
                     let query = Query {
@@ -795,9 +829,13 @@ async fn main() {
                             let mut errs = 0usize;
                             for i in 0..per_w {
                                 let s = Instant::now();
-                                if c.put(Uuid::new_v4(), key_in_range(1, 5000 + (i % 4)), val.clone())
-                                    .await
-                                    .is_err()
+                                if c.put(
+                                    Uuid::new_v4(),
+                                    key_in_range(1, 5000 + (i % 4)),
+                                    val.clone(),
+                                )
+                                .await
+                                .is_err()
                                 {
                                     errs += 1;
                                 }
