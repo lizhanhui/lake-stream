@@ -831,7 +831,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 delay_secs: 0,
                 message_expiry_secs: None,
                 topic: "m11/orphan".into(),
-                meta: broker_core::record_batch::MqttRecordMeta {
+                meta: broker_core::record_batch::MqttRecordMetadata {
                     qos: 1,
                     ..Default::default()
                 },

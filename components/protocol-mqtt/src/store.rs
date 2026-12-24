@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use broker_core::errors::{BrokerError, DatabaseSnafu, InternalSnafu};
 use broker_core::metadata::{BrokerMetadataStore, is_retryable_mysql_lock_error};
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use bytes::Bytes;
 use common::types::StreamId;
 use snafu::ResultExt;
@@ -80,7 +80,7 @@ pub struct InflightOut {
     pub stream_id: Option<StreamId>,
     pub offset: u64,
     pub topic: String,
-    pub meta: MqttRecordMeta,
+    pub meta: MqttRecordMetadata,
     pub sub_ids: Vec<u32>,
     pub payload: Bytes,
 }
@@ -144,7 +144,7 @@ pub struct NewWill {
     /// Relative Will Message Expiry Interval (seconds) computed from Will publish time (§3.1.3.2.4).
     pub message_expiry_secs: Option<u32>,
     pub topic: String,
-    pub meta: MqttRecordMeta,
+    pub meta: MqttRecordMetadata,
     pub payload: Bytes,
 }
 
@@ -156,7 +156,7 @@ pub struct StoredWill {
     pub delay_secs: u32,
     pub message_expiry_secs: Option<u32>,
     pub topic: String,
-    pub meta: MqttRecordMeta,
+    pub meta: MqttRecordMetadata,
     pub payload: Bytes,
     pub fire_at_ms: Option<u64>,
     pub published: bool,
@@ -1255,7 +1255,7 @@ impl MqttStateStore {
             let metadata_blob: Vec<u8> = row.try_get("metadata_blob").context(DatabaseSnafu {
                 message: "decode inflight.metadata_blob",
             })?;
-            let meta = MqttRecordMeta::decode(&metadata_blob).unwrap_or_default();
+            let meta = MqttRecordMetadata::decode(&metadata_blob).unwrap_or_default();
             let sub_ids_blob: Vec<u8> = row.try_get("sub_ids_blob").context(DatabaseSnafu {
                 message: "decode inflight.sub_ids_blob",
             })?;
@@ -1705,7 +1705,7 @@ impl MqttStateStore {
         let metadata_blob: Vec<u8> = r.try_get("metadata_blob").context(DatabaseSnafu {
             message: "decode will.metadata_blob",
         })?;
-        let Some(meta) = MqttRecordMeta::decode(&metadata_blob) else {
+        let Some(meta) = MqttRecordMetadata::decode(&metadata_blob) else {
             return Ok(None);
         };
         let payload: Vec<u8> = r.try_get("payload").context(DatabaseSnafu {

@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 
 use crate::cluster::BrokerRegistry;
 use crate::errors::BrokerError;
-use crate::record_batch::MqttRecordMeta;
+use crate::record_batch::MqttRecordMetadata;
 
 const MESH_DATA_CONNS_PER_PEER: usize = 2;
 const MESH_DATA_QUEUE_CAP: usize = 4096;
@@ -72,7 +72,7 @@ pub enum MeshMsg {
     DirectPublish {
         topic: String,
         payload: Bytes,
-        meta: MqttRecordMeta,
+        meta: MqttRecordMetadata,
     },
     StreamAdvance {
         stream_id: StreamId,
@@ -103,7 +103,7 @@ pub enum MeshMsg {
         filter: String,
         topic: String,
         payload: Bytes,
-        meta: MqttRecordMeta,
+        meta: MqttRecordMetadata,
         stream_origin: Option<(StreamId, u64)>,
     },
     /// Lightweight cross-broker wakeup for long-polling Kafka `Fetch` consumers (`< 1 ms`).
@@ -326,7 +326,7 @@ impl MeshMsg {
                 let topic = take_str_u16(&mut src)?;
                 let payload = take_bytes_u32(&mut src)?;
                 let meta_raw = take_bytes_u32(&mut src)?;
-                let meta = MqttRecordMeta::decode(&meta_raw)?;
+                let meta = MqttRecordMetadata::decode(&meta_raw)?;
                 Some(MeshMsg::DirectPublish {
                     topic,
                     payload,
@@ -374,7 +374,7 @@ impl MeshMsg {
                 let topic = take_str_u16(&mut src)?;
                 let payload = take_bytes_u32(&mut src)?;
                 let meta_raw = take_bytes_u32(&mut src)?;
-                let meta = MqttRecordMeta::decode(&meta_raw)?;
+                let meta = MqttRecordMetadata::decode(&meta_raw)?;
                 let stream_origin = if flags != 0 {
                     let sid = StreamId(take_u32(&mut src)?);
                     let off = take_u64(&mut src)?;
@@ -781,7 +781,7 @@ mod tests {
             MeshMsg::DirectPublish {
                 topic: "sensors/f1/temp".into(),
                 payload: Bytes::from_static(b"22.5"),
-                meta: MqttRecordMeta {
+                meta: MqttRecordMetadata {
                     qos: 0,
                     retain: false,
                     publisher_client_id: Some("pub-1".into()),
@@ -815,7 +815,7 @@ mod tests {
                 filter: "jobs/#".into(),
                 topic: "jobs/1".into(),
                 payload: Bytes::from_static(b"ok"),
-                meta: MqttRecordMeta::default(),
+                meta: MqttRecordMetadata::default(),
                 stream_origin: Some((StreamId(7), 99)),
             },
             MeshMsg::PartitionHwmAdvance {

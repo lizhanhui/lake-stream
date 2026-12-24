@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use broker_core::BrokerContext;
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use bytes::Bytes;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -61,7 +61,7 @@ async fn publish_sys_snapshot(
         ("$SYS/broker/retained/count", retained_count.to_string()),
     ];
 
-    let meta = MqttRecordMeta {
+    let meta = MqttRecordMetadata {
         qos: 0,
         retain: true,
         ..Default::default()

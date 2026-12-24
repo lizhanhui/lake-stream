@@ -7,7 +7,7 @@ mod tests;
 
 use std::time::Duration;
 
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::Instant;
@@ -348,11 +348,11 @@ impl PublishProperties {
         retain: bool,
         now_ms: u64,
         publisher_client_id: Option<String>,
-    ) -> MqttRecordMeta {
+    ) -> MqttRecordMetadata {
         let expiry_at_ms = self
             .message_expiry_interval
             .map(|secs| now_ms.saturating_add((secs as u64).saturating_mul(1000)));
-        MqttRecordMeta {
+        MqttRecordMetadata {
             qos: qos as u8,
             retain,
             payload_format_indicator: self.payload_format_indicator,
@@ -365,7 +365,7 @@ impl PublishProperties {
         }
     }
 
-    pub fn from_record_meta(meta: &MqttRecordMeta, now_ms: u64) -> Option<Self> {
+    pub fn from_record_meta(meta: &MqttRecordMetadata, now_ms: u64) -> Option<Self> {
         let message_expiry_interval = match meta.expiry_at_ms {
             Some(exp_ms) => {
                 if exp_ms <= now_ms {

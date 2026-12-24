@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use broker_core::errors::BrokerError;
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use common::types::StreamId;
 use log::warn;
@@ -34,7 +34,7 @@ pub(super) async fn acquire_session_lease(
     let will = connect.will.as_ref().map(|w| {
         // MQTT 5.0 §3.1.3.2.4: Keep `expiry_at_ms = None` here and persist relative
         // `message_expiry_secs` so expiry is measured from Will publish time, not CONNECT time!
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: w.qos as u8,
             retain: w.retain,
             payload_format_indicator: w.payload_format_indicator,

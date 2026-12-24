@@ -424,7 +424,7 @@ pub const TOPIC_HEADER_KEY: &str = "__ls_topic";
 
 /// Compact MQTT metadata carried inside `Record.headers["__ls_mqtt"]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MqttRecordMeta {
+pub struct MqttRecordMetadata {
     pub qos: u8,
     pub retain: bool,
     pub payload_format_indicator: Option<u8>,
@@ -437,7 +437,7 @@ pub struct MqttRecordMeta {
     pub publisher_client_id: Option<String>,
 }
 
-impl MqttRecordMeta {
+impl MqttRecordMetadata {
     pub fn encode(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(32);
         buf.put_u8(2); // version = 2 (adds optional trailing publisher_client_id)
@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(decoded[0].1, msg);
         assert_eq!(peek_canonical_topic(&batch), Some("dev-42"));
 
-        let meta = MqttRecordMeta {
+        let meta = MqttRecordMetadata {
             qos: 1,
             retain: true,
             payload_format_indicator: Some(1),
@@ -919,7 +919,7 @@ mod tests {
             publisher_client_id: Some("pub-client-1".to_string()),
         };
         let encoded_meta = meta.encode();
-        assert_eq!(MqttRecordMeta::decode(&encoded_meta), Some(meta));
+        assert_eq!(MqttRecordMetadata::decode(&encoded_meta), Some(meta));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use broker_core::BrokerContext;
 use broker_core::errors::BrokerError;
 use broker_core::mesh::MeshMsg;
 use broker_core::publish::MqttPublishInput;
-use broker_core::record_batch::MqttRecordMeta;
+use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::security::{
     AuditEvent, AuditOutcome, AuthCredentials, AuthExchangeStep, EnhancedAuthSession, Principal,
     ProtocolKind,
@@ -108,7 +108,7 @@ pub struct MqttRuntime {
 pub(super) struct Qos0ForwardJob {
     pub(super) topic: String,
     pub(super) payload: Bytes,
-    pub(super) meta: MqttRecordMeta,
+    pub(super) meta: MqttRecordMetadata,
 }
 
 pub(super) struct RetainedStreamJob {
