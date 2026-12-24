@@ -488,8 +488,8 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     );
     assert!(
         b1.mqtt
-            .state_store()
-            .get_retained("qos2/fault")
+            .retained_store()
+            .get("qos2/fault")
             .await
             .unwrap()
             .is_none(),
@@ -516,8 +516,8 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     assert_eq!(b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1, 1);
     assert!(
         b1.mqtt
-            .state_store()
-            .get_retained("qos2/fault")
+            .retained_store()
+            .get("qos2/fault")
             .await
             .unwrap()
             .is_some()
@@ -737,7 +737,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     use common::types::StreamId;
     use protocol_mqtt::store::{
         DurableSub, InflightIn, InflightOut, InflightStep, NewWill, Qos2DeleteOutcome,
-        Qos2ReserveOutcome,
+        Qos2ReserveOutcome, Qos2Stage,
     };
 
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
@@ -869,6 +869,8 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         stream_id: StreamId(42),
         offset: 99,
         session_epoch: ep1,
+        stage: Qos2Stage::Completed,
+        retain_intent: None,
     };
     assert!(
         store
@@ -879,7 +881,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     // Duplicate reserve returns AlreadyExists and does NOT zero (42, 99).
     assert_eq!(
         store.reserve_qos2_in("m12-client", ep1, 7).await.unwrap(),
-        Qos2ReserveOutcome::AlreadyExists
+        Qos2ReserveOutcome::AlreadyExists(committed_marker)
     );
     assert_eq!(
         store.get_qos2_in("m12-client", 7).await.unwrap(),

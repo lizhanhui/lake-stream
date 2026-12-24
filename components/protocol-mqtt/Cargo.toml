@@ -22,4 +22,11 @@ rustls-pki-types = { workspace = true }
 base64 = { workspace = true }
 sha1 = { workspace = true }
 common = { path = "../common" }
+broker-kv = { path = "../broker-kv" }
 broker-core = { path = "../broker-core" }
+
+[dev-dependencies]
+partition-server = { path = "../partition-server" }
+slatedb-wal = { path = "../slatedb-wal" }
+object_store = { workspace = true }
+async-trait = { workspace = true }

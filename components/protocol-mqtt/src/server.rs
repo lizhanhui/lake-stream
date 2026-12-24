@@ -43,6 +43,7 @@ pub struct MqttServer {
     wss_addr: Option<SocketAddr>,
     ctx: Arc<BrokerContext>,
     store: MqttStateStore,
+    retained: Arc<RetainedStore>,
     owns_context: bool,
     local_subs: Arc<LocalSubTrie>,
     will_coord: Arc<WillCoordinator>,
@@ -113,16 +114,11 @@ impl MqttServer {
 
         let store = MqttStateStore::new(&ctx.store);
         let local_subs = LocalSubTrie::new(ctx.clone());
-        let retained = RetainedStore::new(ctx.clone(), store.clone());
-        retained.hydrate_index().await;
+        let retained = RetainedStore::from_context(&ctx)?;
         let will_coord = WillCoordinator::new(ctx.clone(), store.clone(), retained.clone());
         let active_sessions = Arc::new(ActiveSessions::default());
-        let tailer = StreamTailerManager::new(
-            ctx.clone(),
-            local_subs.clone(),
-            retained.clone(),
-            active_sessions.clone(),
-        );
+        let tailer =
+            StreamTailerManager::new(ctx.clone(), local_subs.clone(), active_sessions.clone());
 
         let mut bg_tasks = Vec::new();
         bg_tasks.push(local_subs.spawn_background(shutdown_rx.clone()));
@@ -131,7 +127,6 @@ impl MqttServer {
         if ctx.config.mqtt_sys_topic_interval_secs > 0 {
             bg_tasks.push(spawn_sys_topic_publisher(
                 ctx.clone(),
-                store.clone(),
                 local_subs.clone(),
                 retained.clone(),
                 ctx.config.mqtt_sys_topic_interval_secs,
@@ -143,7 +138,7 @@ impl MqttServer {
             store: store.clone(),
             ctx: ctx.clone(),
             local_subs: local_subs.clone(),
-            retained,
+            retained: retained.clone(),
             will_coord: will_coord.clone(),
             active_sessions,
         });
@@ -205,6 +200,7 @@ impl MqttServer {
             wss_addr,
             ctx,
             store,
+            retained,
             owns_context: false,
             local_subs,
             will_coord,
@@ -237,6 +233,10 @@ impl MqttServer {
 
     pub fn state_store(&self) -> &MqttStateStore {
         &self.store
+    }
+
+    pub fn retained_store(&self) -> &Arc<RetainedStore> {
+        &self.retained
     }
 
     pub fn local_subs(&self) -> &Arc<LocalSubTrie> {

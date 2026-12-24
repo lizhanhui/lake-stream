@@ -1,5 +1,5 @@
 //! Typed MySQL / OceanBase state store for stateless MQTT sessions, subscriptions, cursors,
-//! QoS 1/2 inflight tracking, Wills, and retained messages.
+//! QoS 1/2 inflight tracking, and Wills.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,11 +11,12 @@ use broker_core::record_batch::MqttRecordMeta;
 use bytes::Bytes;
 use common::types::StreamId;
 use snafu::ResultExt;
-use sqlx::{MySql, MySqlPool, QueryBuilder, Row, Transaction};
+use sqlx::{MySql, MySqlPool, Row, Transaction};
+use uuid::Uuid;
+
+use crate::retained::RetainedIntent;
 
 const MAX_TXN_RETRIES: usize = 8;
-const RETAINED_SCAN_PAGE_SIZE: i64 = 1024;
-const RETAINED_BATCH_GET_CHUNK: usize = 256;
 /// Lease window (ms) granted to an active immediate-Will or due-Will publisher so the periodic
 /// controller sweeper does not concurrently double-publish the same Will message.
 pub(crate) const WILL_PUBLISH_LEASE_MS: u64 = 5_000;
@@ -84,21 +85,46 @@ pub struct InflightOut {
     pub payload: Bytes,
 }
 
-/// Inbound QoS 2 deduplication marker stored in `broker_mqtt_qos2_in`.
+/// Durable progress stage for an inbound QoS 2 exchange in `broker_mqtt_qos2_in`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Qos2Stage {
+    /// Initial reservation before `publish_mqtt`.
+    Reserved = 0,
+    /// `publish_mqtt` committed; retained KV mutation is still pending completion.
+    Published = 1,
+    /// All required effects committed; safe to acknowledge `PUBREC`.
+    Completed = 2,
+}
+
+impl Qos2Stage {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Reserved,
+            1 => Self::Published,
+            _ => Self::Completed,
+        }
+    }
+}
+
+/// Inbound QoS 2 deduplication & durable retained-intent marker stored in `broker_mqtt_qos2_in`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InflightIn {
     pub stream_id: StreamId,
     pub offset: u64,
     pub session_epoch: u64,
+    pub stage: Qos2Stage,
+    pub retain_intent: Option<RetainedIntent>,
 }
 
 /// Outcome of atomic epoch-fenced QoS 2 inbound reservation (`MQTT-012`, `MQTT-013`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qos2ReserveOutcome {
-    /// Fresh marker inserted; caller owns this `packet_id` and should append to LakeStream.
+    /// Fresh marker inserted at `Qos2Stage::Reserved`; caller owns this `packet_id`.
     Reserved,
-    /// Marker already exists (`1062` duplicate key); caller must NOT append again.
-    AlreadyExists,
+    /// Marker already exists (`1062` duplicate key); caller inspects `stage` & `retain_intent`
+    /// to resume an incomplete retained update or ACK a completed exchange without re-appending.
+    AlreadyExists(InflightIn),
     /// Session lease was superseded by a newer `session_epoch`; caller must abort.
     EpochMismatch,
 }
@@ -133,15 +159,8 @@ pub struct StoredWill {
     pub meta: MqttRecordMeta,
     pub payload: Bytes,
     pub fire_at_ms: Option<u64>,
-}
-
-/// Persisted retained message loaded from `broker_mqtt_retained`.
-#[derive(Debug, Clone)]
-pub struct StoredRetained {
-    pub topic: String,
-    pub timestamp_ms: u64,
-    pub meta: MqttRecordMeta,
-    pub payload: Bytes,
+    pub published: bool,
+    pub retain_intent: Option<RetainedIntent>,
 }
 
 /// Outcome returned by [`MqttStateStore::acquire_session_lease`].
@@ -391,8 +410,9 @@ impl MqttStateStore {
             sqlx::query(
                 "INSERT INTO broker_mqtt_will \
                  (client_id, session_epoch, delay_secs, message_expiry_secs, topic, \
-                  metadata_blob, payload, fire_at_ms) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL) \
+                  metadata_blob, payload, fire_at_ms, published, \
+                  retain_op_id, retain_publish_ms, retain_observed_rev) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL) \
                  ON DUPLICATE KEY UPDATE \
                  session_epoch = VALUES(session_epoch), \
                  delay_secs = VALUES(delay_secs), \
@@ -400,7 +420,11 @@ impl MqttStateStore {
                  topic = VALUES(topic), \
                  metadata_blob = VALUES(metadata_blob), \
                  payload = VALUES(payload), \
-                 fire_at_ms = NULL",
+                 fire_at_ms = NULL, \
+                 published = 0, \
+                 retain_op_id = NULL, \
+                 retain_publish_ms = NULL, \
+                 retain_observed_rev = NULL",
             )
             .bind(cid)
             .bind(new_epoch)
@@ -1351,7 +1375,8 @@ impl MqttStateStore {
         packet_id: u16,
     ) -> Result<Option<InflightIn>, BrokerError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_offset, session_epoch \
+            "SELECT stream_id, stream_offset, session_epoch, stage, \
+                    retain_op_id, retain_timestamp_ms, retain_observed_rev \
              FROM broker_mqtt_qos2_in WHERE client_id = ? AND packet_id = ?",
         )
         .bind(client_id.as_bytes())
@@ -1362,22 +1387,7 @@ impl MqttStateStore {
             message: "get broker_mqtt_qos2_in",
         })?;
         match row {
-            Some(r) => {
-                let sid: u32 = r.try_get("stream_id").context(DatabaseSnafu {
-                    message: "decode qos2_in.stream_id",
-                })?;
-                let offset: u64 = r.try_get("stream_offset").context(DatabaseSnafu {
-                    message: "decode qos2_in.stream_offset",
-                })?;
-                let session_epoch: u64 = r.try_get("session_epoch").context(DatabaseSnafu {
-                    message: "decode qos2_in.session_epoch",
-                })?;
-                Ok(Some(InflightIn {
-                    stream_id: StreamId(sid),
-                    offset,
-                    session_epoch,
-                }))
-            }
+            Some(r) => Ok(Some(decode_qos2_in_row(&r)?)),
             None => Ok(None),
         }
     }
@@ -1408,8 +1418,9 @@ impl MqttStateStore {
             }
             let res = sqlx::query(
                 "INSERT INTO broker_mqtt_qos2_in \
-                 (client_id, packet_id, stream_id, stream_offset, session_epoch) \
-                 VALUES (?, ?, 0, 0, ?)",
+                 (client_id, packet_id, stream_id, stream_offset, session_epoch, stage, \
+                  retain_op_id, retain_timestamp_ms, retain_observed_rev) \
+                 VALUES (?, ?, 0, 0, ?, 0, NULL, NULL, NULL)",
             )
             .bind(cid)
             .bind(packet_id)
@@ -1425,8 +1436,26 @@ impl MqttStateStore {
                     Ok(Qos2ReserveOutcome::Reserved)
                 }
                 Err(e) if is_duplicate_key_sqlx_error(&e) => {
+                    let row = sqlx::query(
+                        "SELECT stream_id, stream_offset, session_epoch, stage, \
+                                retain_op_id, retain_timestamp_ms, retain_observed_rev \
+                         FROM broker_mqtt_qos2_in WHERE client_id = ? AND packet_id = ?",
+                    )
+                    .bind(cid)
+                    .bind(packet_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .context(DatabaseSnafu {
+                        message: "load existing broker_mqtt_qos2_in",
+                    })?;
                     let _ = tx.rollback().await;
-                    Ok(Qos2ReserveOutcome::AlreadyExists)
+                    let Some(r) = row else {
+                        return InternalSnafu {
+                            message: "broker_mqtt_qos2_in vanished after duplicate key",
+                        }
+                        .fail();
+                    };
+                    Ok(Qos2ReserveOutcome::AlreadyExists(decode_qos2_in_row(&r)?))
                 }
                 Err(e) => Err(BrokerError::Database {
                     message: "insert pending broker_mqtt_qos2_in".to_string(),
@@ -1438,7 +1467,8 @@ impl MqttStateStore {
         .await
     }
 
-    /// Epoch-fenced update of a reserved QoS 2 marker after `publish_mqtt` succeeds (`MQTT-012`).
+    /// Epoch-fenced update of a reserved QoS 2 marker after `publish_mqtt` succeeds (`MQTT-012`),
+    /// persisting both the progress `stage` and any durable [`RetainedIntent`].
     /// Checks `rows_affected()` and reconciles by re-inserting if the row disappeared while this
     /// session still owns the lease. Returns `Ok(false)` if the session was taken over.
     pub async fn commit_qos2_in(
@@ -1448,6 +1478,9 @@ impl MqttStateStore {
         packet_id: u16,
         marker: InflightIn,
     ) -> Result<bool, BrokerError> {
+        let op_bytes = marker.retain_intent.map(|i| i.op_id.as_bytes().to_vec());
+        let ts_ms = marker.retain_intent.map(|i| i.timestamp_ms);
+        let obs_rev = marker.retain_intent.map(|i| i.observed_rev);
         retry_lock_txn(client_id, "commit_qos2_in", || async {
             let cid = client_id.as_bytes();
             let mut tx = self.pool.begin().await.context(DatabaseSnafu {
@@ -1459,12 +1492,17 @@ impl MqttStateStore {
             }
             let res = sqlx::query(
                 "UPDATE broker_mqtt_qos2_in \
-                 SET stream_id = ?, stream_offset = ?, session_epoch = ? \
+                 SET stream_id = ?, stream_offset = ?, session_epoch = ?, stage = ?, \
+                     retain_op_id = ?, retain_timestamp_ms = ?, retain_observed_rev = ? \
                  WHERE client_id = ? AND packet_id = ?",
             )
             .bind(marker.stream_id.0)
             .bind(marker.offset)
             .bind(marker.session_epoch)
+            .bind(marker.stage as u8)
+            .bind(op_bytes.as_deref())
+            .bind(ts_ms)
+            .bind(obs_rev)
             .bind(cid)
             .bind(packet_id)
             .execute(&mut *tx)
@@ -1477,17 +1515,25 @@ impl MqttStateStore {
                 // the dedup record before replying PUBREC since the append already committed.
                 sqlx::query(
                     "INSERT INTO broker_mqtt_qos2_in \
-                     (client_id, packet_id, stream_id, stream_offset, session_epoch) \
-                     VALUES (?, ?, ?, ?, ?) \
+                     (client_id, packet_id, stream_id, stream_offset, session_epoch, stage, \
+                      retain_op_id, retain_timestamp_ms, retain_observed_rev) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
                      ON DUPLICATE KEY UPDATE \
                      stream_id = VALUES(stream_id), stream_offset = VALUES(stream_offset), \
-                     session_epoch = VALUES(session_epoch)",
+                     session_epoch = VALUES(session_epoch), stage = VALUES(stage), \
+                     retain_op_id = VALUES(retain_op_id), \
+                     retain_timestamp_ms = VALUES(retain_timestamp_ms), \
+                     retain_observed_rev = VALUES(retain_observed_rev)",
                 )
                 .bind(cid)
                 .bind(packet_id)
                 .bind(marker.stream_id.0)
                 .bind(marker.offset)
                 .bind(marker.session_epoch)
+                .bind(marker.stage as u8)
+                .bind(op_bytes.as_deref())
+                .bind(ts_ms)
+                .bind(obs_rev)
                 .execute(&mut *tx)
                 .await
                 .context(DatabaseSnafu {
@@ -1496,6 +1542,86 @@ impl MqttStateStore {
             }
             tx.commit().await.context(DatabaseSnafu {
                 message: "commit commit_qos2_in txn",
+            })?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Epoch-fenced transition of an inbound QoS 2 marker to `Qos2Stage::Completed` once both
+    /// stream append and retained KV mutation (if any) have durably completed.
+    pub async fn complete_qos2_in(
+        &self,
+        client_id: &str,
+        session_epoch: u64,
+        packet_id: u16,
+    ) -> Result<bool, BrokerError> {
+        retry_lock_txn(client_id, "complete_qos2_in", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin complete_qos2_in txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE broker_mqtt_qos2_in SET stage = ? \
+                 WHERE client_id = ? AND packet_id = ?",
+            )
+            .bind(Qos2Stage::Completed as u8)
+            .bind(cid)
+            .bind(packet_id)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "complete broker_mqtt_qos2_in stage",
+            })?;
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit complete_qos2_in txn",
+            })?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Epoch-fenced update of the durable [`RetainedIntent`] on an in-flight QoS 2 row
+    /// (used when refreshing `op_id` + `observed_rev` after a fresh-attempt concurrent conflict).
+    pub async fn update_qos2_retain_intent(
+        &self,
+        client_id: &str,
+        session_epoch: u64,
+        packet_id: u16,
+        intent: RetainedIntent,
+    ) -> Result<bool, BrokerError> {
+        let op_bytes = intent.op_id.as_bytes().to_vec();
+        retry_lock_txn(client_id, "update_qos2_retain_intent", || async {
+            let cid = client_id.as_bytes();
+            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
+                message: "begin update_qos2_retain_intent txn",
+            })?;
+            if !verify_session_epoch_locked(&mut tx, cid, session_epoch).await? {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            sqlx::query(
+                "UPDATE broker_mqtt_qos2_in \
+                 SET stage = ?, retain_op_id = ?, retain_timestamp_ms = ?, retain_observed_rev = ? \
+                 WHERE client_id = ? AND packet_id = ?",
+            )
+            .bind(Qos2Stage::Published as u8)
+            .bind(op_bytes.as_slice())
+            .bind(intent.timestamp_ms)
+            .bind(intent.observed_rev)
+            .bind(cid)
+            .bind(packet_id)
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "update broker_mqtt_qos2_in retain intent",
+            })?;
+            tx.commit().await.context(DatabaseSnafu {
+                message: "commit update_qos2_retain_intent txn",
             })?;
             Ok(true)
         })
@@ -1547,7 +1673,8 @@ impl MqttStateStore {
     pub async fn load_will(&self, client_id: &str) -> Result<Option<StoredWill>, BrokerError> {
         let row = sqlx::query(
             "SELECT session_epoch, delay_secs, message_expiry_secs, topic, metadata_blob, \
-                    payload, fire_at_ms \
+                    payload, fire_at_ms, published, \
+                    retain_op_id, retain_publish_ms, retain_observed_rev \
              FROM broker_mqtt_will WHERE client_id = ?",
         )
         .bind(client_id.as_bytes())
@@ -1587,6 +1714,25 @@ impl MqttStateStore {
         let fire_at_ms: Option<u64> = r.try_get("fire_at_ms").context(DatabaseSnafu {
             message: "decode will.fire_at_ms",
         })?;
+        let published: i8 = r.try_get("published").context(DatabaseSnafu {
+            message: "decode will.published",
+        })?;
+        let retain_op_id: Option<Vec<u8>> = r.try_get("retain_op_id").context(DatabaseSnafu {
+            message: "decode will.retain_op_id",
+        })?;
+        let retain_publish_ms: Option<u64> =
+            r.try_get("retain_publish_ms").context(DatabaseSnafu {
+                message: "decode will.retain_publish_ms",
+            })?;
+        let retain_observed_rev: Option<u64> =
+            r.try_get("retain_observed_rev").context(DatabaseSnafu {
+                message: "decode will.retain_observed_rev",
+            })?;
+        let retain_intent = decode_retain_intent(
+            retain_op_id.as_deref(),
+            retain_publish_ms,
+            retain_observed_rev,
+        );
         Ok(Some(StoredWill {
             client_id: client_id.to_string(),
             session_epoch,
@@ -1596,7 +1742,61 @@ impl MqttStateStore {
             meta,
             payload: Bytes::from(payload),
             fire_at_ms,
+            published: published != 0,
+            retain_intent,
         }))
+    }
+
+    /// Persist a durable [`RetainedIntent`] onto a scheduled Will fenced by `session_epoch`.
+    /// When `overwrite` is `false`, only sets the intent if `retain_op_id IS NULL`.
+    pub async fn persist_will_retain_intent(
+        &self,
+        client_id: &str,
+        expected_epoch: u64,
+        intent: RetainedIntent,
+        overwrite: bool,
+    ) -> Result<bool, BrokerError> {
+        let sql = if overwrite {
+            "UPDATE broker_mqtt_will \
+             SET retain_op_id = ?, retain_publish_ms = ?, retain_observed_rev = ? \
+             WHERE client_id = ? AND session_epoch = ?"
+        } else {
+            "UPDATE broker_mqtt_will \
+             SET retain_op_id = ?, retain_publish_ms = ?, retain_observed_rev = ? \
+             WHERE client_id = ? AND session_epoch = ? AND retain_op_id IS NULL"
+        };
+        let res = sqlx::query(sql)
+            .bind(intent.op_id.as_bytes().as_slice())
+            .bind(intent.timestamp_ms)
+            .bind(intent.observed_rev)
+            .bind(client_id.as_bytes())
+            .bind(expected_epoch)
+            .execute(&self.pool)
+            .await
+            .context(DatabaseSnafu {
+                message: "persist broker_mqtt_will retain intent",
+            })?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Mark a Will's stream publication complete so retries only reconcile its retained KV step.
+    pub async fn mark_will_published(
+        &self,
+        client_id: &str,
+        expected_epoch: u64,
+    ) -> Result<bool, BrokerError> {
+        let res = sqlx::query(
+            "UPDATE broker_mqtt_will SET published = 1 \
+             WHERE client_id = ? AND session_epoch = ?",
+        )
+        .bind(client_id.as_bytes())
+        .bind(expected_epoch)
+        .execute(&self.pool)
+        .await
+        .context(DatabaseSnafu {
+            message: "mark broker_mqtt_will published",
+        })?;
+        Ok(res.rows_affected() > 0)
     }
 
     /// Delete `broker_mqtt_will` ONLY if `session_epoch` matches `expected_epoch`.
@@ -1672,299 +1872,6 @@ impl MqttStateStore {
             })?;
             if let Ok(cid) = String::from_utf8(bytes) {
                 out.push((cid, epoch));
-            }
-        }
-        Ok(out)
-    }
-
-    // -------------------------------------------------------------------------
-    // Retained Messages
-    // -------------------------------------------------------------------------
-
-    pub async fn put_retained(
-        &self,
-        topic: &str,
-        timestamp_ms: u64,
-        meta: &MqttRecordMeta,
-        payload: &[u8],
-    ) -> Result<(), BrokerError> {
-        let is_dollar = u8::from(topic.starts_with('$'));
-        let metadata_blob = meta.encode();
-        sqlx::query(
-            "INSERT INTO broker_mqtt_retained \
-             (is_dollar, topic, timestamp_ms, expiry_at_ms, metadata_blob, payload) \
-             VALUES (?, ?, ?, ?, ?, ?) \
-             ON DUPLICATE KEY UPDATE \
-             timestamp_ms = VALUES(timestamp_ms), \
-             expiry_at_ms = VALUES(expiry_at_ms), \
-             metadata_blob = VALUES(metadata_blob), \
-             payload = VALUES(payload)",
-        )
-        .bind(is_dollar)
-        .bind(topic.as_bytes())
-        .bind(timestamp_ms)
-        .bind(meta.expiry_at_ms)
-        .bind(metadata_blob.as_ref())
-        .bind(payload)
-        .execute(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "upsert broker_mqtt_retained",
-        })?;
-        Ok(())
-    }
-
-    pub async fn count_retained(&self) -> Result<u64, BrokerError> {
-        let row = sqlx::query("SELECT COUNT(*) AS cnt FROM broker_mqtt_retained")
-            .fetch_one(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "count broker_mqtt_retained",
-            })?;
-        let cnt: i64 = row.try_get("cnt").context(DatabaseSnafu {
-            message: "decode retained count",
-        })?;
-        Ok(cnt.max(0) as u64)
-    }
-
-    pub async fn delete_retained(&self, topic: &str) -> Result<(), BrokerError> {
-        let is_dollar = u8::from(topic.starts_with('$'));
-        sqlx::query("DELETE FROM broker_mqtt_retained WHERE is_dollar = ? AND topic = ?")
-            .bind(is_dollar)
-            .bind(topic.as_bytes())
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "delete broker_mqtt_retained",
-            })?;
-        Ok(())
-    }
-
-    pub async fn get_retained(&self, topic: &str) -> Result<Option<StoredRetained>, BrokerError> {
-        let is_dollar = u8::from(topic.starts_with('$'));
-        let row = sqlx::query(
-            "SELECT topic, timestamp_ms, metadata_blob, payload \
-             FROM broker_mqtt_retained WHERE is_dollar = ? AND topic = ?",
-        )
-        .bind(is_dollar)
-        .bind(topic.as_bytes())
-        .fetch_optional(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "get broker_mqtt_retained",
-        })?;
-        match row {
-            Some(r) => decode_retained_row(&r),
-            None => Ok(None),
-        }
-    }
-
-    pub async fn list_retained_topics(&self) -> Result<Vec<String>, BrokerError> {
-        let mut all = Vec::new();
-        for is_dollar in [0u8, 1u8] {
-            let mut last_topic: Option<Vec<u8>> = None;
-            loop {
-                let rows = if let Some(ref last) = last_topic {
-                    sqlx::query(
-                        "SELECT topic FROM broker_mqtt_retained \
-                         WHERE is_dollar = ? AND topic > ? \
-                         ORDER BY topic ASC LIMIT ?",
-                    )
-                    .bind(is_dollar)
-                    .bind(last.as_slice())
-                    .bind(RETAINED_SCAN_PAGE_SIZE)
-                    .fetch_all(&self.pool)
-                    .await
-                    .context(DatabaseSnafu {
-                        message: "paginate retained topics",
-                    })?
-                } else {
-                    sqlx::query(
-                        "SELECT topic FROM broker_mqtt_retained \
-                         WHERE is_dollar = ? \
-                         ORDER BY topic ASC LIMIT ?",
-                    )
-                    .bind(is_dollar)
-                    .bind(RETAINED_SCAN_PAGE_SIZE)
-                    .fetch_all(&self.pool)
-                    .await
-                    .context(DatabaseSnafu {
-                        message: "list retained topics",
-                    })?
-                };
-                let count = rows.len() as i64;
-                if count == 0 {
-                    break;
-                }
-                for row in rows {
-                    let bytes: Vec<u8> = row.try_get("topic").context(DatabaseSnafu {
-                        message: "decode retained.topic",
-                    })?;
-                    if let Ok(s) = String::from_utf8(bytes.clone()) {
-                        all.push(s);
-                    }
-                    last_topic = Some(bytes);
-                }
-                if count < RETAINED_SCAN_PAGE_SIZE {
-                    break;
-                }
-            }
-        }
-        Ok(all)
-    }
-
-    /// Paginated lexicographic prefix scan over `broker_mqtt_retained` with no hard count cap.
-    pub async fn scan_retained_prefix(
-        &self,
-        is_dollar: bool,
-        prefix: &[u8],
-    ) -> Result<Vec<StoredRetained>, BrokerError> {
-        let dollar_flag = u8::from(is_dollar);
-        let upper = if prefix.is_empty() {
-            None
-        } else {
-            prefix_end_bytes(prefix)
-        };
-        let mut last_topic: Option<Vec<u8>> = None;
-        let mut out = Vec::new();
-
-        loop {
-            let rows = match (&last_topic, &upper) {
-                (None, None) => {
-                    if prefix.is_empty() {
-                        sqlx::query(
-                            "SELECT topic, timestamp_ms, metadata_blob, payload \
-                             FROM broker_mqtt_retained \
-                             WHERE is_dollar = ? \
-                             ORDER BY topic ASC LIMIT ?",
-                        )
-                        .bind(dollar_flag)
-                        .bind(RETAINED_SCAN_PAGE_SIZE)
-                        .fetch_all(&self.pool)
-                        .await
-                    } else {
-                        sqlx::query(
-                            "SELECT topic, timestamp_ms, metadata_blob, payload \
-                             FROM broker_mqtt_retained \
-                             WHERE is_dollar = ? AND topic >= ? \
-                             ORDER BY topic ASC LIMIT ?",
-                        )
-                        .bind(dollar_flag)
-                        .bind(prefix)
-                        .bind(RETAINED_SCAN_PAGE_SIZE)
-                        .fetch_all(&self.pool)
-                        .await
-                    }
-                }
-                (None, Some(hi)) => {
-                    sqlx::query(
-                        "SELECT topic, timestamp_ms, metadata_blob, payload \
-                         FROM broker_mqtt_retained \
-                         WHERE is_dollar = ? AND topic >= ? AND topic < ? \
-                         ORDER BY topic ASC LIMIT ?",
-                    )
-                    .bind(dollar_flag)
-                    .bind(prefix)
-                    .bind(hi.as_slice())
-                    .bind(RETAINED_SCAN_PAGE_SIZE)
-                    .fetch_all(&self.pool)
-                    .await
-                }
-                (Some(last), None) => {
-                    sqlx::query(
-                        "SELECT topic, timestamp_ms, metadata_blob, payload \
-                         FROM broker_mqtt_retained \
-                         WHERE is_dollar = ? AND topic > ? \
-                         ORDER BY topic ASC LIMIT ?",
-                    )
-                    .bind(dollar_flag)
-                    .bind(last.as_slice())
-                    .bind(RETAINED_SCAN_PAGE_SIZE)
-                    .fetch_all(&self.pool)
-                    .await
-                }
-                (Some(last), Some(hi)) => {
-                    sqlx::query(
-                        "SELECT topic, timestamp_ms, metadata_blob, payload \
-                         FROM broker_mqtt_retained \
-                         WHERE is_dollar = ? AND topic > ? AND topic < ? \
-                         ORDER BY topic ASC LIMIT ?",
-                    )
-                    .bind(dollar_flag)
-                    .bind(last.as_slice())
-                    .bind(hi.as_slice())
-                    .bind(RETAINED_SCAN_PAGE_SIZE)
-                    .fetch_all(&self.pool)
-                    .await
-                }
-            }
-            .context(DatabaseSnafu {
-                message: "scan broker_mqtt_retained prefix",
-            })?;
-
-            let count = rows.len() as i64;
-            if count == 0 {
-                break;
-            }
-            for row in rows {
-                let raw_topic: Vec<u8> = row.try_get("topic").context(DatabaseSnafu {
-                    message: "decode retained.topic",
-                })?;
-                last_topic = Some(raw_topic);
-                if let Some(rec) = decode_retained_row(&row)? {
-                    out.push(rec);
-                }
-            }
-            if count < RETAINED_SCAN_PAGE_SIZE {
-                break;
-            }
-        }
-        Ok(out)
-    }
-
-    pub async fn batch_get_retained(
-        &self,
-        topics: &[String],
-    ) -> Result<Vec<StoredRetained>, BrokerError> {
-        if topics.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut norm: Vec<&str> = Vec::new();
-        let mut dollar: Vec<&str> = Vec::new();
-        for t in topics {
-            if t.starts_with('$') {
-                dollar.push(t.as_str());
-            } else {
-                norm.push(t.as_str());
-            }
-        }
-        let mut out = Vec::with_capacity(topics.len());
-        for (is_dollar, list) in [(0u8, norm), (1u8, dollar)] {
-            for chunk in list.chunks(RETAINED_BATCH_GET_CHUNK) {
-                let mut qb: QueryBuilder<sqlx::MySql> = QueryBuilder::new(
-                    "SELECT topic, timestamp_ms, metadata_blob, payload \
-                     FROM broker_mqtt_retained WHERE is_dollar = ",
-                );
-                qb.push_bind(is_dollar);
-                qb.push(" AND topic IN (");
-                let mut sep = qb.separated(", ");
-                for t in chunk {
-                    sep.push_bind(t.as_bytes());
-                }
-                sep.push_unseparated(")");
-                let rows = qb
-                    .build()
-                    .persistent(false)
-                    .fetch_all(&self.pool)
-                    .await
-                    .context(DatabaseSnafu {
-                        message: "batch get broker_mqtt_retained",
-                    })?;
-                for row in rows {
-                    if let Some(rec) = decode_retained_row(&row)? {
-                        out.push(rec);
-                    }
-                }
             }
         }
         Ok(out)
@@ -2099,43 +2006,55 @@ fn decode_session_row(row: &sqlx::mysql::MySqlRow) -> Result<SessionLease, Broke
     })
 }
 
-fn decode_retained_row(row: &sqlx::mysql::MySqlRow) -> Result<Option<StoredRetained>, BrokerError> {
-    let topic_bytes: Vec<u8> = row.try_get("topic").context(DatabaseSnafu {
-        message: "decode retained.topic",
-    })?;
-    let Ok(topic) = String::from_utf8(topic_bytes) else {
-        return Ok(None);
-    };
-    let timestamp_ms: u64 = row.try_get("timestamp_ms").context(DatabaseSnafu {
-        message: "decode retained.timestamp_ms",
-    })?;
-    let metadata_blob: Vec<u8> = row.try_get("metadata_blob").context(DatabaseSnafu {
-        message: "decode retained.metadata_blob",
-    })?;
-    let Some(meta) = MqttRecordMeta::decode(&metadata_blob) else {
-        return Ok(None);
-    };
-    let payload: Vec<u8> = row.try_get("payload").context(DatabaseSnafu {
-        message: "decode retained.payload",
-    })?;
-    Ok(Some(StoredRetained {
-        topic,
-        timestamp_ms,
-        meta,
-        payload: Bytes::from(payload),
-    }))
+fn decode_retain_intent(
+    op_bytes: Option<&[u8]>,
+    timestamp_ms: Option<u64>,
+    observed_rev: Option<u64>,
+) -> Option<RetainedIntent> {
+    let raw = op_bytes?;
+    let op_id = Uuid::from_slice(raw).ok()?;
+    Some(RetainedIntent {
+        op_id,
+        timestamp_ms: timestamp_ms?,
+        observed_rev: observed_rev?,
+    })
 }
 
-/// Compute the exclusive upper bound for a binary prefix scan (lexicographic `+1`).
-pub(crate) fn prefix_end_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut end = prefix.to_vec();
-    while let Some(last) = end.pop() {
-        if last < 0xFF {
-            end.push(last + 1);
-            return Some(end);
-        }
-    }
-    None
+fn decode_qos2_in_row(r: &sqlx::mysql::MySqlRow) -> Result<InflightIn, BrokerError> {
+    let sid: u32 = r.try_get("stream_id").context(DatabaseSnafu {
+        message: "decode qos2_in.stream_id",
+    })?;
+    let offset: u64 = r.try_get("stream_offset").context(DatabaseSnafu {
+        message: "decode qos2_in.stream_offset",
+    })?;
+    let session_epoch: u64 = r.try_get("session_epoch").context(DatabaseSnafu {
+        message: "decode qos2_in.session_epoch",
+    })?;
+    let stage_raw: u8 = r.try_get("stage").context(DatabaseSnafu {
+        message: "decode qos2_in.stage",
+    })?;
+    let retain_op_id: Option<Vec<u8>> = r.try_get("retain_op_id").context(DatabaseSnafu {
+        message: "decode qos2_in.retain_op_id",
+    })?;
+    let retain_timestamp_ms: Option<u64> =
+        r.try_get("retain_timestamp_ms").context(DatabaseSnafu {
+            message: "decode qos2_in.retain_timestamp_ms",
+        })?;
+    let retain_observed_rev: Option<u64> =
+        r.try_get("retain_observed_rev").context(DatabaseSnafu {
+            message: "decode qos2_in.retain_observed_rev",
+        })?;
+    Ok(InflightIn {
+        stream_id: StreamId(sid),
+        offset,
+        session_epoch,
+        stage: Qos2Stage::from_u8(stage_raw),
+        retain_intent: decode_retain_intent(
+            retain_op_id.as_deref(),
+            retain_timestamp_ms,
+            retain_observed_rev,
+        ),
+    })
 }
 
 fn encode_sub_ids(ids: &[u32]) -> Vec<u8> {
@@ -2152,16 +2071,4 @@ fn decode_sub_ids(raw: &[u8]) -> Vec<u32> {
         .iter()
         .map(|&c| u32::from_be_bytes(c))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn prefix_end_bytes_handles_normal_and_overflow() {
-        assert_eq!(prefix_end_bytes(b"sensors/"), Some(b"sensors0".to_vec()));
-        assert_eq!(prefix_end_bytes(&[0x61, 0xFF]), Some(vec![0x62]));
-        assert_eq!(prefix_end_bytes(&[0xFF, 0xFF]), None);
-    }
 }

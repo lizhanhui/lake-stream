@@ -23,6 +23,23 @@ pub fn encode(value: &Bytes, revision: u64, expiry: Option<u64>) -> Bytes {
     b.extend_from_slice(value);
     b.freeze()
 }
+pub fn decode_revision(b: &Bytes) -> Result<u64> {
+    if b.len() < VALUE_HEADER || b[0] != 1 {
+        return CorruptSnafu {
+            reason: "unknown or truncated value",
+        }
+        .fail();
+    }
+    let revision = u64::from_be_bytes(b[1..9].try_into().unwrap());
+    if revision == 0 {
+        return CorruptSnafu {
+            reason: "zero revision",
+        }
+        .fail();
+    }
+    Ok(revision)
+}
+
 pub fn decode(mut b: Bytes, now: u64) -> Result<Option<Record>> {
     if b.len() < VALUE_HEADER || b.get_u8() != 1 {
         return CorruptSnafu {
