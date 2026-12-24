@@ -229,7 +229,7 @@ table PartitionSpec {
     range: RangePartition;
     generation: [ubyte]; // 16-byte UUID
     binding: string;
-    managed_failover: bool = false;
+    managed_failover: bool = true;
 }
 
 table WalFenceEvidenceInfo {

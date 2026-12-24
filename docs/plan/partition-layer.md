@@ -591,12 +591,12 @@ and LakeStream plans larger extent / `RecordBatch` capacity); oversized retained
   - 4-way hot-topic contention (1 KiB): `387.2 ops/s`, `p50 = 9.47 ms`; 64 KiB / 128 KiB remote
     writes: `p50 = 5.14 / 6.95 ms`, `p99 < 10 ms`.
 - **Recovery procedure & production limits:** Planned moves use `Change::BeginMove` (drain + L0
-  flush -> `Release` -> `Claim` -> WAL seal + replay -> `Ready`). For **legacy generations**
-  (`managed_failover = false`), abrupt PS failure still requires external isolation of both stores
-  followed by explicit `Change::ConfirmIsolation`. For **managed generations**
-  (`managed_failover = true` + `[failover] enabled = true` in `conf/partition-manager.toml`), PM
-  automatically recovers ranges without manual `ConfirmIsolation` using pre-open two-store fencing
-  (see [`automatic-ps-failover.md`](automatic-ps-failover.md)):
+  flush -> `Release` -> `Claim` -> WAL seal + replay -> `Ready`). **Automatic PS failover** is
+  enabled by default (`[failover] enabled = true` in `conf/partition-manager.toml` and
+  `PartitionSpec::managed_failover = true`) so PM automatically recovers ranges on `JournalS3` or
+  intact `S3` without manual `ConfirmIsolation` using pre-open two-store fencing (see
+  [`automatic-ps-failover.md`](automatic-ps-failover.md)); legacy or opted-out generations
+  (`managed_failover = false`) retain manual `Change::ConfirmIsolation`:
   - **Protocol & WAL fencing:** PM persists a strictly increasing single-use `u64` `writer_token`
     and monotonic `recovery_floor` per generation (`BeginFailover` -> `grant_expiry_wait_ms` wait ->
     `GrantFencing` (`Exclusion::AutoFencing`) -> `Claim` -> SM `FenceWalWriter` compare-and-advance

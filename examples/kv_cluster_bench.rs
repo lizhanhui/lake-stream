@@ -242,7 +242,7 @@ async fn main() {
                     },
                     generation: Uuid::new_v4(),
                     binding,
-                    managed_failover: false,
+                    managed_failover: true,
                 });
             }
             pm_execute(
