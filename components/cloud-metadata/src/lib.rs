@@ -22,7 +22,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
-use snafu::Snafu;
+use snafu::{Location, Snafu};
+use snafu_virtstack::stack_trace_debug;
 
 use crate::providers::{
     AliyunProvider, AwsProvider, AzureProvider, GcpProvider, TencentCloudProvider,
@@ -33,21 +34,38 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 /// Default request timeout for IMDS HTTP exchanges.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(1000);
 
-/// Errors returned by cloud metadata providers.
-#[derive(Debug, Snafu)]
+/// Errors returned by cloud metadata providers with SNAFU virtual stack traces.
+#[derive(Snafu)]
 #[snafu(visibility(pub(crate)))]
+#[stack_trace_debug]
 pub enum MetadataError {
     #[snafu(display("IMDS HTTP error: {message}"))]
-    Http { message: String },
+    Http {
+        message: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("IMDS timeout: {message}"))]
-    Timeout { message: String },
+    Timeout {
+        message: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("IMDS parse error: {message}"))]
-    Parse { message: String },
+    Parse {
+        message: String,
+        #[snafu(implicit)]
+        location: Location,
+    },
 
     #[snafu(display("no cloud metadata provider configured for vendor {vendor}"))]
-    UnsupportedVendor { vendor: CloudVendor },
+    UnsupportedVendor {
+        vendor: CloudVendor,
+        #[snafu(implicit)]
+        location: Location,
+    },
 }
 
 /// Supported cloud compute vendors.
@@ -307,7 +325,7 @@ impl MetadataDetector {
             .providers
             .iter()
             .find(|p| p.vendor() == vendor)
-            .ok_or(MetadataError::UnsupportedVendor { vendor })?;
+            .ok_or_else(|| UnsupportedVendorSnafu { vendor }.build())?;
         let mut spec = provider.detect().await?;
         if self.enrich_local {
             local::enrich_from_local_os(&mut spec);

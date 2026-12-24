@@ -5,6 +5,7 @@ pub mod codec;
 pub mod dispatch;
 pub mod envelope;
 pub mod error_codes;
+pub mod errors;
 pub mod forward;
 pub mod handlers;
 pub mod middleware;

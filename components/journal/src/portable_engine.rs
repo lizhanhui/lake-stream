@@ -53,9 +53,13 @@ pub(crate) fn spawn_portable_reactor<C: CompletionSink>(
     thread::Builder::new()
         .name("en-journal-portable".to_string())
         .spawn(move || run_portable(params))
-        .map_err(|e| JournalError::Io {
-            op: "spawn en-journal-portable thread",
-            source: e,
+        .map_err(|e| {
+            snafu::IntoError::into_error(
+                crate::error::IoSnafu {
+                    op: "spawn en-journal-portable thread",
+                },
+                e,
+            )
         })
 }
 

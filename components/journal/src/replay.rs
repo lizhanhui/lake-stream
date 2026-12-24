@@ -9,7 +9,7 @@ use log::{info, warn};
 use snafu::ResultExt;
 
 use crate::aligned_buf::AlignedBuf;
-use crate::error::{IoSnafu, JournalError};
+use crate::error::{DeviceTooSmallSnafu, InvalidConfigSnafu, IoSnafu, JournalError};
 use crate::format::{
     BATCH_HEADER_SIZE, BATCH_MAGIC, BLOCK_SIZE, BatchHeader, JournalRecord, MIN_RING_DATA_BYTES,
     PAD_WRAP_MAGIC, RING_DATA_OFFSET, Superblock, align_down_4k_u64, crc32c_checksum,
@@ -110,10 +110,12 @@ pub(crate) fn open_device(
                 )
             }
             Err(e) => {
-                return Err(JournalError::Io {
-                    op: "open journal (O_DIRECT)",
-                    source: e,
-                });
+                return Err(snafu::IntoError::into_error(
+                    IoSnafu {
+                        op: "open journal (O_DIRECT)",
+                    },
+                    e,
+                ));
             }
         }
     } else {
@@ -143,27 +145,30 @@ pub(crate) fn open_device(
             if configured_size_bytes > 0
                 && align_down_4k_u64(configured_size_bytes) != align_down_4k_u64(existing_len)
             {
-                return Err(JournalError::InvalidConfig {
+                return InvalidConfigSnafu {
                     message: format!(
                         "configured journal size ({} bytes) does not match existing journal file ({} bytes)",
                         align_down_4k_u64(configured_size_bytes),
                         align_down_4k_u64(existing_len)
                     ),
-                });
+                }
+                .fail();
             }
             existing_len
         } else if existing_len != 0 {
-            return Err(JournalError::DeviceTooSmall {
+            return DeviceTooSmallSnafu {
                 actual_bytes: existing_len,
                 min_bytes: min_total,
-            });
+            }
+            .fail();
         } else if configured_size_bytes >= min_total {
             align_down_4k_u64(configured_size_bytes)
         } else {
-            return Err(JournalError::DeviceTooSmall {
+            return DeviceTooSmallSnafu {
                 actual_bytes: configured_size_bytes.max(existing_len),
                 min_bytes: min_total,
-            });
+            }
+            .fail();
         };
         if existing_len < target_len {
             preallocate_file(&file, target_len)?;
@@ -173,10 +178,11 @@ pub(crate) fn open_device(
 
     let aligned_total = align_down_4k_u64(total_bytes);
     if aligned_total < min_total {
-        return Err(JournalError::DeviceTooSmall {
+        return DeviceTooSmallSnafu {
             actual_bytes: aligned_total,
             min_bytes: min_total,
-        });
+        }
+        .fail();
     }
     let ring_data_bytes = aligned_total - RING_DATA_OFFSET;
 
@@ -235,13 +241,14 @@ pub(crate) fn load_or_init_superblock(
 
     if let Some(sb) = latest {
         if sb.ring_data_bytes != ring_data_bytes {
-            return Err(JournalError::InvalidConfig {
+            return InvalidConfigSnafu {
                 message: format!(
                     "journal superblock ring_data_bytes ({}) does not match device/config ({ring_data_bytes}); \
                      refusing to open with mismatched ring geometry",
                     sb.ring_data_bytes
                 ),
-            });
+            }
+            .fail();
         }
         return Ok(sb);
     }
@@ -318,12 +325,13 @@ pub(crate) fn scan_from_tail(
             // A header with valid magic, CRC32C, and matching monotonic `batch_lsn`
             // exceeds our hard replay batch ceiling — fail startup explicitly rather
             // than treating it as a torn write and silently discarding later batches.
-            return Err(JournalError::InvalidConfig {
+            return InvalidConfigSnafu {
                 message: format!(
                     "journal batch at LSN {scan_lsn} has aligned_bytes={aligned} exceeding format ceiling ({})",
                     crate::format::MAX_JOURNAL_BATCH_BYTES
                 ),
-            });
+            }
+            .fail();
         }
         if aligned > read_buf.len() {
             // An earlier run wrote a batch larger than the current `max_batch_bytes`

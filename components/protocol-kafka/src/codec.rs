@@ -205,12 +205,15 @@ pub fn encode_kafka_response<M: Encodable>(
     resp_header_version: i16,
     api_version: i16,
     body: &M,
-) -> anyhow::Result<Bytes> {
+) -> crate::errors::Result<Bytes> {
     let header = ResponseHeader::default().with_correlation_id(correlation_id);
     let mut buf = BytesMut::with_capacity(128);
     buf.put_u32(0); // length placeholder
-    header.encode(&mut buf, resp_header_version)?;
-    body.encode(&mut buf, api_version)?;
+    header
+        .encode(&mut buf, resp_header_version)
+        .map_err(crate::errors::wire_codec_error)?;
+    body.encode(&mut buf, api_version)
+        .map_err(crate::errors::wire_codec_error)?;
     let payload_len = (buf.len() - 4) as u32;
     buf[0..4].copy_from_slice(&payload_len.to_be_bytes());
     Ok(buf.freeze())

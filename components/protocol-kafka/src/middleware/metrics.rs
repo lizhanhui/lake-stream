@@ -56,9 +56,9 @@ pin_project! {
 
 impl<F> Future for MetricsFuture<F>
 where
-    F: Future<Output = Result<KafkaResponse, anyhow::Error>>,
+    F: Future<Output = Result<KafkaResponse, crate::errors::KafkaError>>,
 {
-    type Output = Result<KafkaResponse, anyhow::Error>;
+    type Output = Result<KafkaResponse, crate::errors::KafkaError>;
 
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -81,10 +81,10 @@ where
 
 impl<S> Service<KafkaRequest> for MetricsService<S>
 where
-    S: Service<KafkaRequest, Response = KafkaResponse, Error = anyhow::Error>,
+    S: Service<KafkaRequest, Response = KafkaResponse, Error = crate::errors::KafkaError>,
 {
     type Response = KafkaResponse;
-    type Error = anyhow::Error;
+    type Error = crate::errors::KafkaError;
     type Future = MetricsFuture<S::Future>;
 
     #[inline]
