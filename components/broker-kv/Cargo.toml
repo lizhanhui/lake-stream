@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 tokio.workspace = true
+futures-util.workspace = true
 serde.workspace = true
 uuid.workspace = true
 async-trait.workspace = true

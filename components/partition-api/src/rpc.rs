@@ -9,14 +9,8 @@ use crate::{
 };
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
-use std::{
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use uuid::Uuid;
 
 pub const REQUEST_LIMIT: usize = 6 * 1024 * 1024;
@@ -79,29 +73,39 @@ pub trait Dispatch: Send + Sync {
 /// A shared cluster key authenticates both directions. Use private networking
 /// for confidentiality. Never serialize or log the key.
 #[derive(Clone)]
-pub struct Auth(Arc<[u8]>);
+pub struct Auth {
+    req_mac: Hmac<Sha256>,
+    reply_mac: Hmac<Sha256>,
+}
 
 impl Auth {
     pub fn new(key: impl AsRef<[u8]>) -> Result<Self> {
         if key.as_ref().len() < 32 {
             return Err(invalid("PS RPC key must be at least 32 bytes"));
         }
-        Ok(Self(Arc::from(key.as_ref())))
+        let mut req_mac =
+            Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts arbitrary key length");
+        req_mac.update(b"lake-ps-request-v1");
+        let mut reply_mac =
+            Hmac::<Sha256>::new_from_slice(key.as_ref()).expect("HMAC accepts arbitrary key length");
+        reply_mac.update(b"lake-ps-reply-v1");
+        Ok(Self { req_mac, reply_mac })
     }
 
+    #[inline]
     fn mac(&self, body: &[u8], request: bool) -> Hmac<Sha256> {
-        let mut mac =
-            Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC accepts arbitrary key length");
-        mac.update(if request {
-            b"lake-ps-request-v1"
+        let mut mac = if request {
+            self.req_mac.clone()
         } else {
-            b"lake-ps-reply-v1"
-        });
+            self.reply_mac.clone()
+        };
         mac.update(body);
         mac
     }
 
-    pub async fn send_raw(&self, io: &mut TcpStream, body: &[u8], request: bool) -> Result<()> {
+    /// Frame `[len: u32 BE][hmac: 32B][body]` into a single contiguous buffer so multiplexed
+    /// writers issue one syscall per frame.
+    pub fn frame_raw(&self, body: &[u8], request: bool) -> Result<Vec<u8>> {
         let limit = if request {
             REQUEST_LIMIT
         } else {
@@ -111,19 +115,45 @@ impl Auth {
             return Err(invalid("invalid or oversized PS message"));
         }
         let tag = self.mac(body, request).finalize().into_bytes();
-        let mut header = [0u8; 36];
-        header[..4].copy_from_slice(&(body.len() as u32).to_be_bytes());
-        header[4..36].copy_from_slice(&tag);
-        io.write_all(&header)
-            .await
-            .map_err(|_| UnavailableSnafu.build())?;
-        io.write_all(body)
+        let mut frame = Vec::with_capacity(36 + body.len());
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&tag);
+        frame.extend_from_slice(body);
+        Ok(frame)
+    }
+
+    pub fn frame_request(&self, req: &Request) -> Result<Vec<u8>> {
+        let body = ps::encode_request(req);
+        self.frame_raw(&body, true)
+    }
+
+    pub fn frame_reply(&self, reply: &Reply) -> Result<Vec<u8>> {
+        let body = ps::encode_reply(reply);
+        self.frame_raw(&body, false)
+    }
+
+    pub async fn send_raw<W: AsyncWrite + Unpin>(
+        &self,
+        io: &mut W,
+        body: &[u8],
+        request: bool,
+    ) -> Result<()> {
+        let frame = self.frame_raw(body, request)?;
+        io.write_all(&frame)
             .await
             .map_err(|_| UnavailableSnafu.build())
     }
 
-    pub async fn receive_raw(&self, io: &mut TcpStream, request: bool) -> Result<Vec<u8>> {
-        let len = io.read_u32().await.map_err(|_| UnavailableSnafu.build())? as usize;
+    pub async fn receive_raw<R: AsyncRead + Unpin>(
+        &self,
+        io: &mut R,
+        request: bool,
+    ) -> Result<Vec<u8>> {
+        let mut header = [0u8; 36];
+        io.read_exact(&mut header)
+            .await
+            .map_err(|_| UnavailableSnafu.build())?;
+        let len = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
         let limit = if request {
             REQUEST_LIMIT
         } else {
@@ -132,36 +162,40 @@ impl Auth {
         if len == 0 || len > limit {
             return Err(invalid("invalid PS frame length"));
         }
-        let mut tag = [0u8; 32];
-        io.read_exact(&mut tag)
-            .await
-            .map_err(|_| UnavailableSnafu.build())?;
         let mut body = vec![0u8; len];
         io.read_exact(&mut body)
             .await
             .map_err(|_| UnavailableSnafu.build())?;
         self.mac(&body, request)
-            .verify_slice(&tag)
+            .verify_slice(&header[4..36])
             .map_err(|_| UnavailableSnafu.build())?;
         Ok(body)
     }
 
-    pub async fn send_request(&self, io: &mut TcpStream, req: &Request) -> Result<()> {
+    pub async fn send_request<W: AsyncWrite + Unpin>(
+        &self,
+        io: &mut W,
+        req: &Request,
+    ) -> Result<()> {
         let body = ps::encode_request(req);
         self.send_raw(io, &body, true).await
     }
 
-    pub async fn receive_request(&self, io: &mut TcpStream) -> Result<Request> {
+    pub async fn receive_request<R: AsyncRead + Unpin>(&self, io: &mut R) -> Result<Request> {
         let body = self.receive_raw(io, true).await?;
         ps::decode_request(&body)
     }
 
-    pub async fn send_reply(&self, io: &mut TcpStream, reply: &Reply) -> Result<()> {
+    pub async fn send_reply<W: AsyncWrite + Unpin>(
+        &self,
+        io: &mut W,
+        reply: &Reply,
+    ) -> Result<()> {
         let body = ps::encode_reply(reply);
         self.send_raw(io, &body, false).await
     }
 
-    pub async fn receive_reply(&self, io: &mut TcpStream) -> Result<Reply> {
+    pub async fn receive_reply<R: AsyncRead + Unpin>(&self, io: &mut R) -> Result<Reply> {
         let body = self.receive_raw(io, false).await?;
         ps::decode_reply(&body)
     }
@@ -172,6 +206,7 @@ mod tests {
     use super::*;
     use crate::{Condition, PartitionId, PartitionKey, RangePartition, TableId};
     use bytes::Bytes;
+    use tokio::net::TcpStream;
 
     #[tokio::test]
     async fn request_cannot_be_accepted_as_reply() {

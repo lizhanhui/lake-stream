@@ -15,8 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
-    sync::Semaphore,
+    sync::{Semaphore, mpsc},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -159,7 +160,7 @@ impl HostConfig {
 }
 impl PartitionServer {
     pub fn new(concurrency: usize) -> Result<Self> {
-        if !(1..=256).contains(&concurrency) {
+        if !(1..=4096).contains(&concurrency) {
             return Err(invalid("invalid PS concurrency"));
         }
         Ok(Self {
@@ -210,7 +211,7 @@ impl PartitionServer {
             {
                 let until = Arc::new(RwLock::new(until));
                 let mut store = loaded.store;
-                store.grant = Some(until.clone());
+                store.set_grant(until.clone());
                 slot.insert(Arc::new(Hosted {
                     assignment: loaded.assignment,
                     store,
@@ -315,7 +316,7 @@ impl PartitionServer {
             }
         })
     }
-    async fn handle(self: Arc<Self>, mut io: TcpStream, auth: Auth) -> Result<()> {
+    async fn handle(self: Arc<Self>, io: TcpStream, auth: Auth) -> Result<()> {
         struct TaskGuard<'a>(&'a AtomicU64);
         impl Drop for TaskGuard<'_> {
             fn drop(&mut self) {
@@ -325,22 +326,49 @@ impl PartitionServer {
         self.metrics.active_rpc_tasks.fetch_add(1, Ordering::Relaxed);
         let _guard = TaskGuard(&self.metrics.active_rpc_tasks);
         let _ = io.set_nodelay(true);
+        let (mut reader, mut writer) = io.into_split();
+        let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(256);
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = reply_rx.recv().await {
+                if timeout(Duration::from_secs(5), writer.write_all(&frame))
+                    .await
+                    .map_err(|_| ())
+                    .and_then(|r| r.map_err(|_| ()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut in_flight = JoinSet::new();
+        let mut res = Ok(());
         while !self.slots.is_closed() {
-            let Ok(req) = timeout(Duration::from_secs(30), auth.receive_request(&mut io)).await
-            else {
-                return Ok(());
+            while in_flight.try_join_next().is_some() {}
+            let req = match timeout(Duration::from_secs(30), auth.receive_request(&mut reader)).await
+            {
+                Ok(Ok(req)) => req,
+                Ok(Err(e)) => {
+                    res = Err(e);
+                    break;
+                }
+                Err(_) => break,
             };
-            let req = req?;
-            let exchange = req.exchange;
-            let result = self.dispatch(req).await;
-            timeout(
-                Duration::from_secs(5),
-                auth.send_reply(&mut io, &Reply { exchange, result }),
-            )
-            .await
-            .map_err(|_| DeadlineSnafu.build())??;
+            let host = Arc::clone(&self);
+            let auth = auth.clone();
+            let tx = reply_tx.clone();
+            in_flight.spawn(async move {
+                let exchange = req.exchange;
+                let result = host.dispatch(req).await;
+                if let Ok(frame) = auth.frame_reply(&Reply { exchange, result }) {
+                    let _ = tx.send(frame).await;
+                }
+            });
         }
-        Ok(())
+        while in_flight.join_next().await.is_some() {}
+        drop(reply_tx);
+        let _ = writer_task.await;
+        res
     }
 }
 

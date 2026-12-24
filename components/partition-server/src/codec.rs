@@ -40,6 +40,17 @@ pub fn decode_revision(b: &Bytes) -> Result<u64> {
     Ok(revision)
 }
 
+pub fn decode_expiry(b: &Bytes) -> Result<Option<u64>> {
+    if b.len() < VALUE_HEADER || b[0] != 1 {
+        return CorruptSnafu {
+            reason: "unknown or truncated value",
+        }
+        .fail();
+    }
+    let expiry = u64::from_be_bytes(b[9..17].try_into().unwrap());
+    Ok((expiry != 0).then_some(expiry))
+}
+
 pub fn decode(mut b: Bytes, now: u64) -> Result<Option<Record>> {
     if b.len() < VALUE_HEADER || b.get_u8() != 1 {
         return CorruptSnafu {

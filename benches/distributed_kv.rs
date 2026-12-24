@@ -247,7 +247,7 @@ async fn main() {
                     .into_owned(),
                 journal_size_bytes: 128 * 1024 * 1024,
                 journal_io_depth: 32,
-                journal_direct_io: false,
+                journal_direct_io: true,
                 ..Default::default()
             })
             .await,

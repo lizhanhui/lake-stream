@@ -163,6 +163,67 @@ async fn delete_if_version_cleans_expired_revision_without_clobbering_newer_put(
 }
 
 #[tokio::test]
+async fn group_commit_preserves_single_cas_winner_and_in_wave_receipt_dedup() {
+    let db = Arc::new(store().await);
+    let rev0 = db
+        .put(Uuid::new_v4(), key("hot"), "init".into())
+        .await
+        .unwrap();
+
+    // 1. 16 concurrent CAS mutations on the same key in the same group-commit wave -> strictly 1 winner!
+    let mut cas_tasks = Vec::new();
+    for i in 0..16u8 {
+        let db = Arc::clone(&db);
+        cas_tasks.push(tokio::spawn(async move {
+            db.compare_and_set(
+                Uuid::new_v4(),
+                key("hot"),
+                rev0,
+                Bytes::from(format!("winner-{i}")),
+            )
+            .await
+        }));
+    }
+    let mut winners = 0usize;
+    let mut conflicts = 0usize;
+    for task in cas_tasks {
+        match task.await.unwrap() {
+            Ok(r) => {
+                assert!(r > rev0);
+                winners += 1;
+            }
+            Err(Error::Conflict { .. }) => conflicts += 1,
+            Err(e) => panic!("unexpected error in concurrent CAS: {e}"),
+        }
+    }
+    assert_eq!(winners, 1, "exactly one CAS may win in a coalesced wave");
+    assert_eq!(conflicts, 15);
+
+    // 2. 16 concurrent retries of the EXACT same operation ID in the same wave -> all return identical rev!
+    let dup_id = Uuid::new_v4();
+    let mut dup_tasks = Vec::new();
+    for _ in 0..16 {
+        let db = Arc::clone(&db);
+        dup_tasks.push(tokio::spawn(async move {
+            db.put(dup_id, key("dedup"), "same-value".into()).await
+        }));
+    }
+    let mut revs = Vec::new();
+    for task in dup_tasks {
+        revs.push(task.await.unwrap().unwrap());
+    }
+    assert!(
+        revs.windows(2).all(|w| w[0] == w[1]),
+        "in-wave duplicate request IDs must return identical revision: {revs:?}"
+    );
+    assert_eq!(
+        db.get(&key("dedup")).await.unwrap().unwrap().revision,
+        revs[0]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn pages_are_ordered_bound_and_expiry_aware() {
     let db = store().await;
     let ops = [
