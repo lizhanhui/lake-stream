@@ -11,8 +11,10 @@ use partition_api::*;
 pub use storage::{LocalConfig, OpenMode};
 pub use store::PartitionStore;
 
+#[track_caller]
 fn storage_error(error: impl std::fmt::Display) -> Error {
-    Error::Storage {
+    StorageSnafu {
         message: error.to_string(),
     }
+    .build()
 }

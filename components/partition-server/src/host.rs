@@ -86,12 +86,12 @@ impl HostConfig {
                 t.iter()
                     .find(|p| p.range == a.range && p.generation == a.generation)
             })
-            .ok_or(Error::StaleRoute)?;
+            .ok_or_else(|| StaleRouteSnafu.build())?;
         if a.server_id != self.server.id
             || a.incarnation != self.server.incarnation
             || map.servers.get(&self.server.id) != Some(&self.server)
         {
-            return Err(Error::StaleRoute);
+            return StaleRouteSnafu.fail();
         }
         let mode = if a.epoch > 1 {
             OpenMode::Open
@@ -99,7 +99,7 @@ impl HostConfig {
             self.partitions
                 .iter()
                 .find(|p| p.id == a.range.id.0)
-                .ok_or(Error::StaleRoute)?
+                .ok_or_else(|| StaleRouteSnafu.build())?
                 .mode
         };
         let cfg = LocalConfig {
@@ -149,7 +149,7 @@ impl PartitionServer {
             }
         }
         loaded.store.close().await?;
-        Err(Error::StaleRoute)
+        StaleRouteSnafu.fail()
     }
     pub fn contains(&self, id: u64) -> bool {
         self.stores.read().unwrap().contains_key(&id)
@@ -228,20 +228,20 @@ impl Dispatch for PartitionServer {
             .unwrap()
             .get(&req.assignment.range.id.0)
             .cloned()
-            .ok_or(Error::StaleRoute)?;
+            .ok_or_else(|| StaleRouteSnafu.build())?;
         let store = &host.store;
         if !host.valid() || host.assignment != req.assignment {
-            return Err(Error::StaleRoute);
+            return StaleRouteSnafu.fail();
         }
         let remaining = req.deadline_ms.saturating_sub(now_ms()?);
         if remaining == 0 || remaining > MAX_TIMEOUT_MS {
-            return Err(Error::Deadline);
+            return DeadlineSnafu.fail();
         }
         let _permit = self.slots.try_acquire().map_err(|_| {
             if self.slots.is_closed() {
-                Error::Closed
+                ClosedSnafu.build()
             } else {
-                Error::Overloaded
+                OverloadedSnafu.build()
             }
         })?;
         let write = matches!(req.op, Operation::Write { .. });
@@ -262,7 +262,7 @@ impl Dispatch for PartitionServer {
                     read_time,
                 } => {
                     if cursor.as_ref().is_some_and(|c| c.read_time != read_time) {
-                        return Err(Error::StaleCursor);
+                        return StaleCursorSnafu.fail();
                     }
                     store
                         .scan_at(query, limit, cursor, read_time)
@@ -275,17 +275,17 @@ impl Dispatch for PartitionServer {
             .await
             .map_err(|_| {
                 if write {
-                    Error::UnknownOutcome
+                    UnknownOutcomeSnafu.build()
                 } else {
-                    Error::Deadline
+                    DeadlineSnafu.build()
                 }
             })?;
         // Never return new success after the old grant expired during I/O.
         if !host.valid() {
             return Err(if write {
-                Error::UnknownOutcome
+                UnknownOutcomeSnafu.build()
             } else {
-                Error::StaleRoute
+                StaleRouteSnafu.build()
             });
         }
         result
@@ -342,15 +342,21 @@ mod tests {
                 3 => stale.assignment.server_id += 1,
                 _ => stale.assignment.range.id = PartitionId(99),
             }
-            assert!(matches!(host.dispatch(stale).await, Err(Error::StaleRoute)));
+            assert!(matches!(
+                host.dispatch(stale).await,
+                Err(Error::StaleRoute { .. })
+            ));
         }
         let mut expired = req.clone();
         expired.deadline_ms = 0;
-        assert!(matches!(host.dispatch(expired).await, Err(Error::Deadline)));
+        assert!(matches!(
+            host.dispatch(expired).await,
+            Err(Error::Deadline { .. })
+        ));
         let permit = host.slots.acquire().await.unwrap();
         assert!(matches!(
             host.dispatch(req.clone()).await,
-            Err(Error::Overloaded)
+            Err(Error::Overloaded { .. })
         ));
         drop(permit);
         let entry = host.stores.read().unwrap()[&1].clone();
@@ -376,9 +382,12 @@ mod tests {
         assert_eq!(retiring.len(), 1);
         assert!(matches!(
             entry.store.get(&key).await,
-            Err(Error::StaleRoute)
+            Err(Error::StaleRoute { .. })
         ));
-        assert!(matches!(host.dispatch(req).await, Err(Error::StaleRoute)));
+        assert!(matches!(
+            host.dispatch(req).await,
+            Err(Error::StaleRoute { .. })
+        ));
         assert_eq!(retiring.pop().unwrap().drain().await.unwrap().1, 1);
         assert!(
             host.renew(session, Some((&directory, Instant::now())))

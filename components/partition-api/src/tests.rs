@@ -123,3 +123,17 @@ fn binary_prefix_matches_raw_bytes() {
         }
     }
 }
+
+#[test]
+fn error_formats_virtual_stack_and_round_trips_json() {
+    let err = invalid("bad key");
+    let debug = format!("{err:?}");
+    assert!(debug.contains("0: invalid KV operation: bad key, at "));
+    assert!(debug.contains("tests.rs:"));
+
+    let encoded = serde_json::to_vec(&err).unwrap();
+    let decoded: Error = serde_json::from_slice(&encoded).unwrap();
+    let remote_debug = format!("{decoded:?}");
+    assert!(remote_debug.contains("0: invalid KV operation: bad key, at "));
+    assert!(remote_debug.contains("errors.rs:"));
+}

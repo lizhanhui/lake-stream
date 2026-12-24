@@ -1,54 +1,17 @@
 //! Shared contract for partition clients and serving engines. No storage dependencies.
 pub mod control;
+pub mod errors;
 mod model;
-pub mod rpc;
-use serde::{Deserialize, Serialize};
 pub mod ordered;
+pub mod rpc;
 #[cfg(test)]
 mod tests;
+
 use bytes::Bytes;
+pub use errors::*;
 pub use model::*;
-use snafu::Snafu;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-#[derive(Debug, Snafu, Serialize, Deserialize)]
-pub enum Error {
-    #[snafu(display("partition owner unavailable"))]
-    Unavailable,
-    #[snafu(display("stale partition assignment"))]
-    StaleRoute,
-    #[snafu(display("partition request deadline exceeded"))]
-    Deadline,
-    #[snafu(display("partition server busy"))]
-    Overloaded,
-    #[snafu(display("write outcome unknown; retry with the original request ID"))]
-    UnknownOutcome,
-
-    #[snafu(display("invalid KV operation: {reason}"))]
-    Invalid { reason: String },
-    #[snafu(display("key outside partition {partition:?}"))]
-    WrongPartition { partition: PartitionId },
-    #[snafu(display("batch spans multiple logical partition keys"))]
-    MixedGroups,
-    #[snafu(display("conditional mutation conflicted at index {index}"))]
-    Conflict { index: usize },
-    #[snafu(display("request ID already used for different input"))]
-    RequestMismatch,
-    #[snafu(display("stale or mismatched scan cursor"))]
-    StaleCursor,
-    #[snafu(display("partition is closed or requires recovery"))]
-    Closed,
-    #[snafu(display("invalid persisted KV record: {reason}"))]
-    Corrupt { reason: String },
-    #[snafu(display("KV storage error: {message}"))]
-    Storage { message: String },
-}
-pub type Result<T> = std::result::Result<T, Error>;
-pub fn invalid(reason: &'static str) -> Error {
-    Error::Invalid {
-        reason: reason.into(),
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub value: Bytes,

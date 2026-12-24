@@ -16,4 +16,5 @@ async-trait = { workspace = true }
 bytes = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 snafu = { workspace = true }
+snafu-virtstack = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }

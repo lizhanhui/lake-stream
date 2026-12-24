@@ -1,4 +1,7 @@
-use crate::{Catalog, Command, Outcome, Peer, Result, View};
+use crate::{
+    Catalog, ClusterMismatchSnafu, Command, LeaseLostSnafu, NotLeaderSnafu, Outcome, Peer, Result,
+    View,
+};
 use sqlx::{MySqlPool, mysql::MySqlPoolOptions};
 use std::{
     sync::Mutex,
@@ -61,7 +64,10 @@ impl Store {
                 .fetch_one(&pool)
                 .await?;
         if stored != cluster.as_bytes() {
-            return Err("schema belongs to another PM cluster".into());
+            return ClusterMismatchSnafu {
+                message: "schema belongs to another PM cluster",
+            }
+            .fail();
         }
         let candidate = Uuid::new_v4();
         campaign(&pool, candidate, &peer, lease).await?;
@@ -117,7 +123,7 @@ impl Store {
         .bind(self.candidate.as_bytes().as_slice())
         .fetch_optional(&self.pool)
         .await?
-        .ok_or("not PM leader")?;
+        .ok_or_else(|| NotLeaderSnafu.build())?;
         Ok(View {
             term,
             catalog: serde_json::from_slice(&raw)?,
@@ -133,7 +139,7 @@ impl Store {
         .bind(self.candidate.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or("not PM leader")?;
+        .ok_or_else(|| NotLeaderSnafu.build())?;
         let mut catalog: Catalog = serde_json::from_slice(&raw)?;
         let before = catalog.map.revision;
         let outcome = catalog.apply(cmd, term);
@@ -148,7 +154,7 @@ impl Store {
             .execute(&mut *tx)
             .await?;
             if written.rows_affected() != 1 {
-                return Err("PM lease lost".into());
+                return LeaseLostSnafu.fail();
             }
         }
         tx.commit().await?;

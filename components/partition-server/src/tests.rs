@@ -58,7 +58,7 @@ async fn conditional_batch_all_or_nothing_and_replay() {
             &[Mutation::delete(key("a")), batch[1].clone()]
         )
         .await,
-        Err(Error::Conflict { index: 1 })
+        Err(Error::Conflict { index: 1, .. })
     ));
     assert_eq!(db.get(&key("a")).await.unwrap().unwrap().value, "first");
     db.compare_and_set(Uuid::new_v4(), key("a"), rev, "new".into())
@@ -67,7 +67,7 @@ async fn conditional_batch_all_or_nothing_and_replay() {
     assert_eq!(db.write_batch(id, &batch).await.unwrap(), rev);
     assert!(matches!(
         db.delete(id, key("a")).await,
-        Err(Error::RequestMismatch)
+        Err(Error::RequestMismatch { .. })
     ));
     let rows = db
         .multi_get(&[key("b"), key("missing"), key("a"), key("a")])
@@ -78,7 +78,7 @@ async fn conditional_batch_all_or_nothing_and_replay() {
     assert_eq!(rows[2], rows[3]);
     assert_eq!(rows[2].as_ref().unwrap().value, "new");
     db.close().await.unwrap();
-    assert!(matches!(db.get(&key("a")).await, Err(Error::Closed)));
+    assert!(matches!(db.get(&key("a")).await, Err(Error::Closed { .. })));
 }
 
 #[tokio::test]
@@ -142,7 +142,7 @@ async fn pages_are_ordered_bound_and_expiry_aware() {
     assert!(second.next.is_none());
     assert!(matches!(
         db.scan(rows(2, b"a"), limit, Some(token.clone())).await,
-        Err(Error::StaleCursor)
+        Err(Error::StaleCursor { .. })
     ));
     let page = db
         .scan(
@@ -166,7 +166,7 @@ async fn pages_are_ordered_bound_and_expiry_aware() {
         .unwrap();
     assert!(matches!(
         db.scan(rows(1, b"a"), limit, Some(token)).await,
-        Err(Error::StaleCursor)
+        Err(Error::StaleCursor { .. })
     ));
     db.close().await.unwrap();
 }
@@ -216,7 +216,7 @@ async fn mixed_groups_are_rejected_and_receipts_are_group_local() {
         let batch = [Mutation::put(a.clone(), "one"), Mutation::put(other, "two")];
         assert!(matches!(
             db.write_batch(id, &batch).await,
-            Err(Error::MixedGroups)
+            Err(Error::MixedGroups { .. })
         ));
     }
     assert!(db.get(&a).await.unwrap().is_none());
@@ -400,7 +400,7 @@ async fn reopening_replays_group_receipts_and_rejects_old_cursors() {
         .unwrap();
     assert!(matches!(
         db.scan(rows(1, b""), limit, Some(cursor)).await,
-        Err(Error::StaleCursor)
+        Err(Error::StaleCursor { .. })
     ));
     assert_eq!(db.write_batch(id, &ops).await.unwrap(), rev);
     assert_eq!(

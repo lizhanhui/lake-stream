@@ -28,7 +28,7 @@ pub struct PartitionStore {
 
 fn check_grant(grant: Option<&Arc<RwLock<Instant>>>) -> Result<()> {
     if grant.is_some_and(|until| Instant::now() >= *until.read().unwrap()) {
-        return Err(Error::StaleRoute);
+        return StaleRouteSnafu.fail();
     }
     Ok(())
 }
@@ -53,8 +53,11 @@ impl PartitionStore {
             Ok(None) => 0,
             other => {
                 let _ = db.close().await;
-                return Err(other.err().unwrap_or(Error::Corrupt {
-                    reason: "invalid revision".into(),
+                return Err(other.err().unwrap_or_else(|| {
+                    CorruptSnafu {
+                        reason: "invalid revision",
+                    }
+                    .build()
                 }));
             }
         };
@@ -73,7 +76,7 @@ impl PartitionStore {
         let state = self.state.lock().await;
         check_grant(self.grant.as_ref())?;
         if state.closed {
-            return Err(Error::Closed);
+            return ClosedSnafu.fail();
         }
         Ok(state)
     }
@@ -119,16 +122,17 @@ impl Partition for PartitionStore {
         let mut state = self.state.clone().lock_owned().await;
         check_grant(self.grant.as_ref())?;
         if state.closed {
-            return Err(Error::Closed);
+            return ClosedSnafu.fail();
         }
         if let Some(mut saved) = read(&self.db, &receipt).await? {
             if saved.len() != 40 {
-                return Err(Error::Corrupt {
-                    reason: "invalid request receipt".into(),
-                });
+                return CorruptSnafu {
+                    reason: "invalid request receipt",
+                }
+                .fail();
             }
             if saved.split_to(32).as_ref() != digest {
-                return Err(Error::RequestMismatch);
+                return RequestMismatchSnafu.fail();
             }
             return Ok(saved.get_u64());
         }
@@ -136,7 +140,7 @@ impl Partition for PartitionStore {
         let revision = state
             .revision
             .checked_add(1)
-            .ok_or(invalid("revision exhausted"))?;
+            .ok_or_else(|| invalid("revision exhausted"))?;
         let mut batch = WriteBatch::new();
         for (index, (op, key)) in ops.iter().zip(keys).enumerate() {
             let allowed = match op.condition {
@@ -148,7 +152,7 @@ impl Partition for PartitionStore {
                     .is_some_and(|r| r.revision == n),
             };
             if !allowed {
-                return Err(Error::Conflict { index });
+                return ConflictSnafu { index }.fail();
             }
             match &op.value {
                 Some(v) => batch.put_bytes(key, codec::encode(v, revision, op.expires_at_ms)),
@@ -184,7 +188,7 @@ impl Partition for PartitionStore {
         let local = match cursor {
             None => None,
             Some(Cursor::Local(c)) => Some(c),
-            _ => return Err(Error::StaleCursor),
+            _ => return StaleCursorSnafu.fail(),
         };
         self.scan_at(query, limit, local, now_ms()?).await
     }
@@ -231,7 +235,7 @@ impl PartitionStore {
             {
                 c
             }
-            Some(_) => return Err(Error::StaleCursor),
+            Some(_) => return StaleCursorSnafu.fail(),
             None => LocalCursor {
                 instance: self.instance,
                 revision: state.revision,

@@ -1,12 +1,17 @@
-use partition_manager::{PartitionManager, PartitionManagerConfig, Result, serve};
+use partition_manager::{
+    InvalidConfigSnafu, PartitionManager, PartitionManagerConfig, Result, serve,
+};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: partition-manager <config.toml>")?;
+    let path = std::env::args_os().nth(1).ok_or_else(|| {
+        InvalidConfigSnafu {
+            message: "usage: partition-manager <config.toml>",
+        }
+        .build()
+    })?;
     let config: PartitionManagerConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
     let socket = TcpListener::bind(&config.listen).await?;
     let pm = Arc::new(PartitionManager::start(config).await?);

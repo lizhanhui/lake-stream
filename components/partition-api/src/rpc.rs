@@ -1,7 +1,8 @@
 //! Internal PS request/reply protocol. An operation ID survives retries; the
 //! exchange ID correlates each reply to one transport attempt.
 use crate::{
-    Assignment, Error, Key, LocalCursor, Mutation, Page, PageLimit, Query, Record, Result, invalid,
+    Assignment, DeadlineSnafu, Key, LocalCursor, Mutation, Page, PageLimit, Query, Record, Result,
+    UnavailableSnafu, invalid,
 };
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -23,7 +24,7 @@ pub const MAX_TIMEOUT_MS: u64 = 30_000;
 pub fn now_ms() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Deadline)?
+        .map_err(|_| DeadlineSnafu.build())?
         .as_millis() as u64)
 }
 
@@ -113,16 +114,20 @@ impl Auth {
         let tag = self.mac(&body, request).finalize().into_bytes();
         io.write_u32(body.len() as u32)
             .await
-            .map_err(|_| Error::Unavailable)?;
-        io.write_all(&tag).await.map_err(|_| Error::Unavailable)?;
-        io.write_all(&body).await.map_err(|_| Error::Unavailable)
+            .map_err(|_| UnavailableSnafu.build())?;
+        io.write_all(&tag)
+            .await
+            .map_err(|_| UnavailableSnafu.build())?;
+        io.write_all(&body)
+            .await
+            .map_err(|_| UnavailableSnafu.build())
     }
     pub async fn receive<T: DeserializeOwned>(
         &self,
         io: &mut TcpStream,
         request: bool,
     ) -> Result<T> {
-        let len = io.read_u32().await.map_err(|_| Error::Unavailable)? as usize;
+        let len = io.read_u32().await.map_err(|_| UnavailableSnafu.build())? as usize;
         if len == 0
             || len
                 > if request {
@@ -136,14 +141,14 @@ impl Auth {
         let mut tag = [0; 32];
         io.read_exact(&mut tag)
             .await
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| UnavailableSnafu.build())?;
         let mut body = vec![0; len];
         io.read_exact(&mut body)
             .await
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| UnavailableSnafu.build())?;
         self.mac(&body, request)
             .verify_slice(&tag)
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|_| UnavailableSnafu.build())?;
         serde_json::from_slice(&body).map_err(|_| invalid("invalid PS message"))
     }
 }
@@ -194,7 +199,7 @@ mod tests {
         auth.send(&mut sender, &123u32, true).await.unwrap();
         assert!(matches!(
             auth.receive::<u32>(&mut receiver, false).await,
-            Err(Error::Unavailable)
+            Err(crate::Error::Unavailable { .. })
         ));
     }
 }

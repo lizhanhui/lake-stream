@@ -1,4 +1,4 @@
-use crate::{Error, Result, invalid};
+use crate::{Result, invalid};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -91,7 +91,7 @@ impl RangePartition {
             || self.lower.as_ref().is_some_and(|lo| &key.partition < lo)
             || self.upper.as_ref().is_some_and(|hi| &key.partition >= hi)
         {
-            return Err(Error::WrongPartition { partition: self.id });
+            return crate::WrongPartitionSnafu { partition: self.id }.fail();
         }
         Ok(())
     }
