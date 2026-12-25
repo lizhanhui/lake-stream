@@ -172,6 +172,18 @@ pub struct BrokerMetrics {
     pub mqtt_retained_conflicts_total: AtomicU64,
     pub mqtt_retained_stale_cursor_restarts_total: AtomicU64,
     pub mqtt_retained_errors_total: AtomicU64,
+    // M6a KV session metrics (`lake_broker_mqtt_session_*`)
+    pub mqtt_session_cas_conflicts_total: AtomicU64,
+    pub mqtt_session_epoch_mismatches_total: AtomicU64,
+    pub mqtt_session_unknown_outcomes_total: AtomicU64,
+    pub mqtt_session_inflight_chunks_written_total: AtomicU64,
+    pub mqtt_session_purge_backlog: AtomicU64,
+    pub mqtt_session_purge_rows_deleted_total: AtomicU64,
+    pub mqtt_session_sql_index_sync_errors_total: AtomicU64,
+    pub mqtt_session_reconciled_drift_total: AtomicU64,
+    pub mqtt_session_corrupt_records_total: AtomicU64,
+    pub mqtt_session_share_cursor_fence_rejects_total: AtomicU64,
+    pub mqtt_session_stale_cursor_restarts_total: AtomicU64,
     level: AtomicStatsLevel,
     success_by_api: CoreLocal<[AtomicU64; KafkaApiKind::COUNT]>,
     latency_by_api: CoreLocal<[LogHistogram; KafkaApiKind::COUNT]>,
@@ -343,6 +355,55 @@ impl BrokerMetrics {
                 snapshot.write_prometheus(out, name, "");
             }
         }
+        for (name, counter) in [
+            ("cas_conflicts", &self.mqtt_session_cas_conflicts_total),
+            (
+                "epoch_mismatches",
+                &self.mqtt_session_epoch_mismatches_total,
+            ),
+            (
+                "unknown_outcomes",
+                &self.mqtt_session_unknown_outcomes_total,
+            ),
+            (
+                "inflight_chunks_written",
+                &self.mqtt_session_inflight_chunks_written_total,
+            ),
+            (
+                "purge_rows_deleted",
+                &self.mqtt_session_purge_rows_deleted_total,
+            ),
+            (
+                "sql_index_sync_errors",
+                &self.mqtt_session_sql_index_sync_errors_total,
+            ),
+            (
+                "reconciled_drift",
+                &self.mqtt_session_reconciled_drift_total,
+            ),
+            ("corrupt_records", &self.mqtt_session_corrupt_records_total),
+            (
+                "share_cursor_fence_rejects",
+                &self.mqtt_session_share_cursor_fence_rejects_total,
+            ),
+            (
+                "stale_cursor_restarts",
+                &self.mqtt_session_stale_cursor_restarts_total,
+            ),
+        ] {
+            let _ = writeln!(out, "# TYPE lake_broker_mqtt_session_{name}_total counter");
+            let _ = writeln!(
+                out,
+                "lake_broker_mqtt_session_{name}_total {}",
+                counter.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_session_purge_backlog gauge");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_session_purge_backlog {}",
+            self.mqtt_session_purge_backlog.load(Ordering::Relaxed)
+        );
     }
 
     pub fn format_slow_events(&self) -> String {

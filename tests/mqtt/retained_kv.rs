@@ -18,11 +18,10 @@ use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
-use protocol_mqtt::store::{InflightIn, Qos2Stage};
+use protocol_mqtt::store::Qos2Stage;
 use protocol_mqtt::will_store::WillStep;
 use protocol_mqtt::will_work::WorkState;
 use serial_test::serial;
-use sqlx::Row;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -447,6 +446,7 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
                 storage_class: Default::default(),
                 failure_domain: String::new(),
                 capacity_ranges: 0,
+                receipt_ttl_ms: 0,
             }),
         }),
         ..Default::default()
@@ -553,18 +553,22 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         c1.recv(Duration::from_secs(3)).await,
         Some(Packet::ConnAck(_))
     ));
-    let ep1 = b1
+    let lease1 = b1
         .mqtt
         .state_store()
         .load_session("q2-recover-cli")
         .await
         .unwrap()
-        .unwrap()
-        .session_epoch;
+        .unwrap();
+    let (gen1, rev1, ep1) = (
+        lease1.generation,
+        lease1.root_revision,
+        lease1.session_epoch,
+    );
 
     // --- Case 1: Crash after publish_mqtt (`Qos2Stage::Published`) BEFORE KV commit ---
-    // Simulate: stream append happened (1 record at offset 0), SQL row persisted at Published
-    // with a prepared RetainedIntent, then Broker 1 crashed before applying KV!
+    // Simulate: stream append happened (1 record at offset 0), KV Q row persisted at Published
+    // with a prepared RetainedIntent, then Broker 1 crashed before applying retained KV!
     b1.ctx
         .publish_router
         .publish_mqtt(broker_core::publish::MqttPublishInput {
@@ -589,7 +593,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         .unwrap();
     b1.mqtt
         .state_store()
-        .reserve_qos2_in("q2-recover-cli", ep1, 101)
+        .reserve_qos2_in("q2-recover-cli", gen1, rev1, ep1, 101)
         .await
         .unwrap();
     assert!(
@@ -597,15 +601,14 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
             .state_store()
             .commit_qos2_in(
                 "q2-recover-cli",
+                gen1,
+                rev1,
                 ep1,
                 101,
-                InflightIn {
-                    stream_id: sid,
-                    offset: 0,
-                    session_epoch: ep1,
-                    stage: Qos2Stage::Published,
-                    retain_intent: Some(intent_resume),
-                },
+                sid,
+                0,
+                Qos2Stage::Published,
+                Some(intent_resume),
             )
             .await
             .unwrap()
@@ -670,14 +673,18 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
     );
 
     // --- Case 2: Lost reply AFTER retained KV commit + newer publish & deletion ---
-    let ep2 = b2
+    let lease2 = b2
         .mqtt
         .state_store()
         .load_session("q2-recover-cli")
         .await
         .unwrap()
-        .unwrap()
-        .session_epoch;
+        .unwrap();
+    let (gen2, rev2, ep2) = (
+        lease2.generation,
+        lease2.root_revision,
+        lease2.session_epoch,
+    );
 
     for (pid, topic, delete_after) in [
         (102u16, "q2rec/no-overwrite", false),
@@ -706,25 +713,24 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
             )
             .await
             .unwrap();
-        // Leave SQL at `Published` (simulating crash after KV commit before `Completed`/PUBREC).
+        // Leave KV Q row at `Published` (simulating crash after KV commit before `Completed`/PUBREC).
         b2.mqtt
             .state_store()
-            .reserve_qos2_in("q2-recover-cli", ep2, pid)
+            .reserve_qos2_in("q2-recover-cli", gen2, rev2, ep2, pid)
             .await
             .unwrap();
         b2.mqtt
             .state_store()
             .commit_qos2_in(
                 "q2-recover-cli",
+                gen2,
+                rev2,
                 ep2,
                 pid,
-                InflightIn {
-                    stream_id: StreamId(0),
-                    offset: 0,
-                    session_epoch: ep2,
-                    stage: Qos2Stage::Published,
-                    retain_intent: Some(intent),
-                },
+                StreamId(0),
+                0,
+                Qos2Stage::Published,
+                Some(intent),
             )
             .await
             .unwrap();
@@ -790,22 +796,21 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         .unwrap();
     b2.mqtt
         .state_store()
-        .reserve_qos2_in("q2-recover-cli", ep2, 104)
+        .reserve_qos2_in("q2-recover-cli", gen2, rev2, ep2, 104)
         .await
         .unwrap();
     b2.mqtt
         .state_store()
         .commit_qos2_in(
             "q2-recover-cli",
+            gen2,
+            rev2,
             ep2,
             104,
-            InflightIn {
-                stream_id: StreamId(0),
-                offset: 0,
-                session_epoch: ep2,
-                stage: Qos2Stage::Published,
-                retain_intent: Some(intent_pre_kv),
-            },
+            StreamId(0),
+            0,
+            Qos2Stage::Published,
+            Some(intent_pre_kv),
         )
         .await
         .unwrap();
@@ -940,14 +945,48 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         b"after-will-v2"
     );
 
-    // Sanity check: no `broker_mqtt_retained` row or table referenced anywhere.
-    let row = sqlx::query("SELECT COUNT(*) AS cnt FROM broker_mqtt_qos2_in WHERE client_id = ?")
-        .bind(b"q2-recover-cli".as_slice())
-        .fetch_one(b1.ctx.store.pool())
+    // Sanity check: the 6 legacy SQL session/child tables are gone, and only packet 104
+    // (without PUBREL) remains in KV NS_SESSION.
+    for removed in [
+        "broker_mqtt_session",
+        "broker_mqtt_subscription",
+        "broker_mqtt_cursor",
+        "broker_mqtt_filter_floor",
+        "broker_mqtt_inflight",
+        "broker_mqtt_qos2_in",
+    ] {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT TABLE_NAME FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
+        )
+        .bind(removed)
+        .fetch_optional(b1.ctx.store.pool())
         .await
         .unwrap();
-    let cnt: i64 = row.get("cnt");
-    assert_eq!(cnt, 1, "only packet 104 (without PUBREL) should remain");
+        assert!(
+            found.is_none(),
+            "removed SQL table {removed} must not exist"
+        );
+    }
+    assert!(
+        b1.mqtt
+            .state_store()
+            .get_qos2_in("q2-recover-cli", gen2, 104)
+            .await
+            .unwrap()
+            .is_some(),
+        "only packet 104 (without PUBREL) should remain in KV"
+    );
+    for completed in [101u16, 102, 103] {
+        assert!(
+            b1.mqtt
+                .state_store()
+                .get_qos2_in("q2-recover-cli", gen2, completed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     cluster.stop().await;
 }

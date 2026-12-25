@@ -30,6 +30,9 @@ mod will_semantics;
 #[path = "mqtt/retained_kv.rs"]
 mod retained_kv;
 
+#[path = "mqtt/session_kv.rs"]
+mod session_kv;
+
 #[path = "mqtt/partition_qualification.rs"]
 mod partition_qualification;
 

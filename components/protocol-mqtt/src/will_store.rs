@@ -18,6 +18,7 @@ use crate::retained::{
     MAX_WAL_FRAME_BYTES, NS_NORMAL, NS_SYSTEM, RetainedIntent, estimate_retained_put_wal_bytes,
     estimate_single_put_wal_bytes, topic_key,
 };
+use crate::session_store::NS_SESSION;
 use crate::store::{MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, NewWill};
 
 pub const NS_WILL: u16 = 3;
@@ -332,15 +333,14 @@ pub struct WillStore {
     table: TableId,
 }
 
-/// Every serving broker can recover a previously accepted retained Will, even
-/// when it no longer accepts new retained messages. Require uninterrupted
-/// coverage of both topic namespaces and the Will namespace across PS ranges.
-fn covers_mqtt_objects<'a>(
+/// Every serving broker needs uninterrupted coverage of retained namespaces (`1`, `2`),
+/// Will namespace (`3`), and session namespace (`4`) across PS ranges.
+pub(crate) fn covers_mqtt_objects<'a>(
     table: TableId,
     ranges: impl IntoIterator<Item = &'a RangePartition>,
 ) -> bool {
     let mut start = PartitionKey::new(NS_NORMAL, Bytes::new());
-    let end = PartitionKey::new(NS_WILL + 1, Bytes::new());
+    let end = PartitionKey::new(NS_SESSION + 1, Bytes::new());
     for range in ranges {
         if range.table != table || range.upper.as_ref().is_some_and(|hi| hi <= &start) {
             continue;
@@ -421,7 +421,7 @@ impl WillStore {
         if !covered {
             return InvalidConfigSnafu {
                 message: format!(
-                    "provision MQTT object table {} covering retained namespaces {NS_NORMAL}/{NS_SYSTEM} and Will namespace {NS_WILL}",
+                    "provision MQTT object table {} covering retained namespaces {NS_NORMAL}/{NS_SYSTEM}, Will namespace {NS_WILL}, and session namespace {NS_SESSION}",
                     table.0
                 ),
             }
@@ -675,12 +675,14 @@ mod tests {
     #[test]
     fn local_range_must_cover_retained_recovery_even_when_retain_is_disabled() {
         let start = |ns| Some(PartitionKey::new(ns, Bytes::new()));
-        let end = start(NS_WILL + 1);
+        let end = start(NS_SESSION + 1);
         let wills_only = range(start(NS_WILL), end.clone());
         let missing_normal = range(start(NS_SYSTEM), end.clone());
+        let missing_session = range(start(NS_NORMAL), start(NS_SESSION));
         let all = range(start(NS_NORMAL), end);
         assert!(!covers_mqtt_objects(TABLE, [&wills_only]));
         assert!(!covers_mqtt_objects(TABLE, [&missing_normal]));
+        assert!(!covers_mqtt_objects(TABLE, [&missing_session]));
         assert!(covers_mqtt_objects(TABLE, [&all]));
     }
 

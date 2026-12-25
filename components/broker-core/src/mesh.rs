@@ -85,6 +85,7 @@ pub enum MeshMsg {
         client_id: String,
         target_incarnation_id: u64,
         target_conn_id: u64,
+        new_kv_revision: u64,
         reason_code: u8,
     },
     AtgAdvance {
@@ -217,6 +218,7 @@ impl MeshMsg {
                 client_id,
                 target_incarnation_id,
                 target_conn_id,
+                new_kv_revision,
                 reason_code,
             } => {
                 buf.put_u8(TAG_KICK_SESSION);
@@ -224,6 +226,7 @@ impl MeshMsg {
                 put_str_u16(&mut buf, client_id);
                 buf.put_u64(*target_incarnation_id);
                 buf.put_u64(*target_conn_id);
+                buf.put_u64(*new_kv_revision);
             }
             MeshMsg::AtgAdvance { min_epoch } => {
                 buf.put_u8(TAG_ATG_ADVANCE);
@@ -355,6 +358,7 @@ impl MeshMsg {
                 client_id: take_str_u16(&mut src)?,
                 target_incarnation_id: take_u64(&mut src)?,
                 target_conn_id: take_u64(&mut src)?,
+                new_kv_revision: take_u64(&mut src)?,
                 reason_code: flags,
             }),
             TAG_ATG_ADVANCE => Some(MeshMsg::AtgAdvance {
@@ -799,6 +803,7 @@ mod tests {
                 client_id: "dev-9".into(),
                 target_incarnation_id: 5,
                 target_conn_id: u64::MAX,
+                new_kv_revision: 42,
                 reason_code: 0x8E,
             },
             MeshMsg::AtgAdvance { min_epoch: 12 },

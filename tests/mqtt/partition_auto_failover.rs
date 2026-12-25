@@ -238,6 +238,7 @@ async fn start_ps_broker(
                     storage_class: wal_class,
                     failure_domain: domain.to_string(),
                     capacity_ranges: 8,
+                    receipt_ttl_ms: 0,
                 }),
             }),
             ..Default::default()
@@ -681,6 +682,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         storage_class: WalStorageClass::JournalS3,
         failure_domain: "az-a".into(),
         capacity_ranges: 8,
+        receipt_ttl_ms: 0,
     };
     let stale_open = stale_host
         .load_managed(

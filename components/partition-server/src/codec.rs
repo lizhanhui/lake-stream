@@ -87,13 +87,16 @@ pub fn prepare(id: Uuid, ops: &[Mutation], range: &RangePartition) -> Result<Pre
     if ops.is_empty() || ops.len() > MAX_KEYS {
         return Err(invalid("invalid batch size"));
     }
+    if !ops.iter().any(|op| !op.is_check()) {
+        return Err(invalid("batch must contain at least one mutation"));
+    }
     let first = &ops[0].key;
     if ops.iter().any(|op| !first.same_group(&op.key)) {
         return MixedGroupsSnafu.fail();
     }
     range.check(first)?;
     let receipt = ordered::receipt(first, id)?;
-    let mut budget = FRAME_HEADER + ROW_OVERHEAD * 2 + REVISION.len() + 8 + receipt.len() + 40;
+    let mut budget = FRAME_HEADER + ROW_OVERHEAD * 2 + REVISION.len() + 8 + receipt.len() + 48;
     let mut hash = digest::Context::new(&digest::SHA256);
     let mut seen = HashSet::new();
     let mut keys = Vec::with_capacity(ops.len());
@@ -102,19 +105,30 @@ pub fn prepare(id: Uuid, ops: &[Mutation], range: &RangePartition) -> Result<Pre
         if !seen.insert(key.clone()) {
             return Err(invalid("duplicate key in batch"));
         }
-        if op.expires_at_ms == Some(0) || (op.value.is_none() && op.expires_at_ms.is_some()) {
+        if op.is_check() && matches!(op.condition, Condition::Any) {
+            return Err(invalid("check requires non-Any condition"));
+        }
+        if op.expires_at_ms == Some(0) || (op.value().is_none() && op.expires_at_ms.is_some()) {
             return Err(invalid("invalid expiration"));
         }
-        let len = op
-            .value
-            .as_ref()
-            .map_or(0, |b| b.len().saturating_add(VALUE_HEADER));
-        budget = budget
-            .saturating_add(ROW_OVERHEAD + key.len())
-            .saturating_add(len);
+        let (kind_tag, len) = match &op.action {
+            MutationAction::Put(b) => {
+                let len = b.len().saturating_add(VALUE_HEADER);
+                budget = budget
+                    .saturating_add(ROW_OVERHEAD + key.len())
+                    .saturating_add(len);
+                (0u8, len)
+            }
+            MutationAction::Delete => {
+                budget = budget.saturating_add(ROW_OVERHEAD + key.len());
+                (1u8, 0usize)
+            }
+            MutationAction::Check => (2u8, 0usize),
+        };
         if budget > slatedb_wal::MAX_FRAME_BYTES {
             return Err(invalid("batch exceeds WAL limit"));
         }
+        hash.update(&[kind_tag]);
         hash.update(&(key.len() as u64).to_be_bytes());
         hash.update(&key);
         match op.condition {
@@ -127,7 +141,7 @@ pub fn prepare(id: Uuid, ops: &[Mutation], range: &RangePartition) -> Result<Pre
         }
         hash.update(&op.expires_at_ms.unwrap_or(0).to_be_bytes());
         hash.update(&(len as u64).to_be_bytes());
-        if let Some(v) = &op.value {
+        if let MutationAction::Put(v) = &op.action {
             hash.update(v);
         }
         keys.push(key);

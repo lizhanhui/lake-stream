@@ -621,7 +621,7 @@ impl Partition for Router {
                 query: q,
                 read_time,
                 local,
-            }) if q == query => (Some(assignment), read_time, local.map(|c| *c)),
+            }) if q == query => (Some(assignment), read_time, local),
             _ => return StaleCursorSnafu.fail(),
         };
         match self

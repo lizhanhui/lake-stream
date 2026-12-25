@@ -87,21 +87,46 @@ async fn serve_until_fenced(
     }
 }
 
-/// Local active connection registry enabling immediate `KickSession` on ClientID collision.
+struct ActiveEntry {
+    kv_revision: u64,
+    socket: SocketId,
+    kick_tx: oneshot::Sender<u8>,
+}
+
+/// Local active connection registry enabling immediate `KickSession` on ClientID collision
+/// and lock-free monotonic `(kv_revision, socket)` registration.
 #[derive(Default)]
 pub struct ActiveSessions {
-    entries: Mutex<HashMap<String, (SocketId, oneshot::Sender<u8>)>>,
+    entries: Mutex<HashMap<String, ActiveEntry>>,
 }
 
 impl ActiveSessions {
-    /// Called only after rechecking the owner under the SQL session lock.
-    fn register(&self, client_id: String, socket: SocketId) -> oneshot::Receiver<u8> {
-        let (tx, rx) = oneshot::channel();
-        let old = self.entries.lock().insert(client_id, (socket, tx));
-        if let Some((_, old_tx)) = old {
-            let _ = old_tx.send(reason::SESSION_TAKEN_OVER);
+    /// Register `(kv_revision, socket)` if no strictly newer KV revision is already registered
+    /// locally. Evicts any strictly older revision on the same broker immediately.
+    fn register(
+        &self,
+        client_id: String,
+        kv_revision: u64,
+        socket: SocketId,
+    ) -> Option<oneshot::Receiver<u8>> {
+        let mut entries = self.entries.lock();
+        if let Some(existing) = entries.get(&client_id)
+            && existing.kv_revision > kv_revision
+        {
+            return None;
         }
-        rx
+        let (tx, rx) = oneshot::channel();
+        if let Some(old) = entries.insert(
+            client_id,
+            ActiveEntry {
+                kv_revision,
+                socket,
+                kick_tx: tx,
+            },
+        ) {
+            let _ = old.kick_tx.send(reason::SESSION_TAKEN_OVER);
+        }
+        Some(rx)
     }
 
     // Serialize local subscription changes with replacement and teardown.
@@ -110,7 +135,7 @@ impl ActiveSessions {
         let entries = self.entries.lock();
         entries
             .get(client_id)
-            .is_some_and(|(id, _)| *id == socket)
+            .is_some_and(|e| e.socket == socket)
             .then(f)
     }
 
@@ -121,11 +146,11 @@ impl ActiveSessions {
         cleanup: impl FnOnce(),
     ) -> Option<oneshot::Sender<u8>> {
         let mut entries = self.entries.lock();
-        if entries.get(client_id)?.0 != socket {
+        if entries.get(client_id)?.socket != socket {
             return None;
         }
         cleanup();
-        entries.remove(client_id).map(|(_, tx)| tx)
+        entries.remove(client_id).map(|e| e.kick_tx)
     }
 
     fn unregister(&self, client_id: &str, socket: SocketId, subs: &LocalSubTrie) {
@@ -255,6 +280,8 @@ pub(super) struct SessionState {
     pub(super) principal: Principal,
     pub(super) peer_host: String,
     pub(super) version: ProtocolVersion,
+    pub(super) generation: uuid::Uuid,
+    pub(super) lease_rev: u64,
     pub(super) session_epoch: u64,
     pub(super) socket: SocketId,
     pub(super) connect_expiry_secs: u32,
@@ -834,6 +861,7 @@ pub async fn serve_mqtt_stream<S>(
                     client_id: client_id.clone(),
                     target_incarnation_id: old.incarnation_id,
                     target_conn_id: old.conn_id,
+                    new_kv_revision: lease_res.root_revision,
                     reason_code: reason::SESSION_TAKEN_OVER,
                 },
             );
@@ -847,17 +875,23 @@ pub async fn serve_mqtt_stream<S>(
         }
     }
 
-    let registration = rt
-        .store
-        .register_if_current(&client_id, &lease_res.lease, || {
-            rt.active_sessions.register(client_id.clone(), socket)
-        })
-        .await;
-    let mut kick_rx = match registration {
-        Ok(Some(rx)) if rt.ctx.registry.is_registered_alive() => rx,
-        result => {
+    // Lock-free linearizable local registration: register (kv_revision, socket) locally,
+    // then confirm KV `b"s"` is still at `lease_res.root_revision` (zero SQL!).
+    let local_rx = rt
+        .active_sessions
+        .register(client_id.clone(), lease_res.root_revision, socket);
+    let confirmed = if local_rx.is_some() && rt.ctx.registry.is_registered_alive() {
+        rt.store
+            .confirm_lease_current(&client_id, &lease_res.lease)
+            .await
+    } else {
+        Ok(false)
+    };
+    let mut kick_rx = match (local_rx, confirmed) {
+        (Some(rx), Ok(true)) if rt.ctx.registry.is_registered_alive() => rx,
+        (_, result) => {
             if let Err(e) = result {
-                warn!("MQTT socket ownership recheck failed: {e}");
+                warn!("MQTT socket ownership KV recheck failed: {e}");
             }
             cleanup_disconnect(
                 &rt,
@@ -876,6 +910,9 @@ pub async fn serve_mqtt_stream<S>(
             return;
         }
     };
+    if lease_res.purge_generation.is_some() {
+        rt.will_coord.notify_purge();
+    }
     // Also remove any local zombie left by a missed remote kick.
     rt.active_sessions.if_current(&client_id, socket, || {
         rt.local_subs.unsubscribe_all(&client_id)
@@ -1021,6 +1058,8 @@ pub async fn serve_mqtt_stream<S>(
         principal,
         peer_host,
         version,
+        generation: lease_res.generation,
+        lease_rev: lease_res.root_revision,
         session_epoch,
         socket,
         connect_expiry_secs: connect.session_expiry_interval,
@@ -1602,10 +1641,12 @@ mod tests {
             incarnation_id: 1,
             conn_id: 2,
         };
-        let mut displaced = active.register("client".into(), old);
+        let mut displaced = active.register("client".into(), 10, old).unwrap();
         let current = SocketId { conn_id: 3, ..old };
-        let mut registered = active.register("client".into(), current);
+        let mut registered = active.register("client".into(), 11, current).unwrap();
         assert_eq!(displaced.try_recv().unwrap(), reason::SESSION_TAKEN_OVER);
+        // Delayed registration with lower KV revision is refused without displacing current!
+        assert!(active.register("client".into(), 10, old).is_none());
         for stale in [
             old,
             SocketId {

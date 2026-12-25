@@ -60,6 +60,15 @@ impl WalStorageClass {
     }
 }
 
+/// Default per-group idempotency receipt retention TTL (1 hour).
+pub const DEFAULT_RECEIPT_TTL_MS: u64 = 3_600_000;
+/// Minimum allowed production receipt retention TTL (60 seconds).
+pub const MIN_RECEIPT_TTL_MS: u64 = 60_000;
+
+fn default_receipt_ttl_ms() -> u64 {
+    DEFAULT_RECEIPT_TTL_MS
+}
+
 /// Single-owner settings. The configured object prefix belongs to one range only.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +82,9 @@ pub struct LocalConfig {
     pub keepalive_ms: u64,
     #[serde(default)]
     pub storage_class: WalStorageClass,
+    /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
+    #[serde(default = "default_receipt_ttl_ms")]
+    pub receipt_ttl_ms: u64,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -88,6 +100,18 @@ struct Binding {
 }
 
 impl LocalConfig {
+    pub fn effective_receipt_ttl_ms(&self) -> Result<u64> {
+        let ttl = if self.receipt_ttl_ms == 0 {
+            DEFAULT_RECEIPT_TTL_MS
+        } else {
+            self.receipt_ttl_ms
+        };
+        if ttl < MIN_RECEIPT_TTL_MS {
+            return Err(invalid("receipt_ttl_ms must be at least 60000 ms"));
+        }
+        Ok(ttl)
+    }
+
     pub fn stream_name(&self) -> String {
         format!("partition-{}-{}", self.range.id.0, self.generation)
     }
@@ -446,7 +470,9 @@ impl PartitionStore {
 
         // The WAL initializer verifies the manifest and replays the committed
         // prefix through its own fence before Db::build returns.
-        let store = Self::from_db(db, config.range.clone()).await?;
+        let receipt_ttl_ms = config.effective_receipt_ttl_ms()?;
+        let store =
+            Self::from_db_with_receipt_ttl(db, config.range.clone(), receipt_ttl_ms).await?;
         let recovery_ms = load_started.elapsed().as_millis() as u64;
         let wal_end = boundary.as_ref().map_or(0, |b| b.committed_end);
         store.record_recovery_stats(recovery_ms, wal_end);

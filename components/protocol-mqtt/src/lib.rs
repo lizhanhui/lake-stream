@@ -4,6 +4,7 @@ pub mod codec;
 pub mod retained;
 pub mod server;
 pub mod session;
+pub mod session_store;
 pub mod store;
 pub mod sub_trie;
 pub mod sys_topics;

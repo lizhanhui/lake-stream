@@ -179,12 +179,8 @@ async fn main() {
         for table in [
             "broker_mqtt_share_cursor",
             "broker_mqtt_will_work",
-            "broker_mqtt_qos2_in",
-            "broker_mqtt_inflight",
-            "broker_mqtt_filter_floor",
-            "broker_mqtt_cursor",
-            "broker_mqtt_subscription",
-            "broker_mqtt_session",
+            "broker_mqtt_purge_work",
+            "broker_mqtt_session_index",
             "broker_shared_sub_route",
             "broker_sub_route",
             "broker_atg_stream",
@@ -422,6 +418,7 @@ async fn main() {
                         storage_class: Default::default(),
                         failure_domain: String::new(),
                         capacity_ranges: 0,
+                        receipt_ttl_ms: 0,
                     }),
                 }),
                 ..Default::default()

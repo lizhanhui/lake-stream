@@ -356,6 +356,7 @@ async fn missing_manifest_never_creates_on_open() {
         max_in_flight: 1,
         keepalive_ms: 200,
         storage_class: WalStorageClass::JournalS3,
+        receipt_ttl_ms: 0,
     };
     let client = Arc::new(slatedb_wal::ClusterClient::new(vec!["127.0.0.1:1".into()]));
     assert!(matches!(
@@ -524,5 +525,278 @@ async fn reopening_replays_group_receipts_and_rejects_old_cursors() {
             .unwrap(),
         rev + 1
     );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn mutation_check_fences_without_rewriting_parent_and_rejects_invalid_batches() {
+    let db = store().await;
+    let root = key("s");
+    let child = key("c1");
+    let root_rev = db
+        .put(Uuid::new_v4(), root.clone(), Bytes::from_static(b"lease-1"))
+        .await
+        .unwrap();
+
+    // Pure Check batch is rejected.
+    assert!(matches!(
+        db.write_batch(
+            Uuid::new_v4(),
+            &[Mutation::check(root.clone(), Condition::Revision(root_rev))],
+        )
+        .await,
+        Err(Error::Invalid { .. })
+    ));
+
+    // Check with Condition::Any is rejected.
+    assert!(matches!(
+        db.write_batch(
+            Uuid::new_v4(),
+            &[
+                Mutation::check(root.clone(), Condition::Any),
+                Mutation::put(child.clone(), "v1"),
+            ],
+        )
+        .await,
+        Err(Error::Invalid { .. })
+    ));
+
+    // Check with expires_at_ms is rejected.
+    assert!(matches!(
+        db.write_batch(
+            Uuid::new_v4(),
+            &[
+                Mutation::check(root.clone(), Condition::Revision(root_rev)).expires_at(999_999),
+                Mutation::put(child.clone(), "v1"),
+            ],
+        )
+        .await,
+        Err(Error::Invalid { .. })
+    ));
+
+    // Valid Check(root, Revision(root_rev)) + Put(child) succeeds WITHOUT bumping root's revision!
+    let op_id = Uuid::new_v4();
+    let ops = [
+        Mutation::check(root.clone(), Condition::Revision(root_rev)),
+        Mutation::put(child.clone(), "v1").when(Condition::Absent),
+    ];
+    let child_rev = db.write_batch(op_id, &ops).await.unwrap();
+    assert!(child_rev > root_rev);
+    let root_after = db.get(&root).await.unwrap().unwrap();
+    assert_eq!(root_after.revision, root_rev);
+    assert_eq!(root_after.value, Bytes::from_static(b"lease-1"));
+
+    // Idempotent replay with same op_id returns child_rev; different action (Delete vs Check) -> RequestMismatch!
+    assert_eq!(db.write_batch(op_id, &ops).await.unwrap(), child_rev);
+    assert!(matches!(
+        db.write_batch(
+            op_id,
+            &[
+                Mutation::delete(root.clone()).when(Condition::Revision(root_rev)),
+                Mutation::put(child.clone(), "v1").when(Condition::Absent),
+            ],
+        )
+        .await,
+        Err(Error::RequestMismatch { .. })
+    ));
+
+    // Conflict on index 1 (child Absent) vs index 0 (stale root revision).
+    assert!(matches!(
+        db.write_batch(
+            Uuid::new_v4(),
+            &[
+                Mutation::check(root.clone(), Condition::Revision(root_rev)),
+                Mutation::put(child.clone(), "v2").when(Condition::Absent),
+            ],
+        )
+        .await,
+        Err(Error::Conflict { index: 1, .. })
+    ));
+    let new_root_rev = db
+        .compare_and_set(
+            Uuid::new_v4(),
+            root.clone(),
+            root_rev,
+            Bytes::from_static(b"lease-2"),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.write_batch(
+            Uuid::new_v4(),
+            &[
+                Mutation::check(root.clone(), Condition::Revision(root_rev)),
+                Mutation::put(key("c2"), "v2"),
+            ],
+        )
+        .await,
+        Err(Error::Conflict { index: 0, .. })
+    ));
+
+    // Check against an expired record: Revision fails, Absent succeeds.
+    let exp_key = key("exp");
+    let exp_rev = db
+        .write_batch(
+            Uuid::new_v4(),
+            &[Mutation::put(exp_key.clone(), "tmp").expires_at(1)],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.write_batch(
+            Uuid::new_v4(),
+            &[
+                Mutation::check(exp_key.clone(), Condition::Revision(exp_rev)),
+                Mutation::put(key("c3"), "x"),
+            ],
+        )
+        .await,
+        Err(Error::Conflict { index: 0, .. })
+    ));
+    db.write_batch(
+        Uuid::new_v4(),
+        &[
+            Mutation::check(exp_key, Condition::Absent),
+            Mutation::check(root, Condition::Revision(new_root_rev)),
+            Mutation::put(key("c3"), "ok"),
+        ],
+    )
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn scan_row_range_restarts_cleanly_after_stale_cursor() {
+    let db = store().await;
+    for r in ["g1S/a", "g1S/b", "g1S/c", "g1S/d", "g1T/z"] {
+        db.put(Uuid::new_v4(), key(r), Bytes::from(r.to_string()))
+            .await
+            .unwrap();
+    }
+    let pk = PartitionKey::new(1, "route");
+    let end = Bytes::from_static(b"g1T");
+    let limit = PageLimit {
+        items: 2,
+        bytes: 1024 * 1024,
+    };
+    let page1 = db
+        .scan(
+            Query {
+                table: TABLE,
+                scan: Scan::RowRange {
+                    partition: pk.clone(),
+                    start: Bytes::from_static(b"g1S"),
+                    end: end.clone(),
+                },
+            },
+            limit,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page1.rows.len(), 2);
+    assert_eq!(page1.rows[0].0.row, Bytes::from_static(b"g1S/a"));
+    assert_eq!(page1.rows[1].0.row, Bytes::from_static(b"g1S/b"));
+
+    // Concurrent unrelated write bumps durable revision -> old cursor returns StaleCursor.
+    db.put(Uuid::new_v4(), key("other"), Bytes::from_static(b"x"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.scan(
+            Query {
+                table: TABLE,
+                scan: Scan::RowRange {
+                    partition: pk.clone(),
+                    start: Bytes::from_static(b"g1S"),
+                    end: end.clone(),
+                },
+            },
+            limit,
+            page1.next,
+        )
+        .await,
+        Err(Error::StaleCursor { .. })
+    ));
+
+    // Restart cleanly from [last_seen_row, 0x00]..end with zero duplicates and zero misses.
+    let mut resume = page1.rows.last().unwrap().0.row.to_vec();
+    resume.push(0);
+    let page2 = db
+        .scan(
+            Query {
+                table: TABLE,
+                scan: Scan::RowRange {
+                    partition: pk,
+                    start: Bytes::from(resume),
+                    end,
+                },
+            },
+            limit,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2.rows.len(), 2);
+    assert_eq!(page2.rows[0].0.row, Bytes::from_static(b"g1S/c"));
+    assert_eq!(page2.rows[1].0.row, Bytes::from_static(b"g1S/d"));
+    assert!(page2.next.is_none());
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn receipt_ttl_expires_and_allows_conflict_guard_to_protect_newer_writes() {
+    let objects = Arc::new(InMemory::new());
+    let db_inner = Db::builder("receipt-ttl", objects)
+        .with_settings(Settings {
+            compactor_options: None,
+            garbage_collector_options: None,
+            flush_interval: Some(Duration::from_millis(1)),
+            ..Default::default()
+        })
+        .build()
+        .await
+        .unwrap();
+    let db = PartitionStore::from_db_with_receipt_ttl(db_inner, full(), 60)
+        .await
+        .unwrap();
+    let id = Uuid::new_v4();
+    let ops = [Mutation::put(key("k"), "v1").when(Condition::Absent)];
+    let rev1 = db.write_batch(id, &ops).await.unwrap();
+    // Immediate replay hits the unexpired receipt.
+    assert_eq!(db.write_batch(id, &ops).await.unwrap(), rev1);
+
+    // After TTL elapses, SlateDB no longer serves the expired receipt, and the conditional
+    // write safely hits Conflict instead of overwriting the newer key state.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(
+        db.write_batch(id, &ops).await,
+        Err(Error::Conflict { index: 0, .. })
+    ));
+
+    // Validate LocalConfig receipt_ttl_ms defaults and minimum bounds.
+    let mut cfg = LocalConfig {
+        mode: OpenMode::Create,
+        object_store_url: "memory:///test".into(),
+        generation: Uuid::new_v4().to_string(),
+        range: full(),
+        replication_factor: 1,
+        max_in_flight: 1,
+        keepalive_ms: 200,
+        storage_class: WalStorageClass::Memory,
+        receipt_ttl_ms: 0,
+    };
+    assert_eq!(
+        cfg.effective_receipt_ttl_ms().unwrap(),
+        DEFAULT_RECEIPT_TTL_MS
+    );
+    cfg.receipt_ttl_ms = MIN_RECEIPT_TTL_MS - 1;
+    assert!(matches!(
+        cfg.effective_receipt_ttl_ms(),
+        Err(Error::Invalid { .. })
+    ));
+    cfg.receipt_ttl_ms = MIN_RECEIPT_TTL_MS;
+    assert_eq!(cfg.effective_receipt_ttl_ms().unwrap(), MIN_RECEIPT_TTL_MS);
     db.close().await.unwrap();
 }

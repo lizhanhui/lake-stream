@@ -1,0 +1,412 @@
+//! M6a integration tests for MQTT session state on `broker-kv` (`NS_SESSION = 4`):
+//! - O(1) Clean Start generation cutover + bounded background purge across > 512 child rows.
+//! - Oversized (`> 1 MiB`) chunked outbound QoS 1 inflight redelivery across brokers + `K` cleanup.
+//! - Staging reaper `WillDecision::Aborted` fence vs late activation, two-layer SQL
+//!   `broker_mqtt_share_cursor` stale-writer fencing, and `lake_broker_mqtt_session_*` metrics.
+
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use broker_core::record_batch::MqttRecordMetadata;
+use broker_kv::PageLimit;
+use bytes::Bytes;
+use common::types::StreamId;
+use protocol_mqtt::codec::{AckPacket, ConnectPacket, Packet, ProtocolVersion, QoS};
+use protocol_mqtt::session_store::{gen_row_range, root_key};
+use protocol_mqtt::store::{DurableSub, InflightOut, InflightStep};
+use serial_test::serial;
+use uuid::Uuid;
+
+use crate::helpers::{RawMqttClient, UnifiedTestCluster};
+
+fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
+    Packet::Connect(ConnectPacket {
+        version: ProtocolVersion::V5,
+        client_id: client_id.into(),
+        clean_start,
+        keep_alive: 30,
+        session_expiry_interval: expiry,
+        ..Default::default()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn clean_start_o1_cutover_and_bounded_background_purge_drains_large_generation() {
+    let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    let b1 = cluster.broker(0);
+    let b2 = cluster.broker(1);
+    let client_id = "m6a-large-clean-start";
+
+    let mut c1 = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
+    c1.send(&connect_v5(client_id, true, 3600)).await;
+    assert!(matches!(
+        c1.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0 && !a.session_present
+    ));
+
+    let store1 = b1.mqtt.state_store();
+    let lease1 = store1.load_session(client_id).await.unwrap().unwrap();
+    let gen1 = lease1.generation;
+
+    // Seed 600 subscriptions (exceeds MAX_SESSION_BATCH_OPS = 512 and MAX_PURGE_BATCH_DELETES = 256)
+    // plus 2 cursors in generation 1.
+    let subs: Vec<(String, DurableSub)> = (0..600)
+        .map(|i| {
+            (
+                format!("m6a/purge/topic/{i:04}"),
+                DurableSub {
+                    max_qos: 1,
+                    no_local: false,
+                    retain_as_published: false,
+                    retain_handling: 0,
+                    sub_id: None,
+                    subscribed_at_ms: 1_000,
+                },
+            )
+        })
+        .collect();
+    assert!(
+        store1
+            .persist_subscribe_batch(
+                client_id,
+                gen1,
+                lease1.root_revision,
+                &subs,
+                &[(StreamId(1), 10), (StreamId(2), 20)],
+                &[],
+                1_000,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store1
+            .list_subscriptions(client_id, gen1)
+            .await
+            .unwrap()
+            .len(),
+        600
+    );
+
+    // Take over on Broker 2 with Clean Start = 1 -> O(1) cutover to fresh generation!
+    let mut c2 = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
+    c2.send(&connect_v5(client_id, true, 3600)).await;
+    assert!(matches!(
+        c2.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0 && !a.session_present
+    ));
+    let lease2 = b2
+        .mqtt
+        .state_store()
+        .load_session(client_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(lease2.generation, gen1);
+    assert!(
+        b2.mqtt
+            .state_store()
+            .list_subscriptions(client_id, lease2.generation)
+            .await
+            .unwrap()
+            .is_empty(),
+        "new generation must immediately see 0 old subscriptions"
+    );
+
+    // Background purge worker drains all 602 old gen1 child rows and removes PurgeMarker + SQL row.
+    let (g1_start, g1_end) = gen_row_range(gen1);
+    let ss = b2.mqtt.state_store().session_store();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let _ = b1.mqtt.will_coordinator().sweep_due_purges().await;
+        let _ = b2.mqtt.will_coordinator().sweep_due_purges().await;
+        let remaining_kv = ss
+            .scan_row_range_all(
+                client_id,
+                g1_start.clone(),
+                g1_end.clone(),
+                PageLimit::default(),
+            )
+            .await
+            .unwrap();
+        let marker = ss.get_purge_marker(client_id, gen1).await.unwrap();
+        let sql_pending = b2.mqtt.state_store().count_purge_work().await.unwrap();
+        if remaining_kv.is_empty() && marker.is_none() && sql_pending == 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "generation purge did not converge: remaining_kv={}, marker={:?}, sql_pending={}",
+            remaining_kv.len(),
+            marker.is_some(),
+            sql_pending
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let deleted_total = b1
+        .ctx
+        .metrics
+        .mqtt_session_purge_rows_deleted_total
+        .load(Ordering::Relaxed)
+        + b2.ctx
+            .metrics
+            .mqtt_session_purge_rows_deleted_total
+            .load(Ordering::Relaxed);
+    assert!(
+        deleted_total >= 602,
+        "expected >= 602 purged child rows, got {deleted_total}"
+    );
+
+    drop(c1);
+    drop(c2);
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn large_chunked_outbound_inflight_redelivers_byte_identical_across_brokers_and_cleans_chunks()
+ {
+    let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    let b1 = cluster.broker(0);
+    let b2 = cluster.broker(1);
+    let client_id = "m6a-chunked-inflight";
+
+    let mut c1 = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
+    c1.send(&connect_v5(client_id, true, 3600)).await;
+    assert!(matches!(
+        c1.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0
+    ));
+
+    let store1 = b1.mqtt.state_store();
+    let lease1 = store1.load_session(client_id).await.unwrap().unwrap();
+    // 2.2 MiB payload (> 1 MiB SlateDB WAL frame ceiling) -> stored across 5 x 512 KiB `K` chunks.
+    let payload: Bytes = (0..(2 * 1024 * 1024 + 200_000))
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<u8>>()
+        .into();
+    let inf = InflightOut {
+        step: InflightStep::PublishSent,
+        qos: 1,
+        retain: false,
+        stream_id: None,
+        offset: 0,
+        topic: "m6a/big/blob".into(),
+        metadata: MqttRecordMetadata {
+            qos: 1,
+            content_type: Some("application/octet-stream".into()),
+            ..Default::default()
+        },
+        sub_ids: vec![42],
+        payload: payload.clone(),
+    };
+    assert!(
+        store1
+            .upsert_inflight_out(client_id, lease1.generation, lease1.root_revision, 77, &inf)
+            .await
+            .unwrap()
+    );
+    assert!(
+        b1.ctx
+            .metrics
+            .mqtt_session_inflight_chunks_written_total
+            .load(Ordering::Relaxed)
+            >= 5
+    );
+
+    // Drop Broker 1 connection abruptly and resume persistent session on Broker 2.
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut c2 = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
+    c2.send(&connect_v5(client_id, false, 3600)).await;
+    assert!(matches!(
+        c2.recv(Duration::from_secs(5)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0 && a.session_present
+    ));
+    match c2.recv(Duration::from_secs(10)).await {
+        Some(Packet::Publish(p)) => {
+            assert!(p.dup);
+            assert_eq!(p.qos, QoS::AtLeastOnce);
+            assert_eq!(p.packet_id, Some(77));
+            assert_eq!(p.topic, "m6a/big/blob");
+            assert_eq!(p.payload, payload);
+            assert_eq!(p.properties.subscription_identifiers, vec![42]);
+        }
+        other => panic!("expected 2.2 MiB redelivered QoS 1 PUBLISH, got {other:?}"),
+    }
+
+    // Acknowledge with PUBACK -> deletes manifest `I` AND all 5 `K` chunks atomically!
+    c2.send(&Packet::PubAck(AckPacket {
+        packet_id: 77,
+        ..Default::default()
+    }))
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if b2
+            .mqtt
+            .state_store()
+            .list_inflight_out(client_id, lease1.generation)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "inflight not deleted after PUBACK"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Verify zero residual `K` chunks under generation.
+    let (g_start, g_end) = gen_row_range(lease1.generation);
+    let residual = b2
+        .mqtt
+        .state_store()
+        .session_store()
+        .scan_row_range_all(client_id, g_start, g_end, PageLimit::default())
+        .await
+        .unwrap();
+    assert!(
+        residual.is_empty(),
+        "expected zero residual I/K rows after PUBACK, found {}",
+        residual.len()
+    );
+
+    drop(c2);
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_layer_fence() {
+    let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    let b1 = cluster.broker(0);
+    let store = b1.mqtt.state_store();
+    let inc1 = b1.ctx.registry.local().incarnation_id;
+
+    // 1. Staging reaper writes `WillDecision::Aborted` with `Condition::Absent` in KV,
+    //    deterministically blocking a late CONNECT trying to activate the same `will_id`!
+    let client_id = "m6a-staging-race";
+    let will_id = Uuid::new_v4();
+    store.reserve_will(client_id, will_id, 5).await.unwrap();
+    let now = store.will_now_ms().await.unwrap();
+    assert!(
+        store
+            .fence_and_abort_will(client_id, will_id, now)
+            .await
+            .unwrap()
+    );
+    let late_activation = store
+        .acquire_session_lease(client_id, 1, inc1, 1, true, 60, Some(will_id))
+        .await;
+    assert!(
+        late_activation.is_err(),
+        "late CONNECT must fail after Staging reaper committed WillDecision::Aborted"
+    );
+
+    // 2. Two-layer `upsert_share_cursor` fence:
+    //    - Valid live lease succeeds.
+    //    - Stale revision rejected (Layer 1 KV).
+    //    - Even if SQL index is flipped to `connected = 0` while KV still appears live (simulating
+    //      concurrent index advancement/fencing), Layer 2 SQL `FOR UPDATE` rejects it!
+    let sc_client = "m6a-share-fence";
+    let lease = store
+        .acquire_session_lease(sc_client, 1, inc1, 10, true, 60, None)
+        .await
+        .unwrap();
+    assert!(
+        store
+            .upsert_share_cursor(
+                sc_client,
+                lease.generation,
+                lease.root_revision,
+                lease.session_epoch,
+                "grp",
+                "sensors/#",
+                StreamId(5),
+                100,
+                now,
+            )
+            .await
+            .unwrap()
+    );
+    // Layer 1 reject on stale revision.
+    assert!(
+        !store
+            .upsert_share_cursor(
+                sc_client,
+                lease.generation,
+                lease.root_revision.saturating_sub(1),
+                lease.session_epoch,
+                "grp",
+                "sensors/#",
+                StreamId(5),
+                200,
+                now + 1,
+            )
+            .await
+            .unwrap()
+    );
+    // Layer 2 reject when SQL `broker_mqtt_session_index` is disconnected/superseded.
+    sqlx::query("UPDATE broker_mqtt_session_index SET connected = 0 WHERE client_id = ?")
+        .bind(sc_client.as_bytes())
+        .execute(b1.ctx.store.pool())
+        .await
+        .unwrap();
+    assert!(
+        !store
+            .upsert_share_cursor(
+                sc_client,
+                lease.generation,
+                lease.root_revision,
+                lease.session_epoch,
+                "grp",
+                "sensors/#",
+                StreamId(5),
+                300,
+                now + 2,
+            )
+            .await
+            .unwrap()
+    );
+    assert!(
+        b1.ctx
+            .metrics
+            .mqtt_session_share_cursor_fence_rejects_total
+            .load(Ordering::Relaxed)
+            >= 2
+    );
+
+    // Confirm KV root exists and Prometheus exports all M6a session metrics cleanly.
+    assert!(
+        store
+            .session_store()
+            .client()
+            .unwrap()
+            .get(&root_key(store.session_store().table(), sc_client))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let prom = b1.ctx.metrics.render_prometheus();
+    for metric in [
+        "lake_broker_mqtt_session_cas_conflicts_total",
+        "lake_broker_mqtt_session_epoch_mismatches_total",
+        "lake_broker_mqtt_session_unknown_outcomes_total",
+        "lake_broker_mqtt_session_inflight_chunks_written_total",
+        "lake_broker_mqtt_session_purge_rows_deleted_total",
+        "lake_broker_mqtt_session_purge_backlog",
+        "lake_broker_mqtt_session_share_cursor_fence_rejects_total",
+        "lake_broker_mqtt_session_corrupt_records_total",
+    ] {
+        assert!(prom.contains(metric), "missing Prometheus metric {metric}");
+    }
+
+    cluster.stop().await;
+}

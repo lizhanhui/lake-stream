@@ -317,3 +317,79 @@ fn pm_failover_changes_and_heartbeat_roundtrip() {
     let dec_ack = pm::decode_control_reply(&pm::encode_control_reply(&ack)).unwrap();
     assert!(matches!(dec_ack, PmReply::HeartbeatAck { term: 9 }));
 }
+
+#[test]
+fn ordered_row_range_bounds_and_fb_roundtrip() {
+    use crate::fb_codec::ps;
+    use crate::rpc::{Operation, Request};
+
+    let range = RangePartition {
+        id: PartitionId(1),
+        table: TableId(1),
+        lower: Some(PartitionKey::new(4, "a")),
+        upper: Some(PartitionKey::new(4, "z")),
+    };
+    let inside = Query {
+        table: TableId(1),
+        scan: Scan::RowRange {
+            partition: PartitionKey::new(4, "client-1"),
+            start: Bytes::from_static(b"g\x01S"),
+            end: Bytes::from_static(b"g\x01T"),
+        },
+    };
+    let span = ordered::bounds(&inside, &range).unwrap();
+    assert!(span.start < span.end);
+
+    // Invalid empty/reversed row range rejected.
+    let bad = Query {
+        table: TableId(1),
+        scan: Scan::RowRange {
+            partition: PartitionKey::new(4, "client-1"),
+            start: Bytes::from_static(b"b"),
+            end: Bytes::from_static(b"b"),
+        },
+    };
+    assert!(matches!(
+        ordered::bounds(&bad, &range),
+        Err(Error::Invalid { .. })
+    ));
+
+    // Partition outside range returns WrongPartition.
+    let outside = Query {
+        table: TableId(1),
+        scan: Scan::RowRange {
+            partition: PartitionKey::new(4, "zz"),
+            start: Bytes::from_static(b"a"),
+            end: Bytes::from_static(b"b"),
+        },
+    };
+    assert!(matches!(
+        ordered::bounds(&outside, &range),
+        Err(Error::WrongPartition { .. })
+    ));
+
+    // FlatBuffers round-trip of Scan::RowRange.
+    let req = Request {
+        exchange: Uuid::new_v4(),
+        assignment: Assignment {
+            range,
+            generation: Uuid::new_v4(),
+            server_id: 1,
+            incarnation: Uuid::new_v4(),
+            epoch: 1,
+        },
+        deadline_ms: 99_999,
+        op: Operation::Scan {
+            query: inside.clone(),
+            limit: PageLimit::default(),
+            cursor: None,
+            read_time: 1234,
+        },
+    };
+    let (buf, head) = ps::encode_request_collapsed(&req);
+    let dec = ps::decode_request(&buf[head..]).unwrap();
+    let Operation::Scan { query, .. } = dec.op else {
+        panic!("expected Scan");
+    };
+    assert_eq!(query, inside);
+}

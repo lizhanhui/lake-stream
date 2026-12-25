@@ -25,9 +25,12 @@ use tokio::time::{self, MissedTickBehavior};
 use uuid::Uuid;
 
 use super::WillCoordinator;
+use crate::session_store::{
+    NS_SESSION, PurgeMarker, SessionRoot, SessionRowKey, WillDecision, parse_session_row_key,
+};
 use crate::store::{DisconnectOutcome, PendingClose};
 use crate::will_store::{NS_WILL, parse_row_key};
-use crate::will_work::{WillWork, WorkState};
+use crate::will_work::{ABORTED_TOMBSTONE_GRACE_MS, WillWork, WorkState};
 
 const PAGE: u32 = 256;
 const TICK: Duration = Duration::from_millis(250);
@@ -40,6 +43,7 @@ type CloseRequest = (PendingClose, oneshot::Sender<bool>);
 pub(super) struct Recovery {
     closes: OnceLock<mpsc::Sender<CloseRequest>>,
     ready: Notify,
+    purge: Notify,
     #[cfg(feature = "fault-injection")]
     fail_after_cleanup: std::sync::atomic::AtomicUsize,
 }
@@ -82,6 +86,10 @@ impl Cadence {
     const AUDIT: Self = Self {
         primary: 120,
         fallback: 480,
+    };
+    const SESSION_AUDIT: Self = Self {
+        primary: 240,
+        fallback: 960,
     };
 
     fn due(self, tick: u32, controller: bool, broker_id: i32) -> bool {
@@ -150,6 +158,10 @@ impl WillCoordinator {
                 .is_none_or(str::is_empty)
     }
 
+    pub fn notify_purge(&self) {
+        self.recovery.purge.notify_one();
+    }
+
     pub fn spawn_background(
         self: &Arc<Self>,
         shutdown: watch::Receiver<bool>,
@@ -166,7 +178,9 @@ impl WillCoordinator {
             supervised(shutdown.clone(), self.clone().retry_closes(rx)),
             supervised(shutdown.clone(), self.clone().reconcile_owners()),
             supervised(shutdown.clone(), self.clone().expire_sessions()),
+            supervised(shutdown.clone(), self.clone().purge_generations()),
             supervised(shutdown.clone(), self.clone().audit_wills()),
+            supervised(shutdown.clone(), self.clone().audit_sessions()),
             supervised(shutdown.clone(), self.clone().sample_backlog()),
         ];
         // Independent budgets: a stalled publish must not prevent timer
@@ -346,6 +360,45 @@ impl WillCoordinator {
                     }
                     .fail();
                 }
+                if let Some((decision, rev)) = self
+                    .store
+                    .session_store()
+                    .get_will_decision(&work.client_id, work.will_id)
+                    .await?
+                {
+                    match decision {
+                        WillDecision::Aborted { aborted_at_ms } => {
+                            let release_at =
+                                aborted_at_ms.saturating_add(ABORTED_TOMBSTONE_GRACE_MS);
+                            if now >= release_at {
+                                self.store
+                                    .session_store()
+                                    .delete_will_decision(&work.client_id, work.will_id, rev)
+                                    .await?;
+                            }
+                            // Keep the 26-byte KV Aborted tombstone until grace elapses (collected
+                            // by `audit_sessions`), while removing the SQL work row immediately.
+                        }
+                        WillDecision::Cancelled { .. } | WillDecision::Ready { .. } => {
+                            self.store
+                                .session_store()
+                                .delete_will_decision(&work.client_id, work.will_id, rev)
+                                .await?;
+                        }
+                        WillDecision::Armed { .. } | WillDecision::Waiting { .. } => {
+                            self.store
+                                .sync_will_work_from_decision(
+                                    &work.client_id,
+                                    work.will_id,
+                                    decision,
+                                    rev,
+                                    now,
+                                )
+                                .await?;
+                            return Ok(());
+                        }
+                    }
+                }
                 self.store.remove_will_work(work).await?;
             }
             WorkState::Armed => unreachable!("connected owners have no wake time"),
@@ -412,12 +465,93 @@ impl WillCoordinator {
             };
             for (client_id, lease) in sessions {
                 match self.store.expire_session(&client_id, &lease).await {
-                    Ok(Some(_)) => self.recovery.ready.notify_one(),
-                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        self.recovery.ready.notify_one();
+                        self.recovery.purge.notify_one();
+                    }
+                    Ok(None) => self.recovery.purge.notify_one(),
                     Err(e) => warn!("MQTT session expiry failed: {e}"),
                 }
             }
         }
+    }
+
+    async fn purge_generations(self: Arc<Self>) {
+        let mut schedule = Schedule::new(Cadence::WORK);
+        loop {
+            tokio::select! {
+                _ = schedule.wait(&self) => {}
+                _ = self.recovery.purge.notified() => {}
+            }
+            if !self.ctx.registry.is_registered_alive() {
+                continue;
+            }
+            if let Err(e) = self.sweep_due_purges().await {
+                warn!("MQTT generation purge sweep failed: {e}");
+            }
+        }
+    }
+
+    /// Run one bounded page of dead-generation KV child purges (`broker_mqtt_purge_work`).
+    pub async fn sweep_due_purges(self: &Arc<Self>) -> Result<(), BrokerError> {
+        if !self.serves_wills() {
+            return Ok(());
+        }
+        let now = self.store.will_now_ms().await?;
+        let rows = self.store.list_due_purge_work(now, None, PAGE).await?;
+        let mut workers = JoinSet::new();
+        for work in rows {
+            if !self.ctx.registry.is_registered_alive() {
+                break;
+            }
+            if workers.len() == WORKERS_PER_STATE {
+                join_worker(&mut workers).await;
+            }
+            let me = self.clone();
+            workers.spawn(async move {
+                match me
+                    .store
+                    .session_store()
+                    .purge_generation(&work.client_id, work.generation)
+                    .await
+                {
+                    Ok(deleted) => {
+                        if deleted > 0 {
+                            me.ctx
+                                .metrics
+                                .mqtt_session_purge_rows_deleted_total
+                                .fetch_add(deleted, Ordering::Relaxed);
+                        }
+                        if let Err(e) = me
+                            .store
+                            .remove_purge_work(&work.client_id, work.generation)
+                            .await
+                        {
+                            warn!(
+                                "failed to remove MQTT purge work for '{}': {e}",
+                                work.client_id
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "MQTT generation purge failed for '{}'/{}: {e}",
+                            work.client_id, work.generation
+                        );
+                        let wake =
+                            now.saturating_add(retry_delay_ms(work.retry_count, work.generation));
+                        let _ = me
+                            .store
+                            .retry_purge_work(&work.client_id, work.generation, wake)
+                            .await;
+                    }
+                }
+            });
+        }
+        while !workers.is_empty() {
+            join_worker(&mut workers).await;
+        }
+        Ok(())
     }
 
     async fn reconcile_owners(self: Arc<Self>) {
@@ -523,6 +657,7 @@ impl WillCoordinator {
                     if outcome.ready_will_id.is_some() {
                         self.recovery.ready.notify_one();
                     }
+                    self.recovery.purge.notify_one();
                     self.ctx
                         .metrics
                         .mqtt_will_orphan_recoveries_total
@@ -536,6 +671,54 @@ impl WillCoordinator {
                 Err(e) => {
                     warn!("MQTT owner {broker}/{incarnation} close failed; will rescan: {e}")
                 }
+            }
+        }
+
+        // Also sweep `Staging` Wills owned by this dead incarnation so a broker that crashed
+        // between KV `acquire_session_lease` commit and SQL `broker_mqtt_session_index` sync
+        // recovers immediately upon confirmed death without waiting 30 s!
+        let staging = self
+            .store
+            .list_staging_wills_by_owner(broker, incarnation, None, PAGE)
+            .await?;
+        let now = if staging.is_empty() {
+            0
+        } else {
+            self.store.will_now_ms().await?
+        };
+        for work in staging {
+            if let Some(live_lease) = self.store.load_session(&work.client_id).await?
+                && live_lease.connected
+                && live_lease.broker_id == broker
+                && live_lease.incarnation_id == incarnation
+            {
+                match self
+                    .store
+                    .recover_orphaned_session(&work.client_id, &live_lease, closed_at)
+                    .await
+                {
+                    Ok(Some(outcome)) => {
+                        if outcome.ready_will_id.is_some() {
+                            self.recovery.ready.notify_one();
+                        }
+                        self.recovery.purge.notify_one();
+                        self.ctx
+                            .metrics
+                            .mqtt_will_orphan_recoveries_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(None) => {}
+                    Err(e) => warn!(
+                        "dead-owner Staging orphan recovery failed for '{}': {e}",
+                        work.client_id
+                    ),
+                }
+            } else {
+                // Dead broker never committed KV activation; fence Aborted immediately!
+                let _ = self
+                    .store
+                    .fence_and_abort_will(&work.client_id, work.will_id, now)
+                    .await;
             }
         }
         if rows.len() == PAGE as usize {
@@ -583,6 +766,178 @@ impl WillCoordinator {
             metrics
                 .mqtt_will_oldest_overdue_ms
                 .store(overdue, Ordering::Relaxed);
+            if let Ok(purge_backlog) = self.store.count_purge_work().await {
+                metrics
+                    .mqtt_session_purge_backlog
+                    .store(purge_backlog, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Throttled background scan of `NS_SESSION = 4` reconciling any KV -> SQL discovery drift
+    /// (e.g. a broker crashing in the ~1 ms gap between KV commit and SQL index sync).
+    async fn audit_sessions(self: Arc<Self>) {
+        let Some(kv) = &self.ctx.kv else {
+            return;
+        };
+        let table = TableId(self.ctx.config.mqtt_retained_table_id);
+        let mut scan = SessionAuditScan::default();
+        let mut schedule = Schedule::new(Cadence::SESSION_AUDIT);
+        let mut stalls = 0_u32;
+        let limit = PageLimit {
+            items: 512,
+            bytes: 1024 * 1024,
+        };
+        loop {
+            if scan.cursor.is_none() && stalls == 0 {
+                schedule.wait(&self).await;
+            }
+            if !self.ctx.registry.is_registered_alive() {
+                scan = SessionAuditScan::default();
+                stalls = 0;
+                continue;
+            }
+            let query = scan.query(table);
+            match kv.scan(query, limit, scan.cursor.take()).await {
+                Ok(page) => {
+                    let now = match self.store.will_now_ms().await {
+                        Ok(t) => t,
+                        Err(_) => {
+                            time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    for (key, rec) in page.rows {
+                        if !scan.advance(&key) {
+                            continue;
+                        }
+                        stalls = 0;
+                        let Ok(client_id) = std::str::from_utf8(&key.partition.key) else {
+                            continue;
+                        };
+                        match parse_session_row_key(&key.row) {
+                            Some(SessionRowKey::Root) => match SessionRoot::decode(rec.value) {
+                                Ok(root) => {
+                                    if self
+                                        .store
+                                        .reconcile_session_index_from_kv(
+                                            client_id,
+                                            &root,
+                                            rec.revision,
+                                        )
+                                        .await
+                                        .is_ok()
+                                    {
+                                        self.ctx
+                                            .metrics
+                                            .mqtt_session_reconciled_drift_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                Err(e) => {
+                                    self.ctx
+                                        .metrics
+                                        .mqtt_session_corrupt_records_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    warn!("corrupt SessionRoot in audit_sessions: {e}");
+                                }
+                            },
+                            Some(SessionRowKey::WillDecision(will_id)) => {
+                                match WillDecision::decode(rec.value, will_id) {
+                                    Ok(WillDecision::Aborted { aborted_at_ms }) => {
+                                        if now
+                                            >= aborted_at_ms
+                                                .saturating_add(ABORTED_TOMBSTONE_GRACE_MS)
+                                        {
+                                            let _ = self
+                                                .store
+                                                .session_store()
+                                                .delete_will_decision(
+                                                    client_id,
+                                                    will_id,
+                                                    rec.revision,
+                                                )
+                                                .await;
+                                        }
+                                    }
+                                    Ok(dec) => {
+                                        let _ = self
+                                            .store
+                                            .sync_will_work_from_decision(
+                                                client_id,
+                                                will_id,
+                                                dec,
+                                                rec.revision,
+                                                now,
+                                            )
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        self.ctx
+                                            .metrics
+                                            .mqtt_session_corrupt_records_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        warn!(
+                                            "corrupt WillDecision {will_id} in audit_sessions: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                            Some(SessionRowKey::PurgeMarker(gen_id)) => {
+                                match PurgeMarker::decode(rec.value, gen_id) {
+                                    Ok(marker) => {
+                                        let _ = self
+                                            .store
+                                            .enqueue_purge_work(
+                                                client_id,
+                                                marker.generation,
+                                                marker.created_at_ms,
+                                                now,
+                                            )
+                                            .await;
+                                        self.recovery.purge.notify_one();
+                                    }
+                                    Err(e) => {
+                                        self.ctx
+                                            .metrics
+                                            .mqtt_session_corrupt_records_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                        warn!(
+                                            "corrupt PurgeMarker {gen_id} in audit_sessions: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                            Some(SessionRowKey::Child { .. }) | None => {}
+                        }
+                    }
+                    scan.cursor = page.next;
+                    if scan.cursor.is_none() {
+                        scan = SessionAuditScan::default();
+                        stalls = 0;
+                    } else {
+                        // Throttle between pages so audit never starves hot session shards.
+                        time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                Err(e) => {
+                    scan.restart();
+                    stalls = stalls.saturating_add(1);
+                    if matches!(e, broker_kv::Error::StaleCursor { .. }) {
+                        self.ctx
+                            .metrics
+                            .mqtt_session_stale_cursor_restarts_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        warn!("MQTT session audit scan failed: {e}");
+                    }
+                    if stalls >= 8 {
+                        stalls = 0;
+                    } else {
+                        time::sleep(Duration::from_millis(10 << stalls)).await;
+                    }
+                }
+            }
         }
     }
 
@@ -739,6 +1094,41 @@ impl AuditScan {
                 namespace: NS_WILL,
                 start: self.start.clone(),
                 // ClientIDs are exact UTF-8 bytes.
+                end: Bytes::from_static(&[0xff]),
+            },
+        }
+    }
+
+    fn advance(&mut self, key: &Key) -> bool {
+        if self.last.as_ref().is_some_and(|prev| key <= prev) {
+            return false;
+        }
+        self.last = Some(key.clone());
+        true
+    }
+
+    fn restart(&mut self) {
+        self.cursor = None;
+        if let Some(key) = &self.last {
+            self.start = key.partition.key.clone();
+        }
+    }
+}
+
+#[derive(Default)]
+struct SessionAuditScan {
+    start: Bytes,
+    cursor: Option<Cursor>,
+    last: Option<Key>,
+}
+
+impl SessionAuditScan {
+    fn query(&self, table: TableId) -> Query {
+        Query {
+            table,
+            scan: Scan::Range {
+                namespace: NS_SESSION,
+                start: self.start.clone(),
                 end: Bytes::from_static(&[0xff]),
             },
         }

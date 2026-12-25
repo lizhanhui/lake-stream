@@ -221,6 +221,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                     storage_class: Default::default(),
                     failure_domain: String::new(),
                     capacity_ranges: 0,
+                    receipt_ttl_ms: 0,
                 }),
             }),
             ..Default::default()
@@ -376,6 +377,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                     storage_class: Default::default(),
                     failure_domain: String::new(),
                     capacity_ranges: 0,
+                    receipt_ttl_ms: 0,
                 }),
             }),
             ..Default::default()

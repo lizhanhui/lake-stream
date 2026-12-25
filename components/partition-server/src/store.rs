@@ -1,9 +1,9 @@
-use super::{codec, storage_error};
+use super::{DEFAULT_RECEIPT_TTL_MS, codec, storage_error};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use partition_api::*;
 use slatedb_wal::slatedb::{
     Db, WriteBatch,
-    config::{DurabilityLevel, FlushOptions, FlushType, ReadOptions, ScanOptions},
+    config::{DurabilityLevel, FlushOptions, FlushType, PutOptions, ReadOptions, ScanOptions, Ttl},
 };
 use std::{
     collections::HashMap,
@@ -190,6 +190,7 @@ async fn run_group_commit_loop(
     db: Arc<Db>,
     mut rx: mpsc::Receiver<WriteRequest>,
     mut next_revision: u64,
+    receipt_ttl_ms: u64,
     closed: Arc<AtomicBool>,
     durable_revision: Arc<AtomicU64>,
     durable_tx: Arc<watch::Sender<u64>>,
@@ -198,6 +199,9 @@ async fn run_group_commit_loop(
     grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
     metrics: Arc<ShardMetrics>,
 ) {
+    let receipt_put_options = PutOptions {
+        ttl: Ttl::ExpireAfterMillis(receipt_ttl_ms),
+    };
     let mut carry: Option<WriteRequest> = None;
 
     while let Some(first) = match carry.take() {
@@ -271,7 +275,7 @@ async fn run_group_commit_loop(
             }
             match read_memory(&db, &req.prepared.receipt).await {
                 Ok(Some(mut saved)) => {
-                    if saved.len() != 40 {
+                    if saved.len() != 48 && saved.len() != 40 {
                         let _ = req.reply.send(
                             CorruptSnafu {
                                 reason: "invalid request receipt",
@@ -280,28 +284,32 @@ async fn run_group_commit_loop(
                         );
                         continue;
                     }
-                    if saved.split_to(32).as_ref() != req.prepared.digest {
-                        let _ = req.reply.send(RequestMismatchSnafu.fail());
+                    let saved_digest = saved.split_to(32);
+                    let saved_rev = saved.get_u64();
+                    let expired = saved.len() == 8 && saved.get_u64() <= now;
+                    if !expired {
+                        if saved_digest.as_ref() != req.prepared.digest {
+                            let _ = req.reply.send(RequestMismatchSnafu.fail());
+                            continue;
+                        }
+                        let dur = durable_revision.clone();
+                        let tx = durable_tx.clone();
+                        let cls = closed.clone();
+                        let g = grant.clone();
+                        let m = metrics.clone();
+                        tokio::spawn(async move {
+                            match wait_durable_inner(&dur, &tx, &cls, g.as_ref(), saved_rev).await {
+                                Ok(()) => {
+                                    m.idempotent_replays_total.fetch_add(1, Ordering::Relaxed);
+                                    let _ = req.reply.send(Ok(saved_rev));
+                                }
+                                Err(e) => {
+                                    let _ = req.reply.send(Err(e));
+                                }
+                            }
+                        });
                         continue;
                     }
-                    let saved_rev = saved.get_u64();
-                    let dur = durable_revision.clone();
-                    let tx = durable_tx.clone();
-                    let cls = closed.clone();
-                    let g = grant.clone();
-                    let m = metrics.clone();
-                    tokio::spawn(async move {
-                        match wait_durable_inner(&dur, &tx, &cls, g.as_ref(), saved_rev).await {
-                            Ok(()) => {
-                                m.idempotent_replays_total.fetch_add(1, Ordering::Relaxed);
-                                let _ = req.reply.send(Ok(saved_rev));
-                            }
-                            Err(e) => {
-                                let _ = req.reply.send(Err(e));
-                            }
-                        }
-                    });
-                    continue;
                 }
                 Ok(None) => {}
                 Err(e) => {
@@ -334,7 +342,7 @@ async fn run_group_commit_loop(
                     Condition::Any => true,
                     Condition::Absent => is_live(current).is_none(),
                     Condition::Revision(n) => {
-                        if op.value.is_none() {
+                        if op.is_delete() {
                             current.is_some_and(|(r, _)| r == n)
                         } else {
                             is_live(current).is_some_and(|(r, _)| r == n)
@@ -367,25 +375,31 @@ async fn run_group_commit_loop(
             total_batch_bytes += req.batch_bytes;
 
             for (op, key) in req.ops.into_iter().zip(req.prepared.keys) {
-                match op.value {
-                    Some(v) => {
+                match op.action {
+                    MutationAction::Put(v) => {
                         staged_overlay.insert(key.clone(), Some((revision, op.expires_at_ms)));
                         merged_batch.put_bytes(key, codec::encode(&v, revision, op.expires_at_ms));
                     }
-                    None => {
+                    MutationAction::Delete => {
                         staged_overlay.insert(key.clone(), None);
                         merged_batch.delete(&key);
                     }
+                    MutationAction::Check => {}
                 }
             }
-            let mut receipt_val = BytesMut::with_capacity(40);
+            let mut receipt_val = BytesMut::with_capacity(48);
             receipt_val.extend_from_slice(&req.prepared.digest);
             receipt_val.put_u64(revision);
+            receipt_val.put_u64(now.saturating_add(receipt_ttl_ms));
             staged_receipts.insert(
                 req.prepared.receipt.clone(),
                 (req.prepared.digest, revision),
             );
-            merged_batch.put_bytes(req.prepared.receipt, receipt_val.freeze());
+            merged_batch.put_bytes_with_options(
+                req.prepared.receipt,
+                receipt_val.freeze(),
+                &receipt_put_options,
+            );
             waiters.push((req.reply, revision, req.batch_bytes));
         }
 
@@ -494,6 +508,19 @@ async fn wait_durable_inner(
 
 impl PartitionStore {
     pub async fn from_db(db: Db, range: RangePartition) -> Result<Self> {
+        Self::from_db_with_receipt_ttl(db, range, DEFAULT_RECEIPT_TTL_MS).await
+    }
+
+    /// Construct a [`PartitionStore`] with an explicit idempotency-receipt TTL (`> 0` ms).
+    pub async fn from_db_with_receipt_ttl(
+        db: Db,
+        range: RangePartition,
+        receipt_ttl_ms: u64,
+    ) -> Result<Self> {
+        if receipt_ttl_ms == 0 {
+            let _ = db.close().await;
+            return Err(invalid("receipt_ttl_ms must be > 0"));
+        }
         let revision = match read_durable(&db, codec::REVISION).await {
             Ok(Some(mut v)) if v.len() == 8 => v.get_u64(),
             Ok(None) => 0,
@@ -526,6 +553,7 @@ impl PartitionStore {
             Arc::clone(&db),
             write_rx,
             revision,
+            receipt_ttl_ms,
             Arc::clone(&closed),
             Arc::clone(&durable_revision),
             Arc::clone(&durable_tx),
@@ -675,15 +703,23 @@ impl Partition for PartitionStore {
         let batch_bytes: u64 = ops
             .iter()
             .zip(&prepared.keys)
-            .map(|(op, k)| (k.len() + op.value.as_ref().map_or(0, Bytes::len)) as u64)
+            .map(|(op, k)| match &op.action {
+                MutationAction::Put(v) => (k.len() + v.len()) as u64,
+                MutationAction::Delete => k.len() as u64,
+                MutationAction::Check => 0,
+            })
             .sum();
         let wal_delta_bytes = 26
             + prepared.receipt.len()
-            + 40
+            + 48
             + ops
                 .iter()
                 .zip(&prepared.keys)
-                .map(|(op, k)| 26 + k.len() + op.value.as_ref().map_or(0, |b| b.len() + 17))
+                .map(|(op, k)| match &op.action {
+                    MutationAction::Put(v) => 26 + k.len() + v.len() + 17,
+                    MutationAction::Delete => 26 + k.len(),
+                    MutationAction::Check => 0,
+                })
                 .sum::<usize>();
         let _pending = PendingGuard::new(&self.metrics, batch_bytes);
         let (reply_tx, reply_rx) = oneshot::channel();
