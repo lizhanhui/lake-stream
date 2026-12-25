@@ -158,6 +158,7 @@ fn now_ms() -> Result<u64> {
         .map_err(storage_error)?
         .as_millis() as u64)
 }
+#[inline]
 async fn read_durable(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
     let opts = ReadOptions {
         durability_filter: DurabilityLevel::Remote,
@@ -629,6 +630,7 @@ impl PartitionStore {
         &self.range
     }
 
+    #[inline]
     async fn get_durable_at(&self, key: &Bytes, now: u64) -> Result<Option<Record>> {
         match read_durable(&self.db, key).await? {
             Some(b) => codec::decode(b, now),

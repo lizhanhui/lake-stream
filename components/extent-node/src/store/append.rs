@@ -52,6 +52,7 @@ impl ExtentNodeStore {
     }
 
     /// Handle Append — pipelined group commit with stream-level leader election.
+    #[inline]
     pub(crate) async fn handle_append(
         &self,
         frame: Frame,

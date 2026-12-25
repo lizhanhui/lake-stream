@@ -25,6 +25,7 @@ struct CalibratedWallClock {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn recalibrate_wall_clock(clock: &CalibratedWallClock, raw_ns: u64, expected_next: u64) {
     let next = raw_ns.saturating_add(WALL_CLOCK_RECALIBRATE_INTERVAL_NS);
     if clock

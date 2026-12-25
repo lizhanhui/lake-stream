@@ -25,6 +25,7 @@ fn escape_prom_label(value: &str) -> String {
 }
 
 /// Format a [`ResourceMetricsSnapshot`] in Prometheus text exposition format (0.0.4).
+#[optimize(size)]
 pub fn format_prometheus(s: &ResourceMetricsSnapshot, labels: &NodeMetricLabels) -> String {
     let base = format!(
         "node_id=\"{}\",az=\"{}\",pg=\"{}\"",

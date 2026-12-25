@@ -558,18 +558,16 @@ impl StreamManagerStore {
         self.transition_wake().notify_one();
 
         match self.store.describe_nodes(Some(&resolved.node_id)).await {
-            Ok(mut nodes) if !nodes.is_empty() => Frame::new(
-                VariableHeader::UnisolateNodeResp {
+            Ok(mut nodes) => match nodes.try_remove(0) {
+                Some(node) => {
+                    Frame::new(VariableHeader::UnisolateNodeResp { request_id, node }, None)
+                }
+                None => Frame::unisolate_node_resp_error(
                     request_id,
-                    node: nodes.remove(0),
-                },
-                None,
-            ),
-            Ok(_) => Frame::unisolate_node_resp_error(
-                request_id,
-                ErrorCode::InternalError,
-                &format!("node '{}' vanished after unisolate", resolved.node_id),
-            ),
+                    ErrorCode::InternalError,
+                    &format!("node '{}' vanished after unisolate", resolved.node_id),
+                ),
+            },
             Err(e) => Frame::unisolate_node_resp_error(
                 request_id,
                 ErrorCode::InternalError,

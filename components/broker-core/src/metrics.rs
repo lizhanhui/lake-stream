@@ -267,6 +267,7 @@ impl BrokerMetrics {
         snap
     }
 
+    #[optimize(size)]
     pub fn render_prometheus(&self) -> String {
         let mut out = String::with_capacity(2048);
         let _ = writeln!(out, "# TYPE lake_broker_active_connections gauge");

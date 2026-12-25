@@ -428,7 +428,7 @@ impl fmt::Debug for BrokerConfig {
             .field("mysql_host", &self.mysql_host)
             .field("mysql_port", &self.mysql_port)
             .field("mysql_user", &self.mysql_user)
-            .field("mysql_password", &"<redacted>")
+            .field_with("mysql_password", |f| f.write_str("<redacted>"))
             .field("mysql_database", &self.mysql_database)
             .field("mysql_max_connections", &self.mysql_max_connections)
             .field("auto_create_topics_enable", &self.auto_create_topics_enable)

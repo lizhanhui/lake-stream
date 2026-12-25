@@ -671,7 +671,7 @@ impl ProducerStateTable {
                         // bumps; if bounded cap is hit, drop index 1 so index 0 (oldest committed
                         // base epoch) is never lost.
                         if entry.prev_epochs.len() >= MAX_PREV_EPOCHS_PER_PRODUCER {
-                            entry.prev_epochs.remove(1);
+                            let _ = entry.prev_epochs.try_remove(1);
                         }
                         entry.prev_epochs.push((prev_epoch, prev_batches));
                     }

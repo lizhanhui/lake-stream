@@ -85,7 +85,7 @@ tempfile = "3"
 [workspace.package]
 version = "0.30.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 license = "Apache-2.0"
 
 [package]
@@ -209,6 +209,11 @@ harness = false
 [[bench]]
 name = "distributed_kv"
 harness = false
+
+[profile.release]
+# Sanitize host/workspace absolute paths from release binaries, debuginfo, and
+# `snafu-virtstack` `Location` traces for reproducibility and privacy (Rust 1.101).
+trim-paths = "object"
 
 # Compile RocksDB C++ with optimization and without debug symbols in dev/test
 # builds: shrinks librocksdb.a from ~1 GiB to ~30 MiB, speeds up linking and
