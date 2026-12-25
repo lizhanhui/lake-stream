@@ -242,7 +242,9 @@ impl MqttStateStore {
         work: &WillWork,
         next_wake_ms: u64,
     ) -> Result<bool, BrokerError> {
-        if work.state == WorkState::Armed {
+        // Only detached work has a mutable wake hint. In particular, a
+        // reschedule must never extend the deadline for activating Staging.
+        if !matches!(work.state, WorkState::Ready | WorkState::Cleanup) {
             return Ok(false);
         }
         let result = sqlx::query(
@@ -301,6 +303,7 @@ mod tests {
         let wake = work.next_wake_ms.unwrap();
         assert_eq!(work.delay_secs, 17);
         assert_eq!(wake - work.created_at_ms, STAGING_TIMEOUT_MS);
+        assert!(!store.retry_will(&work, wake + 1).await.unwrap());
         assert!(!store.reap_will(&work, wake - 1).await.unwrap());
         let due = store
             .list_will_work(WorkState::Staging, wake, None, 256)
