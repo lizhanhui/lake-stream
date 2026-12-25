@@ -197,6 +197,7 @@ async fn main() {
             "broker_binding",
             "broker_partition",
             "broker_topic",
+            "broker_incarnation_death",
             "broker_node",
             "broker_schema_history",
             "stream_replica",

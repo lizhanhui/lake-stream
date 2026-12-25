@@ -42,6 +42,7 @@ pub async fn clean_database(mysql_url: &str) -> MetadataStore {
         "broker_binding",
         "broker_partition",
         "broker_topic",
+        "broker_incarnation_death",
         "broker_node",
         "broker_schema_history",
         "stream_replica",
