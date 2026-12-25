@@ -8,7 +8,9 @@ Validate `components/protocol-mqtt` and `lake-broker` against both an independen
 
 This is a **fresh-schema, coordinated cutover**, not a rolling upgrade. The earlier
 [SQL design](mqtt-metadata.md) describes the old writer. See the [partition layout](partition-layer.md)
-and [broker configuration](../../conf/lake-broker.toml) for the new writer.
+and [broker configuration](../../conf/lake-broker.toml) for the new writer. The
+[qualification notes](../testing/mqtt-will-qualification.md) cover the measured costs
+and the remaining test gaps.
 
 ### Test prerequisites
 
@@ -23,6 +25,7 @@ git submodule update --init tests/paho_mqtt_testing
 cargo test --locked -p protocol-mqtt
 cargo test --locked -p broker-kv -p partition-server
 cargo test --locked --test mqtt
+cargo test --locked --test mqtt_interop
 cargo test --locked --test mqtt_interop -- --ignored --nocapture
 ```
 
