@@ -1,6 +1,7 @@
 //! Session lease acquisition, persistent session restore, monotonic cursor flush, and disconnect teardown.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,8 +17,8 @@ use crate::codec::{
     AckPacket, ConnectPacket, Packet, PublishPacket, PublishProperties, QoS, reason,
 };
 use crate::store::{
-    CloseDecision, DisconnectOutcome, InflightStep, LeaseAcquireOutcome, NewWill, PendingClose,
-    SessionLease, SocketId,
+    CloseDecision, DisconnectOutcome, DurableSub, InflightStep, LeaseAcquireOutcome, NewWill,
+    PendingClose, SessionLease, SocketId,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 use crate::tailer::replay_stream_for_session;
@@ -115,13 +116,55 @@ async fn abort_staging(rt: &MqttRuntime, id: Uuid) {
     }
 }
 
+/// Inflight retransmissions come first. Then drain this bounded queue before
+/// live deliveries, while the connection loop continues reading ACKs and EOF.
+pub(super) struct OfflineReplay {
+    rx: mpsc::Receiver<SessionDelivery>,
+    worker: tokio::task::JoinHandle<()>,
+}
+
+impl OfflineReplay {
+    fn start<F>(produce: impl FnOnce(mpsc::Sender<SessionDelivery>) -> F) -> Self
+    where
+        F: Future<Output = Result<(), BrokerError>> + Send + 'static,
+    {
+        let (tx, rx) = mpsc::channel(16);
+        let replay = produce(tx);
+        let worker = tokio::spawn(async move {
+            if let Err(e) = replay.await {
+                warn!("offline MQTT replay failed: {e}");
+            }
+        });
+        Self { rx, worker }
+    }
+}
+
+impl Drop for OfflineReplay {
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
+}
+
+pub(super) async fn next_delivery(
+    replay: &mut Option<OfflineReplay>,
+    live: &mut mpsc::Receiver<SessionDelivery>,
+) -> Option<SessionDelivery> {
+    if let Some(active) = replay {
+        if let Some(delivery) = active.rx.recv().await {
+            return Some(delivery);
+        }
+        *replay = None;
+    }
+    live.recv().await
+}
+
 pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>(
-    rt: &MqttRuntime,
+    rt: &Arc<MqttRuntime>,
     state: &mut SessionState,
     writer: &mut W,
     delivery_tx: &mpsc::Sender<SessionDelivery>,
     disconnected_at_ms: u64,
-) -> Result<(), BrokerError> {
+) -> Result<Option<OfflineReplay>, BrokerError> {
     let mut saved_cursors: HashMap<StreamId, u64> = HashMap::new();
     for (sid, ack_offset) in rt.store.list_cursors(&state.client_id).await? {
         saved_cursors.insert(sid, ack_offset);
@@ -225,6 +268,29 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
         }
     }
 
+    if catchup_tasks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(OfflineReplay::start(|tx| {
+        replay_offline(
+            rt.clone(),
+            state.client_id.clone(),
+            catchup_tasks,
+            saved_cursors,
+            disconnected_at_ms,
+            tx,
+        )
+    })))
+}
+
+async fn replay_offline(
+    rt: Arc<MqttRuntime>,
+    client_id: String,
+    catchup_tasks: Vec<(TopicFilter, DurableSub)>,
+    saved_cursors: HashMap<StreamId, u64>,
+    disconnected_at_ms: u64,
+    tx: mpsc::Sender<SessionDelivery>,
+) -> Result<(), BrokerError> {
     let _ = rt.ctx.bindings.reload().await;
     let _ = rt.ctx.atg.reload().await;
 
@@ -239,7 +305,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
         for (sid, fallback_topic) in streams {
             let filter_floor = rt
                 .store
-                .get_filter_floor(&state.client_id, filter.as_str(), sid)
+                .get_filter_floor(&client_id, filter.as_str(), sid)
                 .await
                 .ok()
                 .flatten()
@@ -263,7 +329,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
 
             let _ = replay_stream_for_session(
                 &rt.ctx,
-                &state.client_id,
+                &client_id,
                 sid,
                 fallback_topic.as_deref(),
                 from_offset,
@@ -272,7 +338,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                 dsub.no_local,
                 dsub.retain_as_published,
                 &sub_ids,
-                delivery_tx,
+                &tx,
             )
             .await;
         }
@@ -410,4 +476,65 @@ pub(super) fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::DELIVERY_CHANNEL_CAP;
+
+    fn message(offset: u64) -> SessionDelivery {
+        SessionDelivery {
+            topic: "offline".into(),
+            payload: Default::default(),
+            meta: Default::default(),
+            granted_qos: QoS::AtLeastOnce,
+            retain_as_published: false,
+            sub_ids: vec![],
+            stream_origin: Some((StreamId(1), offset)),
+            share_group: None,
+            publisher_client_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_exceeding_channel_capacity_precedes_live_delivery() {
+        let count = DELIVERY_CHANNEL_CAP as u64 + 1;
+        let (live_tx, mut live_rx) = mpsc::channel(1);
+        live_tx.send(message(count)).await.unwrap();
+        let mut replay = Some(OfflineReplay::start(|tx| async move {
+            for off in 0..count {
+                tx.send(message(off)).await.unwrap();
+            }
+            Ok(())
+        }));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for off in 0..=count {
+                let next = next_delivery(&mut replay, &mut live_rx).await.unwrap();
+                assert_eq!(next.stream_origin, Some((StreamId(1), off)));
+            }
+        })
+        .await
+        .unwrap();
+        assert!(replay.is_none());
+    }
+
+    #[tokio::test]
+    async fn socket_exit_cancels_replay_even_during_a_blocked_read() {
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let (guard, stopped) = tokio::sync::oneshot::channel::<()>();
+        let replay = OfflineReplay::start(|_tx| async move {
+            let _guard = guard;
+            started.send(()).unwrap();
+            std::future::pending().await
+        });
+        pending.await.unwrap();
+        drop(replay);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stopped)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }
