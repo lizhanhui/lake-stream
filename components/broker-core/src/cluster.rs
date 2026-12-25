@@ -240,7 +240,7 @@ impl BrokerRegistry {
         broker_id: i32,
         incarnation_id: u64,
     ) -> Result<bool, BrokerError> {
-        if !self.is_controller()
+        if !self.is_registered_alive()
             || self
                 .find_broker(broker_id)
                 .is_some_and(|b| b.incarnation_id == incarnation_id)
