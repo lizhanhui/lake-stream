@@ -28,7 +28,7 @@ Local dev and CI already run `rustc 1.101.0`, while `Cargo.toml` and `deploy/Doc
 ## 4. Features Evaluated and Intentionally Skipped
 
 - **`std::sync::SyncView`:** Requires `&mut Self` to access the wrapped `!Sync` field; our lock-free flat-combining cells (`StreamWriterCell` in [`components/extent-node/src/stream/pipeline.rs`](../../components/extent-node/src/stream/pipeline.rs) and `AckQueue` in [`components/extent-node/src/ack_queue.rs`](../../components/extent-node/src/ack_queue.rs)) access interior state through `&self` synchronized by `AtomicU64`, so `UnsafeCell` remains the right primitive.
-- **`#[inline(always)]` + `#[target_feature]`:** SIMD CRC32C and AVX2 HMAC-SHA256 are already delegated to `crc-fast` and `ring` with no hand-rolled target-feature intrinsics in this repo.
+- **`#[inline(always)]` + `#[target_feature]`:** SIMD CRC32C and SHA-NI/ARMv8 HMAC-SHA256/SHA-256 are already delegated to `crc-fast` and `aws-lc-rs` with no hand-rolled target-feature intrinsics in this repo.
 - **`<[T]>::split_once`:** Takes a single-element predicate (`FnMut(&T) -> bool`), whereas HTTP header parsing in [`components/cloud-metadata/src/http.rs`](../../components/cloud-metadata/src/http.rs) splits on multi-byte delimiters (`\r\n\r\n`, `\r\n`), so `windows()` remains appropriate.
 - **`build.profile` / `#[optimize(none)]`:** Best kept as developer-local `.cargo/config.toml` / ad-hoc debugging tools rather than committed workspace defaults.
 

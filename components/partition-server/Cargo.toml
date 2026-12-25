@@ -14,7 +14,7 @@ bytes = { workspace = true }
 object_store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 slatedb-wal = { path = "../slatedb-wal" }
 tokio = { workspace = true }
 url = { workspace = true }

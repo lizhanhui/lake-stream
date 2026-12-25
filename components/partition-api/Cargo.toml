@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 tokio.workspace = true
 flatbuffers.workspace = true
-ring.workspace = true
+aws-lc-rs.workspace = true
 async-trait = { workspace = true }
 bytes = { workspace = true, features = ["serde"] }
 serde = { workspace = true }

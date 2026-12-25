@@ -1,8 +1,8 @@
 //! Deterministic metadata transitions. No clocks, network calls or generated IDs here.
+use aws_lc_rs::digest;
 use partition_api::Assignment;
 pub use partition_api::control::*;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
@@ -61,7 +61,10 @@ impl Catalog {
         // A new controller can retry the original intent without reusing the old term.
         let input = serde_json::to_vec(&(cmd.expected_revision, &cmd.change))
             .map_err(|_| InvalidRequest)?;
-        let digest: [u8; 32] = Sha256::digest(input).into();
+        let digest: [u8; 32] = digest::digest(&digest::SHA256, &input)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest is 32 bytes");
         if let Some((prior, rev)) = self.receipts.get(&cmd.request) {
             return if prior == &digest {
                 Ok(*rev)

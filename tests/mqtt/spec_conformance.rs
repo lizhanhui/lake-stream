@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest;
 use base64::Engine;
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
@@ -28,7 +29,6 @@ use protocol_mqtt::server::MqttExtraListeners;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serial_test::serial;
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -68,7 +68,10 @@ fn scram_client_final(
     let auth_msg = format!("{client_first_bare},{server_first},{without_proof}");
     let salted = ScramSha256Authenticator::pbkdf2_hmac_sha256(password, &salt, iter);
     let client_key = ScramSha256Authenticator::hmac_sha256(&salted, b"Client Key");
-    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+    let stored_key: [u8; 32] = digest::digest(&digest::SHA256, &client_key)
+        .as_ref()
+        .try_into()
+        .unwrap();
     let client_sig = ScramSha256Authenticator::hmac_sha256(&stored_key, auth_msg.as_bytes());
     let mut proof = [0u8; 32];
     for i in 0..32 {
@@ -1184,9 +1187,8 @@ async fn mqtt_tls_mtls_websocket_and_wss_transports() {
         .map(Result::unwrap)
         .collect();
     let client_key = PrivateKeyDer::from_pem_file(&cli_key).unwrap();
-    #[allow(deprecated)]
     let client_tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
