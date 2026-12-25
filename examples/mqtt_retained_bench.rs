@@ -178,7 +178,7 @@ async fn main() {
             .expect("connect MySQL");
         for table in [
             "broker_mqtt_share_cursor",
-            "broker_mqtt_will",
+            "broker_mqtt_will_work",
             "broker_mqtt_qos2_in",
             "broker_mqtt_inflight",
             "broker_mqtt_filter_floor",
