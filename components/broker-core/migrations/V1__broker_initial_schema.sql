@@ -11,6 +11,16 @@ CREATE TABLE broker_node (
     INDEX idx_state_hb (state, last_heartbeat)
 );
 
+-- broker_node is overwritten on restart. Keep the original death time until
+-- no connected session can still need it for a takeover or orphan recovery.
+CREATE TABLE broker_incarnation_death (
+    broker_id      INT NOT NULL,
+    incarnation_id BIGINT UNSIGNED NOT NULL,
+    died_at_ms     BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (broker_id, incarnation_id),
+    INDEX idx_death_time (died_at_ms)
+);
+
 CREATE TABLE broker_topic (
     topic_id                BINARY(16) PRIMARY KEY,
     topic_name              VARCHAR(249) NOT NULL UNIQUE,
