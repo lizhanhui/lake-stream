@@ -97,6 +97,7 @@ pub(super) async fn acquire_session_lease(
             outcome.lease,
             effective_session_expiry_secs,
             CloseDecision::Trigger,
+            Instant::now(),
             vec![],
         )
         .await;
@@ -430,10 +431,11 @@ pub(super) async fn cleanup_disconnect(
     lease: SessionLease,
     expiry_secs: u32,
     decision: CloseDecision,
+    observed: Instant,
     cursors: Vec<(StreamId, u64)>,
 ) {
     let mut close = PendingClose {
-        observed: Instant::now(),
+        observed,
         client_id: client_id.to_owned(),
         lease,
         expiry_secs,

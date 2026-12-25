@@ -4,6 +4,7 @@
 
 mod handlers;
 mod lifecycle;
+mod transport;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -329,7 +330,8 @@ pub async fn serve_mqtt_stream<S>(
         .fetch_add(1, Ordering::AcqRel);
 
     let max_packet_bytes = rt.ctx.config.mqtt_max_packet_bytes.max(1024);
-    let (mut reader, mut writer) = tokio::io::split(stream);
+    let transport = transport::Transport::new(stream);
+    let (mut reader, mut writer) = (&transport, &transport);
     let mut frame_reader = MqttFrameReader::with_strict_unicode(
         max_packet_bytes,
         rt.ctx.config.mqtt_reject_disallowed_unicode,
@@ -851,6 +853,7 @@ pub async fn serve_mqtt_stream<S>(
                 lease_res.lease,
                 effective_session_expiry,
                 CloseDecision::Trigger,
+                std::time::Instant::now(),
                 vec![],
             )
             .await;
@@ -914,6 +917,7 @@ pub async fn serve_mqtt_stream<S>(
             lease_res.lease,
             effective_session_expiry,
             CloseDecision::Trigger,
+            std::time::Instant::now(),
             vec![],
         )
         .await;
@@ -1130,7 +1134,12 @@ pub async fn serve_mqtt_stream<S>(
                     break 'conn;
                 }
                 last_rx = tokio::time::Instant::now();
-                match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
+                let handler =
+                    handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt);
+                let Some(action) = transport.handle(handler).await else {
+                    break 'conn;
+                };
+                match action {
                     InboundAction::Continue => {}
                     InboundAction::ClientDisconnect(action) => {
                         decision = action;
@@ -1320,17 +1329,22 @@ pub async fn serve_mqtt_stream<S>(
     };
     // A blocked SQL operation must not let the broker continue serving past
     // the last heartbeat lease. Close the transport before any SQL retries.
-    let decision = tokio::select! {
-        biased;
-        _ = wait_for_fence(|| rt.ctx.registry.registration_deadline()) => CloseDecision::Trigger,
-        decision = serve => decision,
-    };
-    let transport = if rt.ctx.registry.is_registered_alive() {
-        Some((reader, writer))
-    } else {
-        drop(reader);
-        drop(writer);
+    let stop_workers = || {
         qos0_worker.abort();
+        retained_worker.abort();
+    };
+    let (decision, observed) = transport
+        .serve(
+            serve,
+            wait_for_fence(|| rt.ctx.registry.registration_deadline()),
+            stop_workers,
+        )
+        .await;
+    let transport = if rt.ctx.registry.is_registered_alive() {
+        Some(transport)
+    } else {
+        drop(transport);
+        stop_workers();
         None
     };
     // Only the locked SQL decision can establish supersession. Include final
@@ -1341,6 +1355,7 @@ pub async fn serve_mqtt_stream<S>(
         lease_res.lease,
         state.session_expiry_secs,
         decision,
+        observed,
         state.pending_cursors.drain().collect(),
     )
     .await;
