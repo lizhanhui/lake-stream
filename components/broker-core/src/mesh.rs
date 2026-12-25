@@ -83,8 +83,8 @@ pub enum MeshMsg {
     },
     KickSession {
         client_id: String,
-        new_epoch: u64,
-        new_broker_id: i32,
+        target_incarnation_id: u64,
+        target_conn_id: u64,
         reason_code: u8,
     },
     AtgAdvance {
@@ -215,15 +215,15 @@ impl MeshMsg {
             }
             MeshMsg::KickSession {
                 client_id,
-                new_epoch,
-                new_broker_id,
+                target_incarnation_id,
+                target_conn_id,
                 reason_code,
             } => {
                 buf.put_u8(TAG_KICK_SESSION);
                 buf.put_u8(*reason_code);
                 put_str_u16(&mut buf, client_id);
-                buf.put_u64(*new_epoch);
-                buf.put_i32(*new_broker_id);
+                buf.put_u64(*target_incarnation_id);
+                buf.put_u64(*target_conn_id);
             }
             MeshMsg::AtgAdvance { min_epoch } => {
                 buf.put_u8(TAG_ATG_ADVANCE);
@@ -353,8 +353,8 @@ impl MeshMsg {
             }
             TAG_KICK_SESSION => Some(MeshMsg::KickSession {
                 client_id: take_str_u16(&mut src)?,
-                new_epoch: take_u64(&mut src)?,
-                new_broker_id: take_i32(&mut src)?,
+                target_incarnation_id: take_u64(&mut src)?,
+                target_conn_id: take_u64(&mut src)?,
                 reason_code: flags,
             }),
             TAG_ATG_ADVANCE => Some(MeshMsg::AtgAdvance {
@@ -797,8 +797,8 @@ mod tests {
             },
             MeshMsg::KickSession {
                 client_id: "dev-9".into(),
-                new_epoch: 5,
-                new_broker_id: 3,
+                target_incarnation_id: 5,
+                target_conn_id: u64::MAX,
                 reason_code: 0x8E,
             },
             MeshMsg::AtgAdvance { min_epoch: 12 },
