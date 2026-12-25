@@ -697,17 +697,36 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             ..Default::default()
         }))
         .await;
-    let _ = orphan.recv(Duration::from_secs(3)).await;
-
-    // Simulate Broker 2 crash sweep executed by controller Broker 1.
+    assert!(matches!(
+        orphan.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0
+    ));
+    let b1 = cluster.broker(0);
+    let id = b1.armed_will("orphan-client").await;
     let b2_local = cluster.broker(1).ctx.registry.local().clone();
-    cluster
-        .broker(0)
-        .mqtt
+    // A spurious death notification cannot release a live incarnation.
+    b1.mqtt
         .will_coordinator()
         .sweep_dead_broker(b2_local.broker_id, b2_local.incarnation_id)
         .await;
-    match watcher.recv(Duration::from_secs(3)).await {
+    assert_eq!(b1.armed_will("orphan-client").await, id);
+
+    // Simulate a session left by a previous incarnation, without broadcasting
+    // its death. Periodic owner reconciliation must discover the stale lease.
+    let old_inc = b2_local.incarnation_id.wrapping_add(1).max(1);
+    let changed = sqlx::query(
+        "UPDATE broker_mqtt_session SET incarnation_id = ? \
+         WHERE client_id = ? AND broker_id = ? AND incarnation_id = ? AND connected = 1",
+    )
+    .bind(old_inc)
+    .bind(b"orphan-client".as_slice())
+    .bind(b2_local.broker_id)
+    .bind(b2_local.incarnation_id)
+    .execute(b1.ctx.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    match watcher.recv(Duration::from_secs(15)).await {
         Some(Packet::Publish(p)) => {
             assert_eq!(p.topic, "will/crash");
             assert_eq!(p.payload.as_ref(), b"broker-crashed");
@@ -715,6 +734,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
         other => panic!("expected broker-crash Will PUBLISH, got {other:?}"),
     }
     drop(orphan);
+    b1.wait_will_removed("orphan-client", id).await;
 
     // --- D. Wildcard Retained (150 KiB multi-chunk + `$SYS` isolation) ---
     let mut ret_pub = RawMqttClient::connect_tcp(b1_mqtt, ProtocolVersion::V5).await;

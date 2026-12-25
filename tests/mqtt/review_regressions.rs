@@ -394,8 +394,7 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
     let b1 = cluster.broker(0);
     let b2 = cluster.broker(1);
 
-    // 1. MQTT-008: Connect with a 50 KiB Will (<= 65_535 u16 wire limit), then reconnect with no
-    // Will -> old Will row must be deleted cleanly!
+    // 1. MQTT-008: Resume an unexpired session before its Will Delay elapses.
     let large_will: Bytes = (0..50_000).map(|i| (i % 251) as u8).collect();
     let mut w_cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
     w_cli
@@ -411,7 +410,7 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
                 payload: large_will.clone(),
                 qos: QoS::AtLeastOnce,
                 retain: false,
-                delay_interval_secs: 0,
+                delay_interval_secs: 60,
                 message_expiry_interval_secs: None,
                 payload_format_indicator: None,
                 content_type: None,
@@ -419,7 +418,7 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
                 correlation_data: None,
                 user_properties: Vec::new(),
             }),
-            session_expiry_interval: 0,
+            session_expiry_interval: 120,
             receive_maximum: None,
             maximum_packet_size: None,
             topic_alias_maximum: 0,
@@ -428,29 +427,28 @@ async fn will_cleanup_qos2_marker_failure_and_shared_atg_cursors() {
             ..Default::default()
         }))
         .await;
-    let _ = w_cli.recv(Duration::from_secs(3)).await;
-    let stored_will = b1
+    assert!(
+        matches!(w_cli.recv(Duration::from_secs(3)).await, Some(Packet::ConnAck(a)) if a.reason_code == 0)
+    );
+    let id = b1.armed_will("will-chunk-client").await;
+    let pair = b2
         .mqtt
-        .state_store()
-        .load_will("will-chunk-client")
+        .will_store()
+        .load("will-chunk-client", id)
         .await
         .unwrap()
-        .expect("50 KiB Will must be stored in broker_mqtt_will");
-    assert_eq!(stored_will.payload, large_will);
+        .expect("both KV rows must be visible before CONNACK");
+    assert_eq!(pair.body.payload, large_will);
+    assert_eq!(pair.body_revision, pair.progress_revision);
 
-    // Reconnect same ClientID without a Will -> old Will row must be deleted!
     let mut w_cli2 = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
-    w_cli2.send(&connect_v5("will-chunk-client", true, 0)).await;
-    let _ = w_cli2.recv(Duration::from_secs(3)).await;
+    w_cli2
+        .send(&connect_v5("will-chunk-client", false, 120))
+        .await;
     assert!(
-        b2.mqtt
-            .state_store()
-            .load_will("will-chunk-client")
-            .await
-            .unwrap()
-            .is_none(),
-        "replacing Will with none must delete broker_mqtt_will row"
+        matches!(w_cli2.recv(Duration::from_secs(3)).await, Some(Packet::ConnAck(a)) if a.reason_code == 0 && a.session_present)
     );
+    b2.wait_will_removed("will-chunk-client", id).await;
     drop(w_cli);
     drop(w_cli2);
 
@@ -818,6 +816,35 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     // MQTT-011b: orphan recovery sweep retries past transient failures and fires Will.
     let dead_broker_id = 999;
     let dead_inc = 7777;
+    sqlx::query(
+        "INSERT INTO broker_node (broker_id, host, incarnation_id) VALUES (?, '127.0.0.1', ?)",
+    )
+    .bind(dead_broker_id)
+    .bind(dead_inc)
+    .execute(b1.ctx.store.pool())
+    .await
+    .unwrap();
+    let id = uuid::Uuid::new_v4();
+    store.reserve_will("m11-orphan", id, 0).await.unwrap();
+    b1.mqtt
+        .will_store()
+        .stage(
+            "m11-orphan",
+            id,
+            &NewWill {
+                delay_secs: 0,
+                message_expiry_secs: None,
+                topic: "m11/orphan".into(),
+                meta: broker_core::record_batch::MqttRecordMetadata {
+                    qos: 1,
+                    publisher_client_id: Some("m11-orphan".into()),
+                    ..Default::default()
+                },
+                payload: Bytes::from_static(b"orphan-recovered"),
+            },
+        )
+        .await
+        .unwrap();
     store
         .acquire_session_lease(
             "m11-orphan",
@@ -826,26 +853,23 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             1,
             true,
             60,
-            1_000,
-            Some(&NewWill {
-                delay_secs: 0,
-                message_expiry_secs: None,
-                topic: "m11/orphan".into(),
-                meta: broker_core::record_batch::MqttRecordMetadata {
-                    qos: 1,
-                    ..Default::default()
-                },
-                payload: Bytes::from_static(b"orphan-recovered"),
-            }),
+            Some(id),
         )
         .await
         .unwrap();
     store.arm_fail_orphan_recoveries(2);
+    sqlx::query("UPDATE broker_node SET state = ? WHERE broker_id = ? AND incarnation_id = ?")
+        .bind(broker_core::cluster::BROKER_STATE_DEAD)
+        .bind(dead_broker_id)
+        .bind(dead_inc)
+        .execute(b1.ctx.store.pool())
+        .await
+        .unwrap();
     b1.mqtt
         .will_coordinator()
         .sweep_dead_broker(dead_broker_id, dead_inc)
         .await;
-    match will_sub.recv(Duration::from_secs(4)).await {
+    match will_sub.recv(Duration::from_secs(15)).await {
         Some(Packet::Publish(p)) => {
             assert_eq!(p.topic, "m11/orphan");
             assert_eq!(p.payload.as_ref(), b"orphan-recovered");
@@ -854,10 +878,19 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     }
     let orphan_sess = store.load_session("m11-orphan").await.unwrap().unwrap();
     assert!(!orphan_sess.connected);
+    b2.wait_will_removed("m11-orphan", id).await;
 
     // --- 2. MQTT-012 & MQTT-013: plain INSERT QoS 2 reserve + epoch fencing ---
     let ep1 = store
-        .acquire_session_lease("m12-client", 1, 1, 1, true, 3600, 1_000, None)
+        .acquire_session_lease(
+            "m12-client",
+            1,
+            b1.ctx.registry.local().incarnation_id,
+            1,
+            true,
+            3600,
+            None,
+        )
         .await
         .unwrap()
         .session_epoch;
@@ -948,7 +981,15 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     );
 
     let ep2 = store
-        .acquire_session_lease("m12-client", 2, 1, 2, false, 3600, 2_000, None)
+        .acquire_session_lease(
+            "m12-client",
+            2,
+            b2.ctx.registry.local().incarnation_id,
+            2,
+            false,
+            3600,
+            None,
+        )
         .await
         .unwrap()
         .session_epoch;
@@ -1190,5 +1231,148 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         other => panic!("expected TOPIC_FILTER_INVALID SUBACK, got {other:?}"),
     }
 
+    cluster.stop().await;
+}
+
+/// Race the durable parts of two CONNECTs without relying on socket scheduling.
+/// Deliberately lose both fast-path hints, then race the dispatchers and sweeps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() {
+    use crate::helpers::{TestKv, UnifiedBrokerNode};
+    use broker_core::record_batch::MqttRecordMetadata;
+    use protocol_mqtt::store::NewWill;
+    use uuid::Uuid;
+
+    const CLIENT: &str = "a-racing-client";
+    const TOPIC: &str = "will/competing";
+    async fn stage(broker: &UnifiedBrokerNode, payload: &'static [u8]) -> Uuid {
+        let id = Uuid::new_v4();
+        broker
+            .mqtt
+            .state_store()
+            .reserve_will(CLIENT, id, 0)
+            .await
+            .unwrap();
+        let will = NewWill {
+            delay_secs: 0,
+            message_expiry_secs: None,
+            topic: TOPIC.into(),
+            meta: MqttRecordMetadata {
+                qos: 1,
+                publisher_client_id: Some(CLIENT.into()),
+                ..Default::default()
+            },
+            payload: Bytes::from_static(payload),
+        };
+        broker
+            .mqtt
+            .will_store()
+            .stage(CLIENT, id, &will)
+            .await
+            .unwrap();
+        id
+    }
+
+    let cluster =
+        UnifiedTestCluster::start_with_kv(2, vec![100, 10], None, TestKv::SplitWills).await;
+    let b1 = cluster.broker(0);
+    let b2 = cluster.broker(1);
+    let s1 = b1.mqtt.state_store();
+    let s2 = b2.mqtt.state_store();
+    let inc1 = b1.ctx.registry.local().incarnation_id;
+    let inc2 = b2.ctx.registry.local().incarnation_id;
+    let sid = b1
+        .ctx
+        .catalog
+        .get_or_auto_create_topic("will.competing")
+        .await
+        .unwrap()
+        .stream_id_for_partition(0)
+        .unwrap();
+    b2.ctx.bindings.reload().await.unwrap();
+    let mut sub = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
+    sub.send(&connect_v5("competing-observer", true, 0)).await;
+    assert!(
+        matches!(sub.recv(Duration::from_secs(3)).await, Some(Packet::ConnAck(a)) if a.reason_code == 0)
+    );
+    sub.send(&Packet::Subscribe(SubscribePacket {
+        packet_id: 1,
+        subscription_identifier: None,
+        filters: vec![SubscribeFilter {
+            filter: TOPIC.into(),
+            max_qos: QoS::AtMostOnce,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: 0,
+        }],
+    }))
+    .await;
+    assert!(
+        matches!(sub.recv(Duration::from_secs(3)).await, Some(Packet::SubAck(a)) if a.reason_codes == [0])
+    );
+    b1.mqtt.local_subs().flush_route_deltas().await;
+
+    // Reservation with no KV write, and a completed KV stage whose activation
+    // never committed. Neither timeout may publish or steal a later lease.
+    let empty = Uuid::new_v4();
+    s1.reserve_will(CLIENT, empty, 0).await.unwrap();
+    let abandoned = stage(b2, b"abandoned").await;
+    sqlx::query(
+        "UPDATE broker_mqtt_will_work SET next_wake_ms = created_at_ms WHERE client_id = ?",
+    )
+    .bind(CLIENT.as_bytes())
+    .execute(b1.ctx.store.pool())
+    .await
+    .unwrap();
+    b1.wait_will_removed(CLIENT, empty).await;
+    b1.wait_will_removed(CLIENT, abandoned).await;
+
+    let (a, b) = tokio::join!(stage(b1, b"one"), stage(b2, b"two"));
+    let (one, two) = tokio::join!(
+        s1.acquire_session_lease(CLIENT, 1, inc1, 101, true, 60, Some(a)),
+        s2.acquire_session_lease(CLIENT, 2, inc2, 102, true, 60, Some(b)),
+    );
+    let winner = if one.unwrap().session_epoch > two.unwrap().session_epoch {
+        a
+    } else {
+        b
+    };
+    assert_eq!(b1.armed_will(CLIENT).await, winner);
+    assert!(
+        !s2.abort_will(winner).await.unwrap(),
+        "an ambiguous activation is not an abort"
+    );
+    s1.acquire_session_lease(CLIENT, 1, inc1, 103, true, 60, None)
+        .await
+        .unwrap();
+    let c1 = b1.mqtt.will_coordinator();
+    let c2 = b2.mqtt.will_coordinator();
+    let _ = tokio::join!(
+        c1.dispatch(CLIENT, a),
+        c2.dispatch(CLIENT, a),
+        c1.dispatch(CLIENT, b),
+        c2.dispatch(CLIENT, b),
+        c1.sweep_due_wills(),
+        c2.sweep_due_wills(),
+    );
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        match sub.recv(Duration::from_secs(10)).await {
+            Some(Packet::Publish(p)) => {
+                assert_eq!(p.topic, TOPIC);
+                seen.push(p.payload);
+            }
+            other => panic!("missing competing Will delivery: {other:?}"),
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        [Bytes::from_static(b"one"), Bytes::from_static(b"two")]
+    );
+    b2.wait_will_removed(CLIENT, a).await;
+    b2.wait_will_removed(CLIENT, b).await;
+    assert_eq!(b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1, 2);
     cluster.stop().await;
 }

@@ -7,6 +7,7 @@ use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::record_batch::MqttRecordMetadata;
+use broker_core::routing::TopicFilter;
 use broker_kv::Managers;
 use bytes::Bytes;
 use common::types::{StorageClass, StreamId};
@@ -18,12 +19,16 @@ use protocol_mqtt::codec::{
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
 use protocol_mqtt::store::{InflightIn, Qos2Stage};
+use protocol_mqtt::will_store::WillStep;
+use protocol_mqtt::will_work::WorkState;
 use serial_test::serial;
 use sqlx::Row;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use crate::helpers::{RawMqttClient, TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, UnifiedTestCluster};
+use crate::helpers::{
+    RawMqttClient, TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, TestKv, UnifiedTestCluster, test_will,
+};
 
 fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
     Packet::Connect(ConnectPacket {
@@ -522,7 +527,7 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
 ///    the partition receipt and NEVER overwrites the newer value or resurrects the deletion.
 /// 3. Crash before retained KV commit + newer publish -> retry observes `Superseded` and NEVER
 ///    overwrites the newer value.
-/// 4. Retained Will crash after KV commit before `delete_will_if_epoch` + newer publish -> retry
+/// 4. Retained Will crash after KV commit before Done + newer publish -> retry
 ///    sweep completes cleanly without overwriting the newer retained value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -844,82 +849,53 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
     );
 
     // --- Case 4: Retained Will crash after KV commit + newer publish -> retry does not clobber ---
-    let mut will_cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
-    will_cli
-        .send(&Packet::Connect(ConnectPacket {
-            version: ProtocolVersion::V5,
-            client_id: "ret-will-crash".into(),
-            clean_start: true,
-            keep_alive: 30,
-            session_expiry_interval: 60,
-            will: Some(WillMessage {
-                topic: "will/retained-race".into(),
-                payload: Bytes::from_static(b"will-v1"),
-                qos: QoS::AtLeastOnce,
-                retain: true,
-                delay_interval_secs: 60, // delayed so we control exact firing step
-                message_expiry_interval_secs: None,
-                payload_format_indicator: None,
-                content_type: None,
-                response_topic: None,
-                correlation_data: None,
-                user_properties: Vec::new(),
-            }),
-            ..Default::default()
-        }))
-        .await;
-    assert!(matches!(
-        will_cli.recv(Duration::from_secs(3)).await,
-        Some(Packet::ConnAck(_))
-    ));
-    let will_ep = b1
-        .mqtt
-        .state_store()
-        .load_session("ret-will-crash")
+    let will_sid = b1
+        .ctx
+        .catalog
+        .get_or_auto_create_topic("will.retained-race")
         .await
         .unwrap()
-        .unwrap()
-        .session_epoch;
-    drop(will_cli);
-    tokio::time::sleep(Duration::from_millis(80)).await;
-
-    // Simulate: first Will attempt persisted intent + committed retained KV, then crashed before deleting Will row!
-    let will_ts = unix_now_ms();
-    let will_intent = b1
-        .mqtt
-        .retained_store()
-        .prepare_intent("will/retained-race", will_ts)
-        .await
+        .stream_id_for_partition(0)
         .unwrap();
-    assert!(
-        b1.mqtt
-            .state_store()
-            .persist_will_retain_intent("ret-will-crash", will_ep, will_intent, false)
+    b2.ctx.bindings.reload().await.unwrap();
+    let client_id = "ret-will-crash";
+    let topic = "will/retained-race";
+    let will_cli = RawMqttClient::connect_will(
+        b1.mqtt_addr(),
+        client_id,
+        WillMessage {
+            retain: true,
+            ..test_will(topic, b"will-v1")
+        },
+    )
+    .await;
+    let id = b1.armed_will(client_id).await;
+    b1.mqtt
+        .will_coordinator()
+        .arm_fail_after_retained(usize::MAX);
+    drop(will_cli);
+    let pair = b2.wait_will_step(client_id, id, WillStep::Routed).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(value) = b2.mqtt.retained_store().get(topic).await.unwrap() {
+                assert_eq!(value.payload.as_ref(), b"will-v1");
+                assert_eq!(Some(value.timestamp_ms), pair.progress.publish_ms);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        b1.ctx
+            .log_manager
+            .partition_bounds(will_sid)
             .await
             .unwrap()
+            .1,
+        1
     );
-    b1.mqtt
-        .state_store()
-        .mark_will_published("ret-will-crash", will_ep)
-        .await
-        .unwrap();
-    let stored_will = b1
-        .mqtt
-        .state_store()
-        .load_will("ret-will-crash")
-        .await
-        .unwrap()
-        .unwrap();
-    b1.mqtt
-        .retained_store()
-        .apply_intent(
-            &stored_will.topic,
-            stored_will.payload.clone(),
-            stored_will.meta.clone(),
-            &will_intent,
-        )
-        .await
-        .unwrap();
 
     // Newer retained value published on Broker 2 while Will row is still awaiting retry!
     b2.mqtt
@@ -936,21 +912,17 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         .await
         .unwrap();
 
-    // Retry Will firing on Broker 2 -> must clean up Will row and preserve `after-will-v2`!
-    assert!(
-        b2.mqtt
-            .will_coordinator()
-            .fire_will_if_epoch_matches("ret-will-crash", will_ep)
+    // The expired claim can be resumed, but Routed excludes a second append.
+    b1.mqtt.will_coordinator().arm_fail_after_retained(0);
+    b2.wait_will_removed(client_id, id).await;
+    assert_eq!(
+        b2.ctx
+            .log_manager
+            .partition_bounds(will_sid)
             .await
             .unwrap()
-    );
-    assert!(
-        b2.mqtt
-            .state_store()
-            .load_will("ret-will-crash")
-            .await
-            .unwrap()
-            .is_none()
+            .1,
+        1
     );
     assert_eq!(
         b1.mqtt
@@ -973,5 +945,211 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
     let cnt: i64 = row.get("cnt");
     assert_eq!(cnt, 1, "only packet 104 (without PUBREL) should remain");
 
+    cluster.stop().await;
+}
+
+/// A Prepared operation observing an absent topic has no receipt yet. Only
+/// the persistent guard can distinguish absence after a concurrent put/delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn routed_will_survives_range_move_without_resurrecting_retained_value() {
+    let cluster =
+        UnifiedTestCluster::start_with_kv(2, vec![100, 10], None, TestKv::SplitWills).await;
+    let b1 = cluster.broker(0);
+    let b2 = cluster.broker(1);
+    let client_id = "z-will-move"; // upper half of namespace 3, range 4 on b2
+    let topic = "will/move";
+    let sid = b1
+        .ctx
+        .catalog
+        .get_or_auto_create_topic("will.move")
+        .await
+        .unwrap()
+        .stream_id_for_partition(0)
+        .unwrap();
+    b2.ctx.bindings.reload().await.unwrap();
+    let c = RawMqttClient::connect_will(
+        b1.mqtt_addr(),
+        client_id,
+        WillMessage {
+            qos: QoS::ExactlyOnce,
+            retain: true,
+            ..test_will(topic, b"must-not-return")
+        },
+    )
+    .await;
+    let id = b2.armed_will(client_id).await;
+    let coord = b1.mqtt.will_coordinator();
+    coord.arm_fail_after_route(usize::MAX);
+    drop(c);
+    let routed = b2.wait_will_step(client_id, id, WillStep::Routed).await;
+    assert_eq!(routed.progress.retained.unwrap().observed_rev, 0);
+    let retained = b2.mqtt.retained_store();
+    assert!(retained.get(topic).await.unwrap().is_none());
+    for payload in [Bytes::from_static(b"later"), Bytes::new()] {
+        retained
+            .put_or_delete(
+                topic,
+                payload,
+                MqttRecordMetadata {
+                    qos: 1,
+                    retain: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let guard = retained.prepare_intent(topic, unix_now_ms()).await.unwrap();
+    assert_ne!(guard.observed_rev, 0);
+    assert_eq!(retained.count_live().await.unwrap(), 0);
+    assert!(
+        retained
+            .query(&TopicFilter::parse("#").unwrap())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let next_epoch = cluster.begin_move(4, 0).await;
+    cluster.wait_partition_epoch(4, next_epoch).await;
+    coord.arm_fail_after_route(0);
+    b2.wait_will_removed(client_id, id).await;
+    assert_eq!(b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1, 1);
+    assert!(retained.get(topic).await.unwrap().is_none());
+    assert_eq!(
+        retained
+            .prepare_intent(topic, unix_now_ms())
+            .await
+            .unwrap()
+            .observed_rev,
+        guard.observed_rev
+    );
+    cluster.stop().await;
+}
+
+/// Stop at three distinct durable boundaries. Before Routed a duplicate is
+/// possible; after Done neither form of cleanup retry may route again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn local_will_recovers_ambiguous_append_and_both_cleanup_boundaries() {
+    let cluster = UnifiedTestCluster::start_with_kv(1, vec![100, 10], None, TestKv::Local).await;
+    let broker = cluster.broker(0);
+    assert!(broker.ctx.kv.as_ref().unwrap().router_metrics().is_none());
+    let client_id = "reuse";
+    let topic = "will/retry";
+    let sid = broker
+        .ctx
+        .catalog
+        .get_or_auto_create_topic("will.retry")
+        .await
+        .unwrap()
+        .stream_id_for_partition(0)
+        .unwrap();
+    let c = RawMqttClient::connect_will(
+        broker.mqtt_addr(),
+        client_id,
+        WillMessage {
+            retain: true,
+            message_expiry_interval_secs: Some(90),
+            ..test_will(topic, b"old")
+        },
+    )
+    .await;
+    let id = broker.armed_will(client_id).await;
+    let store = broker.mqtt.state_store();
+    let coord = broker.mqtt.will_coordinator();
+    coord.arm_fail_before_checkpoint(usize::MAX);
+    coord.arm_fail_before_cleanup(usize::MAX);
+    coord.arm_fail_after_cleanup(usize::MAX);
+    drop(c);
+    let prepared = broker
+        .wait_will_step(client_id, id, WillStep::Prepared)
+        .await;
+    let first_publish = prepared.progress.publish_ms.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while broker
+            .ctx
+            .log_manager
+            .partition_bounds(sid)
+            .await
+            .unwrap()
+            .1
+            == 0
+            || store.load_session(client_id).await.unwrap().is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("zero-expiry GC must not wait for publication");
+    let mut next =
+        RawMqttClient::connect_will(broker.mqtt_addr(), client_id, test_will(topic, b"new")).await;
+    let next_id = broker.armed_will(client_id).await;
+    assert_ne!(id, next_id);
+    assert_eq!(
+        store
+            .load_session(client_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .session_epoch,
+        1
+    );
+
+    coord.arm_fail_before_checkpoint(0);
+    let done = broker.wait_will_step(client_id, id, WillStep::Done).await;
+    assert_eq!(done.progress.publish_ms, Some(first_publish));
+    assert_eq!(done.progress.retained, prepared.progress.retained);
+    let retained = broker
+        .mqtt
+        .retained_store()
+        .get(topic)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.payload.as_ref(), b"old");
+    assert_eq!(retained.meta.expiry_at_ms, Some(first_publish + 90_000));
+    let appends = broker
+        .ctx
+        .log_manager
+        .partition_bounds(sid)
+        .await
+        .unwrap()
+        .1;
+    assert!(appends >= 2, "missing retry after uncertain append");
+    coord.arm_fail_before_cleanup(0);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while broker
+            .mqtt
+            .will_store()
+            .load(client_id, id)
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        store.load_will_work(id).await.unwrap().unwrap().state,
+        WorkState::Cleanup
+    );
+    coord.arm_fail_after_cleanup(0);
+    broker.wait_will_removed(client_id, id).await;
+    assert_eq!(broker.armed_will(client_id).await, next_id);
+    next.send(&Packet::Disconnect(Default::default())).await;
+    broker.wait_will_removed(client_id, next_id).await;
+    assert_eq!(
+        broker
+            .ctx
+            .log_manager
+            .partition_bounds(sid)
+            .await
+            .unwrap()
+            .1,
+        appends
+    );
     cluster.stop().await;
 }
