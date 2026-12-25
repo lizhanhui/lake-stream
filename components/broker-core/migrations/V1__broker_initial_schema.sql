@@ -143,6 +143,7 @@ CREATE TABLE broker_mqtt_session (
     expiry_secs        INT UNSIGNED NOT NULL DEFAULT 0,
     disconnected_at_ms BIGINT UNSIGNED NOT NULL DEFAULT 0,
     expires_at_ms      BIGINT UNSIGNED NULL,
+    active_will_id     BINARY(16) NULL,
     INDEX idx_mqtt_sess_broker (broker_id, incarnation_id, connected),
     INDEX idx_mqtt_sess_expires (connected, expires_at_ms)
 );
@@ -214,22 +215,22 @@ CREATE TABLE broker_mqtt_qos2_in (
         REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
 );
 
-CREATE TABLE broker_mqtt_will (
-    client_id           VARBINARY(255) NOT NULL PRIMARY KEY,
-    session_epoch       BIGINT UNSIGNED NOT NULL,
-    delay_secs          INT UNSIGNED NOT NULL DEFAULT 0,
-    message_expiry_secs INT UNSIGNED NULL,
-    topic               VARBINARY(512) NOT NULL,
-    metadata_blob       MEDIUMBLOB NOT NULL,
-    payload             LONGBLOB NOT NULL,
-    fire_at_ms          BIGINT UNSIGNED NULL,
-    published           TINYINT(1) NOT NULL DEFAULT 0,
-    retain_op_id        BINARY(16) NULL,
-    retain_publish_ms   BIGINT UNSIGNED NULL,
-    retain_observed_rev BIGINT UNSIGNED NULL,
-    INDEX idx_mqtt_will_due (fire_at_ms),
-    CONSTRAINT fk_mqtt_will_session FOREIGN KEY (client_id)
-        REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
+-- Released work must survive session expiry and ClientID reuse. The body and
+-- dispatch checkpoints live exclusively in broker-kv, keyed by this UUID.
+CREATE TABLE broker_mqtt_will_work (
+    will_id          BINARY(16) NOT NULL PRIMARY KEY,
+    client_id        VARBINARY(255) NOT NULL,
+    session_epoch    BIGINT UNSIGNED NULL,
+    state            TINYINT UNSIGNED NOT NULL,
+    delay_secs       INT UNSIGNED NOT NULL,
+    created_at_ms    BIGINT UNSIGNED NOT NULL,
+    closed_at_ms     BIGINT UNSIGNED NULL,
+    due_at_ms        BIGINT UNSIGNED NULL,
+    next_wake_ms     BIGINT UNSIGNED NULL,
+    retry_count      INT UNSIGNED NOT NULL DEFAULT 0,
+    work_version     BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    INDEX idx_will_wake (state, next_wake_ms, will_id),
+    INDEX idx_will_client (client_id, will_id)
 );
 
 CREATE TABLE broker_mqtt_share_cursor (

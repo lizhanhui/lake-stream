@@ -10,5 +10,7 @@ pub mod sys_topics;
 pub mod tailer;
 pub mod transport;
 pub mod will;
+pub mod will_store;
+pub mod will_work;
 
 pub use server::MqttServer;

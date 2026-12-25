@@ -23,7 +23,7 @@ pub async fn clean_database(mysql_url: &str) -> MetadataStore {
         .expect("failed to connect to MySQL for cleanup");
     for table in &[
         "broker_mqtt_share_cursor",
-        "broker_mqtt_will",
+        "broker_mqtt_will_work",
         "broker_mqtt_qos2_in",
         "broker_mqtt_inflight",
         "broker_mqtt_filter_floor",
