@@ -36,7 +36,27 @@ pub struct WillWork {
     pub work_version: u64,
 }
 
+/// The continuation refers to the last SQL index entry, not the last valid
+/// job. A full page may contain no dispatchable jobs at all.
+#[derive(Debug)]
+pub struct WillWorkPage {
+    pub rows: Vec<WillWork>,
+    pub next: Option<(u64, Uuid)>,
+}
+
 impl WillWork {
+    fn index_id(row: &MySqlRow) -> Result<Uuid, BrokerError> {
+        let raw: &[u8] = row.try_get("will_id").context(DatabaseSnafu {
+            message: "read MQTT Will index key",
+        })?;
+        Uuid::from_slice(raw).map_err(|_| {
+            InternalSnafu {
+                message: "invalid MQTT Will index key width",
+            }
+            .build()
+        })
+    }
+
     pub fn decode(row: &MySqlRow) -> Result<Self, BrokerError> {
         let invalid = || {
             InternalSnafu {
@@ -44,7 +64,6 @@ impl WillWork {
             }
             .build()
         };
-        let id: &[u8] = row.try_get("will_id").map_err(|_| invalid())?;
         let client: &[u8] = row.try_get("client_id").map_err(|_| invalid())?;
         let state = match row.try_get::<u8, _>("state").map_err(|_| invalid())? {
             0 => WorkState::Staging,
@@ -55,7 +74,7 @@ impl WillWork {
             _ => return Err(invalid()),
         };
         let work = Self {
-            will_id: Uuid::from_slice(id).map_err(|_| invalid())?,
+            will_id: Self::index_id(row)?,
             client_id: std::str::from_utf8(client)
                 .map_err(|_| invalid())?
                 .to_owned(),
@@ -160,7 +179,23 @@ impl MqttStateStore {
         after: Option<(u64, Uuid)>,
         limit: u32,
     ) -> Result<Vec<WillWork>, BrokerError> {
-        let (wake, id) = after.unwrap_or((0, Uuid::nil()));
+        Ok(self
+            .list_will_work_page(state, now_ms, after, limit)
+            .await?
+            .rows)
+    }
+
+    pub async fn list_will_work_page(
+        &self,
+        state: WorkState,
+        now_ms: u64,
+        after: Option<(u64, Uuid)>,
+        limit: u32,
+    ) -> Result<WillWorkPage, BrokerError> {
+        let wake = after.map_or(0, |(wake, _)| wake);
+        let id = after
+            .as_ref()
+            .map_or(&[][..], |(_, id)| id.as_bytes().as_slice());
         let rows = sqlx::query(
             "SELECT * FROM broker_mqtt_will_work WHERE state = ? AND next_wake_ms <= ? \
              AND (next_wake_ms > ? OR (next_wake_ms = ? AND will_id > ?)) \
@@ -170,14 +205,34 @@ impl MqttStateStore {
         .bind(now_ms)
         .bind(wake)
         .bind(wake)
-        .bind(id.as_bytes().as_slice())
+        .bind(id)
         .bind(limit)
         .fetch_all(self.pool())
         .await
         .context(DatabaseSnafu {
             message: "list due MQTT Will work",
         })?;
-        rows.iter().map(WillWork::decode).collect()
+        // BINARY(16) and the non-NULL wake selected above are guaranteed
+        // by the index query even when the rest of the job is malformed.
+        let next = if let Some(last) = rows.last().filter(|_| rows.len() == limit as usize) {
+            let wake = last.try_get("next_wake_ms").context(DatabaseSnafu {
+                message: "read MQTT Will index wake",
+            })?;
+            Some((wake, WillWork::index_id(last)?))
+        } else {
+            None
+        };
+        let mut valid = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match WillWork::decode(row) {
+                Ok(work) => valid.push(work),
+                Err(error) => {
+                    let id = WillWork::index_id(row)?;
+                    log::error!("skipping malformed MQTT Will {id} in {state:?}: {error}")
+                }
+            }
+        }
+        Ok(WillWorkPage { rows: valid, next })
     }
 
     /// Only the creator can abort an unactivated reservation. Never undo a
@@ -287,6 +342,59 @@ mod tests {
     use super::*;
     use broker_core::config::BrokerConfig;
     use broker_core::metadata::BrokerMetadataStore;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MYSQL_DATABASE"]
+    async fn invalid_jobs_do_not_block_dispatch_on_this_or_the_next_page() {
+        let metadata = BrokerMetadataStore::connect(&BrokerConfig::default().mysql_url(), 2)
+            .await
+            .unwrap();
+        metadata.migrate().await.unwrap();
+        let store = MqttStateStore::new(&metadata);
+        let mut ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+        ids.sort();
+        // The first two Ready jobs lack a due time. All three share a wake.
+        for id in ids {
+            sqlx::query(
+                "INSERT INTO broker_mqtt_will_work \
+                 (will_id, client_id, session_epoch, state, delay_secs, created_at_ms, \
+                  closed_at_ms, due_at_ms, next_wake_ms) VALUES (?, 'page', 1, ?, 0, 1, 2, ?, 2)",
+            )
+            .bind(id.as_bytes().as_slice())
+            .bind(WorkState::Ready as u8)
+            .bind((id == ids[2]).then_some(2_u64))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        }
+        let first = store
+            .list_will_work_page(WorkState::Ready, 2, None, 2)
+            .await
+            .unwrap();
+        assert!(first.rows.is_empty());
+        assert_eq!(first.next, Some((2, ids[1])));
+        let second = store
+            .list_will_work_page(WorkState::Ready, 2, first.next, 2)
+            .await
+            .unwrap();
+        assert_eq!(second.rows.len(), 1);
+        assert_eq!(second.rows[0].will_id, ids[2]);
+        assert_eq!(second.next, None);
+        let mixed = store
+            .list_will_work_page(WorkState::Ready, 2, None, 4)
+            .await
+            .unwrap();
+        assert_eq!(mixed.rows, second.rows);
+        assert_eq!(mixed.next, None);
+        assert!(store.load_will_work(ids[0]).await.is_err());
+        for id in ids {
+            sqlx::query("DELETE FROM broker_mqtt_will_work WHERE will_id = ?")
+                .bind(id.as_bytes().as_slice())
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires an isolated MYSQL_DATABASE"]

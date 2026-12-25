@@ -699,7 +699,10 @@ mod tests {
         let normal = range(None, Some(system.clone()));
         let system_topics = range(Some(system), Some(will.clone()));
         let wills = range(Some(will), None);
-        assert!(covers_mqtt_objects(TABLE, [&normal, &system_topics, &wills]));
+        assert!(covers_mqtt_objects(
+            TABLE,
+            [&normal, &system_topics, &wills]
+        ));
         assert!(!covers_mqtt_objects(TABLE, [&normal, &wills]));
         assert!(!covers_mqtt_objects(TABLE, [&system_topics, &wills]));
     }
