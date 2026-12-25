@@ -35,7 +35,7 @@ use crate::codec::{
     AuthPacket, ConnAckPacket, ConnectPacket, DisconnectPacket, MqttCodecError, MqttFrameReader,
     Packet, ProtocolVersion, QoS, reason, write_packet_with_policy,
 };
-use crate::retained::{RetainedScanStream, RetainedStore};
+use crate::retained::{ResolvedRetained, RetainedScanStream, RetainedStore};
 use crate::store::{
     CloseDecision, DurableSub, InflightOut, MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, MqttStateStore,
     SocketId,
@@ -47,7 +47,8 @@ use crate::will_store::WillStore;
 
 use self::handlers::{InboundAction, handle_inbound_packet, send_outbound_delivery};
 use self::lifecycle::{
-    acquire_session_lease, cleanup_disconnect, flush_pending_cursors, restore_persistent_session,
+    acquire_session_lease, cleanup_disconnect, flush_pending_cursors, next_delivery,
+    restore_persistent_session,
 };
 
 pub const DELIVERY_CHANNEL_CAP: usize = 2048;
@@ -60,6 +61,17 @@ const MAX_OUTBOUND_TOPIC_ALIAS_CAP: u16 = 64;
 
 /// Monotonic connection ID generator local to this broker process.
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Re-read on every deadline: a successful heartbeat may have extended it.
+/// This future must run independently of socket and database progress.
+async fn wait_for_fence(deadline: impl Fn() -> Option<tokio::time::Instant>) {
+    while let Some(until) = deadline() {
+        if until <= tokio::time::Instant::now() {
+            return;
+        }
+        tokio::time::sleep_until(until).await;
+    }
+}
 
 /// Local active connection registry enabling immediate `KickSession` on ClientID collision.
 #[derive(Default)]
@@ -141,6 +153,34 @@ pub(super) struct RetainedStreamJob {
     pub(super) stream: RetainedScanStream,
     pub(super) granted_qos: QoS,
     pub(super) sub_ids: Vec<u32>,
+    pub(super) no_local_client: Option<String>,
+}
+
+/// MQTT-3.8.3-3 compares ClientIDs, including when replaying a retained
+/// publication from an earlier connection. Apply before queuing either path.
+fn retained_delivery(
+    item: ResolvedRetained,
+    granted_qos: QoS,
+    sub_ids: &[u32],
+    no_local_client: Option<&str>,
+) -> Option<SessionDelivery> {
+    let mut meta = item.meta;
+    if no_local_client.is_some() && meta.publisher_client_id.as_deref() == no_local_client {
+        return None;
+    }
+    let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
+    meta.retain = true;
+    Some(SessionDelivery {
+        topic: item.topic,
+        payload: item.payload,
+        publisher_client_id: meta.publisher_client_id.clone(),
+        meta,
+        granted_qos: granted_qos.min_qos(msg_qos),
+        retain_as_published: true,
+        sub_ids: sub_ids.to_vec(),
+        stream_origin: None,
+        share_group: None,
+    })
 }
 
 /// Per-connection bounded LRU allocator for Server-to-Client Topic Aliases (§3.3.2.3.4).
@@ -716,6 +756,13 @@ pub async fn serve_mqtt_stream<S>(
         (connect.keep_alive, None)
     };
 
+    if !rt.ctx.registry.is_registered_alive() {
+        rt.ctx
+            .metrics
+            .mqtt_active_connections
+            .fetch_sub(1, Ordering::AcqRel);
+        return;
+    }
     let local = rt.ctx.registry.local();
     let socket = SocketId {
         broker_id: local.broker_id,
@@ -901,19 +948,13 @@ pub async fn serve_mqtt_stream<S>(
                 match job.stream.next_page().await {
                     Ok(Some(items)) => {
                         for item in items {
-                            let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
-                            let mut meta = item.meta;
-                            meta.retain = true;
-                            let delivery = SessionDelivery {
-                                topic: item.topic,
-                                payload: item.payload,
-                                meta,
-                                granted_qos: job.granted_qos.min_qos(msg_qos),
-                                retain_as_published: true,
-                                sub_ids: job.sub_ids.clone(),
-                                stream_origin: None,
-                                share_group: None,
-                                publisher_client_id: None,
+                            let Some(delivery) = retained_delivery(
+                                item,
+                                job.granted_qos,
+                                &job.sub_ids,
+                                job.no_local_client.as_deref(),
+                            ) else {
+                                continue;
                             };
                             if retained_tx.send(Ok(delivery)).await.is_err() {
                                 return;
@@ -935,6 +976,9 @@ pub async fn serve_mqtt_stream<S>(
     let qos0_rt = rt.clone();
     let qos0_worker = tokio::spawn(async move {
         while let Some(job) = qos0_rx.recv().await {
+            if !qos0_rt.ctx.registry.is_registered_alive() {
+                break;
+            }
             if let Err(e) = qos0_rt
                 .ctx
                 .publish_router
@@ -989,123 +1033,62 @@ pub async fn serve_mqtt_stream<S>(
         retained_jobs_tx,
     };
 
-    if lease_res.session_present
-        && let Err(e) = restore_persistent_session(
-            &rt,
-            &mut state,
-            &mut writer,
-            &delivery_tx,
-            lease_res.previous_disconnected_at_ms,
-        )
-        .await
-    {
-        debug!("mqtt restore session '{client_id}' failed: {e}");
-    }
-
-    let keep_alive_timeout = if state.keep_alive_secs > 0 {
-        Some(Duration::from_millis((state.keep_alive_secs as u64) * 1500))
-    } else {
-        None
-    };
-    let frame_read_timeout = Duration::from_millis(rt.ctx.config.frame_read_timeout_ms.max(100));
-    let mut last_rx = tokio::time::Instant::now();
-    let mut cursor_tick = tokio::time::interval(CURSOR_FLUSH_INTERVAL);
-    cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    let mut decision = CloseDecision::Trigger;
-    let mut takeover = None;
-    // Mesh eviction is a hint. Recheck SQL periodically so a lost kick
-    // cannot leave an old owner serving indefinitely after a partition.
-    let mut next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
-
-    'conn: loop {
-        if !rt.ctx.registry.is_registered_alive() {
-            break 'conn;
-        }
-        if tokio::time::Instant::now() >= next_owner_check {
-            next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
-            if let Ok(current) = rt.store.load_session(&client_id).await
-                && current.as_ref() != Some(&lease_res.lease)
+    let serve = async {
+        let mut replay = if lease_res.session_present {
+            match restore_persistent_session(
+                &rt,
+                &mut state,
+                &mut writer,
+                &delivery_tx,
+                lease_res.previous_disconnected_at_ms,
+            )
+            .await
             {
-                takeover = Some(reason::SESSION_TAKEN_OVER);
-                break 'conn;
-            }
-        }
-        if let Ok(rc) = kick_rx.try_recv() {
-            takeover = Some(rc);
-            break 'conn;
-        }
-        // Drain deferred deliveries (e.g. retained QoS 1/2) while within peer_receive_maximum.
-        while state.can_send_outbound_qos()
-            && let Some(delivery) = state.deferred_outbound.pop_front()
-        {
-            if send_outbound_delivery(&rt, &mut state, &mut writer, delivery)
-                .await
-                .is_err()
-            {
-                break 'conn;
-            }
-        }
-
-        while let Some(pkt) = match frame_reader.try_decode(Some(version)) {
-            Ok(p) => p,
-            Err(e) => {
-                debug!("mqtt {peer_addr} decode error: {e}");
-                // [MQTT-4.13.1-1]: Send v5 DISCONNECT with specific error code before closing.
-                if version == ProtocolVersion::V5 {
-                    let _ = write_packet_with_policy(
-                        &mut writer,
-                        version,
-                        &Packet::Disconnect(DisconnectPacket {
-                            reason_code: e.v5_reason_code(),
-                            reason_string: Some(e.to_string()),
-                            ..Default::default()
-                        }),
-                        state.request_problem_information,
-                        state.peer_max_packet_size,
-                    )
-                    .await;
+                Ok(replay) => replay,
+                Err(e) => {
+                    debug!("mqtt restore session '{client_id}' failed: {e}");
+                    return CloseDecision::Trigger;
                 }
+            }
+        } else {
+            None
+        };
+
+        let keep_alive_timeout = if state.keep_alive_secs > 0 {
+            Some(Duration::from_millis((state.keep_alive_secs as u64) * 1500))
+        } else {
+            None
+        };
+        let frame_read_timeout =
+            Duration::from_millis(rt.ctx.config.frame_read_timeout_ms.max(100));
+        let mut last_rx = tokio::time::Instant::now();
+        let mut cursor_tick = tokio::time::interval(CURSOR_FLUSH_INTERVAL);
+        cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut decision = CloseDecision::Trigger;
+        let mut takeover = None;
+        // Mesh eviction is a hint. Recheck SQL periodically so a lost kick
+        // cannot leave an old owner serving indefinitely after a partition.
+        let mut next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
+
+        'conn: loop {
+            if !rt.ctx.registry.is_registered_alive() {
                 break 'conn;
             }
-        } {
+            if tokio::time::Instant::now() >= next_owner_check {
+                next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
+                if let Ok(current) = rt.store.load_session(&client_id).await
+                    && current.as_ref() != Some(&lease_res.lease)
+                {
+                    takeover = Some(reason::SESSION_TAKEN_OVER);
+                    break 'conn;
+                }
+            }
             if let Ok(rc) = kick_rx.try_recv() {
                 takeover = Some(rc);
                 break 'conn;
             }
-            if !rt.ctx.registry.is_registered_alive() {
-                break 'conn;
-            }
-            last_rx = tokio::time::Instant::now();
-            match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
-                InboundAction::Continue => {}
-                InboundAction::ClientDisconnect(action) => {
-                    decision = action;
-                    break 'conn;
-                }
-                InboundAction::DisconnectWithError {
-                    reason_code,
-                    reason_string,
-                } => {
-                    if version == ProtocolVersion::V5 {
-                        let _ = write_packet_with_policy(
-                            &mut writer,
-                            version,
-                            &Packet::Disconnect(DisconnectPacket {
-                                reason_code,
-                                reason_string,
-                                ..Default::default()
-                            }),
-                            state.request_problem_information,
-                            state.peer_max_packet_size,
-                        )
-                        .await;
-                    }
-                    break 'conn;
-                }
-                InboundAction::CloseAbrupt => break 'conn,
-            }
-            // Re-drain deferred deliveries immediately after PUBACK/PUBCOMP/PUBREC freed quota.
+            // Drain deferred deliveries (e.g. retained QoS 1/2) while within peer_receive_maximum.
             while state.can_send_outbound_qos()
                 && let Some(delivery) = state.deferred_outbound.pop_front()
             {
@@ -1116,54 +1099,194 @@ pub async fn serve_mqtt_stream<S>(
                     break 'conn;
                 }
             }
-        }
 
-        let ka_sleep = async {
-            if let Some(ka) = keep_alive_timeout {
-                tokio::time::sleep_until(last_rx + ka).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-
-        let partial_dl = frame_reader.partial_deadline(frame_read_timeout);
-        let partial_sleep = async move {
-            if let Some(dl) = partial_dl {
-                tokio::time::sleep_until(dl).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
-
-        let can_recv_delivery = state.can_send_outbound_qos() && state.deferred_outbound.is_empty();
-
-        tokio::select! {
-            read_res = frame_reader.read_more(&mut reader) => {
-                match read_res {
-                    Ok(0) => break 'conn,
-                    Ok(_) => {}
-                    Err(e) => {
-                        debug!("mqtt {peer_addr} read error: {e}");
+            while let Some(pkt) = match frame_reader.try_decode(Some(version)) {
+                Ok(p) => p,
+                Err(e) => {
+                    debug!("mqtt {peer_addr} decode error: {e}");
+                    // [MQTT-4.13.1-1]: Send v5 DISCONNECT with specific error code before closing.
+                    if version == ProtocolVersion::V5 {
+                        let _ = write_packet_with_policy(
+                            &mut writer,
+                            version,
+                            &Packet::Disconnect(DisconnectPacket {
+                                reason_code: e.v5_reason_code(),
+                                reason_string: Some(e.to_string()),
+                                ..Default::default()
+                            }),
+                            state.request_problem_information,
+                            state.peer_max_packet_size,
+                        )
+                        .await;
+                    }
+                    break 'conn;
+                }
+            } {
+                if let Ok(rc) = kick_rx.try_recv() {
+                    takeover = Some(rc);
+                    break 'conn;
+                }
+                if !rt.ctx.registry.is_registered_alive() {
+                    break 'conn;
+                }
+                last_rx = tokio::time::Instant::now();
+                match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
+                    InboundAction::Continue => {}
+                    InboundAction::ClientDisconnect(action) => {
+                        decision = action;
                         break 'conn;
                     }
-                }
-            }
-            Some(ret_res) = retained_rx.recv(), if can_recv_delivery => {
-                match ret_res {
-                    Ok(delivery) => {
-                        if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
-                            break 'conn;
-                        }
-                    }
-                    Err(e) => {
-                        warn!("mqtt retained scan stream failed for '{}': {e}", state.client_id);
+                    InboundAction::DisconnectWithError {
+                        reason_code,
+                        reason_string,
+                    } => {
                         if version == ProtocolVersion::V5 {
                             let _ = write_packet_with_policy(
                                 &mut writer,
                                 version,
                                 &Packet::Disconnect(DisconnectPacket {
-                                    reason_code: reason::UNSPECIFIED_ERROR,
-                                    reason_string: Some(format!("retained scan failed: {e}")),
+                                    reason_code,
+                                    reason_string,
+                                    ..Default::default()
+                                }),
+                                state.request_problem_information,
+                                state.peer_max_packet_size,
+                            )
+                            .await;
+                        }
+                        break 'conn;
+                    }
+                    InboundAction::CloseAbrupt => break 'conn,
+                }
+                // Re-drain deferred deliveries immediately after PUBACK/PUBCOMP/PUBREC freed quota.
+                while state.can_send_outbound_qos()
+                    && let Some(delivery) = state.deferred_outbound.pop_front()
+                {
+                    if send_outbound_delivery(&rt, &mut state, &mut writer, delivery)
+                        .await
+                        .is_err()
+                    {
+                        break 'conn;
+                    }
+                }
+            }
+
+            let ka_sleep = async {
+                if let Some(ka) = keep_alive_timeout {
+                    tokio::time::sleep_until(last_rx + ka).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            let partial_dl = frame_reader.partial_deadline(frame_read_timeout);
+            let partial_sleep = async move {
+                if let Some(dl) = partial_dl {
+                    tokio::time::sleep_until(dl).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            let can_recv_delivery =
+                state.can_send_outbound_qos() && state.deferred_outbound.is_empty();
+
+            tokio::select! {
+                read_res = frame_reader.read_more(&mut reader) => {
+                    match read_res {
+                        Ok(0) => break 'conn,
+                        Ok(_) => {}
+                        Err(e) => {
+                            debug!("mqtt {peer_addr} read error: {e}");
+                            break 'conn;
+                        }
+                    }
+                }
+                Some(ret_res) = retained_rx.recv(), if can_recv_delivery => {
+                    match ret_res {
+                        Ok(delivery) => {
+                            if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
+                                break 'conn;
+                            }
+                        }
+                        Err(e) => {
+                            warn!("mqtt retained scan stream failed for '{}': {e}", state.client_id);
+                            if version == ProtocolVersion::V5 {
+                                let _ = write_packet_with_policy(
+                                    &mut writer,
+                                    version,
+                                    &Packet::Disconnect(DisconnectPacket {
+                                        reason_code: reason::UNSPECIFIED_ERROR,
+                                        reason_string: Some(format!("retained scan failed: {e}")),
+                                        ..Default::default()
+                                    }),
+                                    state.request_problem_information,
+                                    state.peer_max_packet_size,
+                                )
+                                .await;
+                            }
+                            break 'conn;
+                        }
+                    }
+                }
+                Some(delivery) = next_delivery(&mut replay, &mut delivery_rx), if can_recv_delivery => {
+                    if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
+                        break 'conn;
+                    }
+                }
+                _ = cursor_tick.tick() => {
+                    flush_pending_cursors(&rt, &mut state).await;
+                }
+                _ = partial_sleep => {
+                    debug!("mqtt {peer_addr} client '{}' partial frame read timed out", state.client_id);
+                    if version == ProtocolVersion::V5 {
+                        let _ = write_packet_with_policy(
+                            &mut writer,
+                            version,
+                            &Packet::Disconnect(DisconnectPacket {
+                                reason_code: reason::MALFORMED_PACKET,
+                                reason_string: Some("partial frame read timeout".to_string()),
+                                ..Default::default()
+                            }),
+                            state.request_problem_information,
+                            state.peer_max_packet_size,
+                        )
+                        .await;
+                    }
+                    break 'conn;
+                }
+                _ = ka_sleep => {
+                    debug!("mqtt {peer_addr} client '{}' keep-alive expired", state.client_id);
+                    if version == ProtocolVersion::V5 {
+                        let _ = write_packet_with_policy(
+                            &mut writer,
+                            version,
+                            &Packet::Disconnect(DisconnectPacket {
+                                reason_code: reason::KEEP_ALIVE_TIMEOUT,
+                                reason_string: Some("keep-alive timeout expired".to_string()),
+                                ..Default::default()
+                            }),
+                            state.request_problem_information,
+                            state.peer_max_packet_size,
+                        )
+                        .await;
+                    }
+                    break 'conn;
+                }
+                kick_res = &mut kick_rx => {
+                    takeover = Some(kick_res.unwrap_or(reason::SESSION_TAKEN_OVER));
+                    break 'conn;
+                }
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        if version == ProtocolVersion::V5 {
+                            let _ = write_packet_with_policy(
+                                &mut writer,
+                                version,
+                                &Packet::Disconnect(DisconnectPacket {
+                                    reason_code: reason::SERVER_SHUTTING_DOWN,
+                                    reason_string: Some("server shutting down".to_string()),
+                                    server_reference: rt.ctx.config.mqtt_server_reference.clone(),
                                     ..Default::default()
                                 }),
                                 state.request_problem_information,
@@ -1175,93 +1298,41 @@ pub async fn serve_mqtt_stream<S>(
                     }
                 }
             }
-            Some(delivery) = delivery_rx.recv(), if can_recv_delivery => {
-                if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
-                    break 'conn;
-                }
-            }
-            _ = cursor_tick.tick() => {
-                flush_pending_cursors(&rt, &mut state).await;
-            }
-            _ = partial_sleep => {
-                debug!("mqtt {peer_addr} client '{}' partial frame read timed out", state.client_id);
-                if version == ProtocolVersion::V5 {
-                    let _ = write_packet_with_policy(
-                        &mut writer,
-                        version,
-                        &Packet::Disconnect(DisconnectPacket {
-                            reason_code: reason::MALFORMED_PACKET,
-                            reason_string: Some("partial frame read timeout".to_string()),
-                            ..Default::default()
-                        }),
-                        state.request_problem_information,
-                        state.peer_max_packet_size,
-                    )
-                    .await;
-                }
-                break 'conn;
-            }
-            _ = ka_sleep => {
-                debug!("mqtt {peer_addr} client '{}' keep-alive expired", state.client_id);
-                if version == ProtocolVersion::V5 {
-                    let _ = write_packet_with_policy(
-                        &mut writer,
-                        version,
-                        &Packet::Disconnect(DisconnectPacket {
-                            reason_code: reason::KEEP_ALIVE_TIMEOUT,
-                            reason_string: Some("keep-alive timeout expired".to_string()),
-                            ..Default::default()
-                        }),
-                        state.request_problem_information,
-                        state.peer_max_packet_size,
-                    )
-                    .await;
-                }
-                break 'conn;
-            }
-            kick_res = &mut kick_rx => {
-                takeover = Some(kick_res.unwrap_or(reason::SESSION_TAKEN_OVER));
-                break 'conn;
-            }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    if version == ProtocolVersion::V5 {
-                        let _ = write_packet_with_policy(
-                            &mut writer,
-                            version,
-                            &Packet::Disconnect(DisconnectPacket {
-                                reason_code: reason::SERVER_SHUTTING_DOWN,
-                                reason_string: Some("server shutting down".to_string()),
-                                server_reference: rt.ctx.config.mqtt_server_reference.clone(),
-                                ..Default::default()
-                            }),
-                            state.request_problem_information,
-                            state.peer_max_packet_size,
-                        )
-                        .await;
-                    }
-                    break 'conn;
-                }
-            }
         }
-    }
 
-    if let Some(rc) = takeover
-        && version == ProtocolVersion::V5
-    {
-        let _ = write_packet_with_policy(
-            &mut writer,
-            version,
-            &Packet::Disconnect(DisconnectPacket {
-                reason_code: rc,
-                reason_string: Some("session taken over by another connection".to_string()),
-                ..Default::default()
-            }),
-            state.request_problem_information,
-            state.peer_max_packet_size,
-        )
-        .await;
-    }
+        if let Some(rc) = takeover
+            && version == ProtocolVersion::V5
+        {
+            let _ = write_packet_with_policy(
+                &mut writer,
+                version,
+                &Packet::Disconnect(DisconnectPacket {
+                    reason_code: rc,
+                    reason_string: Some("session taken over by another connection".to_string()),
+                    ..Default::default()
+                }),
+                state.request_problem_information,
+                state.peer_max_packet_size,
+            )
+            .await;
+        }
+        decision
+    };
+    // A blocked SQL operation must not let the broker continue serving past
+    // the last heartbeat lease. Close the transport before any SQL retries.
+    let decision = tokio::select! {
+        biased;
+        _ = wait_for_fence(|| rt.ctx.registry.registration_deadline()) => CloseDecision::Trigger,
+        decision = serve => decision,
+    };
+    let transport = if rt.ctx.registry.is_registered_alive() {
+        Some((reader, writer))
+    } else {
+        drop(reader);
+        drop(writer);
+        qos0_worker.abort();
+        None
+    };
     // Only the locked SQL decision can establish supersession. Include final
     // monotonic cursor writes in the close before draining pipelined QoS 0.
     cleanup_disconnect(
@@ -1274,8 +1345,7 @@ pub async fn serve_mqtt_stream<S>(
     )
     .await;
     drop(state);
-    drop(reader);
-    drop(writer);
+    drop(transport);
     drop(retained_rx);
     retained_worker.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
@@ -1448,6 +1518,43 @@ async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn serving_deadline_refreshes_then_fences_blocked_io() {
+        let calls = AtomicU64::new(0);
+        let wait = wait_for_fence(|| match calls.fetch_add(1, Ordering::Relaxed) {
+            0 | 1 => Some(tokio::time::Instant::now() + Duration::from_millis(5)),
+            _ => None,
+        });
+        tokio::time::timeout(Duration::from_secs(1), wait)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+        wait_for_fence(|| Some(tokio::time::Instant::now())).await;
+    }
+
+    #[test]
+    fn retained_replay_only_filters_matching_no_local_client() {
+        let item = ResolvedRetained {
+            topic: "status/client".into(),
+            timestamp_ms: 123,
+            revision: 5,
+            payload: Bytes::from_static(b"offline"),
+            meta: MqttRecordMetadata {
+                publisher_client_id: Some("owner".into()),
+                qos: 2,
+                ..Default::default()
+            },
+        };
+        assert!(retained_delivery(item.clone(), QoS::AtLeastOnce, &[], Some("owner")).is_none());
+        for excluded in [None, Some("another")] {
+            let result = retained_delivery(item.clone(), QoS::AtLeastOnce, &[7], excluded).unwrap();
+            assert_eq!(result.publisher_client_id.as_deref(), Some("owner"));
+            assert_eq!(result.granted_qos, QoS::AtLeastOnce);
+            assert_eq!(result.sub_ids, vec![7]);
+            assert!(result.meta.retain);
+        }
+    }
 
     #[test]
     fn delayed_kick_and_teardown_cannot_remove_a_recreated_socket() {

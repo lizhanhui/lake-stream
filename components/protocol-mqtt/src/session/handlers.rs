@@ -19,7 +19,7 @@ use crate::codec::{
     PublishProperties, QoS, SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket,
     reason, write_packet_with_policy,
 };
-use crate::retained::{ApplyIntentOutcome, ResolvedRetained, RetainedIntent};
+use crate::retained::{ApplyIntentOutcome, RetainedIntent};
 use crate::store::{
     CloseDecision, DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES,
     MAX_TOPIC_BYTES, Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
@@ -27,7 +27,7 @@ use crate::store::{
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
 use super::lifecycle::{record_cursor_advance, unix_now_ms};
-use super::{MqttRuntime, Qos0ForwardJob, RetainedStreamJob, SessionState};
+use super::{MqttRuntime, Qos0ForwardJob, RetainedStreamJob, SessionState, retained_delivery};
 
 pub(super) enum InboundAction {
     Continue,
@@ -962,7 +962,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
 
     let now_ms = unix_now_ms();
     let mut reason_codes = Vec::with_capacity(pkt.filters.len());
-    let mut immediate_retained: Vec<(ResolvedRetained, QoS, Vec<u32>)> = Vec::new();
+    let mut immediate_retained = Vec::new();
     let mut retained_stream_jobs: Vec<RetainedStreamJob> = Vec::new();
     let mut persist_subs: Vec<(String, DurableSub)> = Vec::new();
     let mut persist_cursors: Vec<(StreamId, u64, u64)> = Vec::new();
@@ -1160,14 +1160,21 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                     match stream.take_single_item_if_done() {
                         Some(None) => {}
                         Some(Some(item)) => {
-                            let msg_qos = QoS::from_u8(item.meta.qos).unwrap_or(QoS::AtMostOnce);
-                            immediate_retained.push((item, granted_qos.min_qos(msg_qos), sub_ids));
+                            if let Some(delivery) = retained_delivery(
+                                item,
+                                granted_qos,
+                                &sub_ids,
+                                f.no_local.then_some(&state.client_id),
+                            ) {
+                                immediate_retained.push(delivery);
+                            }
                         }
                         None => {
                             retained_stream_jobs.push(RetainedStreamJob {
                                 stream,
                                 granted_qos,
                                 sub_ids,
+                                no_local_client: f.no_local.then(|| state.client_id.clone()),
                             });
                         }
                     }
@@ -1226,21 +1233,8 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
     .await?;
 
     // Fast path: single-item retained responses (exact topics) deliver right after SUBACK.
-    for (item, granted_qos, sub_ids) in immediate_retained {
-        let mut meta = item.meta;
-        meta.retain = true;
-        let delivery = SessionDelivery {
-            topic: item.topic,
-            payload: item.payload,
-            meta,
-            granted_qos,
-            retain_as_published: true,
-            sub_ids,
-            stream_origin: None,
-            share_group: None,
-            publisher_client_id: None,
-        };
-        if granted_qos != QoS::AtMostOnce && !state.can_send_outbound_qos() {
+    for delivery in immediate_retained {
+        if delivery.granted_qos != QoS::AtMostOnce && !state.can_send_outbound_qos() {
             state.deferred_outbound.push_back(delivery);
         } else {
             send_outbound_delivery(rt, state, writer, delivery).await?;

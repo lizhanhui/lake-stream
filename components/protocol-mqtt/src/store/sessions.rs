@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use broker_core::cluster::{BROKER_STATE_ALIVE, BROKER_STATE_DEAD};
+use broker_core::cluster::{BROKER_STATE_ALIVE, owner_death_ms};
 use broker_core::errors::{BrokerError, DatabaseSnafu, InternalSnafu};
 use common::types::StreamId;
 use snafu::ResultExt;
@@ -33,6 +33,14 @@ impl SessionLease {
             incarnation_id: self.incarnation_id,
             conn_id: self.conn_id,
         }
+    }
+
+    /// Recovery may still be paging through this broker's sessions. A known
+    /// death starts both clocks even when the session itself is still Armed.
+    fn apply_owner_death(&mut self, death_ms: u64, now: u64) {
+        self.connected = false;
+        self.disconnected_at_ms = death_ms.min(now);
+        self.expires_at_ms = compute_expires_at(self.disconnected_at_ms, self.expiry_secs);
     }
 }
 
@@ -70,7 +78,7 @@ pub struct OrphanRecoveryOutcome {
 
 enum Close<'a> {
     Local(&'a PendingClose),
-    Orphan { closed_at_ms: u64 },
+    Orphan,
 }
 
 /// Only the fields needed for session decisions; the body is never read here.
@@ -320,7 +328,7 @@ impl MqttStateStore {
         let mut tx = self.pool.begin().await.context(DatabaseSnafu {
             message: "begin MQTT lease",
         })?;
-        let old = lock_session(&mut tx, client_id).await?;
+        let mut old = lock_session(&mut tx, client_id).await?;
         let old_id = old.as_ref().and_then(|l| l.active_will_id);
         if old_id.is_some() && old_id == staged {
             return InternalSnafu {
@@ -348,7 +356,16 @@ impl MqttStateStore {
             }
             .fail();
         }
+        let death = match old.as_ref() {
+            Some(l) if l.connected => {
+                owner_death_ms(&mut tx, l.broker_id, l.incarnation_id).await?
+            }
+            _ => None,
+        };
         let now = db_now_ms(&mut tx).await?;
+        if let (Some(l), Some(death)) = (&mut old, death) {
+            l.apply_owner_death(death, now);
+        }
         let session_present = old
             .as_ref()
             .is_some_and(|l| resumable(clean_start, l.expiry_secs, l.expires_at_ms, now));
@@ -365,17 +382,17 @@ impl MqttStateStore {
         if let Some(work) = reservation {
             work.activate(&mut tx, session_epoch, now).await?;
         }
-        let ready_will_id = if let Some(work) = previous {
+        let ready_will_id = if let (Some(work), Some(old)) = (previous, &old) {
+            let closed = if old.connected {
+                now
+            } else {
+                old.disconnected_at_ms
+            };
             let due = work
                 .due_at_ms
-                .unwrap_or_else(|| deadline(now, work.delay_secs, None));
-            work.resolve(
-                &mut tx,
-                on_takeover(session_present, due, now),
-                work.closed_at_ms.unwrap_or(now),
-                now,
-            )
-            .await?
+                .unwrap_or_else(|| deadline(closed, work.delay_secs, old.expires_at_ms));
+            work.resolve(&mut tx, on_takeover(session_present, due, now), closed, now)
+                .await?
         } else {
             None
         };
@@ -484,7 +501,7 @@ impl MqttStateStore {
         &self,
         client_id: &str,
         expected: &SessionLease,
-        closed_at_ms: u64,
+        _closed_at_ms: u64,
     ) -> Result<Option<OrphanRecoveryOutcome>, BrokerError> {
         if take_failpoint(&self.fail_next_orphan_recoveries) {
             return InternalSnafu {
@@ -493,7 +510,7 @@ impl MqttStateStore {
             .fail();
         }
         match self
-            .close_session(client_id, expected, Close::Orphan { closed_at_ms })
+            .close_session(client_id, expected, Close::Orphan)
             .await?
         {
             DisconnectOutcome::Superseded => Ok(None),
@@ -517,30 +534,34 @@ impl MqttStateStore {
             return Ok(DisconnectOutcome::Superseded);
         }
         let work = LockedWill::attached(&mut tx, client_id, expected).await?;
-        if matches!(close, Close::Orphan { .. }) {
-            // A missing registry row or stale heartbeat alone never proves
-            // death. Only the registry can fence an expired incarnation.
-            let broker = lock_broker(&mut tx, expected.broker_id).await?;
-            if !broker.is_some_and(|(inc, state)| {
-                inc != expected.incarnation_id || state == BROKER_STATE_DEAD
-            }) {
-                return Ok(DisconnectOutcome::Superseded);
+        // The sweep's observation time is only a hint. Recheck the exact
+        // incarnation and its first durable death under the registry lock.
+        let (now, closed, expiry, decision, cursors) = match close {
+            Close::Local(c) => {
+                let now = db_now_ms(&mut tx).await?;
+                (
+                    now,
+                    now.saturating_sub(c.observed.elapsed().as_millis() as u64),
+                    c.expiry_secs,
+                    c.decision,
+                    c.cursors.as_slice(),
+                )
             }
-        }
-        let now = db_now_ms(&mut tx).await?;
-        let (closed, expiry, decision, cursors) = match close {
-            Close::Local(c) => (
-                now.saturating_sub(c.observed.elapsed().as_millis() as u64),
-                c.expiry_secs,
-                c.decision,
-                c.cursors.as_slice(),
-            ),
-            Close::Orphan { closed_at_ms } => (
-                closed_at_ms.min(now),
-                expected.expiry_secs,
-                CloseDecision::Trigger,
-                &[][..],
-            ),
+            Close::Orphan => {
+                let Some(death) =
+                    owner_death_ms(&mut tx, expected.broker_id, expected.incarnation_id).await?
+                else {
+                    return Ok(DisconnectOutcome::Superseded);
+                };
+                let now = db_now_ms(&mut tx).await?;
+                (
+                    now,
+                    death.min(now),
+                    expected.expiry_secs,
+                    CloseDecision::Trigger,
+                    &[][..],
+                )
+            }
         };
         let end = compute_expires_at(closed, expiry);
         let mut attached = None;
@@ -743,6 +764,34 @@ mod tests {
     use super::*;
     use broker_core::config::BrokerConfig;
     use broker_core::metadata::BrokerMetadataStore;
+
+    #[test]
+    fn takeover_before_recovery_uses_confirmed_death_for_both_clocks() {
+        for (expiry, delay, present, expected) in [
+            (30, 5, true, Decision::Release(6_000)),
+            (5, 30, false, Decision::Release(6_000)),
+            (30, 30, true, Decision::Cancel),
+        ] {
+            let mut old = SessionLease {
+                session_epoch: 1,
+                broker_id: 2,
+                incarnation_id: 3,
+                conn_id: 4,
+                connected: true,
+                expiry_secs: expiry,
+                disconnected_at_ms: 0,
+                expires_at_ms: None,
+                active_will_id: Some(Uuid::new_v4()),
+            };
+            let now = 10_000;
+            old.apply_owner_death(1_000, now);
+            assert!(!old.connected);
+            let resume = resumable(false, old.expiry_secs, old.expires_at_ms, now);
+            let due = deadline(old.disconnected_at_ms, delay, old.expires_at_ms);
+            assert_eq!(resume, present);
+            assert_eq!(on_takeover(resume, due, now), expected);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires an isolated MYSQL_DATABASE"]
