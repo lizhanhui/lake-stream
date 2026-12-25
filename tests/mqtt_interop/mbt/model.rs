@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use protocol_mqtt::codec::QoS;
 
+use super::will::ClosedSession;
+
 pub(super) const TOPICS: &[&str] = &["mbt/a", "mbt/a/1", "mbt/a/2", "mbt/b/1", "$sys/mbt/1"];
 pub(super) const FILTERS: &[&str] = &[
     "mbt/a",
@@ -102,6 +104,7 @@ pub(super) struct ModelWill {
     pub(super) payload: Bytes,
     pub(super) qos: QoS,
     pub(super) retain: bool,
+    pub(super) delay_secs: u32,
     pub(super) user_properties: Vec<(String, String)>,
 }
 
@@ -128,6 +131,7 @@ pub(super) struct ExpectedMsg {
 pub(super) struct ModelSession {
     pub(super) subscriptions: BTreeMap<String, ModelSub>,
     pub(super) offline_expected: Vec<ExpectedMsg>,
+    pub(super) closed: Option<ClosedSession<ModelWill>>,
 }
 
 /// Compute the merged non-shared subscription match for `session` on `topic` published by `publisher_id`.

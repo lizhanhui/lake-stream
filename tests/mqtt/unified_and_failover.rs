@@ -539,7 +539,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
     let b1_mqtt = cluster.broker(0).mqtt_addr();
     let b2_mqtt = cluster.broker(1).mqtt_addr();
 
-    // --- A. Cross-node ClientID takeover suppresses old Will ---
+    // --- A. Cross-node Clean Start releases the old zero-delay Will, even with a new Will ---
     let mut watcher = RawMqttClient::connect_tcp(b2_mqtt, ProtocolVersion::V5).await;
     watcher
         .send(&Packet::Connect(ConnectPacket {
@@ -573,8 +573,16 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             }],
         }))
         .await;
-    let _ = watcher.recv(Duration::from_secs(3)).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(matches!(
+        watcher.recv(Duration::from_secs(3)).await,
+        Some(Packet::SubAck(ack)) if ack.reason_codes == [1]
+    ));
+    cluster
+        .broker(1)
+        .mqtt
+        .local_subs()
+        .flush_route_deltas()
+        .await;
 
     let mut old_cli = RawMqttClient::connect_tcp(b1_mqtt, ProtocolVersion::V5).await;
     old_cli
@@ -587,7 +595,7 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             password: None,
             will: Some(WillMessage {
                 topic: "will/takeover".into(),
-                payload: Bytes::from_static(b"must-not-fire"),
+                payload: Bytes::from_static(b"taken-over"),
                 qos: QoS::AtLeastOnce,
                 retain: false,
                 delay_interval_secs: 0,
@@ -607,9 +615,12 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             ..Default::default()
         }))
         .await;
-    let _ = old_cli.recv(Duration::from_secs(3)).await;
+    assert!(matches!(
+        old_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(ack)) if ack.reason_code == reason::SUCCESS
+    ));
 
-    // Reconnect same ClientID on Broker 2 -> Broker 1 receives DISCONNECT(0x8E) without firing Will!
+    // Session Taken Over is sent by the server; it is not a client cancellation.
     let mut new_cli = RawMqttClient::connect_tcp(b2_mqtt, ProtocolVersion::V5).await;
     new_cli
         .send(&Packet::Connect(ConnectPacket {
@@ -641,18 +652,31 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
             ..Default::default()
         }))
         .await;
-    let _ = new_cli.recv(Duration::from_secs(3)).await;
+    assert!(matches!(
+        new_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(ack)) if ack.reason_code == reason::SUCCESS && !ack.session_present
+    ));
 
     match old_cli.recv(Duration::from_secs(3)).await {
         Some(Packet::Disconnect(d)) => assert_eq!(d.reason_code, reason::SESSION_TAKEN_OVER),
         other => panic!("expected DISCONNECT(SESSION_TAKEN_OVER) on old socket, got {other:?}"),
     }
     drop(old_cli);
-    // Confirm old Will did NOT fire.
-    assert!(
-        watcher.recv(Duration::from_millis(200)).await.is_none(),
-        "superseded session's Will must NOT fire on takeover"
-    );
+    match watcher.recv(Duration::from_secs(3)).await {
+        Some(Packet::Publish(p)) => {
+            assert_eq!(p.topic, "will/takeover");
+            assert_eq!(p.payload.as_ref(), b"taken-over");
+            assert_eq!(p.qos, QoS::AtLeastOnce);
+            watcher
+                .send(&Packet::PubAck(AckPacket {
+                    packet_id: p.packet_id.unwrap(),
+                    reason_code: reason::SUCCESS,
+                    reason_string: None,
+                }))
+                .await;
+        }
+        other => panic!("expected displaced Will PUBLISH, got {other:?}"),
+    }
 
     // --- B. Abrupt disconnect fires active Will ---
     drop(new_cli);
