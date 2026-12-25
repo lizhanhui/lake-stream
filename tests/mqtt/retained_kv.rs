@@ -873,6 +873,9 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
     b1.mqtt
         .will_coordinator()
         .arm_fail_after_retained(usize::MAX);
+    b2.mqtt
+        .will_coordinator()
+        .arm_fail_after_retained(usize::MAX);
     drop(will_cli);
     let pair = b2.wait_will_step(client_id, id, WillStep::Routed).await;
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -914,6 +917,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
 
     // The expired claim can be resumed, but Routed excludes a second append.
     b1.mqtt.will_coordinator().arm_fail_after_retained(0);
+    b2.mqtt.will_coordinator().arm_fail_after_retained(0);
     b2.wait_will_removed(client_id, id).await;
     assert_eq!(
         b2.ctx
@@ -981,6 +985,7 @@ async fn routed_will_survives_range_move_without_resurrecting_retained_value() {
     let id = b2.armed_will(client_id).await;
     let coord = b1.mqtt.will_coordinator();
     coord.arm_fail_after_route(usize::MAX);
+    b2.mqtt.will_coordinator().arm_fail_after_route(usize::MAX);
     drop(c);
     let routed = b2.wait_will_step(client_id, id, WillStep::Routed).await;
     assert_eq!(routed.progress.retained.unwrap().observed_rev, 0);
@@ -1013,6 +1018,7 @@ async fn routed_will_survives_range_move_without_resurrecting_retained_value() {
     let next_epoch = cluster.begin_move(4, 0).await;
     cluster.wait_partition_epoch(4, next_epoch).await;
     coord.arm_fail_after_route(0);
+    b2.mqtt.will_coordinator().arm_fail_after_route(0);
     b2.wait_will_removed(client_id, id).await;
     assert_eq!(b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1, 1);
     assert!(retained.get(topic).await.unwrap().is_none());
