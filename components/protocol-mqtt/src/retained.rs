@@ -6,7 +6,12 @@
 //! - Namespace `NS_NORMAL = 1`: non-`$` topics (`!topic.starts_with('$')`)
 //! - Namespace `NS_SYSTEM = 2`: `$`-prefixed topics (`topic.starts_with('$')`, e.g. `$SYS/...`)
 //! - `PartitionKey`: exact UTF-8 topic bytes (case-sensitive, empty levels preserved verbatim)
-//! - `RowKey`: `ROW_CURRENT = b"r"`
+//! - `RowKey`: `b"r"` (current value), `b"v"` (permanent mutation generation)
+//!
+//! Every put, deletion and conditional expiry cleanup advances the generation in the same
+//! batch. It must outlive even absent values: a delayed intent can survive indefinitely.
+//! Only the value row is delivered or counted; it sorts before its guard, so a stale cursor
+//! can still restart after the last examined topic even if a page ended between the rows.
 //!
 //! Separating `$` topics into `NS_SYSTEM` enforces `[MQTT-4.7.2-1]` structurally at the
 //! partition-key level: root `#` and leading `+` filters scan `NS_NORMAL` and never touch `$`
@@ -46,6 +51,8 @@ pub const NS_NORMAL: u16 = 1;
 pub const NS_SYSTEM: u16 = 2;
 /// Row key storing the current retained record under `(table_id, namespace, topic)`.
 pub const ROW_CURRENT: &[u8] = b"r";
+const ROW_GENERATION: &[u8] = b"v";
+const GENERATION_V1: &[u8] = &[1];
 
 /// Version tag for [`RetainedRecordValue`] (kept separate from `partition_api::ordered::VERSION`).
 const VALUE_CODEC_VERSION: u8 = 1;
@@ -120,7 +127,7 @@ pub struct ResolvedRetained {
 
 /// Durable retained-mutation intent shared by QoS 2 and retained-Will recovery paths.
 ///
-/// Persisted in SQL (`broker_mqtt_qos2_in` / `broker_mqtt_will`) BEFORE calling the partition
+/// Persisted in SQL (QoS 2) or Will KV progress BEFORE calling the partition
 /// layer so that retries after lost responses or broker crashes reuse the exact same `op_id`,
 /// `timestamp_ms`, and conditional `observed_rev` guard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,7 +136,7 @@ pub struct RetainedIntent {
     pub op_id: Uuid,
     /// Fixed publish timestamp (ms) so re-encoded values and expiry are byte-identical on retry.
     pub timestamp_ms: u64,
-    /// Revision observed on the topic prior to mutation (`0` => `Condition::Absent`;
+    /// Revision of the permanent generation row (`0` => `Condition::Absent`;
     /// `> 0` => `Condition::Revision(observed_rev)`).
     pub observed_rev: u64,
 }
@@ -162,6 +169,22 @@ pub fn topic_key(table_id: TableId, topic: &str) -> Key {
         Bytes::copy_from_slice(topic.as_bytes()),
         Bytes::from_static(ROW_CURRENT),
     )
+}
+
+fn generation_key(key: &Key) -> Key {
+    Key {
+        row: Bytes::from_static(ROW_GENERATION),
+        ..key.clone()
+    }
+}
+
+fn guarded_batch(current: Mutation, condition: Condition) -> [Mutation; 2] {
+    let guard = Mutation::put(
+        generation_key(&current.key),
+        Bytes::from_static(GENERATION_V1),
+    )
+    .when(condition);
+    [current, guard]
 }
 
 /// Versioned retained record value stored under `ROW_CURRENT`.
@@ -220,26 +243,36 @@ impl RetainedRecordValue {
     }
 }
 
-/// Compute the exact WAL frame byte cost for a single-key `put` batch in `PartitionStore`,
-/// including framing header, revision row, idempotency receipt row, escaped key, and value header.
-pub fn estimate_single_put_wal_bytes(key: &Key, encoded_value_len: usize) -> usize {
+fn encoded_group_len(key: &Key) -> usize {
     let escaped_pk_len: usize = key
         .partition
         .key
         .iter()
         .map(|&b| if b == 0 { 2 } else { 1 })
         .sum();
-    let encoded_key_len =
-        WAL_KEY_FIXED_PREFIX + escaped_pk_len + WAL_KEY_GROUP_TERM + key.row.len();
-    let receipt_key_len =
-        WAL_KEY_FIXED_PREFIX + escaped_pk_len + WAL_KEY_GROUP_TERM + WAL_RECEIPT_ID_LEN;
+    WAL_KEY_FIXED_PREFIX + escaped_pk_len + WAL_KEY_GROUP_TERM
+}
+
+/// Exact WAL frame size for one put, including the revision, receipt and value header.
+pub fn estimate_single_put_wal_bytes(key: &Key, encoded_value_len: usize) -> usize {
+    let group_len = encoded_group_len(key);
+    let encoded_key_len = group_len + key.row.len();
+    let receipt_key_len = group_len + WAL_RECEIPT_ID_LEN;
 
     WAL_FRAME_HEADER
         .saturating_add(WAL_ROW_OVERHEAD * 2)
         .saturating_add(WAL_REVISION_KEY_LEN + WAL_REVISION_VAL_LEN)
         .saturating_add(receipt_key_len + WAL_RECEIPT_VAL_LEN)
         .saturating_add(WAL_ROW_OVERHEAD + encoded_key_len)
-        .saturating_add(WAL_VALUE_HEADER + encoded_value_len)
+        .saturating_add(WAL_VALUE_HEADER)
+        .saturating_add(encoded_value_len)
+}
+
+/// Exact two-row retained put budget, including the non-expiring generation row.
+pub fn estimate_retained_put_wal_bytes(key: &Key, encoded_value_len: usize) -> usize {
+    estimate_single_put_wal_bytes(key, encoded_value_len)
+        .saturating_add(WAL_ROW_OVERHEAD + encoded_group_len(key) + ROW_GENERATION.len())
+        .saturating_add(WAL_VALUE_HEADER + GENERATION_V1.len())
 }
 
 /// MQTT retained message store backed exclusively by the partition KV layer (`PartitionClient`).
@@ -331,10 +364,9 @@ impl RetainedStore {
     ) -> Result<bool, BrokerError> {
         let kv = self.require_kv()?;
         let key = topic_key(self.config.table_id, topic);
-        match kv
-            .delete_if_version(Uuid::new_v4(), key, observed_revision)
-            .await
-        {
+        let delete = Mutation::delete(key).when(Condition::Revision(observed_revision));
+        let batch = guarded_batch(delete, Condition::Any);
+        match kv.write_batch(Uuid::new_v4(), &batch).await {
             Ok(_) => Ok(true),
             Err(KvError::Conflict { .. }) => Ok(false),
             Err(e) => Err(e.into()),
@@ -367,9 +399,9 @@ impl RetainedStore {
         let is_delete =
             payload.is_empty() || meta.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
         let kv = self.require_kv()?;
-        let mutation = self.build_mutation(topic, payload, meta, timestamp_ms, Condition::Any)?;
+        let batch = self.build_batch(topic, payload, meta, timestamp_ms, Condition::Any)?;
         let res = kv
-            .write_batch(op_id, &[mutation])
+            .write_batch(op_id, &batch)
             .await
             .map_err(BrokerError::from);
         if let Some(ref m) = self.metrics {
@@ -388,7 +420,38 @@ impl RetainedStore {
         res
     }
 
-    /// Prepare a durable [`RetainedIntent`] by observing the topic's current KV revision.
+    /// Observe the generation, not the value: TTL or deletion can hide the latter.
+    /// A pre-cutover value with no guard is generation zero. It remains readable, and its
+    /// first mutation installs the guard atomically. Old writers must be drained at cutover.
+    async fn generation(&self, topic: &str) -> Result<u64, BrokerError> {
+        let kv = self.require_kv()?;
+        let key = topic_key(self.config.table_id, topic);
+        let keys = [key.clone(), generation_key(&key)];
+        // Multi-get isn't a snapshot. Recheck a mismatched pair before failing closed.
+        for _ in 0..2 {
+            let rows = kv.multi_get(&keys).await?;
+            match rows.as_slice() {
+                [_, None] => return Ok(0),
+                [current, Some(guard)]
+                    if guard.value.as_ref() == GENERATION_V1
+                        && guard.expires_at_ms.is_none()
+                        && guard.revision != 0
+                        && current
+                            .as_ref()
+                            .is_none_or(|r| r.revision == guard.revision) =>
+                {
+                    return Ok(guard.revision);
+                }
+                _ => continue,
+            }
+        }
+        InternalSnafu {
+            message: "inconsistent retained generation",
+        }
+        .fail()
+    }
+
+    /// Prepare a durable [`RetainedIntent`] by observing the topic's current KV generation.
     ///
     /// Callers persist the returned intent before calling [`Self::apply_intent`] so retries after
     /// crashes or lost responses reuse the exact same `(op_id, timestamp_ms, observed_rev)`.
@@ -397,9 +460,7 @@ impl RetainedStore {
         topic: &str,
         timestamp_ms: u64,
     ) -> Result<RetainedIntent, BrokerError> {
-        let kv = self.require_kv()?;
-        let key = topic_key(self.config.table_id, topic);
-        let observed_rev = kv.get(&key).await?.map_or(0, |r| r.revision);
+        let observed_rev = self.generation(topic).await?;
         Ok(RetainedIntent {
             op_id: Uuid::new_v4(),
             timestamp_ms,
@@ -433,15 +494,22 @@ impl RetainedStore {
         } else {
             Condition::Revision(intent.observed_rev)
         };
-        let mutation = self.build_mutation(topic, payload, meta, intent.timestamp_ms, condition)?;
-        let res = match kv.write_batch(intent.op_id, &[mutation]).await {
+        let batch = self.build_batch(topic, payload, meta, intent.timestamp_ms, condition)?;
+        let res = match kv.write_batch(intent.op_id, &batch).await {
             Ok(rev) => Ok(ApplyIntentOutcome::Applied(rev)),
-            Err(KvError::Conflict { .. }) => {
+            Err(e @ KvError::Conflict { .. }) => {
                 if let Some(ref m) = self.metrics {
                     m.mqtt_retained_conflicts_total
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(ApplyIntentOutcome::Superseded)
+                // The partition can detect a conflict against another write in the same
+                // group-commit wave before that write is durable. Don't discard the intent
+                // until a durable read confirms a newer generation.
+                if self.generation(topic).await? > intent.observed_rev {
+                    Ok(ApplyIntentOutcome::Superseded)
+                } else {
+                    Err(e.into())
+                }
             }
             Err(e) => Err(e.into()),
         };
@@ -537,6 +605,7 @@ impl RetainedStore {
                     &Bytes::new(),
                     &upper,
                     last_seen.as_ref(),
+                    cursor.as_ref(),
                 );
                 let Some(query) = query else {
                     break;
@@ -592,18 +661,18 @@ impl RetainedStore {
         Ok(total)
     }
 
-    fn build_mutation(
+    fn build_batch(
         &self,
         topic: &str,
         payload: Bytes,
         meta: MqttRecordMetadata,
         timestamp_ms: u64,
         condition: Condition,
-    ) -> Result<Mutation, BrokerError> {
+    ) -> Result<[Mutation; 2], BrokerError> {
         let key = topic_key(self.config.table_id, topic);
         let already_expired = meta.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
         if payload.is_empty() || already_expired {
-            return Ok(Mutation::delete(key).when(condition));
+            return Ok(guarded_batch(Mutation::delete(key), condition));
         }
 
         let expiry_at_ms = meta.expiry_at_ms;
@@ -613,7 +682,7 @@ impl RetainedStore {
             payload,
         }
         .encode();
-        let batch_bytes = estimate_single_put_wal_bytes(&key, encoded.len());
+        let batch_bytes = estimate_retained_put_wal_bytes(&key, encoded.len());
         if batch_bytes > MAX_WAL_FRAME_BYTES {
             return MessageTooLargeSnafu {
                 actual_bytes: batch_bytes,
@@ -622,11 +691,11 @@ impl RetainedStore {
             .fail();
         }
 
-        let mut mutation = Mutation::put(key, encoded).when(condition);
+        let mut mutation = Mutation::put(key, encoded);
         if let Some(exp) = expiry_at_ms {
             mutation = mutation.expires_at(exp);
         }
-        Ok(mutation)
+        Ok(guarded_batch(mutation, condition))
     }
 
     async fn decode_live_record(
@@ -862,6 +931,7 @@ impl RetainedScanStream {
                         prefix,
                         upper_bound,
                         last_seen.as_ref(),
+                        cursor.as_ref(),
                     ) else {
                         self.state = ScanStreamState::Done;
                         return Ok(None);
@@ -950,7 +1020,15 @@ fn build_scan_query(
     prefix: &Bytes,
     upper_bound: &Bytes,
     last_seen: Option<&Bytes>,
+    cursor: Option<&Cursor>,
 ) -> Option<Query> {
+    // A cursor is tied to the exact query that produced it. Only change the lower bound
+    // after StaleCursor, not at every page boundary (including guard-only pages).
+    match cursor {
+        Some(Cursor::Local(c)) => return Some(c.query.clone()),
+        Some(Cursor::Routed { query, .. }) => return Some(query.clone()),
+        None => {}
+    }
     match last_seen {
         None => Some(Query {
             table,
@@ -1437,7 +1515,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        // Physical row was cleaned up via delete_if_version:
+        // The physical row is gone and its generation advanced:
         assert!(
             store
                 .get_at("exp/only", now + 1_000)
@@ -1522,9 +1600,9 @@ mod tests {
         assert!(store.get("intent/t").await.unwrap().is_none());
 
         // Case 3: Broker crashed BEFORE intent reached KV; meanwhile another client wrote V3;
-        // then retry runs -> Condition::Absent conflicts -> Superseded, V3 preserved!
+        // then retry runs -> generation conflicts -> Superseded, V3 preserved!
         let intent_crashed = store.prepare_intent("intent/t", ts).await.unwrap();
-        assert_eq!(intent_crashed.observed_rev, 0);
+        assert!(intent_crashed.observed_rev > rev1);
         store
             .put_or_delete(
                 "intent/t",
@@ -1554,6 +1632,137 @@ mod tests {
                 .payload
                 .as_ref(),
             b"v3-concurrent"
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_intent_cannot_resurrect_an_absent_topic_after_put_delete_or_expiry() {
+        let store = build_multi_range_retained(1).await;
+        let ts = unix_now_ms();
+        let meta = MqttRecordMetadata {
+            retain: true,
+            ..Default::default()
+        };
+        let payload = Bytes::from_static(b"delayed");
+        for topic in ["gone", "expired", "$SYS/cleared"] {
+            let stale = store.prepare_intent(topic, ts).await.unwrap();
+            assert_eq!(stale.observed_rev, 0);
+            if topic == "expired" {
+                let mut expiring = meta.clone();
+                expiring.expiry_at_ms = Some(ts + 60_000);
+                let rev = store
+                    .put_or_delete(topic, payload.clone(), expiring)
+                    .await
+                    .unwrap();
+                assert!(store.get_at(topic, ts + 60_001).await.unwrap().is_none());
+                assert!(store.generation(topic).await.unwrap() > rev);
+            } else {
+                if topic == "gone" {
+                    store
+                        .put_or_delete(topic, payload.clone(), meta.clone())
+                        .await
+                        .unwrap();
+                }
+                store
+                    .put_or_delete(topic, Bytes::new(), meta.clone())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                store
+                    .apply_intent(topic, payload.clone(), meta.clone(), &stale)
+                    .await
+                    .unwrap(),
+                ApplyIntentOutcome::Superseded
+            );
+            assert!(store.get(topic).await.unwrap().is_none());
+        }
+        assert_eq!(store.count_live().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn guard_pages_are_not_delivered_or_counted_and_preserve_scan_cursors() {
+        let store = build_multi_range_retained(1).await;
+        // More than the total stale-cursor retry budget even at one row per page.
+        for i in 0..70 {
+            let payload = if i % 2 == 0 {
+                Bytes::new()
+            } else {
+                Bytes::from_static(b"x")
+            };
+            store
+                .put_or_delete(&format!("factory/{i}"), payload, Default::default())
+                .await
+                .unwrap();
+        }
+        let live = store
+            .query(&TopicFilter::parse("factory/#").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(live.len(), 35);
+        assert!(live.windows(2).all(|pair| pair[0].topic < pair[1].topic));
+        assert_eq!(store.count_live().await.unwrap(), 35);
+    }
+
+    #[tokio::test]
+    async fn unguarded_value_is_readable_and_first_mutation_installs_generation() {
+        let store = build_multi_range_retained(1).await;
+        let topic = "legacy";
+        let ts = unix_now_ms();
+        let old = RetainedRecordValue {
+            timestamp_ms: ts,
+            meta: Default::default(),
+            payload: Bytes::from_static(b"legacy"),
+        };
+        let key = topic_key(TEST_TABLE, topic);
+        store
+            .require_kv()
+            .unwrap()
+            .put(Uuid::new_v4(), key, old.encode())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get(topic).await.unwrap().unwrap().payload,
+            old.payload
+        );
+        let intent = store.prepare_intent(topic, ts).await.unwrap();
+        assert_eq!(intent.observed_rev, 0);
+        let outcome = store
+            .apply_intent(topic, Bytes::new(), old.meta, &intent)
+            .await
+            .unwrap();
+        let ApplyIntentOutcome::Applied(rev) = outcome else {
+            panic!("legacy deletion failed")
+        };
+        assert_eq!(store.generation(topic).await.unwrap(), rev);
+        assert!(store.get(topic).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn retained_wal_budget_includes_guard_at_exact_boundary() {
+        let store = build_multi_range_retained(1).await;
+        let key = topic_key(TEST_TABLE, "boundary/topic");
+        let meta = MqttRecordMetadata::default();
+        let overhead = estimate_retained_put_wal_bytes(&key, 17 + meta.encode().len());
+        let max_payload = MAX_WAL_FRAME_BYTES - overhead;
+        store
+            .put_or_delete(
+                "boundary/topic",
+                Bytes::from(vec![1; max_payload]),
+                meta.clone(),
+            )
+            .await
+            .unwrap();
+        let err = store
+            .put_or_delete(
+                "boundary/topic",
+                Bytes::from(vec![1; max_payload + 1]),
+                meta,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BrokerError::MessageTooLarge { actual_bytes, .. } if actual_bytes == MAX_WAL_FRAME_BYTES + 1)
         );
     }
 
