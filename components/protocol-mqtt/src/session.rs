@@ -877,11 +877,18 @@ pub async fn serve_mqtt_stream<S>(
         return;
     }
 
-    if let Some(id) = lease_res.ready_will_id
-        && let Err(e) = rt.will_coord.dispatch(&client_id, id).await
-    {
-        warn!("takeover Will {id} deferred to sweeper: {e}");
-    }
+    // The displaced owner's route must not block the replacement's
+    // DISCONNECT or eviction. At most one hint per connection, joined after
+    // its own close decision so ordinary teardown cannot interrupt a route.
+    let takeover_dispatch = lease_res.ready_will_id.map(|id| {
+        let coord = rt.will_coord.clone();
+        let client_id = client_id.clone();
+        tokio::spawn(async move {
+            if let Err(e) = coord.dispatch(&client_id, id).await {
+                warn!("takeover Will {id} deferred to sweeper: {e}");
+            }
+        })
+    });
 
     let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
     let (retained_jobs_tx, mut retained_jobs_rx) =
@@ -1006,6 +1013,7 @@ pub async fn serve_mqtt_stream<S>(
     cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut decision = CloseDecision::Trigger;
+    let mut takeover = None;
     // Mesh eviction is a hint. Recheck SQL periodically so a lost kick
     // cannot leave an old owner serving indefinitely after a partition.
     let mut next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -1019,13 +1027,13 @@ pub async fn serve_mqtt_stream<S>(
             if let Ok(current) = rt.store.load_session(&client_id).await
                 && current.as_ref() != Some(&lease_res.lease)
             {
-                rt.active_sessions.kick(
-                    &client_id,
-                    socket,
-                    reason::SESSION_TAKEN_OVER,
-                    &rt.local_subs,
-                );
+                takeover = Some(reason::SESSION_TAKEN_OVER);
+                break 'conn;
             }
+        }
+        if let Ok(rc) = kick_rx.try_recv() {
+            takeover = Some(rc);
+            break 'conn;
         }
         // Drain deferred deliveries (e.g. retained QoS 1/2) while within peer_receive_maximum.
         while state.can_send_outbound_qos()
@@ -1061,6 +1069,13 @@ pub async fn serve_mqtt_stream<S>(
                 break 'conn;
             }
         } {
+            if let Ok(rc) = kick_rx.try_recv() {
+                takeover = Some(rc);
+                break 'conn;
+            }
+            if !rt.ctx.registry.is_registered_alive() {
+                break 'conn;
+            }
             last_rx = tokio::time::Instant::now();
             match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
                 InboundAction::Continue => {}
@@ -1205,21 +1220,7 @@ pub async fn serve_mqtt_stream<S>(
                 break 'conn;
             }
             kick_res = &mut kick_rx => {
-                let rc = kick_res.unwrap_or(reason::SESSION_TAKEN_OVER);
-                if version == ProtocolVersion::V5 {
-                    let _ = write_packet_with_policy(
-                        &mut writer,
-                        version,
-                        &Packet::Disconnect(DisconnectPacket {
-                            reason_code: rc,
-                            reason_string: Some("session taken over by another connection".to_string()),
-                            ..Default::default()
-                        }),
-                        state.request_problem_information,
-                        state.peer_max_packet_size,
-                    )
-                    .await;
-                }
+                takeover = Some(kick_res.unwrap_or(reason::SESSION_TAKEN_OVER));
                 break 'conn;
             }
             _ = shutdown_rx.changed() => {
@@ -1245,6 +1246,22 @@ pub async fn serve_mqtt_stream<S>(
         }
     }
 
+    if let Some(rc) = takeover
+        && version == ProtocolVersion::V5
+    {
+        let _ = write_packet_with_policy(
+            &mut writer,
+            version,
+            &Packet::Disconnect(DisconnectPacket {
+                reason_code: rc,
+                reason_string: Some("session taken over by another connection".to_string()),
+                ..Default::default()
+            }),
+            state.request_problem_information,
+            state.peer_max_packet_size,
+        )
+        .await;
+    }
     // Only the locked SQL decision can establish supersession. Include final
     // monotonic cursor writes in the close before draining pipelined QoS 0.
     cleanup_disconnect(
@@ -1257,9 +1274,14 @@ pub async fn serve_mqtt_stream<S>(
     )
     .await;
     drop(state);
+    drop(reader);
+    drop(writer);
     drop(retained_rx);
     retained_worker.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
+    if let Some(task) = takeover_dispatch {
+        let _ = task.await;
+    }
 
     rt.ctx
         .metrics
