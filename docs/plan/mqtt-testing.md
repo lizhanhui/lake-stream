@@ -71,9 +71,13 @@ describe earlier CI runs, not a pass for the new writer.
    ```
 
 2. Stop all old writers. Bootstrap a fresh V1 schema and fresh MQTT object storage; there
-   is no SQL migration, backfill, or mixed-version SQL/mesh protocol. Do not reuse an old
-   retained table without generation guards. `r` values and persistent `v` guards share a
-   topic group; guard storage scales with distinct topics, including deleted topics.
+   is no SQL migration, backfill, or mixed-version SQL/mesh protocol. Upgrade **all** registry
+   writers together, including Kafka-only and redirect-only brokers. V1 now records the first
+   confirmed owner loss in `broker_incarnation_death(broker_id, incarnation_id, died_at_ms)`,
+   including incarnation replacement. Older writers can replace a broker without recording
+   the death time. Do not reuse an old retained table without generation guards. `r` values
+   and persistent `v` guards share a topic group; guard storage scales with distinct topics,
+   including deleted topics.
 3. Provision exactly one [KV backend](../../components/broker-kv/README.md). Use `[partition]`
    for a cluster and `[local_kv]` only for one externally isolated broker. Verify matching
    cluster identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and
@@ -101,9 +105,11 @@ describe earlier CI runs, not a pass for the new writer.
    States are `0` staging, `1` armed, `2` waiting, `3` ready and `4` cleanup. While serving,
    monitor overdue age, retries, missing bodies, claim conflicts and cleanup backlog. A KV
    outage must reject new Will-bearing connections before takeover, not fall back to SQL.
-   Investigate owner fencing and storage health before intervention. Failure detection can
-   delay the recorded close; a process lost before durably recording a normal DISCONNECT
-   may leave an armed Will. Dispatch retries do not guarantee QoS 0 delivery.
+   Investigate owner fencing and storage health before intervention. For an orphan, check
+   the exact broker ID and incarnation: recovery uses the first confirmed death, not the
+   time of a later sweep. Failure detection can lag a network break. A process lost before
+   durably recording a normal DISCONNECT may leave an armed Will. Dispatch retries do not
+   guarantee QoS 0 delivery.
 5. Roll back binary, schema and matching object storage together only while fenced and
    drained. After accepting new work, drain it under the new writer first or forward-fix.
    Never delete an unresolved job to permit rollback.
