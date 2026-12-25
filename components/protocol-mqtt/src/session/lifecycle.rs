@@ -1,7 +1,7 @@
 //! Session lease acquisition, persistent session restore, monotonic cursor flush, and disconnect teardown.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::ops::Range;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -124,18 +124,25 @@ pub(super) struct OfflineReplay {
     worker: tokio::task::JoinHandle<()>,
 }
 
+struct ReplayStream {
+    id: StreamId,
+    fallback_topic: Option<String>,
+    offsets: Range<u64>,
+}
+
+struct ReplayFilter {
+    filter: TopicFilter,
+    sub: DurableSub,
+    streams: Vec<ReplayStream>,
+}
+
 impl OfflineReplay {
     fn start<F>(produce: impl FnOnce(mpsc::Sender<SessionDelivery>) -> F) -> Self
     where
-        F: Future<Output = Result<(), BrokerError>> + Send + 'static,
+        F: Future<Output = ()> + Send + 'static,
     {
         let (tx, rx) = mpsc::channel(16);
-        let replay = produce(tx);
-        let worker = tokio::spawn(async move {
-            if let Err(e) = replay.await {
-                warn!("offline MQTT replay failed: {e}");
-            }
-        });
+        let worker = tokio::spawn(produce(tx));
         Self { rx, worker }
     }
 }
@@ -160,15 +167,13 @@ pub(super) async fn next_delivery(
 }
 
 pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>(
-    rt: &Arc<MqttRuntime>,
+    rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
     delivery_tx: &mpsc::Sender<SessionDelivery>,
     disconnected_at_ms: u64,
 ) -> Result<Option<OfflineReplay>, BrokerError> {
-    let mut saved_cursors: HashMap<StreamId, u64> = HashMap::new();
     for (sid, ack_offset) in rt.store.list_cursors(&state.client_id).await? {
-        saved_cursors.insert(sid, ack_offset);
         state.known_cursors.insert(sid, ack_offset);
         state
             .delivered_offsets
@@ -272,46 +277,35 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     if catchup_tasks.is_empty() {
         return Ok(None);
     }
-    Ok(Some(OfflineReplay::start(|tx| {
-        replay_offline(
-            rt.clone(),
-            state.client_id.clone(),
-            catchup_tasks,
-            saved_cursors,
-            disconnected_at_ms,
-            tx,
-        )
-    })))
-}
-
-async fn replay_offline(
-    rt: Arc<MqttRuntime>,
-    client_id: String,
-    catchup_tasks: Vec<(TopicFilter, DurableSub)>,
-    saved_cursors: HashMap<StreamId, u64>,
-    disconnected_at_ms: u64,
-    tx: mpsc::Sender<SessionDelivery>,
-) -> Result<(), BrokerError> {
+    // Live subscriptions are installed. Snapshot both ends of every replay
+    // range before accepting SUBSCRIBE/UNSUBSCRIBE; a blocked worker must not
+    // follow a growing stream with the old subscription after UNSUBACK.
     let _ = rt.ctx.bindings.reload().await;
     let _ = rt.ctx.atg.reload().await;
-
+    let mut cutoffs = HashMap::new();
+    let mut snapshot = Vec::new();
     for (filter, dsub) in catchup_tasks {
         let streams = rt
             .ctx
             .publish_router
             .resolve_streams_for_filter(&filter)
             .await?;
-        let max_qos = QoS::from_u8(dsub.max_qos).unwrap_or(QoS::AtLeastOnce);
-        let sub_ids: Vec<u32> = dsub.sub_id.into_iter().collect();
+        let mut ranges = Vec::new();
         for (sid, fallback_topic) in streams {
+            let end = if let Some(&end) = cutoffs.get(&sid) {
+                end
+            } else {
+                let (_, high) = rt.ctx.log_manager.partition_bounds(sid).await?;
+                let end = high.max(0) as u64;
+                cutoffs.insert(sid, end);
+                end
+            };
             let filter_floor = rt
                 .store
-                .get_filter_floor(&client_id, filter.as_str(), sid)
-                .await
-                .ok()
-                .flatten()
+                .get_filter_floor(&state.client_id, filter.as_str(), sid)
+                .await?
                 .unwrap_or(0);
-            let base_offset = if let Some(&cur) = saved_cursors.get(&sid) {
+            let base_offset = if let Some(&cur) = state.known_cursors.get(&sid) {
                 cur
             } else if disconnected_at_ms > 0 {
                 match rt
@@ -327,25 +321,55 @@ async fn replay_offline(
                 0
             };
             let from_offset = base_offset.max(filter_floor);
-
-            let _ = replay_stream_for_session(
-                &rt.ctx,
-                &client_id,
-                sid,
-                fallback_topic.as_deref(),
-                from_offset,
-                &filter,
-                max_qos,
-                dsub.no_local,
-                dsub.retain_as_published,
-                &sub_ids,
-                &tx,
-            )
-            .await;
+            if from_offset < end {
+                ranges.push(ReplayStream {
+                    id: sid,
+                    fallback_topic,
+                    offsets: from_offset..end,
+                });
+            }
+        }
+        if !ranges.is_empty() {
+            snapshot.push(ReplayFilter {
+                filter,
+                sub: dsub,
+                streams: ranges,
+            });
         }
     }
 
-    Ok(())
+    if snapshot.is_empty() {
+        return Ok(None);
+    }
+    let ctx = rt.ctx.clone();
+    let client_id = state.client_id.clone();
+    Ok(Some(OfflineReplay::start(|tx| async move {
+        for ReplayFilter {
+            filter,
+            sub,
+            streams,
+        } in snapshot
+        {
+            let max_qos = QoS::from_u8(sub.max_qos).unwrap_or(QoS::AtLeastOnce);
+            let sub_ids: Vec<u32> = sub.sub_id.into_iter().collect();
+            for stream in streams {
+                replay_stream_for_session(
+                    &ctx,
+                    &client_id,
+                    stream.id,
+                    stream.fallback_topic.as_deref(),
+                    stream.offsets,
+                    &filter,
+                    max_qos,
+                    sub.no_local,
+                    sub.retain_as_published,
+                    &sub_ids,
+                    &tx,
+                )
+                .await;
+            }
+        }
+    })))
 }
 
 /// Record a monotonic per-stream cursor advance (never rewinding below `known_cursors[sid]`).
@@ -508,7 +532,6 @@ mod tests {
             for off in 0..count {
                 tx.send(message(off)).await.unwrap();
             }
-            Ok(())
         }));
         tokio::time::timeout(Duration::from_secs(2), async {
             for off in 0..=count {
