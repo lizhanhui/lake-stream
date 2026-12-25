@@ -173,6 +173,8 @@ pub(crate) enum TestKv {
     Local,
     Routed,
     SplitWills,
+    /// Broker 2 cannot admit retained messages but must recover them for peers.
+    RetainDisabledPeer,
 }
 
 impl UnifiedTestCluster {
@@ -203,7 +205,7 @@ impl UnifiedTestCluster {
         kv: TestKv,
     ) -> Self {
         assert!(kv != TestKv::Local || num_brokers == 1);
-        assert!(kv != TestKv::SplitWills || num_brokers >= 2);
+        assert!(!matches!(kv, TestKv::SplitWills | TestKv::RetainDisabledPeer) || num_brokers >= 2);
         support::init_logging("warn");
         ensure_test_ps_rpc_key();
         let tmp_dir = TempDir::new().expect("create test tempdir");
@@ -353,8 +355,8 @@ impl UnifiedTestCluster {
         let initial_assignments: Vec<(u64, usize)> = match kv {
             TestKv::Local => vec![],
             TestKv::SplitWills => vec![(1, 0), (2, 1), (3, 0), (4, 1)],
-            TestKv::Routed if num_brokers >= 2 => vec![(1, 0), (2, 1), (3, 0)],
-            TestKv::Routed => vec![(1, 0), (2, 0)],
+            TestKv::Routed if num_brokers == 1 => vec![(1, 0), (2, 0)],
+            TestKv::Routed | TestKv::RetainDisabledPeer => vec![(1, 0), (2, 1), (3, 0)],
         };
         for &(pid, b_idx) in &initial_assignments {
             let srv = &ps_servers[b_idx];
@@ -395,6 +397,7 @@ impl UnifiedTestCluster {
                 advertise_host: Some("127.0.0.1".into()),
                 kafka_port: ports.kafka_port,
                 mqtt_port: ports.mqtt_port,
+                mqtt_retain_available: kv != TestKv::RetainDisabledPeer || idx != 1,
                 mesh_port: 0,
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],

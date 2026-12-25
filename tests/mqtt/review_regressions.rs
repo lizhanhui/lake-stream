@@ -1380,12 +1380,17 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
-    let mut cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    let mut cluster = UnifiedTestCluster::start_with_kv(
+        2,
+        vec![100, 10],
+        None,
+        crate::helpers::TestKv::RetainDisabledPeer,
+    )
+    .await;
     let controller = cluster.brokers[0].take().unwrap();
-    // Leave Kafka, the registry heartbeat and both partition servers running.
-    controller.mqtt.stop().await;
     let broker = cluster.broker(1);
     assert!(!broker.ctx.registry.is_controller());
+    assert!(!broker.ctx.config.mqtt_retain_available);
     let store = broker.mqtt.state_store();
     let pool = broker.ctx.store.pool();
     // Expire more than a full page of reservations at exactly the same wake
@@ -1396,15 +1401,9 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
             .await
             .unwrap();
     }
-    let expired =
-        sqlx::query("UPDATE broker_mqtt_will_work SET next_wake_ms = ? WHERE client_id = ?")
-            .bind(store.will_now_ms().await.unwrap())
-            .bind(b"staging".as_slice())
-            .execute(pool)
-            .await
-            .unwrap();
-    assert_eq!(expired.rows_affected(), 257);
-    let mut client = RawMqttClient::connect_tcp(broker.mqtt_addr(), ProtocolVersion::V5).await;
+    // The controller accepts a retained Will; only the retain-disabled peer
+    // will be serving MQTT when it comes due. Both need all three namespaces.
+    let mut client = RawMqttClient::connect_tcp(controller.mqtt_addr(), ProtocolVersion::V5).await;
     client
         .send(&Packet::Connect(ConnectPacket {
             client_id: "delayed".into(),
@@ -1412,7 +1411,7 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
             will: Some(WillMessage {
                 qos: QoS::AtMostOnce,
                 retain: true,
-                delay_interval_secs: 1,
+                delay_interval_secs: 2,
                 ..crate::helpers::test_will("will/delayed", b"recovered")
             }),
             ..Default::default()
@@ -1423,6 +1422,29 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
     );
     let id = broker.armed_will("delayed").await;
     drop(client);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store
+            .load_session("delayed")
+            .await
+            .unwrap()
+            .unwrap()
+            .connected
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Leave Kafka, the registry heartbeat and both partition servers running.
+    controller.mqtt.stop().await;
+    let expired =
+        sqlx::query("UPDATE broker_mqtt_will_work SET next_wake_ms = ? WHERE client_id = ?")
+            .bind(store.will_now_ms().await.unwrap())
+            .bind(b"staging".as_slice())
+            .execute(pool)
+            .await
+            .unwrap();
+    assert_eq!(expired.rows_affected(), 257);
     broker.wait_will_removed("delayed", id).await;
     let value = broker
         .mqtt
@@ -1433,7 +1455,15 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
         .unwrap();
     let session = store.load_session("delayed").await.unwrap().unwrap();
     assert_eq!(value.payload.as_ref(), b"recovered");
-    assert!(value.timestamp_ms >= session.disconnected_at_ms + 1000);
+    assert!(value.timestamp_ms >= session.disconnected_at_ms + 2000);
+    assert_eq!(
+        broker
+            .ctx
+            .metrics
+            .mqtt_wills_fired_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM broker_mqtt_will_work")

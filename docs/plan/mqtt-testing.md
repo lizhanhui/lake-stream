@@ -81,10 +81,12 @@ describe earlier CI runs, not a pass for the new writer.
 3. Provision exactly one [KV backend](../../components/broker-kv/README.md). Use `[partition]`
    for a cluster and `[local_kv]` only for one externally isolated broker. Verify matching
    cluster identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and
-   complete coverage of namespaces 1/2 (retained) and 3 (Wills). Verify actual routes are
-   serving, not merely assigned. Keep the same table on restart. Disabling retained messages
-   does not remove this requirement. A redirect-only listener may omit KV; keep at least one
-   MQTT broker serving with KV to run recovery.
+   complete coverage of namespaces 1/2 (ordinary and `$` retained topics) and 3 (Wills) on
+   **every serving broker**. Even with `mqtt_retain_available = false`, a broker must finish
+   retained Wills accepted by other brokers. A namespace-3-only range is insufficient. Verify
+   actual routes are serving, not merely assigned. Keep the same table on restart. A
+   redirect-only listener may omit KV; keep at least one MQTT broker serving with KV to run
+   recovery.
 
    A serving MQTT controller checks work every 250 ms and owners every second. Other serving
    MQTT brokers with KV stagger work checks at one second and owner checks at two seconds,
