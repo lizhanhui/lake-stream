@@ -27,6 +27,8 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+    - name: Install Rust toolchain from rust-toolchain.toml
+      run: rustup toolchain install && rustc -vV && cargo -vV
     - name: Install build dependencies (flatc, libclang-dev)
       run: |
         sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
@@ -110,6 +112,11 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+    - name: Install Rust toolchain from rust-toolchain.toml (+ llvm-tools-preview)
+      run: |
+        rustup toolchain install
+        rustup component add llvm-tools-preview
+        rustc -vV && cargo -vV
     - name: Install build dependencies (flatc, libclang-dev)
       run: |
         sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
@@ -171,6 +178,8 @@ jobs:
     - uses: actions/checkout@v7
       with:
         submodules: true
+    - name: Install Rust toolchain from rust-toolchain.toml
+      run: rustup toolchain install && rustc -vV && cargo -vV
     - name: Install build dependencies (flatc, libclang-dev)
       run: |
         sudo apt-get update && sudo apt-get install -y --no-install-recommends clang libclang-dev
