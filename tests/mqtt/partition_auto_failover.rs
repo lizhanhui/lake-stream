@@ -31,8 +31,17 @@ use uuid::Uuid;
 use crate::helpers::{TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, ensure_test_ps_rpc_key};
 
 fn alloc_ep() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    alloc_eps(1).pop().unwrap()
+}
+
+fn alloc_eps(count: usize) -> Vec<String> {
+    let listeners: Vec<std::net::TcpListener> = (0..count)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().to_string())
+        .collect()
 }
 
 async fn start_isolated_raft_sm(tmp: &Path) -> (StreamManager, String) {
@@ -281,20 +290,21 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     )
     .await;
 
+    let mut eps = alloc_eps(3).into_iter();
     let ps1 = Server {
         id: 1,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     let ps2 = Server {
         id: 2,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     let ps3 = Server {
         id: 3,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     let split = PartitionKey::new(1, "m");
     pm_exec(
@@ -554,15 +564,16 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         })
     };
 
+    let mut eps = alloc_eps(2).into_iter();
     let ps1 = Server {
         id: 1,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     let ps2 = Server {
         id: 2,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     let generation = Uuid::new_v4();
     pm_exec(
@@ -930,15 +941,16 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     )
     .await;
 
+    let mut eps = alloc_eps(2).into_iter();
     let ps1 = Server {
         id: 1,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     let ps2 = Server {
         id: 2,
         incarnation: Uuid::new_v4(),
-        endpoint: alloc_ep(),
+        endpoint: eps.next().unwrap(),
     };
     pm_exec(
         &pm,

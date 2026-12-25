@@ -93,23 +93,37 @@ impl MbtHarness {
         let mut received_by_slot: HashMap<usize, Vec<PublishPacket>> = HashMap::new();
         for idx in 0..self.slots.len() {
             let mut got = pre_buffered.remove(&idx).unwrap_or_default();
-            let needs_non_shared = expected_non_shared.contains_key(&idx);
+            let expected_ns = expected_non_shared.get(&idx);
             let maybe_shared = share_groups
                 .values()
                 .any(|members| members.iter().any(|(m, _, _, _)| *m == idx));
             let Some(ref mut live) = self.slots[idx].live else {
                 continue;
             };
-            if needs_non_shared && got.is_empty() {
-                match live.wire.recv(Duration::from_secs(4)).await {
-                    Some(Packet::Publish(p)) => {
-                        live.wire.ack_inbound_publish(&p).await;
-                        got.push(p);
+            // Wait up to 4s until the expected non-shared delivery arrives — even if a
+            // concurrent `$share` delivery for the same client arrived first!
+            if let Some((exp_qos, exp_retain, _)) = expected_ns {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+                while !got.iter().any(|p| {
+                    p.topic == topic
+                        && p.payload == *payload
+                        && p.qos == *exp_qos
+                        && p.retain == *exp_retain
+                }) {
+                    let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
                     }
-                    other => self.fail(format!(
-                        "slot {} expected PUBLISH on '{}' payload={:?}, got {other:?}",
-                        self.slots[idx].client_id, topic, payload
-                    )),
+                    match live.wire.recv(rem).await {
+                        Some(Packet::Publish(p)) => {
+                            live.wire.ack_inbound_publish(&p).await;
+                            got.push(p);
+                        }
+                        other => self.fail(format!(
+                            "slot {} expected PUBLISH on '{}' payload={:?}, got {other:?} (already received={got:?})",
+                            self.slots[idx].client_id, topic, payload
+                        )),
+                    }
                 }
             }
             // Brief drain window for potential shared delivery or unexpected duplicate.
