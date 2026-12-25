@@ -541,6 +541,7 @@ impl SlowEventTracker {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn record_cold(
         &self,
         stream_id: u32,
@@ -574,6 +575,7 @@ impl SlowEventTracker {
     }
 
     /// Render captured slow events as plain text for `/debug/slow`.
+    #[optimize(size)]
     pub fn format_text(&self) -> String {
         let events = self.snapshot();
         let mut out = String::with_capacity(events.len() * 80 + 64);

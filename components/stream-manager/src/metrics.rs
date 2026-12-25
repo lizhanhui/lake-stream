@@ -297,6 +297,7 @@ impl StreamManagerMetrics {
     }
 
     /// Render metrics in Prometheus text exposition format (version 0.0.4).
+    #[optimize(size)]
     pub fn render_prometheus(&self, node_id: &str, inv: &ClusterInventorySnapshot) -> String {
         let escaped = escape_label_value(node_id);
         let base = format!("node_id=\"{escaped}\"");

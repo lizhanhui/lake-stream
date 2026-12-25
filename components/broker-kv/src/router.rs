@@ -166,6 +166,7 @@ impl MuxConn {
         self.alive.load(Ordering::Acquire) && !self.tx.is_closed()
     }
 
+    #[inline]
     async fn call(&self, exchange: Uuid, frame: bytes::Bytes, write: bool) -> Result<Response> {
         let uncertain = || {
             if write {
@@ -337,6 +338,7 @@ impl Router {
         Ok(fresh)
     }
 
+    #[inline]
     async fn send(
         &self,
         map: &PartitionMap,
@@ -374,6 +376,7 @@ impl Router {
         self.exchange_pooled(&server.endpoint, &req, write).await
     }
 
+    #[inline]
     async fn attempt(&self, map: &PartitionMap, op: &Operation, deadline: u64) -> Result<Response> {
         let route = |k: &Key| {
             map.lookup(k.table, &k.partition)

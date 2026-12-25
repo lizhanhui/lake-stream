@@ -486,6 +486,7 @@ fn format_age_ms(age_ms: u64) -> String {
     }
 }
 
+#[optimize(size)]
 fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
     for row in rows {
@@ -511,6 +512,7 @@ fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     }
 }
 
+#[optimize(size)]
 fn print_node_list_table(nodes: &[NodeDetail]) {
     if nodes.is_empty() {
         println!("No extent nodes registered.");
@@ -568,6 +570,7 @@ fn print_node_list_table(nodes: &[NodeDetail]) {
     print_table(&headers, &rows);
 }
 
+#[optimize(size)]
 fn print_node_detail(n: &NodeDetail) {
     println!("Node ID:               {}", n.node_id);
     println!("Address:               {}", n.addr);
@@ -642,6 +645,7 @@ fn format_replicas(ext: &ExtentInfo) -> String {
         .join(",")
 }
 
+#[optimize(size)]
 fn print_stream_table(stream_id: StreamId, extents: &[ExtentInfo]) {
     let latest_epoch = extents.first().map(|e| e.epoch.0).unwrap_or(0);
     println!(
@@ -683,6 +687,7 @@ fn print_stream_table(stream_id: StreamId, extents: &[ExtentInfo]) {
     print_table(&headers, &rows);
 }
 
+#[optimize(size)]
 fn print_transitions_table(stream_id: StreamId, transitions: &[EpochTransitionInfo]) {
     println!(
         "Stream ID: {}  Epoch Transitions: {}",
@@ -758,6 +763,7 @@ fn print_transitions_table(stream_id: StreamId, transitions: &[EpochTransitionIn
     }
 }
 
+#[optimize(size)]
 fn print_repair_results_table(results: &[RepairStreamItem], dry_run: bool) {
     if results.is_empty() {
         if dry_run {
@@ -807,6 +813,7 @@ fn print_repair_results_table(results: &[RepairStreamItem], dry_run: bool) {
     print_table(&headers, &rows);
 }
 
+#[optimize(size)]
 fn print_extent_detail(stream_id: StreamId, ext: &ExtentInfo) {
     println!("Stream ID:         {}", stream_id.0);
     println!("Extent ID:         {}", ext.extent_id);

@@ -104,7 +104,7 @@ impl fmt::Debug for AuthCredentials {
             Self::UserPassword { username, .. } => f
                 .debug_struct("AuthCredentials::UserPassword")
                 .field("username", username)
-                .field("password", &"<redacted>")
+                .field_with("password", |f| f.write_str("<redacted>"))
                 .finish(),
         }
     }

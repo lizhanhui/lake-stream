@@ -351,6 +351,7 @@ fn resolve_source_epoch(view: &ControlView, pid: u64) -> Result<u64, String> {
     ))
 }
 
+#[optimize(size)]
 fn print_status_table(view: &ControlView) {
     let cat = &view.catalog;
     println!(
