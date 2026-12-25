@@ -4,7 +4,6 @@
 
 mod handlers;
 mod lifecycle;
-mod transport;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -71,6 +70,20 @@ async fn wait_for_fence(deadline: impl Fn() -> Option<tokio::time::Instant>) {
             return;
         }
         tokio::time::sleep_until(until).await;
+    }
+}
+
+/// Never drain a handler across the fence: a blocked route may otherwise
+/// start a fresh retained write after the next owner takes over. A stranded
+/// QoS 2 reservation is not proof of an append and cannot produce PUBREC.
+async fn serve_until_fenced(
+    serve: impl Future<Output = CloseDecision>,
+    fence: impl Future<Output = ()>,
+) -> Option<CloseDecision> {
+    tokio::select! {
+        biased;
+        _ = fence => None,
+        decision = serve => Some(decision),
     }
 }
 
@@ -330,8 +343,7 @@ pub async fn serve_mqtt_stream<S>(
         .fetch_add(1, Ordering::AcqRel);
 
     let max_packet_bytes = rt.ctx.config.mqtt_max_packet_bytes.max(1024);
-    let transport = transport::Transport::new(stream);
-    let (mut reader, mut writer) = (&transport, &transport);
+    let (mut reader, mut writer) = tokio::io::split(stream);
     let mut frame_reader = MqttFrameReader::with_strict_unicode(
         max_packet_bytes,
         rt.ctx.config.mqtt_reject_disallowed_unicode,
@@ -1134,12 +1146,7 @@ pub async fn serve_mqtt_stream<S>(
                     break 'conn;
                 }
                 last_rx = tokio::time::Instant::now();
-                let handler =
-                    handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt);
-                let Some(action) = transport.handle(handler).await else {
-                    break 'conn;
-                };
-                match action {
+                match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
                     InboundAction::Continue => {}
                     InboundAction::ClientDisconnect(action) => {
                         decision = action;
@@ -1329,22 +1336,19 @@ pub async fn serve_mqtt_stream<S>(
     };
     // A blocked SQL operation must not let the broker continue serving past
     // the last heartbeat lease. Close the transport before any SQL retries.
-    let stop_workers = || {
+    let decision = serve_until_fenced(
+        serve,
+        wait_for_fence(|| rt.ctx.registry.registration_deadline()),
+    )
+    .await;
+    let observed = std::time::Instant::now();
+    let transport = if decision.is_some() && rt.ctx.registry.is_registered_alive() {
+        Some((reader, writer))
+    } else {
+        drop(reader);
+        drop(writer);
         qos0_worker.abort();
         retained_worker.abort();
-    };
-    let (decision, observed) = transport
-        .serve(
-            serve,
-            wait_for_fence(|| rt.ctx.registry.registration_deadline()),
-            stop_workers,
-        )
-        .await;
-    let transport = if rt.ctx.registry.is_registered_alive() {
-        Some(transport)
-    } else {
-        drop(transport);
-        stop_workers();
         None
     };
     // Only the locked SQL decision can establish supersession. Include final
@@ -1354,7 +1358,7 @@ pub async fn serve_mqtt_stream<S>(
         &client_id,
         lease_res.lease,
         state.session_expiry_secs,
-        decision,
+        decision.unwrap_or(CloseDecision::Trigger),
         observed,
         state.pending_cursors.drain().collect(),
     )
@@ -1533,6 +1537,25 @@ async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fencing_drops_stalled_handler_before_it_can_start_a_retained_write() {
+        let (started, fence) = oneshot::channel();
+        let (resume, stalled) = oneshot::channel();
+        let handler = async {
+            started.send(()).unwrap();
+            stalled.await.unwrap();
+            panic!("handler resumed after fencing");
+        };
+        let decision = tokio::time::timeout(
+            Duration::from_secs(1),
+            serve_until_fenced(handler, async { fence.await.unwrap() }),
+        )
+        .await
+        .expect("fence must not wait for the blocked handler");
+        assert_eq!(decision, None);
+        assert!(resume.send(()).is_err());
+    }
 
     #[tokio::test]
     async fn serving_deadline_refreshes_then_fences_blocked_io() {

@@ -314,6 +314,10 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             .await
                         {
                             Ok(_) => {
+                                // The route may finish after registration expired.
+                                if !rt.ctx.registry.is_registered_alive() {
+                                    return InboundAction::CloseAbrupt;
+                                }
                                 if let Err(e) = rt
                                     .retained
                                     .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
@@ -355,6 +359,9 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                         .await
                     {
                         Ok(outcome) => {
+                            if !rt.ctx.registry.is_registered_alive() {
+                                return InboundAction::CloseAbrupt;
+                            }
                             if p.retain
                                 && let Err(e) = rt
                                     .retained
@@ -502,6 +509,9 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             }
                         }
                         Ok(Qos2ReserveOutcome::Reserved) => {
+                            if !rt.ctx.registry.is_registered_alive() {
+                                return InboundAction::CloseAbrupt;
+                            }
                             let topic_for_ret = p.topic.clone();
                             let payload_for_ret = p.payload.clone();
                             let props_for_ret = p.properties.clone();
@@ -1483,6 +1493,9 @@ async fn complete_qos2_retained(
     };
 
     for attempt in 0..8 {
+        if !rt.ctx.registry.is_registered_alive() {
+            return Qos2RetainedResult::EpochMismatch;
+        }
         let meta = props.to_record_meta(
             QoS::ExactlyOnce,
             true,
