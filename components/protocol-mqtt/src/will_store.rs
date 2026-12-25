@@ -304,7 +304,7 @@ pub fn parse_row_key(row: &[u8]) -> Option<Uuid> {
 
 fn keys(table: TableId, client: &str, id: Uuid) -> [Key; 2] {
     let partition = Bytes::copy_from_slice(client.as_bytes());
-    [b'b', b'p'].map(|kind| {
+    b"bp".map(|kind| {
         let mut row = BytesMut::with_capacity(17);
         row.put_u8(kind);
         row.put_slice(id.as_bytes());

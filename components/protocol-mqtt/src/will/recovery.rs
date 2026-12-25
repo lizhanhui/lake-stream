@@ -182,27 +182,26 @@ impl WillCoordinator {
         tasks
     }
 
-    /// Retain the original close decision in the connection task until the
-    /// worker confirms a commit or a superseding lease. A closed queue, worker
-    /// failure or shutdown hands the decision back to lifecycle's drain path.
-    pub(crate) async fn retry_close(&self, close: PendingClose) -> Result<(), PendingClose> {
+    /// Return true once the worker confirms a commit or a superseding lease.
+    /// The connection task keeps the decision for local drain on worker shutdown.
+    pub(crate) async fn retry_close(&self, close: &PendingClose) -> bool {
         let Some(queue) = self.recovery.closes.get() else {
-            return Err(close);
+            return false;
         };
         let mut delay = Duration::from_millis(50);
         loop {
             let Ok(slot) = queue.reserve().await else {
-                return Err(close);
+                return false;
             };
             let (tx, rx) = oneshot::channel();
             slot.send((close.clone(), tx));
             match rx.await {
-                Ok(true) => return Ok(()),
-                Err(_) => return Err(close),
+                Ok(true) => return true,
+                Err(_) => return false,
                 Ok(false) => {
                     // Rejoin the tail instead of monopolizing a worker.
                     tokio::select! {
-                        _ = queue.closed() => return Err(close),
+                        _ = queue.closed() => return false,
                         _ = time::sleep(delay) => {}
                     }
                     delay = (delay * 2).min(Duration::from_secs(2));
@@ -339,7 +338,7 @@ impl WillCoordinator {
                 if self
                     .recovery
                     .fail_after_cleanup
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
                     .is_ok()
                 {
                     return broker_core::errors::InternalSnafu {
@@ -853,7 +852,7 @@ mod tests {
         .await
         .unwrap();
         let mut keys = Vec::new();
-        for kind in [b'b', b'p'] {
+        for &kind in b"bp" {
             for id in [1, 2] {
                 let mut row = vec![kind];
                 row.extend_from_slice(Uuid::from_u128(id).as_bytes());

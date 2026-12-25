@@ -421,7 +421,7 @@ mod faults {
 
     pub(super) fn check(counter: &AtomicUsize, reason: &str) -> Result<(), BrokerError> {
         if counter
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
             .is_ok()
         {
             return Err(failure(reason));

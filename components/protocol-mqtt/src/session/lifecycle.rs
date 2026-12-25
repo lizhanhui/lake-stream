@@ -458,7 +458,7 @@ pub(super) async fn cleanup_disconnect(
     observed: Instant,
     cursors: Vec<(StreamId, u64)>,
 ) {
-    let mut close = PendingClose {
+    let close = PendingClose {
         observed,
         client_id: client_id.to_owned(),
         lease,
@@ -481,12 +481,10 @@ pub(super) async fn cleanup_disconnect(
             Ok(_) => return,
             Err(e) => {
                 warn!("MQTT close failed; scheduling retry: {e}");
-                match rt.will_coord.retry_close(close).await {
-                    Ok(()) => return,
-                    // The background worker has stopped for shutdown. Keep
-                    // ownership of the decision while this socket drains.
-                    Err(pending) => close = pending,
+                if rt.will_coord.retry_close(&close).await {
+                    return;
                 }
+                // The worker stopped. Retry locally while this socket drains.
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 rt.ctx
                     .metrics
