@@ -110,6 +110,7 @@ pub(super) struct ModelWill {
 
 #[derive(Clone, Debug)]
 pub(super) struct RetainedEntry {
+    pub(super) publisher_id: String,
     pub(super) payload: Bytes,
     pub(super) qos: QoS,
     pub(super) user_properties: Vec<(String, String)>,
