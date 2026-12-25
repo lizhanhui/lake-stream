@@ -178,12 +178,16 @@ impl StreamTailerManager {
                             }
                             Ok(MeshMsg::KickSession {
                                 client_id,
-                                new_epoch,
+                                target_incarnation_id,
+                                target_conn_id,
                                 reason_code,
-                                ..
                             }) => {
-                                me.active_sessions
-                                    .kick_if_older(&client_id, new_epoch, reason_code);
+                                let target = crate::store::SocketId {
+                                    broker_id: me.ctx.registry.local().broker_id,
+                                    incarnation_id: target_incarnation_id,
+                                    conn_id: target_conn_id,
+                                };
+                                me.active_sessions.kick(&client_id, target, reason_code, &me.local_subs);
                             }
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {

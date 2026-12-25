@@ -18,8 +18,8 @@ use broker_core::mesh::MeshMsg;
 use broker_core::publish::MqttPublishInput;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::security::{
-    AuditEvent, AuditOutcome, AuthCredentials, AuthExchangeStep, EnhancedAuthSession, Principal,
-    ProtocolKind,
+    AclOperation, AclResource, AuditEvent, AuditOutcome, AuthCredentials, AuthExchangeStep,
+    EnhancedAuthSession, Principal, ProtocolKind,
 };
 use bytes::Bytes;
 use common::types::StreamId;
@@ -36,10 +36,14 @@ use crate::codec::{
     Packet, ProtocolVersion, QoS, reason, write_packet_with_policy,
 };
 use crate::retained::{RetainedScanStream, RetainedStore};
-use crate::store::{DurableSub, InflightOut, MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, MqttStateStore};
+use crate::store::{
+    CloseDecision, DurableSub, InflightOut, MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, MqttStateStore,
+    SocketId,
+};
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 use crate::tailer::StreamOffsetWindow;
 use crate::will::WillCoordinator;
+use crate::will_store::WillStore;
 
 use self::handlers::{InboundAction, handle_inbound_packet, send_outbound_delivery};
 use self::lifecycle::{
@@ -60,47 +64,69 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 /// Local active connection registry enabling immediate `KickSession` on ClientID collision.
 #[derive(Default)]
 pub struct ActiveSessions {
-    entries: Mutex<HashMap<String, (u64 /* session_epoch */, oneshot::Sender<u8>)>>,
+    entries: Mutex<HashMap<String, (SocketId, oneshot::Sender<u8>)>>,
 }
 
 impl ActiveSessions {
-    pub fn register(&self, client_id: String, session_epoch: u64) -> oneshot::Receiver<u8> {
+    /// Called only after rechecking the owner under the SQL session lock.
+    fn register(&self, client_id: String, socket: SocketId) -> oneshot::Receiver<u8> {
         let (tx, rx) = oneshot::channel();
-        let old = self.entries.lock().insert(client_id, (session_epoch, tx));
-        if let Some((old_epoch, old_tx)) = old
-            && old_epoch < session_epoch
-        {
+        let old = self.entries.lock().insert(client_id, (socket, tx));
+        if let Some((_, old_tx)) = old {
             let _ = old_tx.send(reason::SESSION_TAKEN_OVER);
         }
         rx
     }
 
-    pub fn unregister(&self, client_id: &str, session_epoch: u64) {
-        let mut guard = self.entries.lock();
-        if guard
+    // Serialize local subscription changes with replacement and teardown.
+    // Epoch alone is not unique after a physical session deletion.
+    fn if_current<T>(&self, client_id: &str, socket: SocketId, f: impl FnOnce() -> T) -> Option<T> {
+        let entries = self.entries.lock();
+        entries
             .get(client_id)
-            .is_some_and(|(ep, _)| *ep == session_epoch)
-        {
-            guard.remove(client_id);
-        }
+            .is_some_and(|(id, _)| *id == socket)
+            .then(f)
     }
 
-    pub fn kick_if_older(&self, client_id: &str, new_epoch: u64, reason_code: u8) {
-        let mut guard = self.entries.lock();
-        if guard.get(client_id).is_some_and(|(ep, _)| *ep < new_epoch)
-            && let Some((_, tx)) = guard.remove(client_id)
-        {
+    fn remove(
+        &self,
+        client_id: &str,
+        socket: SocketId,
+        cleanup: impl FnOnce(),
+    ) -> Option<oneshot::Sender<u8>> {
+        let mut entries = self.entries.lock();
+        if entries.get(client_id)?.0 != socket {
+            return None;
+        }
+        cleanup();
+        entries.remove(client_id).map(|(_, tx)| tx)
+    }
+
+    fn unregister(&self, client_id: &str, socket: SocketId, subs: &LocalSubTrie) {
+        self.remove(client_id, socket, || subs.unsubscribe_all(client_id));
+    }
+
+    pub(crate) fn kick(
+        &self,
+        client_id: &str,
+        target: SocketId,
+        reason_code: u8,
+        subs: &LocalSubTrie,
+    ) {
+        if let Some(tx) = self.remove(client_id, target, || subs.unsubscribe_all(client_id)) {
             let _ = tx.send(reason_code);
         }
     }
 }
 
 /// Shared runtime services passed into each connection handler.
+#[derive(Clone)]
 pub struct MqttRuntime {
     pub ctx: Arc<BrokerContext>,
     pub store: MqttStateStore,
     pub local_subs: Arc<LocalSubTrie>,
     pub retained: Arc<RetainedStore>,
+    pub(crate) wills: Arc<WillStore>,
     pub will_coord: Arc<WillCoordinator>,
     pub active_sessions: Arc<ActiveSessions>,
 }
@@ -176,6 +202,8 @@ pub(super) struct SessionState {
     pub(super) peer_host: String,
     pub(super) version: ProtocolVersion,
     pub(super) session_epoch: u64,
+    pub(super) socket: SocketId,
+    pub(super) connect_expiry_secs: u32,
     pub(super) session_expiry_secs: u32,
     pub(super) keep_alive_secs: u16,
     /// Client-advertised MQTT v5 `Receive Maximum` (max unacked outbound QoS 1/2 packets).
@@ -250,7 +278,7 @@ pub async fn serve_mqtt_stream<S>(
     stream: S,
     peer_addr: SocketAddr,
     tls_peer_cn: Option<String>,
-    rt: Arc<MqttRuntime>,
+    mut rt: Arc<MqttRuntime>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -624,6 +652,50 @@ pub async fn serve_mqtt_stream<S>(
                 .fetch_sub(1, Ordering::AcqRel);
             return;
         }
+        let authorizer = &rt.ctx.security.authorizer;
+        if !authorizer.is_allow_all()
+            && !authorizer
+                .authorize(
+                    &principal,
+                    AclOperation::Write,
+                    &AclResource::mqtt_topic(&w.topic),
+                )
+                .await
+                .is_allowed()
+        {
+            let rc = if version == ProtocolVersion::V5 {
+                reason::NOT_AUTHORIZED
+            } else {
+                0x05
+            };
+            rt.ctx.security.audit.record(AuditEvent::now(
+                ProtocolKind::Mqtt,
+                principal,
+                peer_host,
+                client_id,
+                "CONNECT",
+                format!("topic:{}", w.topic),
+                AuditOutcome::Denied,
+                rc as i16,
+            ));
+            let _ = write_packet_with_policy(
+                &mut writer,
+                version,
+                &Packet::ConnAck(ConnAckPacket {
+                    reason_code: rc,
+                    reason_string: Some("not authorized to publish Will".into()),
+                    ..Default::default()
+                }),
+                connect.request_problem_information,
+                connect.maximum_packet_size,
+            )
+            .await;
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
     }
 
     // Apply server-side Session Expiry cap and Server Keep Alive upper cap (MQTT 5.0 §3.2.2.3).
@@ -644,9 +716,17 @@ pub async fn serve_mqtt_stream<S>(
         (connect.keep_alive, None)
     };
 
-    let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    let local = rt.ctx.registry.local();
+    let socket = SocketId {
+        broker_id: local.broker_id,
+        incarnation_id: local.incarnation_id,
+        conn_id: NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed),
+    };
+    // Child-table writes use this connection's owner fence, not just a
+    // potentially recycled epoch. The server and recovery store stay unbound.
+    Arc::make_mut(&mut rt).store.socket = Some(socket);
     let lease_res =
-        match acquire_session_lease(&rt, &client_id, conn_id, &connect, effective_session_expiry)
+        match acquire_session_lease(&rt, &client_id, socket, &connect, effective_session_expiry)
             .await
         {
             Ok(r) => r,
@@ -658,11 +738,14 @@ pub async fn serve_mqtt_stream<S>(
                     &Packet::ConnAck(ConnAckPacket {
                         session_present: false,
                         reason_code: if version == ProtocolVersion::V5 {
-                            reason::UNSPECIFIED_ERROR
+                            match e {
+                                BrokerError::MessageTooLarge { .. } => reason::PACKET_TOO_LARGE,
+                                _ => reason::SERVER_UNAVAILABLE,
+                            }
                         } else {
                             0x03
                         },
-                        reason_string: Some(format!("failed to acquire session lease: {e}")),
+                        reason_string: None,
                         ..Default::default()
                     }),
                     connect.request_problem_information,
@@ -678,27 +761,63 @@ pub async fn serve_mqtt_stream<S>(
         };
 
     let session_epoch = lease_res.session_epoch;
-    let mut kick_rx = rt
-        .active_sessions
-        .register(client_id.clone(), session_epoch);
-
-    if let Some((old_broker_id, _old_epoch)) = lease_res.previous_live_owner {
+    if let Some(old) = &lease_res.previous_live_owner {
         rt.ctx
             .metrics
             .mqtt_session_takeovers_total
             .fetch_add(1, Ordering::Relaxed);
-        if old_broker_id != rt.ctx.registry.local().broker_id {
+        if old.broker_id != socket.broker_id {
             rt.ctx.mesh.send_to_broker(
-                old_broker_id,
+                old.broker_id,
                 &MeshMsg::KickSession {
                     client_id: client_id.clone(),
-                    new_epoch: session_epoch,
-                    new_broker_id: rt.ctx.registry.local().broker_id,
+                    target_incarnation_id: old.incarnation_id,
+                    target_conn_id: old.conn_id,
                     reason_code: reason::SESSION_TAKEN_OVER,
                 },
             );
+        } else {
+            rt.active_sessions.kick(
+                &client_id,
+                old.socket(),
+                reason::SESSION_TAKEN_OVER,
+                &rt.local_subs,
+            );
         }
     }
+
+    let registration = rt
+        .store
+        .register_if_current(&client_id, &lease_res.lease, || {
+            rt.active_sessions.register(client_id.clone(), socket)
+        })
+        .await;
+    let mut kick_rx = match registration {
+        Ok(Some(rx)) if rt.ctx.registry.is_registered_alive() => rx,
+        result => {
+            if let Err(e) = result {
+                warn!("MQTT socket ownership recheck failed: {e}");
+            }
+            cleanup_disconnect(
+                &rt,
+                &client_id,
+                lease_res.lease,
+                effective_session_expiry,
+                CloseDecision::Trigger,
+                vec![],
+            )
+            .await;
+            rt.ctx
+                .metrics
+                .mqtt_active_connections
+                .fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+    };
+    // Also remove any local zombie left by a missed remote kick.
+    rt.active_sessions.if_current(&client_id, socket, || {
+        rt.local_subs.unsubscribe_all(&client_id)
+    });
 
     let server_receive_maximum = rt.ctx.config.mqtt_default_receive_maximum.max(1);
     let server_topic_alias_maximum = rt.ctx.config.mqtt_topic_alias_maximum;
@@ -745,17 +864,23 @@ pub async fn serve_mqtt_stream<S>(
         cleanup_disconnect(
             &rt,
             &client_id,
-            session_epoch,
+            lease_res.lease,
             effective_session_expiry,
-            false,
+            CloseDecision::Trigger,
+            vec![],
         )
         .await;
-        rt.active_sessions.unregister(&client_id, session_epoch);
         rt.ctx
             .metrics
             .mqtt_active_connections
             .fetch_sub(1, Ordering::AcqRel);
         return;
+    }
+
+    if let Some(id) = lease_res.ready_will_id
+        && let Err(e) = rt.will_coord.dispatch(&client_id, id).await
+    {
+        warn!("takeover Will {id} deferred to sweeper: {e}");
     }
 
     let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
@@ -830,6 +955,8 @@ pub async fn serve_mqtt_stream<S>(
         peer_host,
         version,
         session_epoch,
+        socket,
+        connect_expiry_secs: connect.session_expiry_interval,
         session_expiry_secs: effective_session_expiry,
         keep_alive_secs: effective_keep_alive,
         peer_receive_maximum,
@@ -878,10 +1005,28 @@ pub async fn serve_mqtt_stream<S>(
     let mut cursor_tick = tokio::time::interval(CURSOR_FLUSH_INTERVAL);
     cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut clean_disconnect = false;
-    let mut taken_over = false;
+    let mut decision = CloseDecision::Trigger;
+    // Mesh eviction is a hint. Recheck SQL periodically so a lost kick
+    // cannot leave an old owner serving indefinitely after a partition.
+    let mut next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
 
     'conn: loop {
+        if !rt.ctx.registry.is_registered_alive() {
+            break 'conn;
+        }
+        if tokio::time::Instant::now() >= next_owner_check {
+            next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
+            if let Ok(current) = rt.store.load_session(&client_id).await
+                && current.as_ref() != Some(&lease_res.lease)
+            {
+                rt.active_sessions.kick(
+                    &client_id,
+                    socket,
+                    reason::SESSION_TAKEN_OVER,
+                    &rt.local_subs,
+                );
+            }
+        }
         // Drain deferred deliveries (e.g. retained QoS 1/2) while within peer_receive_maximum.
         while state.can_send_outbound_qos()
             && let Some(delivery) = state.deferred_outbound.pop_front()
@@ -919,8 +1064,8 @@ pub async fn serve_mqtt_stream<S>(
             last_rx = tokio::time::Instant::now();
             match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
                 InboundAction::Continue => {}
-                InboundAction::GracefulDisconnect { fire_will } => {
-                    clean_disconnect = !fire_will;
+                InboundAction::ClientDisconnect(action) => {
+                    decision = action;
                     break 'conn;
                 }
                 InboundAction::DisconnectWithError {
@@ -1060,7 +1205,6 @@ pub async fn serve_mqtt_stream<S>(
                 break 'conn;
             }
             kick_res = &mut kick_rx => {
-                taken_over = true;
                 let rc = kick_res.unwrap_or(reason::SESSION_TAKEN_OVER);
                 if version == ProtocolVersion::V5 {
                     let _ = write_packet_with_policy(
@@ -1101,32 +1245,22 @@ pub async fn serve_mqtt_stream<S>(
         }
     }
 
-    // Drain already-queued pipelined QoS 0 publishes cleanly (bounded 2s) before finishing teardown.
-    let client_id_owned = state.client_id.clone();
-    let session_epoch_val = state.session_epoch;
-    let session_expiry_val = state.session_expiry_secs;
-    if !taken_over {
-        flush_pending_cursors(&rt, &mut state).await;
-    }
+    // Only the locked SQL decision can establish supersession. Include final
+    // monotonic cursor writes in the close before draining pipelined QoS 0.
+    cleanup_disconnect(
+        &rt,
+        &client_id,
+        lease_res.lease,
+        state.session_expiry_secs,
+        decision,
+        state.pending_cursors.drain().collect(),
+    )
+    .await;
     drop(state);
     drop(retained_rx);
     retained_worker.abort();
     let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
 
-    rt.local_subs
-        .unsubscribe_all_for_epoch(&client_id_owned, session_epoch_val);
-    rt.active_sessions
-        .unregister(&client_id_owned, session_epoch_val);
-    if !taken_over {
-        cleanup_disconnect(
-            &rt,
-            &client_id_owned,
-            session_epoch_val,
-            session_expiry_val,
-            clean_disconnect,
-        )
-        .await;
-    }
     rt.ctx
         .metrics
         .mqtt_active_connections
@@ -1286,5 +1420,49 @@ async fn read_initial_connect<R: tokio::io::AsyncRead + Unpin>(
         if n == 0 {
             return Err(MqttCodecError::io("EOF before CONNECT"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_kick_and_teardown_cannot_remove_a_recreated_socket() {
+        let active = ActiveSessions::default();
+        let old = SocketId {
+            broker_id: 1,
+            incarnation_id: 1,
+            conn_id: 2,
+        };
+        let mut displaced = active.register("client".into(), old);
+        let current = SocketId { conn_id: 3, ..old };
+        let mut registered = active.register("client".into(), current);
+        assert_eq!(displaced.try_recv().unwrap(), reason::SESSION_TAKEN_OVER);
+        for stale in [
+            old,
+            SocketId {
+                incarnation_id: 2,
+                ..current
+            },
+        ] {
+            assert!(
+                active
+                    .remove("client", stale, || panic!("stale cleanup"))
+                    .is_none()
+            );
+            assert!(
+                active
+                    .if_current("client", stale, || panic!("stale subscribe"))
+                    .is_none()
+            );
+        }
+        assert_eq!(active.if_current("client", current, || 1), Some(1));
+        active
+            .remove("client", current, || ())
+            .unwrap()
+            .send(reason::SESSION_TAKEN_OVER)
+            .unwrap();
+        assert_eq!(registered.try_recv().unwrap(), reason::SESSION_TAKEN_OVER);
     }
 }

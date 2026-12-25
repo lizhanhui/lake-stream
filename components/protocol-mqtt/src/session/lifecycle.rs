@@ -1,7 +1,8 @@
 //! Session lease acquisition, persistent session restore, monotonic cursor flush, and disconnect teardown.
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use broker_core::errors::BrokerError;
 use broker_core::record_batch::MqttRecordMetadata;
@@ -9,29 +10,29 @@ use broker_core::routing::{TopicFilter, parse_shared_subscription};
 use common::types::StreamId;
 use log::warn;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 use crate::codec::{
     AckPacket, ConnectPacket, Packet, PublishPacket, PublishProperties, QoS, reason,
 };
-use crate::store::{DisconnectOutcome, InflightStep, LeaseAcquireOutcome, NewWill};
+use crate::store::{
+    CloseDecision, DisconnectOutcome, InflightStep, LeaseAcquireOutcome, NewWill, PendingClose,
+    SessionLease, SocketId,
+};
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 use crate::tailer::replay_stream_for_session;
 
 use super::{CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, SessionState};
 
-const MAX_DISCONNECT_RETRIES: usize = 8;
-
 pub(super) async fn acquire_session_lease(
     rt: &MqttRuntime,
     client_id: &str,
-    conn_id: u64,
+    socket: SocketId,
     connect: &ConnectPacket,
     effective_session_expiry_secs: u32,
 ) -> Result<LeaseAcquireOutcome, BrokerError> {
-    let local = rt.ctx.registry.local();
-    let now_ms = unix_now_ms();
-
-    let will = connect.will.as_ref().map(|w| {
+    let started = Instant::now();
+    let staged = if let Some(w) = &connect.will {
         // MQTT 5.0 §3.1.3.2.4: Keep `expiry_at_ms = None` here and persist relative
         // `message_expiry_secs` so expiry is measured from Will publish time, not CONNECT time!
         let meta = MqttRecordMetadata {
@@ -45,27 +46,73 @@ pub(super) async fn acquire_session_lease(
             user_properties: w.user_properties.clone(),
             publisher_client_id: Some(client_id.to_string()),
         };
-        NewWill {
+        let will = NewWill {
             delay_secs: w.delay_interval_secs,
             message_expiry_secs: w.message_expiry_interval_secs,
             topic: w.topic.clone(),
             meta,
             payload: w.payload.clone(),
+        };
+        let id = Uuid::new_v4();
+        rt.wills.validate(client_id, id, &will)?;
+        rt.store
+            .reserve_will(client_id, id, will.delay_secs)
+            .await?;
+        if let Err(e) = rt.wills.stage(client_id, id, &will).await {
+            abort_staging(rt, id).await;
+            return Err(e);
         }
-    });
+        Some(id)
+    } else {
+        None
+    };
 
-    rt.store
-        .acquire_session_lease(
+    let (outcome, commit) = match rt
+        .store
+        .acquire_connection(
             client_id,
-            local.broker_id,
-            local.incarnation_id,
-            conn_id,
+            socket,
             connect.clean_start,
             effective_session_expiry_secs,
-            now_ms,
-            will.as_ref(),
+            staged,
         )
         .await
+    {
+        Ok(result) => result,
+        Err(e) => {
+            if let Some(id) = staged {
+                abort_staging(rt, id).await;
+            }
+            return Err(e);
+        }
+    };
+    if let Err(e) = commit {
+        // A lost COMMIT response is not a rollback. Reconcile in the same
+        // exact-owner + active UUID transaction used on failed CONNACK. A
+        // reservation that never activated remains for the staging reaper.
+        cleanup_disconnect(
+            rt,
+            client_id,
+            outcome.lease,
+            effective_session_expiry_secs,
+            CloseDecision::Trigger,
+            vec![],
+        )
+        .await;
+        return Err(e);
+    }
+    if staged.is_some() {
+        rt.ctx
+            .metrics
+            .record_mqtt_will_activation_latency(started.elapsed());
+    }
+    Ok(outcome)
+}
+
+async fn abort_staging(rt: &MqttRuntime, id: Uuid) {
+    if let Err(e) = rt.store.abort_will(id).await {
+        warn!("failed to abort Will reservation {id}; reaper will retry: {e}");
+    }
 }
 
 pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>(
@@ -163,7 +210,10 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             sub_id: dsub.sub_id,
             tx: delivery_tx.clone(),
         };
-        let _ = rt.local_subs.subscribe(&filter_str, sub);
+        rt.active_sessions
+            .if_current(&state.client_id, state.socket, || {
+                let _ = rt.local_subs.subscribe(&filter_str, sub);
+            });
 
         if parse_shared_subscription(&filter_str)
             .ok()
@@ -306,81 +356,52 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
     }
 }
 
-/// Transition the session to disconnected in MySQL, retrying transient failures so the session
-/// is never left `connected = 1` with an unscheduled Will (`MQTT-011`).
+/// Commit the decision before draining any workers. Failed closes stay on the
+/// local supervised queue with their original time, expiry and final cursors.
 pub(super) async fn cleanup_disconnect(
     rt: &MqttRuntime,
     client_id: &str,
-    session_epoch: u64,
-    session_expiry_secs: u32,
-    clean_disconnect: bool,
+    lease: SessionLease,
+    expiry_secs: u32,
+    decision: CloseDecision,
+    cursors: Vec<(StreamId, u64)>,
 ) {
-    let mut fire_will_immediately = false;
-    let mut committed = false;
-
-    for attempt in 0..MAX_DISCONNECT_RETRIES {
-        let now_ms = unix_now_ms();
-        match rt
-            .store
-            .disconnect_session(
-                client_id,
-                session_epoch,
-                session_expiry_secs,
-                clean_disconnect,
-                now_ms,
-            )
-            .await
-        {
+    let mut close = PendingClose {
+        observed: Instant::now(),
+        client_id: client_id.to_owned(),
+        lease,
+        expiry_secs,
+        decision,
+        cursors,
+    };
+    rt.active_sessions
+        .unregister(client_id, close.lease.socket(), &rt.local_subs);
+    loop {
+        match rt.store.disconnect_session(&close).await {
             Ok(DisconnectOutcome::Updated {
-                fire_will_immediately: immediate,
+                ready_will_id: Some(id),
             }) => {
-                fire_will_immediately = immediate;
-                committed = true;
-                break;
-            }
-            Ok(DisconnectOutcome::EpochMismatch) => {
-                // Another connection legitimately took over this ClientID.
+                if let Err(e) = rt.will_coord.dispatch(client_id, id).await {
+                    warn!("Will {id} dispatch deferred to sweeper: {e}");
+                }
                 return;
             }
+            Ok(_) => return,
             Err(e) => {
-                warn!(
-                    "disconnect_session failed for '{client_id}' (attempt {}/{}): {e}",
-                    attempt + 1,
-                    MAX_DISCONNECT_RETRIES
-                );
-                if attempt + 1 < MAX_DISCONNECT_RETRIES {
-                    let backoff_ms = 50u64 * (1u64 << attempt.min(3));
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                warn!("MQTT close failed; scheduling retry: {e}");
+                match rt.will_coord.retry_close(close).await {
+                    Ok(()) => return,
+                    // The background worker has stopped for shutdown. Keep
+                    // ownership of the decision while this socket drains.
+                    Err(pending) => close = pending,
                 }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                rt.ctx
+                    .metrics
+                    .mqtt_will_close_retries_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
         }
-    }
-
-    if !committed {
-        warn!(
-            "disconnect_session exhausted retries for '{client_id}' (epoch={session_epoch}); \
-             orphan recovery will reconcile when broker restarts or expires"
-        );
-        return;
-    }
-
-    let mut will_pending = false;
-    if fire_will_immediately
-        && rt
-            .will_coord
-            .fire_will_if_epoch_matches(client_id, session_epoch)
-            .await
-            .is_err()
-    {
-        // Leave `broker_mqtt_will` with `fire_at_ms` intact for controller sweeper retry!
-        will_pending = true;
-    }
-
-    if session_expiry_secs == 0 && !will_pending {
-        let _ = rt
-            .store
-            .delete_disconnected_session_if_epoch(client_id, session_epoch)
-            .await;
     }
 }
 

@@ -15,14 +15,14 @@ use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 
 use crate::codec::{
-    AckPacket, AuthPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
-    SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket, reason,
-    write_packet_with_policy,
+    AckPacket, AuthPacket, DisconnectPacket, Packet, ProtocolVersion, PublishPacket,
+    PublishProperties, QoS, SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket,
+    reason, write_packet_with_policy,
 };
 use crate::retained::{ApplyIntentOutcome, ResolvedRetained, RetainedIntent};
 use crate::store::{
-    DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES,
-    Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
+    CloseDecision, DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES,
+    MAX_TOPIC_BYTES, Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
@@ -31,14 +31,38 @@ use super::{MqttRuntime, Qos0ForwardJob, RetainedStreamJob, SessionState};
 
 pub(super) enum InboundAction {
     Continue,
-    GracefulDisconnect {
-        fire_will: bool,
-    },
+    ClientDisconnect(CloseDecision),
     DisconnectWithError {
         reason_code: u8,
         reason_string: Option<String>,
     },
     CloseAbrupt,
+}
+
+/// MQTT 5 Table 3-10 and §3.14.2.2.2. The codec accepts packets from
+/// either direction, but only a valid *client* normal close cancels a Will.
+fn client_disconnect(
+    packet: &DisconnectPacket,
+    connect_expiry: u32,
+    cap: Option<u32>,
+) -> Result<(CloseDecision, Option<u32>), &'static str> {
+    if !matches!(packet.reason_code, 0x00 | 0x04 | 0x80..=0x83 | 0x90 | 0x93..=0x99)
+        || packet.server_reference.is_some()
+    {
+        return Err("server-only DISCONNECT reason or property");
+    }
+    if connect_expiry == 0 && packet.session_expiry_interval.is_some_and(|v| v > 0) {
+        return Err("cannot set non-zero session expiry interval after CONNECT set 0");
+    }
+    let expiry = packet
+        .session_expiry_interval
+        .map(|v| v.min(cap.unwrap_or(u32::MAX)));
+    let decision = if packet.reason_code == reason::NORMAL_DISCONNECTION {
+        CloseDecision::Cancel
+    } else {
+        CloseDecision::Trigger
+    };
+    Ok((decision, expiry))
 }
 
 async fn send_session_packet<W: AsyncWrite + Unpin>(
@@ -74,31 +98,21 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::Disconnect(d) => {
-            // MQTT 5.0 §3.14.2.2.2: Setting a non-zero Session Expiry Interval in DISCONNECT when
-            // CONNECT had Session Expiry Interval == 0 is a Protocol Error (0x82) and MUST NOT be
-            // treated as a valid DISCONNECT (Will MUST NOT be discarded).
-            if state.version == ProtocolVersion::V5
-                && let Some(new_exp) = d.session_expiry_interval
-            {
-                if state.session_expiry_secs == 0 && new_exp > 0 {
-                    return InboundAction::DisconnectWithError {
-                        reason_code: reason::PROTOCOL_ERROR,
-                        reason_string: Some(
-                            "cannot set non-zero session expiry interval after CONNECT set 0"
-                                .into(),
-                        ),
-                    };
+            match client_disconnect(
+                &d,
+                state.connect_expiry_secs,
+                rt.ctx.config.mqtt_max_session_expiry_secs,
+            ) {
+                Ok((decision, expiry)) => {
+                    if let Some(expiry) = expiry {
+                        state.session_expiry_secs = expiry;
+                    }
+                    InboundAction::ClientDisconnect(decision)
                 }
-                let capped = rt
-                    .ctx
-                    .config
-                    .mqtt_max_session_expiry_secs
-                    .map(|cap| new_exp.min(cap))
-                    .unwrap_or(new_exp);
-                state.session_expiry_secs = capped;
-            }
-            InboundAction::GracefulDisconnect {
-                fire_will: d.reason_code == reason::DISCONNECT_WITH_WILL,
+                Err(message) => InboundAction::DisconnectWithError {
+                    reason_code: reason::PROTOCOL_ERROR,
+                    reason_string: Some(message.into()),
+                },
             }
         }
         Packet::Auth(a) => handle_reauth(rt, state, writer, a).await,
@@ -1076,7 +1090,15 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             sub_id: pkt.subscription_identifier,
             tx: delivery_tx.clone(),
         };
-        if rt.local_subs.subscribe(&f.filter, local_sub).is_err() {
+        let Some(subscribed) =
+            rt.active_sessions
+                .if_current(&state.client_id, state.socket, || {
+                    rt.local_subs.subscribe(&f.filter, local_sub)
+                })
+        else {
+            return Ok(InboundAction::CloseAbrupt);
+        };
+        if subscribed.is_err() {
             reason_codes.push(0x80);
             continue;
         }
@@ -1153,7 +1175,10 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                 Err(e) => {
                     warn!("mqtt retained query failed on filter '{}': {e}", f.filter);
                     if !existed {
-                        rt.local_subs.unsubscribe(&state.client_id, &f.filter);
+                        rt.active_sessions
+                            .if_current(&state.client_id, state.socket, || {
+                                rt.local_subs.unsubscribe(&state.client_id, &f.filter)
+                            });
                         state.known_filters.remove(&f.filter);
                         if persist_subs.last().is_some_and(|(pf, _)| pf == &f.filter) {
                             persist_subs.pop();
@@ -1250,7 +1275,12 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
             });
             continue;
         }
-        let existed_local = rt.local_subs.unsubscribe(&state.client_id, &f);
+        let existed_local = rt
+            .active_sessions
+            .if_current(&state.client_id, state.socket, || {
+                rt.local_subs.unsubscribe(&state.client_id, &f)
+            })
+            .unwrap_or(false);
         let existed_known = state.known_filters.remove(&f).is_some();
         if existed_local || existed_known {
             deleted_filters.push(f);
@@ -1499,5 +1529,48 @@ async fn complete_qos2_retained(
             reason::UNSPECIFIED_ERROR,
             format!("failed to finalize QoS 2 completion marker: {e}"),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_valid_normal_client_disconnect_cancels() {
+        let mut packet = DisconnectPacket::default();
+        assert_eq!(
+            client_disconnect(&packet, 0, None),
+            Ok((CloseDecision::Cancel, None))
+        );
+        for code in [0x04, 0x80, 0x81, 0x82, 0x83, 0x90, 0x93, 0x99] {
+            packet.reason_code = code;
+            assert_eq!(
+                client_disconnect(&packet, 0, None),
+                Ok((CloseDecision::Trigger, None))
+            );
+        }
+        packet.reason_code = reason::SESSION_TAKEN_OVER;
+        assert!(client_disconnect(&packet, 0, None).is_err());
+        packet.reason_code = reason::NORMAL_DISCONNECTION;
+        packet.server_reference = Some("server".into());
+        assert!(client_disconnect(&packet, 0, None).is_err());
+    }
+
+    #[test]
+    fn expiry_override_validates_original_connect_before_capping() {
+        let packet = DisconnectPacket {
+            session_expiry_interval: Some(30),
+            ..Default::default()
+        };
+        assert!(client_disconnect(&packet, 0, Some(0)).is_err());
+        assert_eq!(
+            client_disconnect(&packet, 1, Some(0)),
+            Ok((CloseDecision::Cancel, Some(0)))
+        );
+        assert_eq!(
+            client_disconnect(&packet, 1, Some(10)),
+            Ok((CloseDecision::Cancel, Some(10)))
+        );
     }
 }
