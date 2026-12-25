@@ -14,6 +14,23 @@ use super::model::{FILTERS, ModelSub, RetainedEntry, TOPICS, parse_share, topic_
 use super::wire::recv_until_control;
 
 impl MbtHarness {
+    fn retained_for_subscription(
+        &self,
+        filter: &str,
+        subscriber_id: &str,
+        no_local: bool,
+        max_qos: QoS,
+    ) -> BTreeMap<String, (RetainedEntry, QoS)> {
+        // MQTT-3.8.3-3 compares ClientIDs, even across Clean Start and protocol changes.
+        self.retained
+            .iter()
+            .filter(|(topic, entry)| {
+                topic_matches(filter, topic) && !(no_local && entry.publisher_id == subscriber_id)
+            })
+            .map(|(topic, entry)| (topic.clone(), (entry.clone(), max_qos.min_qos(entry.qos))))
+            .collect()
+    }
+
     pub(super) async fn step_subscribe(&mut self, step: usize, idx: usize) {
         let filter = (*self.rng.choose(FILTERS)).to_string();
         let is_shared = parse_share(&filter).is_some();
@@ -54,12 +71,8 @@ impl MbtHarness {
                 _ => false,
             };
 
-        let expected_retained: BTreeMap<String, (RetainedEntry, QoS)> = if expect_retained {
-            self.retained
-                .iter()
-                .filter(|(t, _)| topic_matches(&filter, t))
-                .map(|(t, e)| (t.clone(), (e.clone(), max_qos.min_qos(e.qos))))
-                .collect()
+        let mut expected_retained = if expect_retained {
+            self.retained_for_subscription(&filter, &cid, no_local, max_qos)
         } else {
             BTreeMap::new()
         };
@@ -137,13 +150,13 @@ impl MbtHarness {
             ));
         }
         for p in &got_retained {
-            let Some((exp_entry, exp_qos)) = expected_retained.get(&p.topic) else {
+            let Some((exp_entry, exp_qos)) = expected_retained.remove(&p.topic) else {
                 self.fail(format!(
-                    "Subscribe({cid}, '{filter}') unexpected retained topic '{}'",
+                    "Subscribe({cid}, '{filter}') unexpected or duplicate retained topic '{}'",
                     p.topic
                 ));
             };
-            if !p.retain || p.payload != exp_entry.payload || p.qos != *exp_qos {
+            if !p.retain || p.payload != exp_entry.payload || p.qos != exp_qos {
                 self.fail(format!(
                     "Subscribe({cid}, '{filter}') retained mismatch on '{}': expected qos={exp_qos:?} \
                      retain=true payload={:?}, got qos={:?} retain={} payload={:?}",
@@ -447,4 +460,46 @@ impl MbtHarness {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn retained_no_local_excludes_only_the_current_publishers_own_entries() {
+    // Seed 0xB0B0_2026, step 27: a v3.1.1 Will remains after its publisher returns as v5.
+    let mut model = MbtHarness::new(0xB0B0_2026, vec![]);
+    for (publisher, topic, payload) in [
+        ("mbt-c0", "mbt/a/2", "will:1"),
+        ("mbt-c1", "mbt/a/1", "will:2"),
+        ("mbt-c1", "mbt/a", "seq:7"),
+        ("mbt-c2", "mbt/a/1", "will:3"),
+    ] {
+        model
+            .verify_publish_fanout(
+                publisher,
+                topic,
+                &Bytes::from(payload),
+                QoS::AtLeastOnce,
+                true,
+                &[],
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await;
+    }
+    let replay = |filter, id, no_local| {
+        model.retained_for_subscription(filter, id, no_local, QoS::AtMostOnce)
+    };
+    let expected = replay("mbt/#", "mbt-c0", true);
+    assert_eq!(
+        expected.into_keys().collect::<Vec<_>>(),
+        ["mbt/a", "mbt/a/1"]
+    );
+    assert!(replay("mbt/a/2", "mbt-c0", true).is_empty());
+    assert_eq!(replay("mbt/#", "mbt-c0", false).len(), 3);
+    // The publisher of a replaced entry has no bearing on its new owner's replay.
+    assert_eq!(
+        replay("mbt/a/1", "mbt-c1", true)["mbt/a/1"].0.payload,
+        "will:3"
+    );
+    assert!(replay("mbt/a/1", "mbt-c2", true).is_empty());
 }

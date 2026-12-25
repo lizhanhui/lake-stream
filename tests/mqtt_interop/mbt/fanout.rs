@@ -35,6 +35,7 @@ impl MbtHarness {
                 self.retained.insert(
                     topic.to_string(),
                     RetainedEntry {
+                        publisher_id: publisher_id.to_owned(),
                         payload: payload.clone(),
                         qos: pub_qos,
                         user_properties: user_properties.to_vec(),
