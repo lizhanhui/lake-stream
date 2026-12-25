@@ -1,4 +1,7 @@
-use crate::{LocalConfig, OpenMode, PartitionStore, ShardMetricsSnapshot, WalStorageClass};
+use crate::{
+    DEFAULT_RECEIPT_TTL_MS, LocalConfig, OpenMode, PartitionStore, ShardMetricsSnapshot,
+    WalStorageClass,
+};
 use partition_api::{
     control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
@@ -27,6 +30,10 @@ fn default_l0_flush_interval_secs() -> u64 {
     300
 }
 
+fn default_receipt_ttl_ms() -> u64 {
+    DEFAULT_RECEIPT_TTL_MS
+}
+
 /// Range identity, bounds, generation and object prefix come from PM, not broker TOML.
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +59,9 @@ pub struct HostConfig {
     /// Maximum ranges this host can serve (`0` = default 64).
     #[serde(default)]
     pub capacity_ranges: u32,
+    /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
+    #[serde(default = "default_receipt_ttl_ms")]
+    pub receipt_ttl_ms: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -153,6 +163,7 @@ impl HostConfig {
             max_in_flight: self.max_in_flight,
             keepalive_ms: self.keepalive_ms,
             storage_class: self.storage_class,
+            receipt_ttl_ms: self.receipt_ttl_ms,
         })
     }
 
@@ -521,7 +532,7 @@ impl Dispatch for PartitionServer {
                         return StaleCursorSnafu.fail();
                     }
                     store
-                        .scan_at(query, limit, cursor, read_time)
+                        .scan_at(query, limit, cursor.map(|c| *c), read_time)
                         .await
                         .map(|page| Response::Page(Box::new(page)))
                 }

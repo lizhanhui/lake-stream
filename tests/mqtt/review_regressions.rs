@@ -890,7 +890,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     b2.wait_will_removed("m11-orphan", id).await;
 
     // --- 2. MQTT-012 & MQTT-013: plain INSERT QoS 2 reserve + epoch fencing ---
-    let ep1 = store
+    let lease1 = store
         .acquire_session_lease(
             "m12-client",
             1,
@@ -901,10 +901,17 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             None,
         )
         .await
-        .unwrap()
-        .session_epoch;
+        .unwrap();
+    let (gen1, rev1, ep1) = (
+        lease1.generation,
+        lease1.root_revision,
+        lease1.session_epoch,
+    );
     assert_eq!(
-        store.reserve_qos2_in("m12-client", ep1, 7).await.unwrap(),
+        store
+            .reserve_qos2_in("m12-client", gen1, rev1, ep1, 7)
+            .await
+            .unwrap(),
         Qos2ReserveOutcome::Reserved
     );
     let committed_marker = InflightIn {
@@ -916,41 +923,68 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     };
     assert!(
         store
-            .commit_qos2_in("m12-client", ep1, 7, committed_marker)
+            .commit_qos2_in(
+                "m12-client",
+                gen1,
+                rev1,
+                ep1,
+                7,
+                StreamId(42),
+                99,
+                Qos2Stage::Completed,
+                None,
+            )
             .await
             .unwrap()
     );
     // Duplicate reserve returns AlreadyExists and does NOT zero (42, 99).
     assert_eq!(
-        store.reserve_qos2_in("m12-client", ep1, 7).await.unwrap(),
+        store
+            .reserve_qos2_in("m12-client", gen1, rev1, ep1, 7)
+            .await
+            .unwrap(),
         Qos2ReserveOutcome::AlreadyExists(committed_marker)
     );
     assert_eq!(
-        store.get_qos2_in("m12-client", 7).await.unwrap(),
+        store.get_qos2_in("m12-client", gen1, 7).await.unwrap(),
         Some(committed_marker)
     );
-    // If marker vanished while still at ep1, commit_qos2_in reconciles it.
+    // If marker vanished while still at (gen1, rev1), commit_qos2_in reconciles it.
     assert_eq!(
-        store.delete_qos2_in("m12-client", ep1, 7).await.unwrap(),
+        store
+            .delete_qos2_in("m12-client", gen1, rev1, 7)
+            .await
+            .unwrap(),
         Qos2DeleteOutcome::Deleted
     );
     assert!(
         store
-            .commit_qos2_in("m12-client", ep1, 7, committed_marker)
+            .commit_qos2_in(
+                "m12-client",
+                gen1,
+                rev1,
+                ep1,
+                7,
+                StreamId(42),
+                99,
+                Qos2Stage::Completed,
+                None,
+            )
             .await
             .unwrap()
     );
     assert_eq!(
-        store.get_qos2_in("m12-client", 7).await.unwrap(),
+        store.get_qos2_in("m12-client", gen1, 7).await.unwrap(),
         Some(committed_marker)
     );
 
-    // Seed cursor=10 and filter_floor=10 at ep1, then take over to ep2.
+    // Seed cursor=10 and filter_floor=10 at (gen1, rev1), then take over to ep2.
     assert!(
         store
             .persist_subscribe_batch(
                 "m12-client",
-                ep1,
+                gen1,
+                rev1,
                 &[(
                     "f/a".into(),
                     DurableSub {
@@ -962,34 +996,37 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                         subscribed_at_ms: 1_000,
                     }
                 )],
-                &[(StreamId(9), 10, 1_000)],
-                &[("f/a".into(), StreamId(9), 10, 1_000)],
+                &[(StreamId(9), 10)],
+                &[("f/a".into(), StreamId(9), 10)],
+                1_000,
             )
             .await
             .unwrap()
     );
-    // Filter floor uses GREATEST: writing 5 must not rewind 10.
+    // Filter floor is monotonic: writing 5 must not rewind 10.
     assert!(
         store
             .persist_subscribe_batch(
                 "m12-client",
-                ep1,
+                gen1,
+                rev1,
                 &[],
                 &[],
-                &[("f/a".into(), StreamId(9), 5, 1_001)],
+                &[("f/a".into(), StreamId(9), 5)],
+                1_001,
             )
             .await
             .unwrap()
     );
     assert_eq!(
         store
-            .get_filter_floor("m12-client", "f/a", StreamId(9))
+            .get_filter_floor("m12-client", gen1, "f/a", StreamId(9))
             .await
             .unwrap(),
         Some(10)
     );
 
-    let ep2 = store
+    let lease2 = store
         .acquire_session_lease(
             "m12-client",
             2,
@@ -1000,26 +1037,33 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             None,
         )
         .await
-        .unwrap()
-        .session_epoch;
+        .unwrap();
+    let (gen2, ep2) = (lease2.generation, lease2.session_epoch);
     assert_eq!(ep2, ep1 + 1);
+    assert_eq!(gen2, gen1);
 
-    // Every stale ep1 write MUST be rejected by epoch fence and leave ep2's rows intact!
+    // Every stale rev1 write MUST be rejected by KV Check(b"s") / SQL index fence and leave ep2 intact!
     assert!(
         !store
-            .upsert_cursors_monotonic("m12-client", ep1, &[(StreamId(9), 999)], 2_001)
+            .upsert_cursors_monotonic("m12-client", gen1, rev1, &[(StreamId(9), 999)], 2_001)
             .await
             .unwrap()
     );
     assert_eq!(
-        store.list_cursors("m12-client").await.unwrap(),
-        vec![(StreamId(9), 10)]
+        store
+            .list_cursors("m12-client", gen2)
+            .await
+            .unwrap()
+            .get(&StreamId(9))
+            .copied(),
+        Some(10)
     );
     assert!(
         !store
             .persist_subscribe_batch(
                 "m12-client",
-                ep1,
+                gen1,
+                rev1,
                 &[(
                     "stale/sub".into(),
                     DurableSub {
@@ -1033,25 +1077,31 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 )],
                 &[],
                 &[],
+                2_001,
             )
             .await
             .unwrap()
     );
     assert!(
         !store
-            .delete_subscriptions("m12-client", ep1, &["f/a".into()])
+            .delete_subscriptions("m12-client", gen1, rev1, &["f/a".into()])
             .await
             .unwrap()
     );
     assert_eq!(
-        store.list_subscriptions("m12-client").await.unwrap().len(),
+        store
+            .list_subscriptions("m12-client", gen2)
+            .await
+            .unwrap()
+            .len(),
         1
     );
     assert!(
         !store
             .upsert_inflight_out(
                 "m12-client",
-                ep1,
+                gen1,
+                rev1,
                 1,
                 &InflightOut {
                     step: InflightStep::PublishSent,
@@ -1060,7 +1110,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                     stream_id: None,
                     offset: 0,
                     topic: "t".into(),
-                    meta: Default::default(),
+                    metadata: Default::default(),
                     sub_ids: Vec::new(),
                     payload: Bytes::from_static(b"x"),
                 }
@@ -1070,27 +1120,43 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     );
     assert!(
         !store
-            .delete_inflight_out("m12-client", ep1, 1)
+            .delete_inflight_out("m12-client", gen1, rev1, 1)
             .await
             .unwrap()
     );
     assert!(
         !store
-            .upsert_share_cursor("m12-client", ep1, "g", "f/#", StreamId(9), 999, 2_001)
+            .upsert_share_cursor(
+                "m12-client",
+                gen1,
+                rev1,
+                ep1,
+                "g",
+                "f/#",
+                StreamId(9),
+                999,
+                2_001
+            )
             .await
             .unwrap()
     );
     assert_eq!(
-        store.reserve_qos2_in("m12-client", ep1, 8).await.unwrap(),
+        store
+            .reserve_qos2_in("m12-client", gen1, rev1, ep1, 8)
+            .await
+            .unwrap(),
         Qos2ReserveOutcome::EpochMismatch
     );
     assert_eq!(
-        store.delete_qos2_in("m12-client", ep1, 7).await.unwrap(),
+        store
+            .delete_qos2_in("m12-client", gen1, rev1, 7)
+            .await
+            .unwrap(),
         Qos2DeleteOutcome::EpochMismatch
     );
     // ep2's marker for packet 7 is still present!
     assert_eq!(
-        store.get_qos2_in("m12-client", 7).await.unwrap(),
+        store.get_qos2_in("m12-client", gen2, 7).await.unwrap(),
         Some(committed_marker)
     );
 

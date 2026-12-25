@@ -401,6 +401,7 @@ async fn main() {
             storage_class: params.storage_class,
             failure_domain: String::new(),
             capacity_ranges: 0,
+            receipt_ttl_ms: 0,
         };
         let ps = Arc::new(PartitionServer::new(64).unwrap());
         let session = Uuid::new_v4();

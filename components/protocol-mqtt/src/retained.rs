@@ -66,7 +66,7 @@ const WAL_ROW_OVERHEAD: usize = 26;
 const WAL_VALUE_HEADER: usize = 17;
 const WAL_REVISION_KEY_LEN: usize = 2;
 const WAL_REVISION_VAL_LEN: usize = 8;
-const WAL_RECEIPT_VAL_LEN: usize = 40;
+const WAL_RECEIPT_VAL_LEN: usize = 48;
 const WAL_KEY_FIXED_PREFIX: usize = 8; // version (1) + tag (1) + table (4) + ns (2)
 const WAL_KEY_GROUP_TERM: usize = 2; // 0x00 0x00
 const WAL_RECEIPT_ID_LEN: usize = 16;
@@ -1136,7 +1136,7 @@ mod tests {
                     cursor,
                     ..
                 } => store
-                    .scan(query, limit, cursor.map(Cursor::Local))
+                    .scan(query, limit, cursor.map(|c| Cursor::Local(*c)))
                     .await
                     .map(|p| Response::Page(Box::new(p))),
             }

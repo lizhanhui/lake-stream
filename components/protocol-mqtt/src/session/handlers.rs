@@ -21,8 +21,8 @@ use crate::codec::{
 };
 use crate::retained::{ApplyIntentOutcome, RetainedIntent};
 use crate::store::{
-    CloseDecision, DurableSub, InflightIn, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES,
-    MAX_TOPIC_BYTES, Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
+    CloseDecision, DurableSub, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES,
+    Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
@@ -431,7 +431,13 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     // send success `PUBREC` once both stream and retained effects are durable.
                     let (rc, reason_str) = match rt
                         .store
-                        .reserve_qos2_in(&state.client_id, state.session_epoch, pid)
+                        .reserve_qos2_in(
+                            &state.client_id,
+                            state.generation,
+                            state.lease_rev,
+                            state.session_epoch,
+                            pid,
+                        )
                         .await
                     {
                         Err(e) => {
@@ -490,7 +496,12 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             } else {
                                 match rt
                                     .store
-                                    .complete_qos2_in(&state.client_id, state.session_epoch, pid)
+                                    .complete_qos2_in(
+                                        &state.client_id,
+                                        state.generation,
+                                        state.lease_rev,
+                                        pid,
+                                    )
                                     .await
                                 {
                                     Ok(true) => {
@@ -530,20 +541,18 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                         outcome.canonical_stream_id.unwrap_or(StreamId(0));
                                     let offset = outcome.canonical_offset.unwrap_or(0);
                                     if !p.retain {
-                                        let final_marker = InflightIn {
-                                            stream_id,
-                                            offset,
-                                            session_epoch: state.session_epoch,
-                                            stage: Qos2Stage::Completed,
-                                            retain_intent: None,
-                                        };
                                         match rt
                                             .store
                                             .commit_qos2_in(
                                                 &state.client_id,
+                                                state.generation,
+                                                state.lease_rev,
                                                 state.session_epoch,
                                                 pid,
-                                                final_marker,
+                                                stream_id,
+                                                offset,
+                                                Qos2Stage::Completed,
+                                                None,
                                             )
                                             .await
                                         {
@@ -578,20 +587,18 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                             Ok(i) => (Some(i), None),
                                             Err(e) => (None, Some(e)),
                                         };
-                                        let published_marker = InflightIn {
-                                            stream_id,
-                                            offset,
-                                            session_epoch: state.session_epoch,
-                                            stage: Qos2Stage::Published,
-                                            retain_intent: prepared_intent,
-                                        };
                                         match rt
                                             .store
                                             .commit_qos2_in(
                                                 &state.client_id,
+                                                state.generation,
+                                                state.lease_rev,
                                                 state.session_epoch,
                                                 pid,
-                                                published_marker,
+                                                stream_id,
+                                                offset,
+                                                Qos2Stage::Published,
+                                                prepared_intent,
                                             )
                                             .await
                                         {
@@ -664,7 +671,12 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                     // Roll back pending dedup marker because append did not succeed.
                                     let _ = rt
                                         .store
-                                        .delete_qos2_in(&state.client_id, state.session_epoch, pid)
+                                        .delete_qos2_in(
+                                            &state.client_id,
+                                            state.generation,
+                                            state.lease_rev,
+                                            pid,
+                                        )
                                         .await;
                                     warn!("mqtt QoS 2 publish failed: {e}");
                                     (
@@ -697,14 +709,18 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubAck(a) => {
-            complete_outbound_ack(rt, state, a.packet_id).await;
+            if !complete_outbound_ack(rt, state, a.packet_id).await {
+                return InboundAction::CloseAbrupt;
+            }
             InboundAction::Continue
         }
         Packet::PubRec(a) => {
             // MQTT 5.0 §3.5.4, §4.9, [MQTT-4.8.2-6]: On PUBREC Reason Code >= 0x80, do NOT send
             // PUBREL; immediately release inflight packet ID & send quota and discard the message.
             if state.version == ProtocolVersion::V5 && a.reason_code >= 0x80 {
-                complete_outbound_ack(rt, state, a.packet_id).await;
+                if !complete_outbound_ack(rt, state, a.packet_id).await {
+                    return InboundAction::CloseAbrupt;
+                }
                 return InboundAction::Continue;
             }
             if let Some(inf) = state.inflight_out.get_mut(&a.packet_id) {
@@ -713,9 +729,10 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     rt.store
                         .upsert_inflight_out(
                             &state.client_id,
-                            state.session_epoch,
+                            state.generation,
+                            state.lease_rev,
                             a.packet_id,
-                            inf
+                            inf,
                         )
                         .await,
                     Ok(false)
@@ -743,7 +760,12 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             state.inbound_qos2_inflight.remove(&a.packet_id);
             let existed = match rt
                 .store
-                .delete_qos2_in(&state.client_id, state.session_epoch, a.packet_id)
+                .delete_qos2_in(
+                    &state.client_id,
+                    state.generation,
+                    state.lease_rev,
+                    a.packet_id,
+                )
                 .await
             {
                 Ok(Qos2DeleteOutcome::Deleted) => true,
@@ -777,7 +799,9 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::PubComp(a) => {
-            complete_outbound_ack(rt, state, a.packet_id).await;
+            if !complete_outbound_ack(rt, state, a.packet_id).await {
+                return InboundAction::CloseAbrupt;
+            }
             InboundAction::Continue
         }
         Packet::Subscribe(sub_pkt) => {
@@ -787,13 +811,10 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             }
         }
         Packet::Unsubscribe(unsub_pkt) => {
-            if handle_unsubscribe(rt, state, writer, unsub_pkt)
-                .await
-                .is_err()
-            {
-                return InboundAction::CloseAbrupt;
+            match handle_unsubscribe(rt, state, writer, unsub_pkt).await {
+                Ok(action) => action,
+                Err(_) => InboundAction::CloseAbrupt,
             }
-            InboundAction::Continue
         }
         // [MQTT-3.1.0-2] & §4.13.1: Second CONNECT or server-only packets from client -> Protocol Error.
         _ => InboundAction::DisconnectWithError {
@@ -904,15 +925,44 @@ async fn handle_reauth<W: AsyncWrite + Unpin>(
     }
 }
 
-async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packet_id: u16) {
+/// Returns `false` if KV `delete_inflight_out` detected session supersession (`EpochMismatch`).
+/// Layer 1 (KV `delete_inflight_out`) ALWAYS executes BEFORE Layer 2 (SQL `upsert_share_cursor`).
+async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packet_id: u16) -> bool {
     let was_shared = state.inflight_share_meta.remove(&packet_id);
     let is_shared = was_shared.is_some();
+    let Some(inf) = state.inflight_out.remove(&packet_id) else {
+        return true;
+    };
+    if state.session_expiry_secs > 0 || is_shared {
+        match rt
+            .store
+            .delete_inflight_out(
+                &state.client_id,
+                state.generation,
+                state.lease_rev,
+                packet_id,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(e) => {
+                warn!(
+                    "failed to delete MQTT inflight {packet_id} for '{}': {e}",
+                    state.client_id
+                );
+                return true;
+            }
+        }
+    }
     if let Some((group, filter, sid, off)) = was_shared {
         let now_ms = unix_now_ms();
-        let _ = rt
+        match rt
             .store
             .upsert_share_cursor(
                 &state.client_id,
+                state.generation,
+                state.lease_rev,
                 state.session_epoch,
                 &group,
                 &filter,
@@ -920,21 +970,19 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
                 off + 1,
                 now_ms,
             )
-            .await;
-    }
-    if let Some(inf) = state.inflight_out.remove(&packet_id) {
-        let still_owner = rt
-            .store
-            .delete_inflight_out(&state.client_id, state.session_epoch, packet_id)
             .await
-            .unwrap_or(true);
-        if still_owner
-            && !is_shared
-            && let Some(sid) = inf.stream_id
         {
-            record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+            Ok(false) => return false,
+            Ok(true) => {}
+            Err(e) => warn!(
+                "failed to advance MQTT share cursor for '{}': {e}",
+                state.client_id
+            ),
         }
+    } else if let Some(sid) = inf.stream_id {
+        record_cursor_advance(rt, state, sid, inf.offset + 1).await;
     }
+    true
 }
 
 async fn handle_subscribe<W: AsyncWrite + Unpin>(
@@ -993,8 +1041,8 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
     let mut immediate_retained = Vec::new();
     let mut retained_stream_jobs: Vec<RetainedStreamJob> = Vec::new();
     let mut persist_subs: Vec<(String, DurableSub)> = Vec::new();
-    let mut persist_cursors: Vec<(StreamId, u64, u64)> = Vec::new();
-    let mut persist_filter_floors: Vec<(String, StreamId, u64, u64)> = Vec::new();
+    let mut persist_cursors: Vec<(StreamId, u64)> = Vec::new();
+    let mut persist_filter_floors: Vec<(String, StreamId, u64)> = Vec::new();
 
     for f in pkt.filters {
         // MQTT-015: Reject overlong topic filter or share group before touching SQL.
@@ -1146,18 +1194,13 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                     let already_tracked = state.known_cursors.contains_key(&sid)
                         || rt
                             .store
-                            .has_cursor(&state.client_id, sid)
+                            .has_cursor(&state.client_id, state.generation, sid)
                             .await
                             .unwrap_or(false);
                     if let Ok((_, hwm)) = rt.ctx.log_manager.partition_bounds(sid).await {
                         let initial_off = hwm.max(0) as u64;
                         if already_tracked {
-                            persist_filter_floors.push((
-                                f.filter.clone(),
-                                sid,
-                                initial_off,
-                                now_ms,
-                            ));
+                            persist_filter_floors.push((f.filter.clone(), sid, initial_off));
                         } else {
                             state.known_cursors.insert(sid, initial_off);
                             state
@@ -1165,7 +1208,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                                 .entry(sid)
                                 .or_default()
                                 .set_floor(initial_off);
-                            persist_cursors.push((sid, initial_off, now_ms));
+                            persist_cursors.push((sid, initial_off));
                         }
                     }
                 }
@@ -1231,16 +1274,42 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
 
     if !persist_subs.is_empty() || !persist_cursors.is_empty() || !persist_filter_floors.is_empty()
     {
-        let _ = rt
+        match rt
             .store
             .persist_subscribe_batch(
                 &state.client_id,
-                state.session_epoch,
+                state.generation,
+                state.lease_rev,
                 &persist_subs,
                 &persist_cursors,
                 &persist_filter_floors,
+                now_ms,
             )
-            .await;
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(InboundAction::CloseAbrupt),
+            Err(e) => {
+                warn!(
+                    "failed to persist MQTT subscribe batch for '{}': {e}",
+                    state.client_id
+                );
+                for (filter, _) in &persist_subs {
+                    rt.active_sessions
+                        .if_current(&state.client_id, state.socket, || {
+                            rt.local_subs.unsubscribe(&state.client_id, filter)
+                        });
+                    state.known_filters.remove(filter);
+                }
+                for rc in &mut reason_codes {
+                    if *rc < 0x80 {
+                        *rc = reason::UNSPECIFIED_ERROR;
+                    }
+                }
+                immediate_retained.clear();
+                retained_stream_jobs.clear();
+            }
+        }
     }
 
     let suback_reason_string = if reason_codes.iter().any(|&rc| rc >= 0x80) {
@@ -1285,7 +1354,7 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
     state: &mut SessionState,
     writer: &mut W,
     pkt: UnsubscribePacket,
-) -> Result<(), std::io::Error> {
+) -> Result<InboundAction, std::io::Error> {
     let mut reason_codes = Vec::with_capacity(pkt.filters.len());
     let mut deleted_filters = Vec::new();
     for f in pkt.filters {
@@ -1311,11 +1380,26 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
             reason_codes.push(reason::NO_SUBSCRIPTION_EXISTED);
         }
     }
-    if !deleted_filters.is_empty() {
-        let _ = rt
+    if !deleted_filters.is_empty() && state.session_expiry_secs > 0 {
+        match rt
             .store
-            .delete_subscriptions(&state.client_id, state.session_epoch, &deleted_filters)
-            .await;
+            .delete_subscriptions(
+                &state.client_id,
+                state.generation,
+                state.lease_rev,
+                &deleted_filters,
+            )
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return Ok(InboundAction::CloseAbrupt),
+            Err(e) => {
+                warn!(
+                    "failed to persist MQTT unsubscribe for '{}': {e}",
+                    state.client_id
+                );
+            }
+        }
     }
     send_session_packet(
         writer,
@@ -1327,7 +1411,7 @@ async fn handle_unsubscribe<W: AsyncWrite + Unpin>(
         }),
     )
     .await?;
-    Ok(())
+    Ok(InboundAction::Continue)
 }
 
 pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
@@ -1409,15 +1493,36 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
                 .flatten(),
             offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
             topic: delivery.topic,
-            meta: delivery.meta,
+            metadata: delivery.meta,
             sub_ids: delivery.sub_ids,
             payload: delivery.payload,
         };
         if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
-            let _ = rt
+            match rt
                 .store
-                .upsert_inflight_out(&state.client_id, state.session_epoch, pid, &inf)
-                .await;
+                .upsert_inflight_out(
+                    &state.client_id,
+                    state.generation,
+                    state.lease_rev,
+                    pid,
+                    &inf,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "MQTT session superseded during inflight persist",
+                    ));
+                }
+                Err(e) => {
+                    warn!(
+                        "failed to persist MQTT inflight {pid} for '{}': {e}",
+                        state.client_id
+                    );
+                }
+            }
         }
         if let (Some((group, filter)), Some((sid, off))) =
             (delivery.share_group, delivery.stream_origin)
@@ -1477,7 +1582,13 @@ async fn complete_qos2_retained(
             };
             match rt
                 .store
-                .update_qos2_retain_intent(&state.client_id, state.session_epoch, pid, fresh)
+                .update_qos2_retain_intent(
+                    &state.client_id,
+                    state.generation,
+                    state.lease_rev,
+                    pid,
+                    fresh,
+                )
                 .await
             {
                 Ok(true) => fresh,
@@ -1521,7 +1632,13 @@ async fn complete_qos2_retained(
                 };
                 match rt
                     .store
-                    .update_qos2_retain_intent(&state.client_id, state.session_epoch, pid, next)
+                    .update_qos2_retain_intent(
+                        &state.client_id,
+                        state.generation,
+                        state.lease_rev,
+                        pid,
+                        next,
+                    )
                     .await
                 {
                     Ok(true) => intent = next,
@@ -1545,7 +1662,7 @@ async fn complete_qos2_retained(
 
     match rt
         .store
-        .complete_qos2_in(&state.client_id, state.session_epoch, pid)
+        .complete_qos2_in(&state.client_id, state.generation, state.lease_rev, pid)
         .await
     {
         Ok(true) => Qos2RetainedResult::Completed,

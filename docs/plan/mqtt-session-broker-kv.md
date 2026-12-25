@@ -1,6 +1,6 @@
 # MQTT Session State on broker-kv (M6a)
 
-**Status: implementation plan (grounded in `cursor/will-integration-fe03` at `3259011`).**
+**Status: implemented on `feat/migrate-session` (Phases 0–4 complete; Phase 5 unit/integration/MBT gates verified; release benchmarks W1–W6 and full Paho interop pending sign-off).**
 M6a relocates all per-`ClientID` MQTT session state—session root (`broker_mqtt_session`),
 subscriptions (`broker_mqtt_subscription`), stream ACK cursors (`broker_mqtt_cursor`),
 per-filter offset floors (`broker_mqtt_filter_floor`), outbound QoS 1/2 inflight records
@@ -71,9 +71,9 @@ fields, helpers, and codecs spell out `metadata` consistently (matching commit `
 | **Partition layer M1–M5 + Automatic PS Failover** | **Existing (shipped)** | [`partition-api`](../../components/partition-api/src/lib.rs), [`partition-server`](../../components/partition-server/src/store.rs), [`broker-kv`](../../components/broker-kv/src/router.rs), [`partition-manager`](../../components/partition-manager/README.md). Atomic `write_batch` within one `(TableId, Namespace, PartitionKey)`, group-commit actor, `DurabilityLevel::Remote` reads, `Condition::{Any, Absent, Revision(u64)}`, `Scan::{Prefix, Range, Rows}`, `MAX_KEYS = 1024`, `MAX_WAL_FRAME_BYTES = 1 MiB`, `4 MiB` multi-get/scan page response cap, `MAX_COMPONENT_BYTES = 16 KiB`, per-group SHA-256 idempotency receipts (`b'I'` key space), automatic PS failover (`managed_failover = true`, `writer_token` two-store fencing per [`automatic-ps-failover.md`](automatic-ps-failover.md)). |
 | **M4 Retained messages** | **Existing (shipped)** | [`RetainedStore`](../../components/protocol-mqtt/src/retained.rs) in `TableId(mqtt_retained_table_id)`, `NS_NORMAL = 1`, `NS_SYSTEM = 2`, `PartitionKey = topic bytes`, `RowKey = b"r"` (value) and `b"v"` (permanent generation guard), `RetainedIntent`, streaming wildcard delivery, No Local by original publisher ClientID. |
 | **Will bodies & dispatch progress** | **Existing (shipped)** | [`WillStore`](../../components/protocol-mqtt/src/will_store.rs) in `NS_WILL = 3`, `PartitionKey = exact ClientID bytes`, `RowKey = b"b" \|\| will_id[16]` and `b"p" \|\| will_id[16]`. [`WillCoordinator`](../../components/protocol-mqtt/src/will.rs) (`Pending → Prepared → Routed → Done`), [`will/recovery.rs`](../../components/protocol-mqtt/src/will/recovery.rs), [`BrokerRegistry`](../../components/broker-core/src/cluster.rs) (`broker_node`, `broker_incarnation_death`, `registration_deadline()`, `confirm_dead`, `owner_death_ms`), `serve_until_fenced`, `ClockSample`, `OfflineReplay`, `unresolved_qos2`. |
-| **Session root & 5 child tables** | **Existing in SQL; Proposed KV in M6a** | Currently in `broker_mqtt_{session,subscription,cursor,filter_floor,inflight,qos2_in}` (`V1__broker_initial_schema.sql`). M6a moves all six plus Will lifecycle decisions into `NS_SESSION = 4` (`PartitionKey = exact ClientID bytes`) and removes the 6 SQL tables in place. |
-| **KV Engine Prerequisites P1 & P2** | **Proposed prerequisite for M6a** | **P1a:** Read-only `Mutation::check(key, condition)` in `partition-api` / `partition-server` / `partition.fbs` (fences child writes on session root revision without rewriting the root). **P1b:** `Scan::RowRange { partition, start, end }` in `partition-api` / `ordered.rs` / `partition.fbs` (prevents `StaleCursor` livelock on paginated per-ClientID child scans). **P2:** Bounded receipt retention TTL (`receipt_ttl_ms`) in `PartitionStore` so high-TPS MQTT session writes do not accumulate unbounded permanent receipts. |
-| **SQL Discovery & Purge Tables (P3)** | **Proposed for M6a** | Add `broker_mqtt_session_index` and `broker_mqtt_purge_work`; add `owner_broker_id`, `owner_incarnation_id`, and `kv_revision` to `broker_mqtt_will_work`; update `gc_incarnation_deaths` in [`cluster.rs`](../../components/broker-core/src/cluster.rs). |
+| **Session root & 5 child tables** | **Implemented on `feat/migrate-session`** | Removed `broker_mqtt_{session,subscription,cursor,filter_floor,inflight,qos2_in}` in place from `V1__broker_initial_schema.sql`; relocated all six plus Will lifecycle decisions into `NS_SESSION = 4` ([`session_store.rs`](../../components/protocol-mqtt/src/session_store.rs), [`store/sessions.rs`](../../components/protocol-mqtt/src/store/sessions.rs), [`store.rs`](../../components/protocol-mqtt/src/store.rs)). |
+| **KV Engine Prerequisites P1 & P2** | **Implemented on `feat/migrate-session`** | **P1a:** Read-only `Mutation::check(key, condition)` (`MutationAction::Check`) in `partition-api` / `partition-server` / `partition.fbs`. **P1b:** `Scan::RowRange { partition, start, end }` in `partition-api` / `ordered.rs` / `partition.fbs` (with boxed `Operation::Scan::cursor`). **P2:** Bounded receipt retention TTL (`receipt_ttl_ms`, 48-byte `[digest: 32][revision: 8][expires_at_ms: 8]` written with SlateDB `Ttl::ExpireAfterMillis` + read-time expiry enforcement) in `PartitionStore`. |
+| **SQL Discovery & Purge Tables (P3)** | **Implemented on `feat/migrate-session`** | Added `broker_mqtt_session_index` and `broker_mqtt_purge_work`; added `owner_broker_id`, `owner_incarnation_id`, and `kv_revision` (+ `idx_will_staging_owner`) to `broker_mqtt_will_work`; updated `gc_incarnation_deaths` in [`cluster.rs`](../../components/broker-core/src/cluster.rs). |
 | **Shared-subscription cursors (`broker_mqtt_share_cursor`)** | **Deferred to M6b (fenced in M6a)** | Table remains in SQL during M6a. M6a replaces its `broker_mqtt_session FOR UPDATE` lock with a two-layer fence (KV root/inflight authority + SQL `broker_mqtt_session_index FOR UPDATE` on `(kv_revision, session_epoch, generation, socket, connected = 1)`). M6b will relocate shared cursors to `NS_SHARE_CURSOR = 5` keyed by `(share_group, topic_filter)` with shared-group ownership tokens. |
 | **Tier-2 broker routing (`broker_sub_route`, `broker_shared_sub_route`), ATG, bindings, catalog, Kafka groups** | **Out of scope for M6a** | Remain in MySQL/OceanBase per [`partition-layer.md`](partition-layer.md) §1 and §5 (Kafka groups are M7). |
 | **Online range split/merge & external blob offload (> 1 MiB retained)** | **Deferred (later design)** | Static range boundaries with whole-range movement (`RangeBalancer`) remain the model for M6a. Oversized outbound QoS 1/2 inflight payloads (`~980 KiB ..= mqtt_max_packet_bytes`) are handled within the same `ClientID` group via bounded `512 KiB` chunk rows (`K`), avoiding external blob GC. |
@@ -409,9 +409,11 @@ Each must land before the M6a MQTT session cutover begins.
 - **Change:**
   1. Add `receipt_ttl_ms: u64` to `HostConfig` and `LocalConfig` (default `3_600_000` ms = 1 hour,
      minimum `60_000` ms, well above `PartitionConfig::timeout_ms * max_retries`).
-  2. Write receipts in `run_group_commit_loop` using SlateDB native put TTL
-     (`PutOptions { ttl: Ttl::ExpireAfter(receipt_ttl_ms) }`) so SlateDB compaction reclaims old
-     receipts automatically without extra WAL deletes.
+  2. Write 48-byte receipts (`[digest: 32][revision: 8][expires_at_ms: 8]`) in `run_group_commit_loop`
+     using SlateDB native put TTL (`PutOptions { ttl: Ttl::ExpireAfterMillis(receipt_ttl_ms) }`)
+     so SlateDB compaction reclaims old receipts automatically while step 1 also enforces
+     deterministic `expires_at_ms <= now` expiry on read. (`WAL_RECEIPT_VAL_LEN = 48` is mirrored
+     across `partition-server/src/codec.rs`, `retained.rs`, and `session_store.rs`.)
   3. **Safety verification for `RetainedIntent` (M4 & Wills):** If a delayed Will or QoS 2
      `RetainedIntent` retries **after** its `op_id` receipt expires (> 1 hour outage), the
      permanent topic generation guard `b"v"` (`NS_NORMAL`/`NS_SYSTEM`, no TTL) already advanced
@@ -978,10 +980,11 @@ redirect-only controller never blocks MQTT progress:
   To guarantee a stalled `CONNECT` can never arrive *after* an `Aborted` tombstone is removed:
   - `CONNECT` enforces a local `staging_deadline = reserve_start + 25s` (strictly `< STAGING_TIMEOUT_MS = 30s`)
     and aborts before submitting the KV activation batch if elapsed.
-  - `WorkState::Cleanup` deletes `NS_WILL` (`b`/`p`) immediately, then holds the tiny 26-byte
+  - `WorkState::Cleanup` deletes `NS_WILL` (`b`/`p`) and removes the SQL `broker_mqtt_will_work`
+    row immediately (keeping SQL backlog clean), while retaining the tiny 26-byte
     `WillDecision::Aborted` tombstone in `NS_SESSION` until `now_ms >= aborted_at_ms + 60_000`
-    (grace period exceeding `CONNECT_HANDSHAKE_TIMEOUT + STAGING_TIMEOUT_MS`) before deleting
-    `b"w" || will_id` and removing the SQL work row.
+    (grace period exceeding `CONNECT_HANDSHAKE_TIMEOUT + STAGING_TIMEOUT_MS`), at which point
+    `audit_sessions` (or `WorkState::Cleanup` if already past grace) deletes `b"w" || will_id`.
 
 ### 10.5 Capacity, memory, and operational limits
 
@@ -1214,7 +1217,7 @@ flowchart LR
     P0 --> P1 --> P2 --> P3 --> P4 --> P5
 ```
 
-### Phase 0 — Partition Engine Prerequisites (`P1a`, `P1b`, `P2`)
+### Phase 0 — Partition Engine Prerequisites (`P1a`, `P1b`, `P2`) ✅ Implemented
 - **Files:** [`components/partition-api/src/lib.rs`](../../components/partition-api/src/lib.rs),
   [`components/partition-api/src/ordered.rs`](../../components/partition-api/src/ordered.rs),
   [`components/partition-api/flatbuffers/partition.fbs`](../../components/partition-api/flatbuffers/partition.fbs),
@@ -1233,7 +1236,7 @@ flowchart LR
   including reference-model tests for `Check` conflicts at index 0 vs >= 1, `Scan::RowRange`
   restarts across concurrent writes, and receipt TTL expiration.
 
-### Phase 1 — V1 Schema (`P3`), Table Coverage (`P4`), and `SessionStore` Foundation
+### Phase 1 — V1 Schema (`P3`), Table Coverage (`P4`), and `SessionStore` Foundation ✅ Implemented
 - **Files:** [`components/broker-core/migrations/V1__broker_initial_schema.sql`](../../components/broker-core/migrations/V1__broker_initial_schema.sql),
   [`components/broker-core/src/cluster.rs`](../../components/broker-core/src/cluster.rs) (`gc_incarnation_deaths`),
   [`components/broker-core/src/config.rs`](../../components/broker-core/src/config.rs),
@@ -1253,7 +1256,7 @@ flowchart LR
   frame boundary tests against in-memory `PartitionStore` (including `0x00` escaped keys),
   `Scan::RowRange` `StaleCursor` restart, and `covers_mqtt_objects` for `NS 1..=4`.
 
-### Phase 2 — KV Session Lease Lifecycle, `ActiveSessions`, and Will Authority Cutover
+### Phase 2 — KV Session Lease Lifecycle, `ActiveSessions`, and Will Authority Cutover ✅ Implemented
 - **Files:** [`components/protocol-mqtt/src/store/sessions.rs`](../../components/protocol-mqtt/src/store/sessions.rs),
   [`components/protocol-mqtt/src/store/decisions.rs`](../../components/protocol-mqtt/src/store/decisions.rs),
   [`components/protocol-mqtt/src/will_work.rs`](../../components/protocol-mqtt/src/will_work.rs),
@@ -1274,7 +1277,7 @@ flowchart LR
   `Aborted` race, dead-owner takeover, lost-reply `UnknownOutcome` idempotency, lock-free
   registration race).
 
-### Phase 3 — Child-State Operations, Large Inflight Chunking, and `share_cursor` Fence
+### Phase 3 — Child-State Operations, Large Inflight Chunking, and `share_cursor` Fence ✅ Implemented
 - **Files:** [`components/protocol-mqtt/src/store.rs`](../../components/protocol-mqtt/src/store.rs),
   [`components/protocol-mqtt/src/session/handlers.rs`](../../components/protocol-mqtt/src/session/handlers.rs),
   [`components/protocol-mqtt/src/session/lifecycle.rs`](../../components/protocol-mqtt/src/session/lifecycle.rs).
@@ -1295,7 +1298,7 @@ flowchart LR
   reordered retries, large chunked inflight round-trip & partial-write crash recovery, QoS 2
   3-stage & `PUBREL` `Deleted`/`NotFound`/`EpochMismatch`, and `upsert_share_cursor` fencing.
 
-### Phase 4 — SQL Discovery Reconciliation, Bounded Generation Purge, and `NS_SESSION` Audit
+### Phase 4 — SQL Discovery Reconciliation, Bounded Generation Purge, and `NS_SESSION` Audit ✅ Implemented
 - **Files:** [`components/protocol-mqtt/src/will/recovery.rs`](../../components/protocol-mqtt/src/will/recovery.rs),
   [`components/protocol-mqtt/src/will.rs`](../../components/protocol-mqtt/src/will.rs),
   [`components/protocol-mqtt/src/server.rs`](../../components/protocol-mqtt/src/server.rs).
@@ -1310,19 +1313,12 @@ flowchart LR
 - **Exit gate:** Multi-page (> 256 rows) expiry, dead-owner, Will, and purge (> 5,000 child rows)
   sweeps drain cleanly to zero residual SQL/KV rows after quiescence.
 
-### Phase 5 — Fault Injection, Interop, Benchmarks, Observability, and Cutover Gate
-- **Files:** [`components/broker-core/src/metrics.rs`](../../components/broker-core/src/metrics.rs),
-  [`tests/mqtt/helpers.rs`](../../tests/mqtt/helpers.rs),
-  [`tests/mqtt/spec_conformance.rs`](../../tests/mqtt/spec_conformance.rs),
-  [`tests/mqtt/will_semantics.rs`](../../tests/mqtt/will_semantics.rs),
-  [`tests/mqtt/review_regressions.rs`](../../tests/mqtt/review_regressions.rs),
-  [`tests/mqtt/unified_and_failover.rs`](../../tests/mqtt/unified_and_failover.rs),
-  [`tests/mqtt/retained_kv.rs`](../../tests/mqtt/retained_kv.rs),
-  [`tests/mqtt/partition_qualification.rs`](../../tests/mqtt/partition_qualification.rs),
-  [`tests/mqtt_interop.rs`](../../tests/mqtt_interop.rs),
-  [`examples/mqtt_retained_bench.rs`](../../examples/mqtt_retained_bench.rs) (plus new `examples/mqtt_session_bench.rs`),
-  docs ([`partition-layer.md`](partition-layer.md), [`mqtt-testing.md`](mqtt-testing.md), `docs/design.md`).
-- **Deliverables:** Add Prometheus metrics (§15.3), update SQL-direct test assertions (`broker_mqtt_session` -> KV `SessionStore` / `broker_mqtt_session_index`), run full fault/interop/qualification/benchmark suite, and record sign-off measurements.
+### Phase 5 — Fault Injection, Interop, Benchmarks, Observability, and Cutover Gate (In Progress — Metrics & Test Suite Verified)
+- **Implemented & Verified:**
+  - Prometheus `lake_broker_mqtt_session_*` counters & `purge_backlog` gauge in [`components/broker-core/src/metrics.rs`](../../components/broker-core/src/metrics.rs).
+  - Updated all existing MQTT integration tests (`tests/mqtt/{retained_kv,review_regressions,unified_and_failover,will_semantics}.rs`, `tests/support/mod.rs`, `components/broker-core/src/cluster.rs`, `examples/mqtt_retained_bench.rs`) and added [`tests/mqtt/session_kv.rs`](../../tests/mqtt/session_kv.rs) covering 600+ child O(1) Clean Start + bounded background purge, 2.2 MiB chunked outbound QoS 1 inflight cross-broker redelivery & chunk cleanup, `WillDecision::Aborted` staging mutual exclusion, two-layer SQL `broker_mqtt_share_cursor` fencing, and Prometheus metric export.
+  - Verified: `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, unit tests (`partition-api` 10/10, `partition-server` 16/16, `broker-kv` 1/1, `protocol-mqtt` 48/48), full `--test mqtt` suite (**43/43**), and `--test mqtt_interop rust_mbt_multi_broker_cluster -- --ignored` (**3/3 seeds × 50 steps**).
+- **Remaining before production cutover sign-off:** Run full Eclipse Paho v3.1.1 / v5.0 interop suites, execute release benchmarks W1–W6 (§15.2) with `examples/mqtt_session_bench.rs`, and update top-level architecture docs (`docs/design.md`, `docs/plan/partition-layer.md`, `docs/plan/mqtt-testing.md`).
 
 ---
 

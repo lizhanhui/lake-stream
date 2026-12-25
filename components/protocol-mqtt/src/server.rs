@@ -18,6 +18,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::retained::RetainedStore;
 use crate::session::{ActiveSessions, MqttRuntime, serve_mqtt_connection, serve_mqtt_stream};
+use crate::session_store::SessionStore;
 use crate::store::MqttStateStore;
 use crate::sub_trie::LocalSubTrie;
 use crate::sys_topics::spawn_sys_topic_publisher;
@@ -120,7 +121,8 @@ impl MqttServer {
         let drain_notify = Arc::new(Notify::new());
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
-        let store = MqttStateStore::new(&ctx.store);
+        let sessions = SessionStore::from_context(&ctx).await?;
+        let store = MqttStateStore::new(&ctx.store, sessions).with_metrics(ctx.metrics.clone());
         let local_subs = LocalSubTrie::new(ctx.clone());
         let wills = WillStore::from_context(&ctx).await?;
         let retained = RetainedStore::from_context(&ctx)?;

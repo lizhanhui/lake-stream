@@ -41,7 +41,7 @@ pub enum Operation {
     Scan {
         query: Query,
         limit: PageLimit,
-        cursor: Option<LocalCursor>,
+        cursor: Option<Box<LocalCursor>>,
         read_time: u64,
     },
 }
@@ -289,12 +289,12 @@ mod tests {
             deadline_ms: 123_456,
             op: Operation::Write {
                 id: Uuid::new_v4(),
-                ops: vec![Mutation {
-                    key: key.clone(),
-                    condition: Condition::Revision(5),
-                    value: Some(Bytes::from_static(&[0, 1, 2, 255, 254])),
-                    expires_at_ms: Some(999_999),
-                }],
+                ops: vec![
+                    Mutation::check(key.clone(), Condition::Absent),
+                    Mutation::put(key.clone(), Bytes::from_static(&[0, 1, 2, 255, 254]))
+                        .when(Condition::Revision(5))
+                        .expires_at(999_999),
+                ],
             },
         };
 
@@ -306,10 +306,15 @@ mod tests {
         let Operation::Write { ops, .. } = decoded_req.op else {
             panic!("expected Write");
         };
-        assert_eq!(ops.len(), 1);
-        assert_eq!(ops[0].key, key);
-        assert_eq!(ops[0].value.as_deref(), Some(&[0u8, 1, 2, 255, 254][..]));
-        assert_eq!(ops[0].expires_at_ms, Some(999_999));
+        assert_eq!(ops.len(), 2);
+        assert!(ops[0].is_check());
+        assert_eq!(ops[0].condition, Condition::Absent);
+        assert_eq!(ops[1].key, key);
+        assert_eq!(
+            ops[1].value().map(Bytes::as_ref),
+            Some(&[0u8, 1, 2, 255, 254][..])
+        );
+        assert_eq!(ops[1].expires_at_ms, Some(999_999));
 
         let reply = Reply {
             exchange: req.exchange,

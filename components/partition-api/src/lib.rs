@@ -33,18 +33,25 @@ pub struct Record {
     /// Absolute Unix milliseconds. None means no expiry.
     pub expires_at_ms: Option<u64>,
 }
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Condition {
     Any,
     Absent,
     Revision(u64),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MutationAction {
+    Put(Bytes),
+    Delete,
+    /// Read-only precondition evaluated atomically in the group without writing
+    /// WAL data bytes or bumping the target key's revision.
+    Check,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mutation {
     pub key: Key,
     pub condition: Condition,
-    /// None deletes. Empty byte strings are live values.
-    pub value: Option<Bytes>,
+    pub action: MutationAction,
     pub expires_at_ms: Option<u64>,
 }
 impl Mutation {
@@ -52,7 +59,7 @@ impl Mutation {
         Self {
             key,
             condition: Condition::Any,
-            value: Some(value.into()),
+            action: MutationAction::Put(value.into()),
             expires_at_ms: None,
         }
     }
@@ -60,7 +67,16 @@ impl Mutation {
         Self {
             key,
             condition: Condition::Any,
-            value: None,
+            action: MutationAction::Delete,
+            expires_at_ms: None,
+        }
+    }
+    /// Read-only precondition check (`Condition::Absent` or `Condition::Revision(n)`).
+    pub fn check(key: Key, condition: Condition) -> Self {
+        Self {
+            key,
+            condition,
+            action: MutationAction::Check,
             expires_at_ms: None,
         }
     }
@@ -72,10 +88,22 @@ impl Mutation {
         self.expires_at_ms = Some(unix_ms);
         self
     }
+    pub fn is_check(&self) -> bool {
+        matches!(self.action, MutationAction::Check)
+    }
+    pub fn is_delete(&self) -> bool {
+        matches!(self.action, MutationAction::Delete)
+    }
+    pub fn value(&self) -> Option<&Bytes> {
+        match &self.action {
+            MutationAction::Put(v) => Some(v),
+            MutationAction::Delete | MutationAction::Check => None,
+        }
+    }
 }
 
 /// Predicates operate on partition keys within one namespace. The server clips them to
-/// its own range. Rows selects a row prefix within one atomic group.
+/// its own range. Rows/RowRange select row slices within one atomic group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Scan {
     Prefix {
@@ -90,6 +118,11 @@ pub enum Scan {
     Rows {
         partition: PartitionKey,
         prefix: Bytes,
+    },
+    RowRange {
+        partition: PartitionKey,
+        start: Bytes,
+        end: Bytes,
     },
 }
 

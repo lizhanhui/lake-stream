@@ -7,9 +7,10 @@ use crate::fb::lake_stream::partition as fb;
 use crate::rpc::{Operation, Reply, Request, Response};
 use crate::{
     ClosedSnafu, Condition, ConflictSnafu, CorruptSnafu, Cursor, DeadlineSnafu, Error,
-    InvalidSnafu, LocalCursor, MixedGroupsSnafu, Mutation, OverloadedSnafu, Page, PageLimit, Query,
-    Record, RequestMismatchSnafu, Result, Scan, StaleCursorSnafu, StaleRouteSnafu, StorageSnafu,
-    TableId, UnavailableSnafu, UnknownOutcomeSnafu, WrongPartitionSnafu, invalid,
+    InvalidSnafu, LocalCursor, MixedGroupsSnafu, Mutation, MutationAction, OverloadedSnafu, Page,
+    PageLimit, Query, Record, RequestMismatchSnafu, Result, Scan, StaleCursorSnafu,
+    StaleRouteSnafu, StorageSnafu, TableId, UnavailableSnafu, UnknownOutcomeSnafu,
+    WrongPartitionSnafu, invalid,
 };
 
 use super::{
@@ -66,14 +67,18 @@ fn encode_mutation<'a>(
         Condition::Absent => (fb::ConditionKind::Absent, 0),
         Condition::Revision(rev) => (fb::ConditionKind::Revision, rev),
     };
-    let value = m.value.as_ref().map(|v| fbb.create_vector(v));
+    let (kind, value) = match &m.action {
+        MutationAction::Put(v) => (fb::MutationKind::Put, Some(fbb.create_vector(v))),
+        MutationAction::Delete => (fb::MutationKind::Delete, None),
+        MutationAction::Check => (fb::MutationKind::Check, None),
+    };
     fb::Mutation::create(
         fbb,
         &fb::MutationArgs {
             key: Some(key),
             condition_kind,
             condition_revision,
-            has_value: m.value.is_some(),
+            kind,
             value,
             has_expires_at: m.expires_at_ms.is_some(),
             expires_at_ms: m.expires_at_ms.unwrap_or(0),
@@ -89,14 +94,17 @@ fn decode_mutation(m: fb::Mutation<'_>, backing: Option<&Bytes>) -> Result<Mutat
         fb::ConditionKind::Revision => Condition::Revision(m.condition_revision()),
         _ => return Err(invalid("unknown Mutation.condition_kind")),
     };
-    let value = m
-        .has_value()
-        .then(|| decode_payload_bytes(backing, m.value()));
+    let action = match m.kind() {
+        fb::MutationKind::Put => MutationAction::Put(decode_payload_bytes(backing, m.value())),
+        fb::MutationKind::Delete => MutationAction::Delete,
+        fb::MutationKind::Check => MutationAction::Check,
+        _ => return Err(invalid("unknown Mutation.kind")),
+    };
     let expires_at_ms = m.has_expires_at().then(|| m.expires_at_ms());
     Ok(Mutation {
         key,
         condition,
-        value,
+        action,
         expires_at_ms,
     })
 }
@@ -143,6 +151,24 @@ fn encode_query<'a>(fbb: &mut FlatBufferBuilder<'a>, q: &Query) -> WIPOffset<fb:
             );
             (fb::ScanSpec::ScanRows, s.as_union_value())
         }
+        Scan::RowRange {
+            partition,
+            start,
+            end,
+        } => {
+            let partition = encode_partition_key(fbb, partition);
+            let start = fbb.create_vector(start);
+            let end = fbb.create_vector(end);
+            let s = fb::ScanRowRange::create(
+                fbb,
+                &fb::ScanRowRangeArgs {
+                    partition: Some(partition),
+                    start: Some(start),
+                    end: Some(end),
+                },
+            );
+            (fb::ScanSpec::ScanRowRange, s.as_union_value())
+        }
     };
     fb::Query::create(
         fbb,
@@ -185,6 +211,19 @@ fn decode_query(q: fb::Query<'_>) -> Result<Query> {
                         .ok_or_else(|| invalid("missing ScanRows.partition"))?,
                 ),
                 prefix: decode_bytes(s.prefix()),
+            }
+        }
+        fb::ScanSpec::ScanRowRange => {
+            let s = q
+                .scan_as_scan_row_range()
+                .ok_or_else(|| invalid("missing ScanRowRange"))?;
+            Scan::RowRange {
+                partition: decode_partition_key(
+                    s.partition()
+                        .ok_or_else(|| invalid("missing ScanRowRange.partition"))?,
+                ),
+                start: decode_bytes(s.start()),
+                end: decode_bytes(s.end()),
             }
         }
         _ => return Err(invalid("unknown Query.scan_type")),
@@ -379,9 +418,7 @@ fn estimate_request_capacity(req: &Request) -> usize {
         Operation::Write { ops, .. } => ops
             .iter()
             .map(|m| {
-                96 + m.key.partition.key.len()
-                    + m.key.row.len()
-                    + m.value.as_ref().map_or(0, Bytes::len)
+                96 + m.key.partition.key.len() + m.key.row.len() + m.value().map_or(0, Bytes::len)
             })
             .sum(),
         Operation::Scan { .. } => 256,
@@ -440,7 +477,7 @@ pub fn encode_request_collapsed(req: &Request) -> (Vec<u8>, usize) {
                     bytes: limit.bytes as u64,
                 },
             );
-            let cursor = cursor.as_ref().map(|c| encode_local_cursor(&mut fbb, c));
+            let cursor = cursor.as_deref().map(|c| encode_local_cursor(&mut fbb, c));
             let op = fb::OpScan::create(
                 &mut fbb,
                 &fb::OpScanArgs {
@@ -537,7 +574,11 @@ fn decode_request_inner(buf: &[u8], backing: Option<&Bytes>) -> Result<Request> 
                 bytes: usize::try_from(raw_limit.bytes())
                     .map_err(|_| invalid("PageLimit.bytes overflow"))?,
             };
-            let cursor = op.cursor().map(decode_local_cursor).transpose()?;
+            let cursor = op
+                .cursor()
+                .map(decode_local_cursor)
+                .transpose()?
+                .map(Box::new);
             Operation::Scan {
                 query,
                 limit,

@@ -33,7 +33,7 @@ pub(super) async fn acquire_session_lease(
     effective_session_expiry_secs: u32,
 ) -> Result<LeaseAcquireOutcome, BrokerError> {
     let started = Instant::now();
-    let staged = if let Some(w) = &connect.will {
+    let (staged, staging_deadline) = if let Some(w) = &connect.will {
         // MQTT 5.0 §3.1.3.2.4: Keep `expiry_at_ms = None` here and persist relative
         // `message_expiry_secs` so expiry is measured from Will publish time, not CONNECT time!
         let metadata = MqttRecordMetadata {
@@ -56,6 +56,7 @@ pub(super) async fn acquire_session_lease(
         };
         let id = Uuid::new_v4();
         rt.wills.validate(client_id, id, &will)?;
+        let deadline = Instant::now() + Duration::from_secs(25);
         rt.store
             .reserve_will(client_id, id, will.delay_secs)
             .await?;
@@ -63,9 +64,9 @@ pub(super) async fn acquire_session_lease(
             abort_staging(rt, id).await;
             return Err(e);
         }
-        Some(id)
+        (Some((id, will.delay_secs)), Some(deadline))
     } else {
-        None
+        (None, None)
     };
 
     let (outcome, commit) = match rt
@@ -76,12 +77,13 @@ pub(super) async fn acquire_session_lease(
             connect.clean_start,
             effective_session_expiry_secs,
             staged,
+            staging_deadline,
         )
         .await
     {
         Ok(result) => result,
         Err(e) => {
-            if let Some(id) = staged {
+            if let Some((id, _)) = staged {
                 abort_staging(rt, id).await;
             }
             return Err(e);
@@ -173,7 +175,11 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     delivery_tx: &mpsc::Sender<SessionDelivery>,
     disconnected_at_ms: u64,
 ) -> Result<Option<OfflineReplay>, BrokerError> {
-    for (sid, ack_offset) in rt.store.list_cursors(&state.client_id).await? {
+    for (sid, ack_offset) in rt
+        .store
+        .list_cursors(&state.client_id, state.generation)
+        .await?
+    {
         state.known_cursors.insert(sid, ack_offset);
         state
             .delivered_offsets
@@ -183,17 +189,27 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     }
 
     let now_ms = unix_now_ms();
-    for (pkt_id, inf) in rt.store.list_inflight_out(&state.client_id).await? {
+    for (pkt_id, inf) in rt
+        .store
+        .list_inflight_out(&state.client_id, state.generation)
+        .await?
+    {
         let pkt = match inf.step {
             InflightStep::PublishSent => {
                 // Reconstruct full MQTT 5.0 PublishProperties (with decremented Message Expiry
                 // Interval) and Subscription Identifiers (`[MQTT-3.3.2-4..20]`, `[MQTT-3.3.4-3]`).
-                let Some(mut props) = PublishProperties::from_record_metadata(&inf.meta, now_ms)
+                let Some(mut props) =
+                    PublishProperties::from_record_metadata(&inf.metadata, now_ms)
                 else {
                     // Message expired while client was offline -> delete inflight row & skip.
                     let _ = rt
                         .store
-                        .delete_inflight_out(&state.client_id, state.session_epoch, pkt_id)
+                        .delete_inflight_out(
+                            &state.client_id,
+                            state.generation,
+                            state.lease_rev,
+                            pkt_id,
+                        )
                         .await;
                     continue;
                 };
@@ -227,7 +243,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             // [MQTT-3.1.2-25]: Exceeded peer Maximum Packet Size -> discard and advance cursor.
             let _ = rt
                 .store
-                .delete_inflight_out(&state.client_id, state.session_epoch, pkt_id)
+                .delete_inflight_out(&state.client_id, state.generation, state.lease_rev, pkt_id)
                 .await;
             if let Some(sid) = inf.stream_id {
                 record_cursor_advance(rt, state, sid, inf.offset + 1).await;
@@ -247,7 +263,10 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
         }
     }
 
-    let subs = rt.store.list_subscriptions(&state.client_id).await?;
+    let subs = rt
+        .store
+        .list_subscriptions(&state.client_id, state.generation)
+        .await?;
     let mut catchup_tasks = Vec::new();
     for (filter_str, dsub) in subs {
         state.known_filters.insert(filter_str.clone(), dsub);
@@ -303,7 +322,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             };
             let filter_floor = rt
                 .store
-                .get_filter_floor(&state.client_id, filter.as_str(), sid)
+                .get_filter_floor(&state.client_id, state.generation, filter.as_str(), sid)
                 .await?
                 .unwrap_or(0);
             let base_offset = if let Some(&cur) = state.known_cursors.get(&sid) {
@@ -421,7 +440,13 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
     // transaction; on epoch mismatch, drop pending cursors without mutating the newer session.
     match rt
         .store
-        .upsert_cursors_monotonic(&state.client_id, state.session_epoch, &batch, now_ms)
+        .upsert_cursors_monotonic(
+            &state.client_id,
+            state.generation,
+            state.lease_rev,
+            &batch,
+            now_ms,
+        )
         .await
     {
         Ok(true) => {
@@ -474,9 +499,16 @@ pub(super) async fn cleanup_disconnect(
             Ok(DisconnectOutcome::Updated {
                 ready_will_id: Some(id),
             }) => {
+                rt.will_coord.notify_purge();
                 if let Err(e) = rt.will_coord.dispatch(client_id, id).await {
                     warn!("Will {id} dispatch deferred to sweeper: {e}");
                 }
+                return;
+            }
+            Ok(DisconnectOutcome::Updated {
+                ready_will_id: None,
+            }) => {
+                rt.will_coord.notify_purge();
                 return;
             }
             Ok(_) => return,

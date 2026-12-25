@@ -363,6 +363,7 @@ impl InteropCluster {
                         storage_class: Default::default(),
                         failure_domain: String::new(),
                         capacity_ranges: 0,
+                        receipt_ttl_ms: 0,
                     }),
                 }),
                 ..Default::default()

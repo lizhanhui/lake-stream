@@ -53,11 +53,17 @@ enum ConditionKind : ubyte {
     Revision = 2,
 }
 
+enum MutationKind : ubyte {
+    Put = 0,
+    Delete = 1,
+    Check = 2,
+}
+
 table Mutation {
     key: Key;
     condition_kind: ConditionKind = Any;
     condition_revision: uint64 = 0;
-    has_value: bool = false;
+    kind: MutationKind = Put;
     value: [ubyte];
     has_expires_at: bool = false;
     expires_at_ms: uint64 = 0;
@@ -79,10 +85,17 @@ table ScanRows {
     prefix: [ubyte];
 }
 
+table ScanRowRange {
+    partition: PartitionKey;
+    start: [ubyte];
+    end: [ubyte];
+}
+
 union ScanSpec {
     ScanPrefix,
     ScanRange,
     ScanRows,
+    ScanRowRange,
 }
 
 table Query {

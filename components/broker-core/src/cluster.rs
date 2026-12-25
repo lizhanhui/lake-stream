@@ -536,9 +536,13 @@ pub async fn gc_incarnation_deaths(store: &BrokerMetadataStore) -> Result<(), Br
         "SELECT d.broker_id, d.incarnation_id, d.died_at_ms FROM broker_incarnation_death d
          WHERE d.died_at_ms < CAST(UNIX_TIMESTAMP(NOW(3) - INTERVAL 1 DAY) * 1000 AS UNSIGNED)
            AND NOT EXISTS (
-             SELECT 1 FROM broker_mqtt_session s
+             SELECT 1 FROM broker_mqtt_session_index s
              WHERE s.broker_id = d.broker_id AND s.incarnation_id = d.incarnation_id
                AND s.connected = 1)
+           AND NOT EXISTS (
+             SELECT 1 FROM broker_mqtt_will_work w
+             WHERE w.state = 0 AND w.owner_broker_id = d.broker_id
+               AND w.owner_incarnation_id = d.incarnation_id)
          ORDER BY d.died_at_ms LIMIT 256",
     )
     .fetch_all(store.pool())
@@ -832,11 +836,14 @@ mod tests {
         // One session on the final page of an interrupted recovery keeps
         // the death record alive, even past the history retention interval.
         let mut insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
-            "INSERT INTO broker_mqtt_session
-             (client_id, session_epoch, broker_id, incarnation_id, conn_id, connected) ",
+            "INSERT INTO broker_mqtt_session_index
+             (client_id, kv_revision, generation, session_epoch, broker_id, incarnation_id, conn_id, connected) ",
         );
+        let gen_bytes = [1u8; 16];
         insert.push_values(0..257, |mut row, n| {
             row.push_bind(format!("history-{first}-{n:03}"))
+                .push_bind(1)
+                .push_bind(gen_bytes.as_slice())
                 .push_bind(1)
                 .push_bind(id)
                 .push_bind(first)
@@ -845,7 +852,7 @@ mod tests {
         });
         insert.build().execute(store.pool()).await.unwrap();
         let removed = sqlx::query(
-            "DELETE FROM broker_mqtt_session WHERE broker_id = ? AND incarnation_id = ? LIMIT 256",
+            "DELETE FROM broker_mqtt_session_index WHERE broker_id = ? AND incarnation_id = ? LIMIT 256",
         )
         .bind(id)
         .bind(first)
@@ -872,12 +879,14 @@ mod tests {
             "SELECT incarnation_id FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id IN (?, ?)",
         ).bind(id).bind(first).bind(second).fetch_all(store.pool()).await.unwrap();
         assert_eq!(retained, vec![first]);
-        sqlx::query("DELETE FROM broker_mqtt_session WHERE broker_id = ? AND incarnation_id = ?")
-            .bind(id)
-            .bind(first)
-            .execute(store.pool())
-            .await
-            .unwrap();
+        sqlx::query(
+            "DELETE FROM broker_mqtt_session_index WHERE broker_id = ? AND incarnation_id = ?",
+        )
+        .bind(id)
+        .bind(first)
+        .execute(store.pool())
+        .await
+        .unwrap();
         gc_incarnation_deaths(&store).await.unwrap();
         let gone: Option<u64> = sqlx::query_scalar(
             "SELECT died_at_ms FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id = ?",

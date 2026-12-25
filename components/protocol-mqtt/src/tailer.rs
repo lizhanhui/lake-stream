@@ -181,6 +181,7 @@ impl StreamTailerManager {
                                 client_id,
                                 target_incarnation_id,
                                 target_conn_id,
+                                new_kv_revision: _,
                                 reason_code,
                             }) => {
                                 let target = crate::store::SocketId {

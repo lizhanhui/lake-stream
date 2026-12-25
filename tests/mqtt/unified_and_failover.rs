@@ -738,11 +738,26 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
     // Simulate a session left by a previous incarnation, without broadcasting
     // its death. Periodic owner reconciliation must discover the stale lease.
     let old_inc = b2_local.incarnation_id.wrapping_add(1).max(1);
+    let ss = b1.mqtt.state_store().session_store();
+    let (mut kv_root, kv_rev) = ss.get_root("orphan-client").await.unwrap().unwrap();
+    kv_root.incarnation_id = old_inc;
+    let new_rev = ss
+        .write_once(
+            uuid::Uuid::new_v4(),
+            &[broker_kv::Mutation::put(
+                protocol_mqtt::session_store::root_key(ss.table(), "orphan-client"),
+                kv_root.encode().unwrap(),
+            )
+            .when(broker_kv::Condition::Revision(kv_rev))],
+        )
+        .await
+        .unwrap();
     let changed = sqlx::query(
-        "UPDATE broker_mqtt_session SET incarnation_id = ? \
+        "UPDATE broker_mqtt_session_index SET incarnation_id = ?, kv_revision = ? \
          WHERE client_id = ? AND broker_id = ? AND incarnation_id = ? AND connected = 1",
     )
     .bind(old_inc)
+    .bind(new_rev)
     .bind(b"orphan-client".as_slice())
     .bind(b2_local.broker_id)
     .bind(b2_local.incarnation_id)

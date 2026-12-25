@@ -337,6 +337,7 @@ async fn main() {
                 storage_class: sc,
                 failure_domain: String::new(),
                 capacity_ranges: 0,
+                receipt_ttl_ms: 0,
             };
 
             let listener = TcpListener::bind(&listen).await.expect("bind PS listener");

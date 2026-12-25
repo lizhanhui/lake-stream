@@ -420,6 +420,7 @@ impl UnifiedTestCluster {
                     max_in_flight: 1,
                     keepalive_ms: 5_000,
                     storage_class: Default::default(),
+                    receipt_ttl_ms: 0,
                 }),
                 partition: (kv != TestKv::Local).then_some(PartitionConfig {
                     managers: Managers {
@@ -440,6 +441,7 @@ impl UnifiedTestCluster {
                         storage_class: Default::default(),
                         failure_domain: String::new(),
                         capacity_ranges: 0,
+                        receipt_ttl_ms: 0,
                     }),
                 }),
                 ..Default::default()

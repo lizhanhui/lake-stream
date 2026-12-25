@@ -134,6 +134,21 @@ pub fn bounds(query: &Query, range: &RangePartition) -> Result<Range<Bytes>> {
             p.extend_from_slice(prefix);
             prefixed(p)
         }
+        Scan::RowRange {
+            partition,
+            start,
+            end,
+        } => {
+            if start.len() > MAX_COMPONENT_BYTES || end.len() > MAX_COMPONENT_BYTES || start >= end
+            {
+                return Err(invalid("invalid row range"));
+            }
+            let mut lo = group(table, partition)?;
+            lo.extend_from_slice(start);
+            let mut hi = group(table, partition)?;
+            hi.extend_from_slice(end);
+            lo.freeze()..hi.freeze()
+        }
     };
     if let Some(lo) = &range.lower {
         span.start = span.start.max(group(table, lo)?.freeze());

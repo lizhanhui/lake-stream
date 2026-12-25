@@ -24,6 +24,10 @@ pub async fn clean_database(mysql_url: &str) -> MetadataStore {
     for table in &[
         "broker_mqtt_share_cursor",
         "broker_mqtt_will_work",
+        "broker_mqtt_purge_work",
+        "broker_mqtt_session_index",
+        // Drop any legacy pre-M6a session/child/Will tables left over from older branches.
+        "broker_mqtt_will",
         "broker_mqtt_qos2_in",
         "broker_mqtt_inflight",
         "broker_mqtt_filter_floor",

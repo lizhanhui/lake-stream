@@ -143,104 +143,57 @@ CREATE TABLE broker_shared_sub_route (
     PRIMARY KEY (broker_id, incarnation_id, share_group, topic_filter)
 );
 
-CREATE TABLE broker_mqtt_session (
-    client_id          VARBINARY(255) NOT NULL PRIMARY KEY,
-    session_epoch      BIGINT UNSIGNED NOT NULL,
-    broker_id          INT NOT NULL,
-    incarnation_id     BIGINT UNSIGNED NOT NULL,
-    conn_id            BIGINT UNSIGNED NOT NULL,
-    connected          TINYINT(1) NOT NULL DEFAULT 1,
-    expiry_secs        INT UNSIGNED NOT NULL DEFAULT 0,
-    disconnected_at_ms BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    expires_at_ms      BIGINT UNSIGNED NULL,
-    active_will_id     BINARY(16) NULL,
-    INDEX idx_mqtt_sess_broker (broker_id, incarnation_id, connected),
-    INDEX idx_mqtt_sess_expires (connected, expires_at_ms)
+-- Lightweight, revision-fenced SQL discovery index projected from KV NS_SESSION `b"s"`.
+-- Authoritative ownership lives in KV. SQL discovery drives dead-owner sweeps, session
+-- expiry discovery, and SQL-side stale-writer fencing for broker_mqtt_share_cursor (M6b).
+CREATE TABLE broker_mqtt_session_index (
+    client_id      VARBINARY(255) NOT NULL PRIMARY KEY,
+    kv_revision    BIGINT UNSIGNED NOT NULL,
+    generation     BINARY(16) NOT NULL,
+    session_epoch  BIGINT UNSIGNED NOT NULL,
+    broker_id      INT NOT NULL,
+    incarnation_id BIGINT UNSIGNED NOT NULL,
+    conn_id        BIGINT UNSIGNED NOT NULL,
+    connected      TINYINT(1) NOT NULL,
+    expires_at_ms  BIGINT UNSIGNED NULL,
+    active_will_id BINARY(16) NULL,
+    INDEX idx_sess_idx_owner (broker_id, incarnation_id, connected, client_id),
+    INDEX idx_sess_idx_expiry (connected, expires_at_ms, client_id)
 );
 
-CREATE TABLE broker_mqtt_subscription (
-    client_id           VARBINARY(255) NOT NULL,
-    topic_filter        VARBINARY(512) NOT NULL,
-    max_qos             TINYINT UNSIGNED NOT NULL,
-    no_local            TINYINT(1) NOT NULL DEFAULT 0,
-    retain_as_published TINYINT(1) NOT NULL DEFAULT 0,
-    retain_handling     TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    sub_id              INT UNSIGNED NULL,
-    subscribed_at_ms    BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (client_id, topic_filter),
-    CONSTRAINT fk_mqtt_sub_session FOREIGN KEY (client_id)
-        REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
-);
-
-CREATE TABLE broker_mqtt_cursor (
+-- Durable queue of dead session generations awaiting bounded multi-batch child purge in KV.
+CREATE TABLE broker_mqtt_purge_work (
     client_id     VARBINARY(255) NOT NULL,
-    stream_id     INT UNSIGNED NOT NULL,
-    ack_offset    BIGINT UNSIGNED NOT NULL,
-    updated_at_ms BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (client_id, stream_id),
-    CONSTRAINT fk_mqtt_cur_session FOREIGN KEY (client_id)
-        REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
+    generation    BINARY(16) NOT NULL,
+    created_at_ms BIGINT UNSIGNED NOT NULL,
+    next_wake_ms  BIGINT UNSIGNED NOT NULL,
+    retry_count   INT UNSIGNED NOT NULL DEFAULT 0,
+    PRIMARY KEY (client_id, generation),
+    INDEX idx_purge_wake (next_wake_ms, client_id, generation)
 );
 
-CREATE TABLE broker_mqtt_filter_floor (
-    client_id     VARBINARY(255) NOT NULL,
-    topic_filter  VARBINARY(512) NOT NULL,
-    stream_id     INT UNSIGNED NOT NULL,
-    ack_offset    BIGINT UNSIGNED NOT NULL,
-    updated_at_ms BIGINT UNSIGNED NOT NULL,
-    PRIMARY KEY (client_id, topic_filter, stream_id),
-    CONSTRAINT fk_mqtt_floor_session FOREIGN KEY (client_id)
-        REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
-);
-
-CREATE TABLE broker_mqtt_inflight (
-    client_id     VARBINARY(255) NOT NULL,
-    packet_id     SMALLINT UNSIGNED NOT NULL,
-    step          TINYINT UNSIGNED NOT NULL,
-    qos           TINYINT UNSIGNED NOT NULL,
-    retain        TINYINT(1) NOT NULL DEFAULT 0,
-    topic         VARBINARY(512) NOT NULL,
-    stream_id     INT UNSIGNED NULL,
-    stream_offset BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    metadata_blob MEDIUMBLOB NOT NULL,
-    sub_ids_blob  BLOB NOT NULL,
-    payload       LONGBLOB NOT NULL,
-    PRIMARY KEY (client_id, packet_id),
-    CONSTRAINT fk_mqtt_inf_session FOREIGN KEY (client_id)
-        REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
-);
-
-CREATE TABLE broker_mqtt_qos2_in (
-    client_id           VARBINARY(255) NOT NULL,
-    packet_id           SMALLINT UNSIGNED NOT NULL,
-    stream_id           INT UNSIGNED NOT NULL DEFAULT 0,
-    stream_offset       BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    session_epoch       BIGINT UNSIGNED NOT NULL,
-    stage               TINYINT UNSIGNED NOT NULL DEFAULT 0,
-    retain_op_id        BINARY(16) NULL,
-    retain_timestamp_ms BIGINT UNSIGNED NULL,
-    retain_observed_rev BIGINT UNSIGNED NULL,
-    PRIMARY KEY (client_id, packet_id),
-    CONSTRAINT fk_mqtt_q2_session FOREIGN KEY (client_id)
-        REFERENCES broker_mqtt_session(client_id) ON DELETE CASCADE
-);
-
--- Released work must survive session expiry and ClientID reuse. The body and
--- dispatch checkpoints live exclusively in broker-kv, keyed by this UUID.
+-- Non-cascading Will discovery & wake-up index. Authoritative cancel-vs-release decisions
+-- live in KV NS_SESSION (`b"w" || will_id`); body & dispatch progress live in NS_WILL.
+-- `kv_revision` monotonically fences projections from KV; `owner_*` enables immediate
+-- dead-owner recovery of crashed-after-KV-commit Staging rows without waiting 30 s.
 CREATE TABLE broker_mqtt_will_work (
-    will_id          BINARY(16) NOT NULL PRIMARY KEY,
-    client_id        VARBINARY(255) NOT NULL,
-    session_epoch    BIGINT UNSIGNED NULL,
-    state            TINYINT UNSIGNED NOT NULL,
-    delay_secs       INT UNSIGNED NOT NULL,
-    created_at_ms    BIGINT UNSIGNED NOT NULL,
-    closed_at_ms     BIGINT UNSIGNED NULL,
-    due_at_ms        BIGINT UNSIGNED NULL,
-    next_wake_ms     BIGINT UNSIGNED NULL,
-    retry_count      INT UNSIGNED NOT NULL DEFAULT 0,
-    work_version     BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    will_id              BINARY(16) NOT NULL PRIMARY KEY,
+    client_id            VARBINARY(255) NOT NULL,
+    session_epoch        BIGINT UNSIGNED NULL,
+    state                TINYINT UNSIGNED NOT NULL,
+    delay_secs           INT UNSIGNED NOT NULL,
+    created_at_ms        BIGINT UNSIGNED NOT NULL,
+    closed_at_ms         BIGINT UNSIGNED NULL,
+    due_at_ms            BIGINT UNSIGNED NULL,
+    next_wake_ms         BIGINT UNSIGNED NULL,
+    retry_count          INT UNSIGNED NOT NULL DEFAULT 0,
+    work_version         BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    kv_revision          BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    owner_broker_id      INT NULL,
+    owner_incarnation_id BIGINT UNSIGNED NULL,
     INDEX idx_will_wake (state, next_wake_ms, will_id),
-    INDEX idx_will_client (client_id, will_id)
+    INDEX idx_will_client (client_id, will_id),
+    INDEX idx_will_staging_owner (state, owner_broker_id, owner_incarnation_id, will_id)
 );
 
 CREATE TABLE broker_mqtt_share_cursor (

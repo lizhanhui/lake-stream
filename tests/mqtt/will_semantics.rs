@@ -435,7 +435,14 @@ async fn replay_beyond_delivery_capacity_does_not_block_will_close_or_takeover()
         subscribe(&mut client, &[BACKLOG], qos, false).await;
         disconnect(&mut client, reason::NORMAL_DISCONNECTION, None).await;
         expect_closed(&mut client).await;
-        assert!(broker.mqtt.state_store().has_cursor(id, sid).await.unwrap());
+        assert!(
+            broker
+                .mqtt
+                .state_store()
+                .has_cursor_for_client(id, sid)
+                .await
+                .unwrap()
+        );
     }
 
     // One durable batch, no live fan-out: only the offline replay path can deliver it.
