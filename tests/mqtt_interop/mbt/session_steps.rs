@@ -6,11 +6,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use protocol_mqtt::codec::{
     ConnectPacket, DisconnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties,
-    QoS, WillMessage, reason,
+    QoS, SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
 
 use super::MbtHarness;
 use super::model::{ModelSession, ModelWill, TOPICS};
+use super::will::ClosedSession;
 use super::wire::{LiveClient, WireClient, recv_until_control};
 
 impl MbtHarness {
@@ -239,76 +240,72 @@ impl MbtHarness {
         self.slots[idx].live = Some(new_live);
     }
 
-    pub(super) async fn step_disconnect(&mut self, step: usize, idx: usize, fire_will_mode: bool) {
+    pub(super) async fn step_disconnect(&mut self, step: usize, idx: usize, abnormal: bool) {
         let cid = self.slots[idx].client_id.clone();
         let mut live = self.slots[idx].live.take().unwrap();
         let version = live.wire.version;
-        let mut effective_expiry = live.session_expiry;
-
-        let mode_desc = if !fire_will_mode {
-            // Clean DISCONNECT(0x00), occasionally overriding v5 Session Expiry Interval to 0.
-            let expiry_override =
-                if version == ProtocolVersion::V5 && effective_expiry > 0 && self.rng.bool() {
-                    effective_expiry = 0;
-                    Some(0)
-                } else {
-                    None
-                };
+        let code = if !abnormal {
+            Some(reason::NORMAL_DISCONNECTION)
+        } else if version == ProtocolVersion::V5 && self.rng.bool() {
+            Some(*self.rng.choose(&[
+                reason::DISCONNECT_WITH_WILL,
+                reason::UNSPECIFIED_ERROR,
+                reason::PROTOCOL_ERROR,
+            ]))
+        } else {
+            None // abrupt TCP drop
+        };
+        let expiry_override = (code.is_some()
+            && version == ProtocolVersion::V5
+            && live.session_expiry > 0
+            && self.rng.bool())
+        .then_some(0);
+        let effective_expiry = expiry_override.unwrap_or(live.session_expiry);
+        self.log_step(
+            step,
+            format!(
+                "Disconnect({cid}, reason={code:#x?}, override={expiry_override:?}, effective_exp={effective_expiry}, will={})",
+                live.will.is_some()
+            ),
+        );
+        if let Some(reason_code) = code {
             live.wire
                 .send(&Packet::Disconnect(DisconnectPacket {
-                    reason_code: reason::NORMAL_DISCONNECTION,
+                    reason_code,
                     session_expiry_interval: expiry_override,
                     ..Default::default()
                 }))
                 .await;
-            format!("DisconnectClean(exp_override={expiry_override:?})")
-        } else if version == ProtocolVersion::V5 && self.rng.bool() {
-            live.wire
-                .send(&Packet::Disconnect(DisconnectPacket {
-                    reason_code: reason::DISCONNECT_WITH_WILL,
-                    ..Default::default()
-                }))
-                .await;
-            "DisconnectWithWill(0x04)".to_string()
-        } else {
-            "AbruptTcpDrop".to_string()
-        };
-
-        self.log_step(
-            step,
-            format!(
-                "{mode_desc}({cid}, effective_exp={effective_expiry}, will={})",
-                live.will.is_some()
-            ),
-        );
-
-        let will = live.will.take();
+        }
+        let mut closed =
+            ClosedSession::new(0, effective_expiry, code, live.will.take().map(|w| (0, w)));
         drop(live);
-
-        if effective_expiry == 0 {
+        let released = closed.take_due(0);
+        if closed.expired(0) {
             self.slots[idx].session = None;
         }
 
         // Wait briefly for broker disconnect teardown / Will publication.
         tokio::time::sleep(Duration::from_millis(120)).await;
+        self.verify_will(&cid, released).await;
+    }
 
-        if fire_will_mode {
-            if let Some(w) = will {
-                self.verify_publish_fanout(
-                    &cid,
-                    &w.topic,
-                    &w.payload,
-                    w.qos,
-                    w.retain,
-                    &w.user_properties,
-                    None,
-                    None,
-                    HashMap::new(),
-                )
-                .await;
-            }
+    async fn verify_will(&mut self, cid: &str, released: Option<ModelWill>) {
+        if let Some(w) = released {
+            self.verify_publish_fanout(
+                cid,
+                &w.topic,
+                &w.payload,
+                w.qos,
+                w.retain,
+                &w.user_properties,
+                None,
+                None,
+                HashMap::new(),
+            )
+            .await;
         } else {
-            // Clean disconnect MUST suppress Will — assert no connected client receives anything.
+            // A cancelled or not-yet-due Will must not leak to any connected client.
             let mut leaked = None;
             for slot in &mut self.slots {
                 if let Some(ref mut other) = slot.live
@@ -320,7 +317,7 @@ impl MbtHarness {
             }
             if let Some((target_cid, pkt)) = leaked {
                 self.fail(format!(
-                    "clean disconnect of {cid} leaked unexpected packet to {target_cid}: {pkt:?}"
+                    "no Will due for {cid}, unexpected packet to {target_cid}: {pkt:?}"
                 ));
             }
         }
@@ -458,4 +455,89 @@ impl MbtHarness {
         )
         .await;
     }
+}
+
+/// The protocol error check uses the client's CONNECT value, not the negotiated cap.
+/// The Will deadline, in contrast, uses the capped DISCONNECT override.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+#[ignore = "runs the MQTT interop cluster with a zero session expiry cap"]
+async fn will_disconnect_override_after_server_caps_positive_expiry_to_zero() {
+    let cluster =
+        crate::InteropCluster::start(1, |cfg| cfg.mqtt_max_session_expiry_secs = Some(0), None)
+            .await;
+    let addr = cluster.broker(0).mqtt_addr();
+    let timeout = Duration::from_secs(4);
+    let mut observer = WireClient::connect(addr, ProtocolVersion::V5).await;
+    observer
+        .send(&Packet::Connect(ConnectPacket {
+            client_id: "cap-observer".into(),
+            ..Default::default()
+        }))
+        .await;
+    assert!(
+        matches!(observer.recv(timeout).await, Some(Packet::ConnAck(c)) if c.reason_code == reason::SUCCESS)
+    );
+    observer
+        .send(&Packet::Subscribe(SubscribePacket {
+            packet_id: 1,
+            subscription_identifier: None,
+            filters: vec![SubscribeFilter {
+                filter: "will/cap".into(),
+                max_qos: QoS::AtMostOnce,
+                no_local: false,
+                retain_as_published: false,
+                retain_handling: 0,
+            }],
+        }))
+        .await;
+    assert!(
+        matches!(observer.recv(timeout).await, Some(Packet::SubAck(s)) if s.reason_codes == [0])
+    );
+
+    for code in [reason::NORMAL_DISCONNECTION, reason::DISCONNECT_WITH_WILL] {
+        let mut publisher = WireClient::connect(addr, ProtocolVersion::V5).await;
+        publisher
+            .send(&Packet::Connect(ConnectPacket {
+                client_id: format!("cap-{code}"),
+                session_expiry_interval: 60,
+                will: Some(WillMessage {
+                    topic: "will/cap".into(),
+                    payload: Bytes::from(vec![code]),
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    delay_interval_secs: 30,
+                    message_expiry_interval_secs: None,
+                    payload_format_indicator: None,
+                    content_type: None,
+                    response_topic: None,
+                    correlation_data: None,
+                    user_properties: Vec::new(),
+                }),
+                ..Default::default()
+            }))
+            .await;
+        assert!(matches!(publisher.recv(timeout).await,
+            Some(Packet::ConnAck(c)) if c.reason_code == reason::SUCCESS && c.session_expiry_interval == Some(0)
+        ));
+        publisher
+            .send(&Packet::Disconnect(DisconnectPacket {
+                reason_code: code,
+                session_expiry_interval: Some(45),
+                ..Default::default()
+            }))
+            .await;
+        assert_eq!(
+            tokio::time::timeout(timeout, publisher.recv(Duration::from_secs(30)))
+                .await
+                .unwrap(),
+            None,
+            "valid override must close without a protocol error"
+        );
+    }
+    assert!(matches!(observer.recv(timeout).await,
+        Some(Packet::Publish(p)) if p.topic == "will/cap" && p.payload.as_ref() == [reason::DISCONNECT_WITH_WILL]
+    ));
+    assert_eq!(observer.recv(Duration::from_millis(500)).await, None);
+    cluster.stop().await;
 }

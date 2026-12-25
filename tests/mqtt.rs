@@ -24,6 +24,9 @@ mod security_and_audit;
 #[path = "mqtt/spec_conformance.rs"]
 mod spec_conformance;
 
+#[path = "mqtt/will_semantics.rs"]
+mod will_semantics;
+
 #[path = "mqtt/retained_kv.rs"]
 mod retained_kv;
 
