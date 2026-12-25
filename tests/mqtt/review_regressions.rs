@@ -1376,3 +1376,80 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
     assert_eq!(b1.ctx.log_manager.partition_bounds(sid).await.unwrap().1, 2);
     cluster.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
+    let mut cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    let controller = cluster.brokers[0].take().unwrap();
+    // Leave Kafka, the registry heartbeat and both partition servers running.
+    controller.mqtt.stop().await;
+    let broker = cluster.broker(1);
+    assert!(!broker.ctx.registry.is_controller());
+    let store = broker.mqtt.state_store();
+    let pool = broker.ctx.store.pool();
+    // Expire more than a full page of reservations at exactly the same wake
+    // time. The second page must drain even without a controller MQTT task.
+    for _ in 0..257 {
+        store
+            .reserve_will("staging", uuid::Uuid::new_v4(), 0)
+            .await
+            .unwrap();
+    }
+    let expired =
+        sqlx::query("UPDATE broker_mqtt_will_work SET next_wake_ms = ? WHERE client_id = ?")
+            .bind(store.will_now_ms().await.unwrap())
+            .bind(b"staging".as_slice())
+            .execute(pool)
+            .await
+            .unwrap();
+    assert_eq!(expired.rows_affected(), 257);
+    let mut client = RawMqttClient::connect_tcp(broker.mqtt_addr(), ProtocolVersion::V5).await;
+    client
+        .send(&Packet::Connect(ConnectPacket {
+            client_id: "delayed".into(),
+            session_expiry_interval: 60,
+            will: Some(WillMessage {
+                qos: QoS::AtMostOnce,
+                retain: true,
+                delay_interval_secs: 1,
+                ..crate::helpers::test_will("will/delayed", b"recovered")
+            }),
+            ..Default::default()
+        }))
+        .await;
+    assert!(
+        matches!(client.recv(Duration::from_secs(5)).await, Some(Packet::ConnAck(a)) if a.reason_code == 0)
+    );
+    let id = broker.armed_will("delayed").await;
+    drop(client);
+    broker.wait_will_removed("delayed", id).await;
+    let value = broker
+        .mqtt
+        .retained_store()
+        .get("will/delayed")
+        .await
+        .unwrap()
+        .unwrap();
+    let session = store.load_session("delayed").await.unwrap().unwrap();
+    assert_eq!(value.payload.as_ref(), b"recovered");
+    assert!(value.timestamp_ms >= session.disconnected_at_ms + 1000);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM broker_mqtt_will_work")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if count == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("non-controller work sweep did not drain backlog");
+    assert!(controller.ctx.registry.is_controller());
+    controller.kafka.stop().await;
+    controller.ctx.stop().await;
+    cluster.stop().await;
+}
