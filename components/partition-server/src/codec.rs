@@ -1,6 +1,6 @@
+use aws_lc_rs::digest;
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use partition_api::*;
-use ring::digest;
 use std::collections::HashSet;
 use uuid::Uuid;
 

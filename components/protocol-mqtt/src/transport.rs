@@ -10,6 +10,7 @@ use base64::Engine;
 use broker_core::errors::{BrokerError, InvalidConfigSnafu};
 use bytes::{BufMut, BytesMut};
 use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -58,8 +59,7 @@ pub fn build_tls_acceptor(
         .build()
     })?;
 
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|e| {

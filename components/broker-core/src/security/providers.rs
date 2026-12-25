@@ -426,44 +426,21 @@ impl ScramSha256Authenticator {
 
     /// Compute RFC 2104 HMAC-SHA-256.
     pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut block = [0u8; 64];
-        if key.len() > 64 {
-            let h = Sha256::digest(key);
-            block[..32].copy_from_slice(&h);
-        } else {
-            block[..key.len()].copy_from_slice(key);
-        }
-        let mut ipad = [0x36u8; 64];
-        let mut opad = [0x5Cu8; 64];
-        for i in 0..64 {
-            ipad[i] ^= block[i];
-            opad[i] ^= block[i];
-        }
-        let mut inner = Sha256::new();
-        inner.update(ipad);
-        inner.update(msg);
-        let inner_hash = inner.finalize();
-
-        let mut outer = Sha256::new();
-        outer.update(opad);
-        outer.update(inner_hash);
-        outer.finalize().into()
+        use aws_lc_rs::hmac;
+        let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+        hmac::sign(&k, msg)
+            .as_ref()
+            .try_into()
+            .expect("HMAC-SHA-256 output is 32 bytes")
     }
 
     /// Compute RFC 2898 PBKDF2-HMAC-SHA-256 (32-byte key).
     pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-        let mut salt_block = Vec::with_capacity(salt.len() + 4);
-        salt_block.extend_from_slice(salt);
-        salt_block.extend_from_slice(&1u32.to_be_bytes());
-        let mut u = Self::hmac_sha256(password, &salt_block);
-        let mut out = u;
-        for _ in 1..iterations {
-            u = Self::hmac_sha256(password, &u);
-            for (o, b) in out.iter_mut().zip(u.iter()) {
-                *o ^= *b;
-            }
-        }
+        use aws_lc_rs::pbkdf2;
+        use std::num::NonZeroU32;
+        let mut out = [0u8; 32];
+        let iters = NonZeroU32::new(iterations.max(1)).expect("non-zero iterations");
+        pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, password, &mut out);
         out
     }
 }
@@ -482,8 +459,8 @@ struct ScramSession {
 #[async_trait::async_trait]
 impl EnhancedAuthSession for ScramSession {
     async fn step(&mut self, client_data: Option<&[u8]>) -> Result<AuthExchangeStep, AuthError> {
+        use aws_lc_rs::digest;
         use base64::Engine;
-        use sha2::{Digest, Sha256};
 
         if self.completed {
             return Ok(AuthExchangeStep::Fail {
@@ -534,7 +511,10 @@ impl EnhancedAuthSession for ScramSession {
             self.iterations,
         );
         let client_key = ScramSha256Authenticator::hmac_sha256(&salted, b"Client Key");
-        let stored_key: [u8; 32] = Sha256::digest(client_key).into();
+        let stored_key: [u8; 32] = digest::digest(&digest::SHA256, &client_key)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest is 32 bytes");
         let auth_message = format!(
             "{},{},{}",
             self.client_first_bare, self.server_first, without_proof
@@ -545,7 +525,10 @@ impl EnhancedAuthSession for ScramSession {
         for i in 0..32 {
             recovered_key[i] = client_proof[i] ^ client_sig[i];
         }
-        let recovered_stored: [u8; 32] = Sha256::digest(recovered_key).into();
+        let recovered_stored: [u8; 32] = digest::digest(&digest::SHA256, &recovered_key)
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 digest is 32 bytes");
         self.completed = true;
         if !ct_eq(&recovered_stored, &stored_key) {
             return Ok(AuthExchangeStep::Fail {

@@ -7,8 +7,8 @@ use crate::{
     Assignment, DeadlineSnafu, Key, LocalCursor, Mutation, Page, PageLimit, Query, Record, Result,
     UnavailableSnafu, invalid,
 };
+use aws_lc_rs::hmac;
 use bytes::Bytes;
-use ring::hmac;
 use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},

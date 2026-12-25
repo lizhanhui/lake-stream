@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use aws_lc_rs::digest;
 use client::ClusterClient;
 use common::types::{ExtentPolicy, StorageClass, StreamId, TimestampType};
-use sha2::{Digest, Sha256};
 use snafu::ResultExt;
 use sqlx::Row;
 
@@ -77,14 +77,14 @@ impl BranchKind {
 /// Deterministic 64-bit child node / route hash derived via domain-tagged SHA-256.
 #[inline]
 pub fn derive_child_node_id(parent_node_id: u64, branch_kind: BranchKind, segment: &[u8]) -> u64 {
-    let mut hasher = Sha256::new();
+    let mut hasher = digest::Context::new(&digest::SHA256);
     hasher.update(b"lakestream.atg.v1");
-    hasher.update(parent_node_id.to_be_bytes());
-    hasher.update([branch_kind as u8]);
-    hasher.update((segment.len() as u32).to_be_bytes());
+    hasher.update(&parent_node_id.to_be_bytes());
+    hasher.update(&[branch_kind as u8]);
+    hasher.update(&(segment.len() as u32).to_be_bytes());
     hasher.update(segment);
-    let digest = hasher.finalize();
-    u64::from_be_bytes(digest[0..8].try_into().unwrap())
+    let digest = hasher.finish();
+    u64::from_be_bytes(digest.as_ref()[0..8].try_into().unwrap())
 }
 
 #[derive(Debug, Clone, Default)]

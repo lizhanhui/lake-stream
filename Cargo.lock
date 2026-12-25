@@ -205,6 +205,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2dbbdc8722ddc7f6da71858a981715a41419aec33c97fee383567cece1b67ba8"
 dependencies = [
  "aws-lc-sys",
+ "untrusted 0.7.1",
  "zeroize",
 ]
 
@@ -306,6 +307,7 @@ version = "0.30.0"
 dependencies = [
  "arc-swap",
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "broker-kv",
  "bytes",
@@ -325,7 +327,6 @@ dependencies = [
  "refinery",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "smallvec",
  "snafu",
  "snafu-virtstack",
@@ -2112,6 +2113,7 @@ name = "lake-stream"
 version = "0.30.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "base64 0.23.1",
  "broker-core",
  "broker-kv",
@@ -2151,7 +2153,6 @@ dependencies = [
  "serde_json",
  "serial_test",
  "server",
- "sha2 0.11.3",
  "snafu",
  "snafu-virtstack",
  "sqlx",
@@ -3008,9 +3009,9 @@ name = "partition-api"
 version = "0.30.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "flatbuffers 26.12.11",
- "ring",
  "serde",
  "serde_json",
  "snafu",
@@ -3023,6 +3024,7 @@ dependencies = [
 name = "partition-manager"
 version = "0.30.0"
 dependencies = [
+ "aws-lc-rs",
  "common",
  "futures-util",
  "openraft",
@@ -3030,7 +3032,6 @@ dependencies = [
  "rocksdb",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "snafu",
  "snafu-virtstack",
  "sqlx",
@@ -3045,10 +3046,10 @@ name = "partition-server"
 version = "0.30.0"
 dependencies = [
  "async-trait",
+ "aws-lc-rs",
  "bytes",
  "object_store",
  "partition-api",
- "ring",
  "serde",
  "serde_json",
  "slatedb-wal",
@@ -3689,7 +3690,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.17",
  "libc",
- "untrusted",
+ "untrusted 0.9.0",
  "windows-sys 0.52.0",
 ]
 
@@ -3791,7 +3792,6 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3856,7 +3856,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted",
+ "untrusted 0.9.0",
 ]
 
 [[package]]
@@ -5133,6 +5133,12 @@ name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
+name = "untrusted"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
 
 [[package]]
 name = "untrusted"
