@@ -453,31 +453,30 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
         (code, raw)
     }
 
-    fn alloc_ephemeral_port() -> u16 {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port()
-    }
-
     support::init_logging("info");
     let (bucket, namespace, path_style) = s3_test_config();
     let s3 = s3_client_for_test(&bucket, &namespace, path_style).await;
     verify_s3_connectivity(&s3, &namespace).await;
 
-    let sm_health_port = alloc_ephemeral_port();
+    let sm_health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sm_cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
-        health_port: sm_health_port,
+        health_port: 0,
         controller_interval_ms: 300,
         leadership_lease_duration_secs: 3,
         flush_staleness_threshold_ms: 2000,
         ..StreamManagerConfig::default()
     };
     let meta = support::clean_database(&sm_cfg.mysql_url()).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = StreamManager::start_with_listeners(
+        sm_cfg,
+        stream_manager::StreamManagerListeners {
+            health: Some(sm_health_listener),
+            ..Default::default()
+        },
+    )
+    .await;
     let sm_addr = sm.addr().to_string();
     let sm_health_addr = sm
         .health_addr()
@@ -490,21 +489,31 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
 
     let sm_addrs = vec![sm_addr.clone()];
     let sm_health_addrs = vec![sm_health_addr.to_string()];
-    let start_en = |node_id: &str, metrics_port: u16| {
+    let start_en = |node_id: &str| {
         let mut cfg = en_config_with_s3(&sm_addrs, &bucket, &namespace, path_style);
         cfg.node_id = node_id.to_string();
-        cfg.metrics_port = metrics_port;
+        cfg.metrics_port = 0;
         cfg.stream_manager_health_addrs = sm_health_addrs.clone();
-        ExtentNode::start(cfg)
+        async move {
+            let metrics_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ExtentNode::start_with_listeners(
+                cfg,
+                extent_node::ExtentNodeListeners {
+                    metrics: Some(metrics_listener),
+                    ..Default::default()
+                },
+            )
+            .await
+        }
     };
 
-    let mut pods: Vec<(String, u16, Option<ExtentNode>)> = vec![
-        ("roll-en-0".into(), alloc_ephemeral_port(), None),
-        ("roll-en-1".into(), alloc_ephemeral_port(), None),
-        ("roll-en-2".into(), alloc_ephemeral_port(), None),
+    let mut pods: Vec<(String, Option<ExtentNode>)> = vec![
+        ("roll-en-0".into(), None),
+        ("roll-en-1".into(), None),
+        ("roll-en-2".into(), None),
     ];
-    for (nid, mport, slot) in &mut pods {
-        *slot = Some(start_en(nid, *mport).await);
+    for (nid, slot) in &mut pods {
+        *slot = Some(start_en(nid).await);
     }
     sleep(Duration::from_millis(700)).await;
 
@@ -556,7 +565,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
         .clone();
     let active_primary_nid = pods
         .iter()
-        .find(|(_, _, en)| en.as_ref().unwrap().addr().to_string() == active_primary_addr)
+        .find(|(_, en)| en.as_ref().unwrap().addr().to_string() == active_primary_addr)
         .unwrap()
         .0
         .clone();
@@ -573,13 +582,13 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
     // Perform a full 3-pod StatefulSet rolling restart (roll-en-2 -> roll-en-1 -> roll-en-0),
     // waiting strictly on each restarted pod's `/readyz` == 200 OK before rolling the next pod!
     for idx in (0..3).rev() {
-        let (nid, mport) = (pods[idx].0.clone(), pods[idx].1);
+        let nid = pods[idx].0.clone();
         info!("[test] rolling restart step: stopping {nid}");
-        pods[idx].2.take().unwrap().stop().await;
+        pods[idx].1.take().unwrap().stop().await;
 
-        // Restart fresh empty pod with same node_id and metrics_port.
-        pods[idx].2 = Some(start_en(&nid, mport).await);
-        let ready_addr = pods[idx].2.as_ref().unwrap().metrics_addr().unwrap();
+        // Restart fresh empty pod with same node_id.
+        pods[idx].1 = Some(start_en(&nid).await);
+        let ready_addr = pods[idx].1.as_ref().unwrap().metrics_addr().unwrap();
 
         // Wait until `/readyz` returns 200 OK (proving failover completed AND all
         // single-copy Sealed S3 extents reached Flushed!).
@@ -635,7 +644,7 @@ async fn rolling_restart_readyz_gate_preserves_all_rf2_s3_writes() {
             let _ = s3.delete_object(k).await;
         }
     }
-    for (_, _, en) in pods {
+    for (_, en) in pods {
         if let Some(en) = en {
             en.stop().await;
         }

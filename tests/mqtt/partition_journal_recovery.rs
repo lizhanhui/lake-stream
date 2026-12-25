@@ -104,9 +104,6 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     // Start single-voter Raft PM.
     let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pm_addr = pm_listener.local_addr().unwrap().to_string();
-    let raft_port_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let pm_raft_addr = raft_port_l.local_addr().unwrap().to_string();
-    drop(raft_port_l);
     let pm = Arc::new(
         PartitionManager::start(PartitionManagerConfig {
             listen: pm_addr.clone(),
@@ -118,7 +115,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                 raft_data_dir: tmp.path().join("pm").to_string_lossy().into_owned(),
                 raft_peers: vec![RaftPeerConfig {
                     node_id: 1,
-                    raft_addr: pm_raft_addr,
+                    raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: String::new(),
                 }],
                 ..Default::default()
@@ -155,9 +152,8 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
         }
     };
 
-    let ps1_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ps1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ps1_ep = ps1_l.local_addr().unwrap().to_string();
-    drop(ps1_l);
     let ps1 = Server {
         id: 1,
         incarnation: Uuid::new_v4(),
@@ -191,7 +187,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     // `keepalive_ms = 200` (well below `producer_id_expiration_ms = 1000`).
     let mqtt_l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mqtt_port1 = mqtt_l1.local_addr().unwrap().port();
-    let ctx1 = BrokerContext::start(
+    let ctx1 = BrokerContext::start_with_options(
         BrokerConfig {
             broker_id: 1,
             cluster_id: TEST_CLUSTER_ID.into(),
@@ -233,6 +229,10 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             kafka_port: 0,
             mqtt_port: mqtt_port1,
             mesh_port: 0,
+        },
+        broker_core::BrokerStartOptions {
+            security: None,
+            ps_listener: Some(ps1_l),
         },
     )
     .await
@@ -334,9 +334,8 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
 
     // 5. Register fresh Broker 2 incarnation, initiate BeginMove + explicit ConfirmIsolation
     //    (fenced crash recovery procedure), and verify 100% of ledger writes are recovered!
-    let ps2_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ps2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ps2_ep = ps2_l.local_addr().unwrap().to_string();
-    drop(ps2_l);
     let ps2 = Server {
         id: 2,
         incarnation: Uuid::new_v4(),
@@ -346,7 +345,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
 
     let mqtt_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mqtt_port2 = mqtt_l2.local_addr().unwrap().port();
-    let ctx2 = BrokerContext::start(
+    let ctx2 = BrokerContext::start_with_options(
         BrokerConfig {
             broker_id: 2,
             cluster_id: TEST_CLUSTER_ID.into(),
@@ -385,6 +384,10 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             kafka_port: 0,
             mqtt_port: mqtt_port2,
             mesh_port: 0,
+        },
+        broker_core::BrokerStartOptions {
+            security: None,
+            ps_listener: Some(ps2_l),
         },
     )
     .await

@@ -398,9 +398,8 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
 
     // 7. Transfer to a freshly started Broker 3 (simulating restart / fresh incarnation) and verify
     //    reopened WAL + manifest preserve all retained records!
-    let b3_ps_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let b3_ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b3_ps_endpoint = b3_ps_listener.local_addr().unwrap().to_string();
-    drop(b3_ps_listener);
     let b3_server = Server {
         id: 3,
         incarnation: Uuid::new_v4(),
@@ -447,12 +446,16 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
         }),
         ..Default::default()
     };
-    let b3_ctx = BrokerContext::start(
+    let b3_ctx = BrokerContext::start_with_options(
         b3_cfg,
         BoundBrokerPorts {
             kafka_port: 0,
             mqtt_port: b3_mqtt_port,
             mesh_port: 0,
+        },
+        broker_core::BrokerStartOptions {
+            security: None,
+            ps_listener: Some(b3_ps_listener),
         },
     )
     .await

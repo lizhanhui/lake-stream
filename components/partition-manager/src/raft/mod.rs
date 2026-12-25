@@ -36,6 +36,7 @@ impl Store {
         raft: &common::config::RaftConfig,
         bootstrap: bool,
         rocksdb: &common::config::RocksDbConfig,
+        prebound_listener: Option<TcpListener>,
     ) -> Result<(Self, TcpListener)> {
         let id = raft.raft_node_id;
         if raft.raft_data_dir.is_empty() {
@@ -75,7 +76,10 @@ impl Store {
             }
             .fail();
         }
-        let socket = TcpListener::bind(&local.addr).await?;
+        let socket = match prebound_listener {
+            Some(s) => s,
+            None => TcpListener::bind(&local.addr).await?,
+        };
         // Preserve PM's single column family for log entries, votes, snapshots and catalog.
         let db = log::Disk(
             common::rocksdb_store::open_rocksdb(

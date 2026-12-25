@@ -482,9 +482,28 @@ pub async fn spawn_prometheus_server_with_readiness(
     sampler: Arc<ResourceSampler>,
     labels: NodeMetricLabels,
     sm_health_addrs: Vec<String>,
-    mut shutdown_rx: broadcast::Receiver<()>,
+    shutdown_rx: broadcast::Receiver<()>,
 ) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
+    spawn_prometheus_server_on_listener(
+        listener,
+        store,
+        sampler,
+        labels,
+        sm_health_addrs,
+        shutdown_rx,
+    )
+}
+
+/// Like [`spawn_prometheus_server_with_readiness`], serving on a pre-bound [`TcpListener`].
+pub fn spawn_prometheus_server_on_listener(
+    listener: TcpListener,
+    store: Arc<ExtentNodeStore>,
+    sampler: Arc<ResourceSampler>,
+    labels: NodeMetricLabels,
+    sm_health_addrs: Vec<String>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) -> std::io::Result<(SocketAddr, tokio::task::JoinHandle<()>)> {
     let local_addr = listener.local_addr()?;
     info!("ExtentNode Prometheus metrics server listening on http://{local_addr}/metrics");
     let sm_health_addrs = Arc::new(sm_health_addrs);

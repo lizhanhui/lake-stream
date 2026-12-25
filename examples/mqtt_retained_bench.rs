@@ -48,11 +48,6 @@ use uuid::Uuid;
 const BENCH_CLUSTER_ID: &str = "mqtt-retained-bench";
 const BENCH_PS_KEY_ENV: &str = "LAKE_MQTT_BENCH_PS_KEY";
 
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
-}
-
 struct RawBenchClient {
     stream: TcpStream,
     reader: MqttFrameReader,
@@ -280,7 +275,7 @@ async fn main() {
                 raft_data_dir: tmp.path().join("pm").to_string_lossy().into_owned(),
                 raft_peers: vec![RaftPeerConfig {
                     node_id: 1,
-                    raft_addr: free_addr(),
+                    raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: String::new(),
                 }],
                 ..Default::default()
@@ -349,11 +344,18 @@ async fn main() {
     })
     .await;
 
-    let servers = [1u64, 2u64].map(|id| Server {
-        id,
-        incarnation: Uuid::new_v4(),
-        endpoint: free_addr(),
-    });
+    let mut servers = Vec::with_capacity(2);
+    let mut ps_listeners = Vec::with_capacity(2);
+    for id in [1u64, 2u64] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        servers.push(Server {
+            id,
+            incarnation: Uuid::new_v4(),
+            endpoint,
+        });
+        ps_listeners.push(listener);
+    }
     for s in &servers {
         pm_exec(Change::Register(s.clone())).await;
     }
@@ -368,7 +370,7 @@ async fn main() {
     }
 
     let mut nodes = Vec::new();
-    for (idx, srv) in servers.iter().enumerate() {
+    for (idx, (srv, ps_listener)) in servers.iter().zip(ps_listeners).enumerate() {
         let mqtt_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mqtt_port = mqtt_l.local_addr().unwrap().port();
         let hosted = if idx == 0 {
@@ -388,7 +390,7 @@ async fn main() {
                 mode: OpenMode::Create,
             }]
         };
-        let ctx = BrokerContext::start(
+        let ctx = BrokerContext::start_with_options(
             BrokerConfig {
                 broker_id: (idx + 1) as i32,
                 cluster_id: BENCH_CLUSTER_ID.into(),
@@ -427,6 +429,10 @@ async fn main() {
                 kafka_port: 0,
                 mqtt_port,
                 mesh_port: 0,
+            },
+            broker_core::BrokerStartOptions {
+                security: None,
+                ps_listener: Some(ps_listener),
             },
         )
         .await

@@ -17,7 +17,6 @@
 mod support;
 
 use std::collections::HashMap;
-use std::net::TcpListener as StdTcpListener;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -31,21 +30,10 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::sleep;
 
-/// Reserve `count` distinct localhost ports.
-///
-/// Listeners stay bound until the full set is chosen so the kernel cannot
-/// reassign a just-released ephemeral port to a later allocation. Dropping
-/// each probe immediately (bind `:0`, record, close) is racy: a 3-node Raft
-/// cluster needs nine ports, and a duplicate makes `StreamManager::start`
-/// panic with `AddrInUse`.
-fn alloc_local_ports(count: usize) -> Vec<u16> {
-    let listeners: Vec<StdTcpListener> = (0..count)
-        .map(|_| StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-        .collect();
-    listeners
-        .iter()
-        .map(|listener| listener.local_addr().unwrap().port())
-        .collect()
+async fn bind_loopback_listener() -> tokio::net::TcpListener {
+    tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port")
 }
 
 async fn http_get(addr: std::net::SocketAddr, path: &str) -> (String, String) {
@@ -134,10 +122,22 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
     let s3_dir = TempDir::new().unwrap();
     let object_store_url = format!("file://{}", s3_dir.path().display());
 
-    let reserved_ports = alloc_local_ports(9);
-    let rpc_ports = [reserved_ports[0], reserved_ports[1], reserved_ports[2]];
-    let raft_ports = [reserved_ports[3], reserved_ports[4], reserved_ports[5]];
-    let health_ports = [reserved_ports[6], reserved_ports[7], reserved_ports[8]];
+    // Pre-bind all 9 listeners and hand them directly into StreamManager::start_with_listeners
+    // so there is zero bind-drop-rebind TOCTOU window.
+    let mut rpc_listeners = Vec::with_capacity(3);
+    let mut raft_listeners = Vec::with_capacity(3);
+    let mut health_listeners = Vec::with_capacity(3);
+    for _ in 0..3 {
+        rpc_listeners.push(bind_loopback_listener().await);
+        raft_listeners.push(bind_loopback_listener().await);
+        health_listeners.push(bind_loopback_listener().await);
+    }
+    let rpc_ports: [u16; 3] =
+        std::array::from_fn(|i| rpc_listeners[i].local_addr().unwrap().port());
+    let raft_ports: [u16; 3] =
+        std::array::from_fn(|i| raft_listeners[i].local_addr().unwrap().port());
+    let health_ports: [u16; 3] =
+        std::array::from_fn(|i| health_listeners[i].local_addr().unwrap().port());
 
     let peers: Vec<RaftPeerConfig> = (0..3)
         .map(|i| RaftPeerConfig {
@@ -149,6 +149,9 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
 
     let dirs = [dir1.path(), dir2.path(), dir3.path()];
     let mut sms: Vec<(u64, StreamManager)> = Vec::new();
+    let mut rpc_iter = rpc_listeners.into_iter();
+    let mut raft_iter = raft_listeners.into_iter();
+    let mut health_iter = health_listeners.into_iter();
     for i in 0..3 {
         let cfg = make_raft_sm_config(
             (i + 1) as u64,
@@ -158,7 +161,15 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
             dirs[i],
             &peers,
         );
-        let sm = StreamManager::start(cfg).await;
+        let sm = StreamManager::start_with_listeners(
+            cfg,
+            stream_manager::StreamManagerListeners {
+                rpc: Some(rpc_iter.next().unwrap()),
+                peer: Some(raft_iter.next().unwrap()),
+                health: Some(health_iter.next().unwrap()),
+            },
+        )
+        .await;
         sms.push(((i + 1) as u64, sm));
     }
 
@@ -448,15 +459,23 @@ async fn raft_3node_follower_forwarding_failover_and_snapshot_recovery() {
         .unwrap();
 
     info!("Restarting stopped Raft SM node {stopped_node_id} for snapshot catch-up...");
+    let restarted_health = bind_loopback_listener().await;
     let restarted_cfg = make_raft_sm_config(
         stopped_node_id,
         rpc_ports[stopped_idx],
         raft_ports[stopped_idx],
-        health_ports[stopped_idx],
+        0,
         dirs[stopped_idx],
         &peers,
     );
-    let restarted_sm = StreamManager::start(restarted_cfg).await;
+    let restarted_sm = StreamManager::start_with_listeners(
+        restarted_cfg,
+        stream_manager::StreamManagerListeners {
+            health: Some(restarted_health),
+            ..Default::default()
+        },
+    )
+    .await;
 
     let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let restarted_raft = restarted_sm

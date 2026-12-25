@@ -30,26 +30,22 @@ use uuid::Uuid;
 
 use crate::helpers::{TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, ensure_test_ps_rpc_key};
 
-fn alloc_ep() -> String {
-    alloc_eps(1).pop().unwrap()
-}
-
-fn alloc_eps(count: usize) -> Vec<String> {
-    let listeners: Vec<std::net::TcpListener> = (0..count)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().to_string())
-        .collect()
+async fn bind_ps_server(id: u64) -> (Server, TcpListener) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    (
+        Server {
+            id,
+            incarnation: Uuid::new_v4(),
+            endpoint,
+        },
+        listener,
+    )
 }
 
 async fn start_isolated_raft_sm(tmp: &Path) -> (StreamManager, String) {
     let raft_dir = tmp.join("sm-raft");
     std::fs::create_dir_all(&raft_dir).unwrap();
-    let raft_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let raft_port = raft_l.local_addr().unwrap().port();
-    drop(raft_l);
     let sm = StreamManager::start(StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         port: 0,
@@ -58,13 +54,9 @@ async fn start_isolated_raft_sm(tmp: &Path) -> (StreamManager, String) {
         metadata_backend: MetadataBackendKind::Raft,
         raft: RaftConfig {
             raft_node_id: 1,
-            raft_port,
+            raft_port: 0,
             raft_data_dir: raft_dir.to_string_lossy().into_owned(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: format!("127.0.0.1:{raft_port}"),
-                rpc_addr: String::new(),
-            }],
+            raft_peers: vec![],
             ..Default::default()
         },
         ..Default::default()
@@ -156,7 +148,6 @@ async fn start_failover_pm(
 ) -> (Arc<PartitionManager>, String, tokio::task::JoinHandle<()>) {
     let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pm_addr = pm_listener.local_addr().unwrap().to_string();
-    let pm_raft_addr = alloc_ep();
     let pm = Arc::new(
         PartitionManager::start(PartitionManagerConfig {
             listen: pm_addr.clone(),
@@ -168,7 +159,7 @@ async fn start_failover_pm(
                 raft_data_dir: tmp.join("pm-raft").to_string_lossy().into_owned(),
                 raft_peers: vec![RaftPeerConfig {
                     node_id: 1,
-                    raft_addr: pm_raft_addr,
+                    raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: String::new(),
                 }],
                 ..Default::default()
@@ -209,23 +200,21 @@ async fn pm_exec(pm: &PartitionManager, change: Change) {
 async fn start_ps_broker(
     broker_id: i32,
     srv: Server,
+    ps_listener: TcpListener,
     partitions: Vec<HostedRange>,
     sm_addr: &str,
     pm_addr: &str,
     wal_class: WalStorageClass,
     domain: &str,
 ) -> Arc<BrokerContext> {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = l.local_addr().unwrap().port();
-    drop(l);
-    BrokerContext::start(
+    BrokerContext::start_with_options(
         BrokerConfig {
             broker_id,
             cluster_id: TEST_CLUSTER_ID.into(),
             bind_ip: "127.0.0.1".into(),
             advertise_host: Some("127.0.0.1".into()),
             kafka_port: 0,
-            mqtt_port: port,
+            mqtt_port: 0,
             health_port: 0,
             stream_manager_addrs: vec![sm_addr.to_string()],
             default_replication_factor: 2,
@@ -255,8 +244,12 @@ async fn start_ps_broker(
         },
         BoundBrokerPorts {
             kafka_port: 0,
-            mqtt_port: port,
+            mqtt_port: 0,
             mesh_port: 0,
+        },
+        broker_core::BrokerStartOptions {
+            security: None,
+            ps_listener: Some(ps_listener),
         },
     )
     .await
@@ -290,22 +283,9 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     )
     .await;
 
-    let mut eps = alloc_eps(3).into_iter();
-    let ps1 = Server {
-        id: 1,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
-    let ps2 = Server {
-        id: 2,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
-    let ps3 = Server {
-        id: 3,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
+    let (ps1, ps1_l) = bind_ps_server(1).await;
+    let (ps2, ps2_l) = bind_ps_server(2).await;
+    let (ps3, ps3_l) = bind_ps_server(3).await;
     let split = PartitionKey::new(1, "m");
     pm_exec(
         &pm,
@@ -369,6 +349,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     let ctx1 = start_ps_broker(
         1,
         ps1.clone(),
+        ps1_l,
         vec![HostedRange {
             id: 1,
             mode: OpenMode::Create,
@@ -382,6 +363,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     let ctx2 = start_ps_broker(
         2,
         ps2.clone(),
+        ps2_l,
         vec![HostedRange {
             id: 2,
             mode: OpenMode::Create,
@@ -395,6 +377,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     let ctx3 = start_ps_broker(
         3,
         ps3.clone(),
+        ps3_l,
         vec![],
         &sm_addr,
         &pm_addr,
@@ -564,17 +547,8 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         })
     };
 
-    let mut eps = alloc_eps(2).into_iter();
-    let ps1 = Server {
-        id: 1,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
-    let ps2 = Server {
-        id: 2,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
+    let (ps1, ps1_l) = bind_ps_server(1).await;
+    let (ps2, ps2_l) = bind_ps_server(2).await;
     let generation = Uuid::new_v4();
     pm_exec(
         &pm,
@@ -610,6 +584,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     let ctx1 = start_ps_broker(
         1,
         ps1.clone(),
+        ps1_l,
         vec![HostedRange {
             id: 1,
             mode: OpenMode::Create,
@@ -623,6 +598,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     let ctx2 = start_ps_broker(
         2,
         ps2.clone(),
+        ps2_l,
         vec![],
         &sm_addr,
         &pm_addr,
@@ -941,17 +917,8 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     )
     .await;
 
-    let mut eps = alloc_eps(2).into_iter();
-    let ps1 = Server {
-        id: 1,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
-    let ps2 = Server {
-        id: 2,
-        incarnation: Uuid::new_v4(),
-        endpoint: eps.next().unwrap(),
-    };
+    let (ps1, ps1_l) = bind_ps_server(1).await;
+    let (ps2, ps2_l) = bind_ps_server(2).await;
     pm_exec(
         &pm,
         Change::Bootstrap {
@@ -1010,6 +977,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     let ctx1 = start_ps_broker(
         1,
         ps1.clone(),
+        ps1_l,
         vec![HostedRange {
             id: 1,
             mode: OpenMode::Create,
@@ -1023,6 +991,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     let ctx2 = start_ps_broker(
         2,
         ps2.clone(),
+        ps2_l,
         vec![],
         &sm_addr,
         &pm_addr,

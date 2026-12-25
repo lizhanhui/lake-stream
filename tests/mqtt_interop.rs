@@ -75,22 +75,6 @@ fn ensure_interop_ps_rpc_key() {
     });
 }
 
-fn free_loopback_addr() -> String {
-    free_loopback_addrs(1).pop().unwrap()
-}
-
-/// Bind `count` ephemeral loopback sockets simultaneously before dropping so the
-/// kernel guarantees pairwise distinct ports (preventing port reuse across back-to-back calls).
-fn free_loopback_addrs(count: usize) -> Vec<String> {
-    let listeners: Vec<std::net::TcpListener> = (0..count)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().to_string())
-        .collect()
-}
-
 /// Minimal test authorizer matching Eclipse Paho's `test_subscribe_failure` expectation:
 /// denies `SUBSCRIBE` on exact filter `"test/nosubscribe"` while allowing all other
 /// topics/filters (including `#` and `+/+` used by Paho's cleanup and wildcard tests).
@@ -219,7 +203,6 @@ impl InteropCluster {
 
         let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pm_addr = pm_listener.local_addr().unwrap().to_string();
-        let pm_raft_addr = free_loopback_addr();
         let pm = Arc::new(
             PartitionManager::start(PartitionManagerConfig {
                 listen: pm_addr.clone(),
@@ -231,7 +214,7 @@ impl InteropCluster {
                     raft_data_dir: tmp_dir.path().join("pm").to_string_lossy().into_owned(),
                     raft_peers: vec![RaftPeerConfig {
                         node_id: 1,
-                        raft_addr: pm_raft_addr,
+                        raft_addr: "127.0.0.1:0".into(),
                         rpc_addr: String::new(),
                     }],
                     ..Default::default()
@@ -298,9 +281,11 @@ impl InteropCluster {
         })
         .await;
 
-        let endpoints = free_loopback_addrs(num_brokers);
         let mut servers = Vec::with_capacity(num_brokers);
-        for (idx, endpoint) in (1..=num_brokers).zip(endpoints) {
+        let mut ps_listeners = Vec::with_capacity(num_brokers);
+        for idx in 1..=num_brokers {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
             let srv = Server {
                 id: idx as u64,
                 incarnation: Uuid::new_v4(),
@@ -308,6 +293,7 @@ impl InteropCluster {
             };
             pm_exec(Change::Register(srv.clone())).await;
             servers.push(srv);
+            ps_listeners.push(listener);
         }
         let assignments: Vec<(u64, usize)> = if num_brokers >= 2 {
             vec![(1, 0), (2, 1)]
@@ -326,7 +312,7 @@ impl InteropCluster {
         }
 
         let mut brokers = Vec::with_capacity(num_brokers);
-        for (idx, ps_srv) in servers.iter().enumerate() {
+        for (idx, (ps_srv, ps_listener)) in servers.iter().zip(ps_listeners).enumerate() {
             let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ports = BoundBrokerPorts {
@@ -387,6 +373,7 @@ impl InteropCluster {
                 ports,
                 broker_core::BrokerStartOptions {
                     security: security.clone(),
+                    ps_listener: Some(ps_listener),
                 },
             )
             .await
