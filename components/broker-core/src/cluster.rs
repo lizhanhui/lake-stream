@@ -229,6 +229,58 @@ impl BrokerRegistry {
         self.live.read().clone()
     }
 
+    /// Confirm the loss of an owner missing from a fresh membership snapshot.
+    ///
+    /// Serialize TTL expiry with `update_broker_heartbeat`: a heartbeat which wins
+    /// keeps the owner alive, while a fenced incarnation can no longer heartbeat
+    /// itself back into service. Only the normal membership diff emits events.
+    /// Consumers must still check the exact owner in their own transaction.
+    pub async fn confirm_dead(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<bool, BrokerError> {
+        if !self.is_controller()
+            || self
+                .find_broker(broker_id)
+                .is_some_and(|b| b.incarnation_id == incarnation_id)
+        {
+            return Ok(false);
+        }
+        let expired = sqlx::query(
+            "UPDATE broker_node SET state = ?
+             WHERE broker_id = ? AND incarnation_id = ? AND state = ?
+               AND last_heartbeat < DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)",
+        )
+        .bind(BROKER_STATE_DEAD)
+        .bind(broker_id)
+        .bind(incarnation_id)
+        .bind(BROKER_STATE_ALIVE)
+        .bind(ttl_micros(self.broker_ttl))
+        .execute(self.store.pool())
+        .await
+        .context(DatabaseSnafu {
+            message: "fence expired broker incarnation",
+        })?;
+        if expired.rows_affected() == 1 {
+            return Ok(true);
+        }
+
+        // Restart, explicit shutdown, or another controller already fenced it.
+        // A missing broker_node row alone is not evidence of death.
+        let row: Option<(u64, u8)> =
+            sqlx::query_as("SELECT incarnation_id, state FROM broker_node WHERE broker_id = ?")
+                .bind(broker_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .context(DatabaseSnafu {
+                    message: "confirm broker incarnation loss",
+                })?;
+        Ok(row.is_some_and(|(current, state)| {
+            current != incarnation_id || state == BROKER_STATE_DEAD
+        }))
+    }
+
     pub fn find_broker(&self, broker_id: i32) -> Option<BrokerNodeInfo> {
         self.live
             .read()
@@ -464,11 +516,14 @@ async fn update_broker_heartbeat(
     Ok(res.rows_affected() > 0)
 }
 
+fn ttl_micros(ttl: Duration) -> i64 {
+    ttl.as_micros().min(i64::MAX as u128) as i64
+}
+
 async fn fetch_live_brokers(
     store: &BrokerMetadataStore,
     broker_ttl: Duration,
 ) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
-    let ttl_micros = broker_ttl.as_micros().min(i64::MAX as u128) as i64;
     let rows = sqlx::query(
         "SELECT broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id
          FROM broker_node
@@ -476,7 +531,7 @@ async fn fetch_live_brokers(
          ORDER BY broker_id ASC",
     )
     .bind(BROKER_STATE_ALIVE)
-    .bind(ttl_micros)
+    .bind(ttl_micros(broker_ttl))
     .fetch_all(store.pool())
     .await
     .context(DatabaseSnafu {
