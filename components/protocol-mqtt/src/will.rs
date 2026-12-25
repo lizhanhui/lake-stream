@@ -167,12 +167,12 @@ fn remaining(progress: WillProgress, token: Uuid, now: u64) -> Result<u64, Broke
     }
 }
 
-fn publish_meta(body: &WillBody, publish_ms: u64) -> MqttRecordMetadata {
-    let mut meta = body.meta.clone();
-    meta.expiry_at_ms = body
+fn publish_metadata(body: &WillBody, publish_ms: u64) -> MqttRecordMetadata {
+    let mut metadata = body.metadata.clone();
+    metadata.expiry_at_ms = body
         .message_expiry_secs
         .map(|secs| publish_ms.saturating_add(u64::from(secs) * 1_000));
-    meta
+    metadata
 }
 
 /// One owner serializes renewal and step writes on the same revision. Dropping the attempt
@@ -283,7 +283,7 @@ impl Attempt<'_> {
         let coord = self.coord;
         if self.pair.progress.step == WillStep::Pending {
             let publish_ms = coord.store.will_now_ms().await?;
-            let retained = if self.pair.body.meta.retain {
+            let retained = if self.pair.body.metadata.retain {
                 let topic = self.pair.body.topic.clone();
                 Some(
                     self.while_claimed(coord.retained.prepare_intent(&topic, publish_ms))
@@ -313,9 +313,9 @@ impl Attempt<'_> {
             .progress
             .publish_ms
             .ok_or_else(|| failure("missing publish time"))?;
-        let meta = publish_meta(&self.pair.body, publish_ms);
+        let metadata = publish_metadata(&self.pair.body, publish_ms);
         if self.pair.progress.step == WillStep::Prepared {
-            self.route(&meta).await.inspect_err(|_| {
+            self.route(&metadata).await.inspect_err(|_| {
                 coord
                     .ctx
                     .metrics
@@ -327,7 +327,7 @@ impl Attempt<'_> {
                 &coord.faults.after_route,
                 "interrupted at durable Routed checkpoint",
             )?;
-        } else if meta.retain {
+        } else if metadata.retain {
             coord
                 .ctx
                 .metrics
@@ -340,7 +340,7 @@ impl Attempt<'_> {
             );
         }
 
-        if meta.retain {
+        if metadata.retain {
             let intent = self
                 .pair
                 .progress
@@ -349,7 +349,11 @@ impl Attempt<'_> {
             let topic = self.pair.body.topic.clone();
             let payload = self.pair.body.payload.clone();
             match self
-                .while_claimed(coord.retained.apply_intent(&topic, payload, meta, &intent))
+                .while_claimed(
+                    coord
+                        .retained
+                        .apply_intent(&topic, payload, metadata, &intent),
+                )
                 .await?
             {
                 ApplyIntentOutcome::Applied(_) => {
@@ -377,11 +381,11 @@ impl Attempt<'_> {
         .await
     }
 
-    async fn route(&mut self, meta: &MqttRecordMetadata) -> Result<(), BrokerError> {
+    async fn route(&mut self, metadata: &MqttRecordMetadata) -> Result<(), BrokerError> {
         let input = MqttPublishInput {
             topic: self.pair.body.topic.clone(),
             payload: self.pair.body.payload.clone(),
-            meta: meta.clone(),
+            meta: metadata.clone(),
         };
         self.while_claimed(self.coord.ctx.publish_router.publish_mqtt(input))
             .await?;
@@ -488,7 +492,7 @@ mod tests {
         let mut body = WillBody {
             topic: "a".into(),
             payload: Default::default(),
-            meta: MqttRecordMetadata {
+            metadata: MqttRecordMetadata {
                 qos: 2,
                 retain: true,
                 publisher_client_id: Some("sender".into()),
@@ -497,19 +501,19 @@ mod tests {
             },
             message_expiry_secs: None,
         };
-        assert_eq!(publish_meta(&body, 42), body.meta);
+        assert_eq!(publish_metadata(&body, 42), body.metadata);
         for (secs, expiry) in [
             (0, 42),
             (1, 1042),
             (u32::MAX, u64::from(u32::MAX) * 1000 + 42),
         ] {
             body.message_expiry_secs = Some(secs);
-            let mut expected = body.meta.clone();
+            let mut expected = body.metadata.clone();
             expected.expiry_at_ms = Some(expiry);
-            assert_eq!(publish_meta(&body, 42), expected);
+            assert_eq!(publish_metadata(&body, 42), expected);
         }
         assert_eq!(
-            publish_meta(&body, u64::MAX - 1).expiry_at_ms,
+            publish_metadata(&body, u64::MAX - 1).expiry_at_ms,
             Some(u64::MAX)
         );
     }

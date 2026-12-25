@@ -27,7 +27,7 @@ const MAX_PROGRESS_BYTES: usize = 1 + 16 + 1 + (1 + 16 + 8) + (1 + 8) + (1 + 16 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WillBody {
     pub topic: String,
-    pub meta: MqttRecordMetadata,
+    pub metadata: MqttRecordMetadata,
     pub payload: Bytes,
     pub message_expiry_secs: Option<u32>,
 }
@@ -86,7 +86,7 @@ fn check_size(actual_bytes: usize, max_bytes: usize) -> Result<(), BrokerError> 
 fn validate_body(
     client: &str,
     topic: &str,
-    meta: &MqttRecordMetadata,
+    metadata: &MqttRecordMetadata,
     payload: &Bytes,
 ) -> Result<(), BrokerError> {
     check_size(client.len(), MAX_CLIENT_ID_BYTES)?;
@@ -94,12 +94,12 @@ fn validate_body(
     check_size(payload.len(), u16::MAX.into())?;
     if client.is_empty()
         || client.contains('\0')
-        || meta.publisher_client_id.as_deref() != Some(client)
-        || meta.qos > 2
-        || meta.expiry_at_ms.is_some()
-        || meta.payload_format_indicator.is_some_and(|pfi| pfi > 1)
+        || metadata.publisher_client_id.as_deref() != Some(client)
+        || metadata.qos > 2
+        || metadata.expiry_at_ms.is_some()
+        || metadata.payload_format_indicator.is_some_and(|pfi| pfi > 1)
         || validate_concrete_topic(topic).is_err()
-        || meta
+        || metadata
             .response_topic
             .as_ref()
             .is_some_and(|t| validate_concrete_topic(t).is_err())
@@ -108,15 +108,15 @@ fn validate_body(
     }
     // MqttRecordMetadata::encode would silently truncate these u16 fields.
     for len in [
-        meta.user_properties.len(),
-        meta.response_topic.as_ref().map_or(0, String::len),
-        meta.content_type.as_ref().map_or(0, String::len),
-        meta.correlation_data.as_ref().map_or(0, Bytes::len),
+        metadata.user_properties.len(),
+        metadata.response_topic.as_ref().map_or(0, String::len),
+        metadata.content_type.as_ref().map_or(0, String::len),
+        metadata.correlation_data.as_ref().map_or(0, Bytes::len),
     ] {
         check_size(len, u16::MAX.into())?;
     }
     let mut property_bytes = 0;
-    for (key, value) in &meta.user_properties {
+    for (key, value) in &metadata.user_properties {
         check_size(key.len().max(value.len()), u16::MAX.into())?;
         property_bytes += 4 + key.len() + value.len();
         check_size(property_bytes, MAX_WAL_FRAME_BYTES)?;
@@ -131,16 +131,19 @@ fn header(id: Uuid, capacity: usize) -> BytesMut {
     buf
 }
 
-fn encode_body(id: Uuid, will: &NewWill, meta: &Bytes) -> Bytes {
-    let mut buf = header(id, 30 + will.topic.len() + meta.len() + will.payload.len());
+fn encode_body(id: Uuid, will: &NewWill, encoded_metadata: &Bytes) -> Bytes {
+    let mut buf = header(
+        id,
+        30 + will.topic.len() + encoded_metadata.len() + will.payload.len(),
+    );
     buf.put_u8(will.message_expiry_secs.is_some().into());
     if let Some(interval) = will.message_expiry_secs {
         buf.put_u32(interval);
     }
     buf.put_u16(will.topic.len() as u16);
     buf.put_slice(will.topic.as_bytes());
-    buf.put_u32(meta.len() as u32);
-    buf.put_slice(meta);
+    buf.put_u32(encoded_metadata.len() as u32);
+    buf.put_slice(encoded_metadata);
     buf.put_u16(will.payload.len() as u16);
     buf.put_slice(&will.payload);
     buf.freeze()
@@ -168,20 +171,20 @@ fn decode_body(mut src: Bytes, id: Uuid, client: &str) -> Option<WillBody> {
     src.advance(len);
     let len = src.try_get_u32().ok()? as usize;
     let raw = src.get(..len)?;
-    let meta = MqttRecordMetadata::decode(raw)?;
+    let metadata = MqttRecordMetadata::decode(raw)?;
     // The shared decoder tolerates older versions and trailing bytes. A Will
     // must round-trip exactly so retries cannot change the published properties.
-    if meta.encode() != raw {
+    if metadata.encode() != raw {
         return None;
     }
     src.advance(len);
     if src.try_get_u16().ok()? as usize != src.len() {
         return None;
     }
-    validate_body(client, &topic, &meta, &src).ok()?;
+    validate_body(client, &topic, &metadata, &src).ok()?;
     Some(WillBody {
         topic,
-        meta,
+        metadata,
         payload: src,
         message_expiry_secs,
     })
@@ -442,10 +445,10 @@ impl WillStore {
         if id.is_nil() {
             return Err(invalid());
         }
-        validate_body(client, &will.topic, &will.meta, &will.payload)?;
-        let meta = will.meta.encode();
+        validate_body(client, &will.topic, &will.metadata, &will.payload)?;
+        let encoded_metadata = will.metadata.encode();
         let [b, p] = keys(self.table, client, id);
-        let body = encode_body(id, will, &meta);
+        let body = encode_body(id, will, &encoded_metadata);
         let progress = WillProgress::default().encode(id);
         check_size(
             two_put_bytes(&b, body.len(), &p, progress.len())?,
@@ -455,7 +458,7 @@ impl WillStore {
             estimate_single_put_wal_bytes(&p, MAX_PROGRESS_BYTES),
             MAX_WAL_FRAME_BYTES,
         )?;
-        if will.meta.retain && !will.payload.is_empty() && will.message_expiry_secs != Some(0) {
+        if will.metadata.retain && !will.payload.is_empty() && will.message_expiry_secs != Some(0) {
             // Retained v1 has a timestamp and two u32 length fields. The
             // absolute expiry in the metadata is added only at publication.
             let expiry = if will.message_expiry_secs.is_some() {
@@ -463,7 +466,7 @@ impl WillStore {
             } else {
                 0
             };
-            let len = 1 + 8 + 4 + meta.len() + expiry + 4 + will.payload.len();
+            let len = 1 + 8 + 4 + encoded_metadata.len() + expiry + 4 + will.payload.len();
             let key = topic_key(self.table, &will.topic);
             check_size(
                 estimate_retained_put_wal_bytes(&key, len),
@@ -504,7 +507,7 @@ impl WillStore {
                 if pair.progress != WillProgress::default()
                     || pair.body_revision != pair.progress_revision
                     || pair.body.topic != will.topic
-                    || pair.body.meta != will.meta
+                    || pair.body.metadata != will.metadata
                     || pair.body.payload != will.payload
                     || pair.body.message_expiry_secs != will.message_expiry_secs
                 {
@@ -538,8 +541,8 @@ impl WillStore {
                         return Err(invalid());
                     }
                     let body = decode_body(b.value, id, client).ok_or_else(invalid)?;
-                    let progress =
-                        WillProgress::decode(p.value, id, body.meta.retain).ok_or_else(invalid)?;
+                    let progress = WillProgress::decode(p.value, id, body.metadata.retain)
+                        .ok_or_else(invalid)?;
                     return Ok(Some(WillPair {
                         will_id: id,
                         body,
@@ -566,8 +569,8 @@ impl WillStore {
         next: WillProgress,
     ) -> Result<Option<u64>, BrokerError> {
         if id != pair.will_id
-            || pair.body.meta.publisher_client_id.as_deref() != Some(client)
-            || !next.valid(pair.body.meta.retain)
+            || pair.body.metadata.publisher_client_id.as_deref() != Some(client)
+            || !next.valid(pair.body.metadata.retain)
             || !pair.progress.can_advance_to(next)
         {
             return Err(invalid());
@@ -638,7 +641,7 @@ mod tests {
             message_expiry_secs: Some(0),
             topic: "$status/一".to_owned(),
             payload: Bytes::from_static(b"\xff\0\xff"),
-            meta: MqttRecordMetadata {
+            metadata: MqttRecordMetadata {
                 publisher_client_id: Some(CLIENT.into()),
                 retain: true,
                 qos: 2,
@@ -719,10 +722,10 @@ mod tests {
         let mut w = will();
         for size in [0, u16::MAX as usize] {
             w.payload = Bytes::from(vec![0xff; size]);
-            let raw = encode_body(id, &w, &w.meta.encode());
+            let raw = encode_body(id, &w, &w.metadata.encode());
             let body = decode_body(raw.clone(), id, CLIENT).unwrap();
             assert_eq!(body.payload, w.payload);
-            assert_eq!(body.meta, w.meta);
+            assert_eq!(body.metadata, w.metadata);
             assert_eq!(body.message_expiry_secs, Some(0));
             assert!(decode_body(raw.clone(), id, "client-一").is_none());
             assert!(decode_body(raw.clone(), Uuid::new_v4(), CLIENT).is_none());
@@ -771,15 +774,15 @@ mod tests {
         let id = Uuid::new_v4();
         let mut w = will();
         assert!(store.validate("other", id, &w).is_err());
-        w.meta.user_properties = vec![Default::default(); 65536];
+        w.metadata.user_properties = vec![Default::default(); 65536];
         assert!(matches!(
             store.validate(CLIENT, id, &w),
             Err(BrokerError::MessageTooLarge { .. })
         ));
-        w.meta.user_properties = vec![(String::new(), "a".repeat(65536))];
+        w.metadata.user_properties = vec![(String::new(), "a".repeat(65536))];
         assert!(store.validate(CLIENT, id, &w).is_err());
-        w.meta.user_properties.clear();
-        w.meta.expiry_at_ms = Some(12);
+        w.metadata.user_properties.clear();
+        w.metadata.expiry_at_ms = Some(12);
         assert!(store.validate(CLIENT, id, &w).is_err());
     }
 
@@ -811,8 +814,8 @@ mod tests {
         let mut w = will();
         w.topic = "a".repeat(MAX_TOPIC_BYTES);
         w.message_expiry_secs = Some(1);
-        w.meta.user_properties = vec![(String::new(), "a".repeat(65_000)); 16];
-        w.meta.user_properties.push(Default::default());
+        w.metadata.user_properties = vec![(String::new(), "a".repeat(65_000)); 16];
+        w.metadata.user_properties.push(Default::default());
         let key = topic_key(TABLE, &w.topic);
         let guard = Key {
             row: Bytes::from_static(b"v"),
@@ -820,20 +823,21 @@ mod tests {
         };
         let overhead = two_put_bytes(
             &key,
-            17 + 8 + w.meta.encode().len() + w.payload.len(),
+            17 + 8 + w.metadata.encode().len() + w.payload.len(),
             &guard,
             1,
         )
         .unwrap();
-        w.meta.user_properties.last_mut().unwrap().1 = "a".repeat(MAX_WAL_FRAME_BYTES - overhead);
+        w.metadata.user_properties.last_mut().unwrap().1 =
+            "a".repeat(MAX_WAL_FRAME_BYTES - overhead);
         let id = Uuid::new_v4();
         store.validate(CLIENT, id, &w).unwrap();
-        w.meta.user_properties.last_mut().unwrap().1.push('a');
+        w.metadata.user_properties.last_mut().unwrap().1.push('a');
         assert!(matches!(
             store.validate(CLIENT, id, &w),
             Err(BrokerError::MessageTooLarge { .. })
         ));
-        w.meta.retain = false;
+        w.metadata.retain = false;
         store.validate(CLIENT, id, &w).unwrap();
     }
 

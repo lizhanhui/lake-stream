@@ -36,7 +36,7 @@ pub(super) async fn acquire_session_lease(
     let staged = if let Some(w) = &connect.will {
         // MQTT 5.0 §3.1.3.2.4: Keep `expiry_at_ms = None` here and persist relative
         // `message_expiry_secs` so expiry is measured from Will publish time, not CONNECT time!
-        let meta = MqttRecordMetadata {
+        let metadata = MqttRecordMetadata {
             qos: w.qos as u8,
             retain: w.retain,
             payload_format_indicator: w.payload_format_indicator,
@@ -51,7 +51,7 @@ pub(super) async fn acquire_session_lease(
             delay_secs: w.delay_interval_secs,
             message_expiry_secs: w.message_expiry_interval_secs,
             topic: w.topic.clone(),
-            meta,
+            metadata,
             payload: w.payload.clone(),
         };
         let id = Uuid::new_v4();
@@ -188,7 +188,8 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             InflightStep::PublishSent => {
                 // Reconstruct full MQTT 5.0 PublishProperties (with decremented Message Expiry
                 // Interval) and Subscription Identifiers (`[MQTT-3.3.2-4..20]`, `[MQTT-3.3.4-3]`).
-                let Some(mut props) = PublishProperties::from_record_meta(&inf.meta, now_ms) else {
+                let Some(mut props) = PublishProperties::from_record_metadata(&inf.meta, now_ms)
+                else {
                     // Message expired while client was offline -> delete inflight row & skip.
                     let _ = rt
                         .store
