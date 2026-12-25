@@ -26,7 +26,8 @@ use sysinfo::{
 pub use self::append_hist::{EnLatencyPhase, EnLatencyStats};
 pub use self::otlp::{OtlpMetricsHandle, init_otlp_metrics};
 pub use self::prometheus::{
-    format_prometheus, spawn_prometheus_server, spawn_prometheus_server_with_readiness,
+    format_prometheus, spawn_prometheus_server, spawn_prometheus_server_on_listener,
+    spawn_prometheus_server_with_readiness,
 };
 use crate::store::ExtentNodeStore;
 

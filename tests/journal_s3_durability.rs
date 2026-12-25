@@ -4,52 +4,30 @@
 //! Uses embedded single-node OpenRaft + RocksDB StreamManager and `file://`
 //! object store — zero external MySQL or S3 required.
 
-use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
-use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
+use common::config::{ExtentNodeConfig, MetadataBackendKind, StreamManagerConfig};
 use common::types::{ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn alloc_local_port() -> u16 {
-    use std::sync::atomic::AtomicU16;
-    // Use distinct non-overlapping port ranges per call to prevent parallel tests
-    // in the same process from racing on ephemeral kernel port reuse.
-    static NEXT_PORT: AtomicU16 = AtomicU16::new(24000);
-    for _ in 0..2000 {
-        let candidate = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if candidate < 60000 && StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
-}
-
 async fn start_raft_sm(dir: &Path) -> (StreamManager, String) {
-    let rpc_port = alloc_local_port();
-    let raft_port = alloc_local_port();
     let cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
-        port: rpc_port,
+        port: 0,
         advertise_ip: "127.0.0.1".into(),
         metadata_backend: MetadataBackendKind::Raft,
         raft: common::config::RaftConfig {
             raft_node_id: 1,
-            raft_port,
+            raft_port: 0,
             raft_data_dir: dir.join("sm-raft").to_string_lossy().to_string(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: format!("127.0.0.1:{raft_port}"),
-                rpc_addr: format!("127.0.0.1:{rpc_port}"),
-            }],
+            raft_peers: vec![],
             raft_heartbeat_interval_ms: 100,
             raft_election_timeout_min_ms: 300,
             raft_election_timeout_max_ms: 600,
@@ -136,7 +114,7 @@ async fn memory_and_s3_never_write_journal_and_journals3_only_primary_writes() {
 
     let mut nodes = Vec::new();
     for i in 1..=3usize {
-        let port = alloc_local_port();
+        let port = 0;
         let jpath = tmp.path().join(format!("en{i}.ring"));
         let cfg = make_en_config(
             &format!("en-{i}"),
@@ -257,10 +235,10 @@ async fn rf1_journals3_abrupt_crash_and_restart_recovers_all_acked_records_to_s3
     std::fs::create_dir_all(&s3_dir).unwrap();
     let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
 
-    let port = alloc_local_port();
     let jpath = tmp.path().join("en1-rf1.ring");
-    let cfg = make_en_config("en-1", port, "az-1", &sm_addr, &s3_dir, Some(&jpath));
+    let mut cfg = make_en_config("en-1", 0, "az-1", &sm_addr, &s3_dir, Some(&jpath));
     let en = ExtentNode::start(cfg.clone()).await;
+    cfg.port = en.addr().port();
     wait_nodes_alive(&sm_addr, 1).await;
 
     let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
@@ -404,16 +382,18 @@ async fn start_rf3_nodes(dir: &Path, sm_addr: &str) -> (Vec<ExtentNodeConfig>, V
     let mut cfgs = Vec::new();
     let mut nodes = Vec::new();
     for i in 1..=3usize {
-        let cfg = make_en_config(
+        let mut cfg = make_en_config(
             &format!("en-{i}"),
-            alloc_local_port(),
+            0,
             &format!("az-{i}"),
             sm_addr,
             &dir.join("s3"),
             Some(&dir.join(format!("en{i}-cluster.ring"))),
         );
-        cfgs.push(cfg.clone());
-        nodes.push(ExtentNode::start(cfg).await);
+        let en = ExtentNode::start(cfg.clone()).await;
+        cfg.port = en.addr().port();
+        cfgs.push(cfg);
+        nodes.push(en);
     }
     (cfgs, nodes)
 }
@@ -895,18 +875,19 @@ async fn rf3_journals3_single_primary_crash_and_rejoin_fails_over_and_reconciles
     let mut cfgs = Vec::new();
     let mut nodes: Vec<Option<ExtentNode>> = Vec::new();
     for i in 1..=3usize {
-        let port = alloc_local_port();
         let jpath = tmp.path().join(format!("en{i}-single.ring"));
-        let cfg = make_en_config(
+        let mut cfg = make_en_config(
             &format!("en-{i}"),
-            port,
+            0,
             &format!("az-{i}"),
             &sm_addr,
             &s3_dir,
             Some(&jpath),
         );
-        cfgs.push(cfg.clone());
-        nodes.push(Some(ExtentNode::start(cfg).await));
+        let en = ExtentNode::start(cfg.clone()).await;
+        cfg.port = en.addr().port();
+        cfgs.push(cfg);
+        nodes.push(Some(en));
     }
     wait_nodes_alive(&sm_addr, 3).await;
 
@@ -1005,9 +986,8 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
     std::fs::create_dir_all(&s3_dir).unwrap();
     let (_sm, sm_addr) = start_raft_sm(tmp.path()).await;
 
-    let port = alloc_local_port();
     let jpath = tmp.path().join("en-reclaim-4m.ring");
-    let mut cfg = make_en_config("en-1", port, "az-1", &sm_addr, &s3_dir, Some(&jpath));
+    let mut cfg = make_en_config("en-1", 0, "az-1", &sm_addr, &s3_dir, Some(&jpath));
     // Small 4 MiB ring + time-based flush completely disabled (`0`): ONLY proactive
     // journal tail reclamation can unpin the quiet stream before wrap-around.
     cfg.journal_size_bytes = 4 * 1024 * 1024;
@@ -1015,6 +995,7 @@ async fn quiet_stream_proactively_reclaimed_when_hot_stream_wraps_ring_multiple_
     cfg.flush_interval_secs = 0;
 
     let en = ExtentNode::start(cfg.clone()).await;
+    cfg.port = en.addr().port();
     wait_nodes_alive(&sm_addr, 1).await;
 
     let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)

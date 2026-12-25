@@ -79,6 +79,7 @@ impl Drop for Engine {
 pub(crate) async fn start(
     config: &BrokerConfig,
     client: Arc<ClusterClient>,
+    prebound_listener: Option<TcpListener>,
 ) -> Result<(Option<PartitionClient>, Option<Engine>)> {
     let cluster = &config.cluster_id;
     let cfg = match (&config.local_kv, &config.partition) {
@@ -104,12 +105,15 @@ pub(crate) async fn start(
         let kv = PartitionClient::routed(pm.clone(), directory.map, None, auth, cfg.timeout_ms)?;
         return Ok((Some(kv), None));
     };
-    let listener = TcpListener::bind(&host.listen).await.map_err(|e| {
-        StorageSnafu {
-            message: e.to_string(),
-        }
-        .build()
-    })?;
+    let listener = match prebound_listener {
+        Some(l) => l,
+        None => TcpListener::bind(&host.listen).await.map_err(|e| {
+            StorageSnafu {
+                message: e.to_string(),
+            }
+            .build()
+        })?,
+    };
     if directory.map.servers.get(&host.server.id) != Some(&host.server) {
         return Err(invalid("PS registration mismatch"));
     }

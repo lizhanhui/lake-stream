@@ -54,6 +54,14 @@ pub struct StreamManager {
     metadata_store: MetadataStore,
 }
 
+/// Optional pre-bound TCP listeners passed to [`StreamManager::start_with_listeners`].
+#[derive(Default)]
+pub struct StreamManagerListeners {
+    pub rpc: Option<TcpListener>,
+    pub peer: Option<TcpListener>,
+    pub health: Option<TcpListener>,
+}
+
 impl StreamManager {
     /// Start the StreamManager.
     ///
@@ -65,21 +73,35 @@ impl StreamManager {
     /// 6. Start the leadership & controller loop (`run_controller`, which runs
     ///    `reconcile_on_startup` asynchronously upon acquiring leadership).
     pub async fn start(config: StreamManagerConfig) -> Self {
+        Self::start_with_listeners(config, StreamManagerListeners::default()).await
+    }
+
+    /// Start the StreamManager using optional pre-bound TCP listeners (avoids bind-drop-rebind races).
+    pub async fn start_with_listeners(
+        config: StreamManagerConfig,
+        listeners: StreamManagerListeners,
+    ) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         let mut task_handles = Vec::new();
 
         // 1. Bind public RPC listener and internal SM-to-SM peer listener.
-        let listener = TcpListener::bind(&config.listen_addr())
-            .await
-            .expect("failed to bind StreamManager listener");
+        let listener = match listeners.rpc {
+            Some(l) => l,
+            None => TcpListener::bind(&config.listen_addr())
+                .await
+                .expect("failed to bind StreamManager listener"),
+        };
         let local_addr = listener
             .local_addr()
             .expect("failed to get StreamManager local address");
         info!("StreamManager server bound on {local_addr}");
 
-        let peer_listener = TcpListener::bind(&config.raft_listen_addr())
-            .await
-            .expect("failed to bind StreamManager internal peer/raft listener");
+        let peer_listener = match listeners.peer {
+            Some(l) => l,
+            None => TcpListener::bind(&config.raft_listen_addr())
+                .await
+                .expect("failed to bind StreamManager internal peer/raft listener"),
+        };
         let peer_local_addr = peer_listener
             .local_addr()
             .expect("failed to get StreamManager peer local address");
@@ -244,7 +266,24 @@ impl StreamManager {
 
         // 6. Optional HTTP health, Prometheus `/metrics`, & cluster drain-safety server
         //    (`CARBON-009` + `CARBON-015`).
-        let health_addr = if config.health_port > 0 {
+        let health_addr = if let Some(health_listener) = listeners.health {
+            match spawn_health_server_on_listener(
+                health_listener,
+                node_id.clone(),
+                stream_manager_store.store().clone(),
+                Arc::clone(stream_manager_store.metrics()),
+                shutdown_tx.subscribe(),
+            ) {
+                Ok((bound_addr, handle)) => {
+                    task_handles.push(handle);
+                    Some(bound_addr)
+                }
+                Err(e) => {
+                    warn!("failed to inspect pre-bound StreamManager health listener: {e}");
+                    None
+                }
+            }
+        } else if config.health_port > 0 {
             let health_bind = format!("{}:{}", config.bind_ip, config.health_port);
             match spawn_health_server(
                 &health_bind,
@@ -370,9 +409,20 @@ pub async fn spawn_health_server(
     node_id: String,
     store: MetadataStore,
     metrics: Arc<StreamManagerMetrics>,
-    mut shutdown_rx: broadcast::Receiver<()>,
+    shutdown_rx: broadcast::Receiver<()>,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
     let listener = TcpListener::bind(bind_addr).await?;
+    spawn_health_server_on_listener(listener, node_id, store, metrics, shutdown_rx)
+}
+
+/// Like [`spawn_health_server`], serving on a pre-bound [`TcpListener`].
+pub fn spawn_health_server_on_listener(
+    listener: TcpListener,
+    node_id: String,
+    store: MetadataStore,
+    metrics: Arc<StreamManagerMetrics>,
+    mut shutdown_rx: broadcast::Receiver<()>,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
     let local_addr = listener.local_addr()?;
     info!(
         "StreamManager health/metrics server listening on http://{local_addr}/healthz (and /metrics)"

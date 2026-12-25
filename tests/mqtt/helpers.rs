@@ -61,22 +61,6 @@ pub(crate) fn ensure_test_ps_rpc_key() {
     });
 }
 
-fn free_loopback_addr() -> String {
-    free_loopback_addrs(1).pop().unwrap()
-}
-
-/// Bind `count` ephemeral loopback sockets simultaneously before dropping so the
-/// kernel guarantees pairwise distinct ports.
-fn free_loopback_addrs(count: usize) -> Vec<String> {
-    let listeners: Vec<std::net::TcpListener> = (0..count)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port"))
-        .collect();
-    listeners
-        .iter()
-        .map(|l| l.local_addr().unwrap().to_string())
-        .collect()
-}
-
 pub(crate) struct UnifiedBrokerNode {
     pub(crate) ctx: Arc<BrokerContext>,
     pub(crate) kafka: KafkaServer,
@@ -189,7 +173,6 @@ impl UnifiedTestCluster {
         // Start in-process PartitionManager (Raft backend in TempDir).
         let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pm_addr = pm_listener.local_addr().unwrap().to_string();
-        let pm_raft_addr = free_loopback_addr();
         let pm_cfg = PartitionManagerConfig {
             listen: pm_addr.clone(),
             cluster: TEST_CLUSTER_ID.into(),
@@ -200,7 +183,7 @@ impl UnifiedTestCluster {
                 raft_data_dir: tmp_dir.path().join("pm").to_string_lossy().into_owned(),
                 raft_peers: vec![RaftPeerConfig {
                     node_id: 1,
-                    raft_addr: pm_raft_addr,
+                    raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: String::new(),
                 }],
                 ..Default::default()
@@ -256,9 +239,11 @@ impl UnifiedTestCluster {
         };
         Self::pm_exec(&pm, Change::Bootstrap { table, partitions }).await;
 
-        let endpoints = free_loopback_addrs(num_brokers);
         let mut ps_servers = Vec::with_capacity(num_brokers);
-        for (idx, endpoint) in (1..=num_brokers).zip(endpoints) {
+        let mut ps_listeners = Vec::with_capacity(num_brokers);
+        for idx in 1..=num_brokers {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = listener.local_addr().unwrap().to_string();
             let srv = Server {
                 id: idx as u64,
                 incarnation: Uuid::new_v4(),
@@ -266,6 +251,7 @@ impl UnifiedTestCluster {
             };
             Self::pm_exec(&pm, Change::Register(srv.clone())).await;
             ps_servers.push(srv);
+            ps_listeners.push(listener);
         }
 
         // Assign each initial range to a broker PS.
@@ -289,7 +275,7 @@ impl UnifiedTestCluster {
         }
 
         let mut brokers = Vec::with_capacity(num_brokers);
-        for (idx, ps_srv) in ps_servers.iter().enumerate() {
+        for (idx, (ps_srv, ps_listener)) in ps_servers.iter().zip(ps_listeners).enumerate() {
             let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ports = BoundBrokerPorts {
@@ -349,6 +335,7 @@ impl UnifiedTestCluster {
                 ports,
                 broker_core::BrokerStartOptions {
                     security: security.clone(),
+                    ps_listener: Some(ps_listener),
                 },
             )
             .await

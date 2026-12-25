@@ -121,11 +121,6 @@ impl BenchParams {
     }
 }
 
-fn free_addr() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().to_string()
-}
-
 fn range_prefix(idx: usize) -> String {
     format!("r{idx:03}/")
 }
@@ -196,35 +191,25 @@ async fn main() {
     std::fs::create_dir_all(&kv_dir).unwrap();
 
     // 1. Start single-voter Raft StreamManager (zero MySQL dependency).
-    let sm_port_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sm_port = sm_port_l.local_addr().unwrap().port();
-    drop(sm_port_l);
-    let sm_raft_addr = free_addr();
-    let sm_raft_port: u16 = sm_raft_addr.rsplit(':').next().unwrap().parse().unwrap();
-    let sm_addr = format!("127.0.0.1:{sm_port}");
-
     let sm = StreamManager::start(StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
         advertise_ip: "127.0.0.1".into(),
-        port: sm_port,
+        port: 0,
         health_port: 0,
         controller_interval_ms: 500,
         leadership_lease_duration_secs: 10,
         metadata_backend: MetadataBackendKind::Raft,
         raft: RaftConfig {
             raft_node_id: 1,
-            raft_port: sm_raft_port,
+            raft_port: 0,
             raft_data_dir: tmp.path().join("sm-raft").to_string_lossy().into_owned(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: sm_raft_addr,
-                rpc_addr: sm_addr.clone(),
-            }],
+            raft_peers: vec![],
             ..Default::default()
         },
         ..Default::default()
     })
     .await;
+    let sm_addr = sm.addr().to_string();
 
     let sm_meta = sm.metadata_store();
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -295,7 +280,7 @@ async fn main() {
                 raft_data_dir: tmp.path().join("pm-raft").to_string_lossy().into_owned(),
                 raft_peers: vec![RaftPeerConfig {
                     node_id: 1,
-                    raft_addr: free_addr(),
+                    raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: String::new(),
                 }],
                 ..Default::default()

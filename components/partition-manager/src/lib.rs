@@ -7,6 +7,7 @@ mod raft;
 mod router;
 pub mod scheduler;
 use router::PmRequestRouter;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 mod wire;
@@ -40,6 +41,7 @@ pub(crate) struct Local {
 
 pub struct PartitionManager {
     local: Arc<Local>,
+    peer_addr: SocketAddr,
     router: PmRequestRouter,
     metrics: Arc<controller::FailoverMetrics>,
     listener: tokio::task::JoinHandle<()>,
@@ -57,6 +59,14 @@ impl Drop for PartitionManager {
 }
 impl PartitionManager {
     pub async fn start(config: PartitionManagerConfig) -> Result<Self> {
+        Self::start_with_peer_listener(config, None).await
+    }
+
+    /// Start [`PartitionManager`] using an optional pre-bound internal peer/Raft listener.
+    pub async fn start_with_peer_listener(
+        config: PartitionManagerConfig,
+        peer_listener: Option<TcpListener>,
+    ) -> Result<Self> {
         let cluster = config.cluster.clone();
         if cluster.is_empty() || cluster.len() > 128 {
             return InvalidConfigSnafu {
@@ -80,7 +90,10 @@ impl PartitionManager {
                     }
                     .fail();
                 }
-                let socket = TcpListener::bind(&config.peer_addr).await?;
+                let socket = match peer_listener {
+                    Some(s) => s,
+                    None => TcpListener::bind(&config.peer_addr).await?,
+                };
                 let addr = socket.local_addr()?;
                 if addr.ip().is_unspecified() {
                     return InvalidConfigSnafu {
@@ -123,11 +136,13 @@ impl PartitionManager {
                     &config.raft,
                     config.raft_bootstrap,
                     &config.rocksdb,
+                    peer_listener,
                 )
                 .await?;
                 (Backend::Raft(store), peer, socket)
             }
         };
+        let peer_addr = socket.local_addr()?;
         let liveness = Arc::new(controller::LivenessTracker::default());
         let metrics = Arc::new(controller::FailoverMetrics::default());
         let local = Arc::new(Local {
@@ -149,12 +164,17 @@ impl PartitionManager {
         });
         Ok(Self {
             local,
+            peer_addr,
             router: PmRequestRouter::default(),
             metrics,
             listener,
             reconciler_stop,
             reconciler,
         })
+    }
+    /// The bound internal peer/Raft listener address.
+    pub fn peer_addr(&self) -> SocketAddr {
+        self.peer_addr
     }
     /// Snapshot of automatic PS failover controller counters and active blocked reasons.
     pub fn failover_metrics(&self) -> FailoverMetricsSnapshot {

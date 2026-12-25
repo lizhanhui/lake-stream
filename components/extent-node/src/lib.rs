@@ -29,7 +29,7 @@ use tokio::time::{Instant, interval};
 use crate::downstream::DownstreamPool;
 use crate::metrics::{
     NodeMetricLabels, OtlpMetricsHandle, ResourceSampler, init_otlp_metrics,
-    spawn_prometheus_server_with_readiness,
+    spawn_prometheus_server_on_listener, spawn_prometheus_server_with_readiness,
 };
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
@@ -73,6 +73,13 @@ pub struct ExtentNode {
     shutdown_flush_timeout: Duration,
 }
 
+/// Optional pre-bound TCP listeners passed to [`ExtentNode::start_with_listeners`].
+#[derive(Default)]
+pub struct ExtentNodeListeners {
+    pub rpc: Option<TcpListener>,
+    pub metrics: Option<TcpListener>,
+}
+
 impl ExtentNode {
     /// Query available and total system memory via sysinfo.
     pub(crate) fn get_memory_info() -> (u64, u64) {
@@ -90,7 +97,15 @@ impl ExtentNode {
     /// 4. Spawn the accept loop.
     ///
     /// Returns an `ExtentNode` handle for lifecycle management.
-    pub async fn start(mut config: ExtentNodeConfig) -> Self {
+    pub async fn start(config: ExtentNodeConfig) -> Self {
+        Self::start_with_listeners(config, ExtentNodeListeners::default()).await
+    }
+
+    /// Start the ExtentNode using optional pre-bound TCP listeners (avoids bind-drop-rebind races).
+    pub async fn start_with_listeners(
+        mut config: ExtentNodeConfig,
+        listeners: ExtentNodeListeners,
+    ) -> Self {
         let (shutdown_tx, _) = broadcast::channel(1);
         let mut task_handles = Vec::new();
 
@@ -155,9 +170,12 @@ impl ExtentNode {
         }
 
         // Bind listener and resolve the OS-assigned address (especially when port 0 is used).
-        let listener = TcpListener::bind(&config.listen_addr())
-            .await
-            .expect("failed to bind ExtentNode listener");
+        let listener = match listeners.rpc {
+            Some(l) => l,
+            None => TcpListener::bind(&config.listen_addr())
+                .await
+                .expect("failed to bind ExtentNode listener"),
+        };
         let local_addr = listener
             .local_addr()
             .expect("failed to get ExtentNode local address");
@@ -361,7 +379,25 @@ impl ExtentNode {
             placement_group: config.placement_group.clone(),
         };
         let resource_sampler = Arc::new(ResourceSampler::new());
-        let metrics_addr = if config.metrics_port > 0 {
+        let metrics_addr = if let Some(metrics_listener) = listeners.metrics {
+            match spawn_prometheus_server_on_listener(
+                metrics_listener,
+                Arc::clone(&store),
+                Arc::clone(&resource_sampler),
+                metric_labels.clone(),
+                config.stream_manager_health_addrs.clone(),
+                shutdown_tx.subscribe(),
+            ) {
+                Ok((bound_addr, handle)) => {
+                    task_handles.push(handle);
+                    Some(bound_addr)
+                }
+                Err(e) => {
+                    log::warn!("failed to inspect pre-bound Prometheus metrics listener: {e}");
+                    None
+                }
+            }
+        } else if config.metrics_port > 0 {
             let metrics_bind = format!("{}:{}", config.bind_ip, config.metrics_port);
             match spawn_prometheus_server_with_readiness(
                 &metrics_bind,

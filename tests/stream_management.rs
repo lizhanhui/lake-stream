@@ -789,18 +789,23 @@ async fn sm_metrics_and_health_http_scrape() {
 
     support::init_logging("warn");
 
-    // Pick a free ephemeral local port for health/metrics HTTP.
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let health_port = probe.local_addr().unwrap().port();
-    drop(probe);
+    // Pre-bind an ephemeral local port for health/metrics HTTP (no drop/rebind TOCTOU).
+    let health_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 
     let mut cfg = sm_config();
-    cfg.health_port = health_port;
+    cfg.health_port = 0;
     cfg.metadata_retention_secs = 60;
     cfg.metadata_gc_interval_secs = 1;
     let _meta = support::clean_database(&cfg.mysql_url()).await;
 
-    let sm = StreamManager::start(cfg).await;
+    let sm = StreamManager::start_with_listeners(
+        cfg,
+        stream_manager::StreamManagerListeners {
+            health: Some(health_listener),
+            ..Default::default()
+        },
+    )
+    .await;
     let sm_addr = sm.addr().to_string();
     let health_addr = sm
         .health_addr()

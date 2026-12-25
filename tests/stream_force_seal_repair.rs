@@ -4,14 +4,13 @@
 //! Uses embedded single-node OpenRaft + RocksDB StreamManager and `file://`
 //! object store — zero external MySQL or S3 required.
 
-use std::net::TcpListener as StdTcpListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
-use common::config::{ExtentNodeConfig, MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
+use common::config::{ExtentNodeConfig, MetadataBackendKind, StreamManagerConfig};
 use common::types::{
     ExtentPolicy, ExtentState, Offset, RepairOutcome, StorageClass, StreamId, TimestampType,
 };
@@ -20,35 +19,17 @@ use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
-fn alloc_local_port() -> u16 {
-    static NEXT_PORT: AtomicU16 = AtomicU16::new(28000);
-    for _ in 0..2000 {
-        let candidate = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
-        if candidate < 60000 && StdTcpListener::bind(("127.0.0.1", candidate)).is_ok() {
-            return candidate;
-        }
-    }
-    let l = StdTcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().unwrap().port()
-}
-
 async fn start_raft_sm(dir: &Path, controller_interval_ms: u32) -> (StreamManager, String) {
-    let rpc_port = alloc_local_port();
-    let raft_port = alloc_local_port();
     let cfg = StreamManagerConfig {
         bind_ip: "127.0.0.1".into(),
-        port: rpc_port,
+        port: 0,
         advertise_ip: "127.0.0.1".into(),
         metadata_backend: MetadataBackendKind::Raft,
         raft: common::config::RaftConfig {
             raft_node_id: 1,
-            raft_port,
+            raft_port: 0,
             raft_data_dir: dir.join("sm-raft").to_string_lossy().to_string(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: format!("127.0.0.1:{raft_port}"),
-                rpc_addr: format!("127.0.0.1:{rpc_port}"),
-            }],
+            raft_peers: vec![],
             raft_heartbeat_interval_ms: 100,
             raft_election_timeout_min_ms: 300,
             raft_election_timeout_max_ms: 600,
@@ -189,17 +170,18 @@ async fn auto_all_unknown_stream_recovers_memory_and_s3_preserving_flushed_floor
     let mut cfgs = Vec::new();
     let mut nodes = Vec::new();
     for i in 0..2usize {
-        let port = alloc_local_port();
-        let cfg = make_en_config(
+        let mut cfg = make_en_config(
             &format!("en-{i}"),
-            port,
+            0,
             &format!("az-{i}"),
             &sm_addr,
             &s3_dir,
             None,
             2000,
         );
-        nodes.push(ExtentNode::start(cfg.clone()).await);
+        let en = ExtentNode::start(cfg.clone()).await;
+        cfg.port = en.addr().port();
+        nodes.push(en);
         cfgs.push(cfg);
     }
     wait_nodes_alive(&sm_addr, 2).await;
@@ -336,26 +318,12 @@ async fn journals3_and_unreachable_replicas_stay_fail_closed_until_manual_repair
     let (sm_inst, sm_addr) = start_raft_sm(tmp.path(), 30_000).await;
 
     let j_path = j_dir.join("en-0.ring");
-    let cfg0 = make_en_config(
-        "en-0",
-        alloc_local_port(),
-        "az-0",
-        &sm_addr,
-        &s3_dir,
-        Some(&j_path),
-        500,
-    );
-    let cfg1 = make_en_config(
-        "en-1",
-        alloc_local_port(),
-        "az-1",
-        &sm_addr,
-        &s3_dir,
-        None,
-        500,
-    );
+    let mut cfg0 = make_en_config("en-0", 0, "az-0", &sm_addr, &s3_dir, Some(&j_path), 500);
+    let mut cfg1 = make_en_config("en-1", 0, "az-1", &sm_addr, &s3_dir, None, 500);
     let en0 = ExtentNode::start(cfg0.clone()).await;
     let en1 = ExtentNode::start(cfg1.clone()).await;
+    cfg0.port = en0.addr().port();
+    cfg1.port = en1.addr().port();
     wait_nodes_alive(&sm_addr, 2).await;
 
     let sm = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
@@ -484,12 +452,10 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
     // Boot 4 ExtentNodes; create an RF=2 S3 stream (on 2 of them) and a healthy stream.
     let mut nodes: Vec<(String, String, Option<ExtentNode>)> = Vec::new();
     for i in 0..4usize {
-        let port = alloc_local_port();
         let node_id = format!("en-{i}");
-        let addr = format!("127.0.0.1:{port}");
         let cfg = make_en_config(
             &node_id,
-            port,
+            0,
             &format!("az-{i}"),
             &sm_addr,
             &s3_dir,
@@ -497,6 +463,7 @@ async fn lsctl_repair_stream_moves_dead_replica_set_to_surviving_nodes_and_suppo
             400,
         );
         let en = ExtentNode::start(cfg).await;
+        let addr = en.addr().to_string();
         nodes.push((node_id, addr, Some(en)));
     }
     wait_nodes_alive(&sm_addr, 4).await;
@@ -699,18 +666,18 @@ async fn repair_stream_rf3_one_surviving_secondary_recovers_and_flushes_to_s3() 
     // 3 healthy nodes remain for the successor RF=3 epoch.
     let mut nodes: Vec<(String, Option<ExtentNode>)> = Vec::new();
     for i in 0..5usize {
-        let port = alloc_local_port();
-        let addr = format!("127.0.0.1:{port}");
         let cfg = make_en_config(
             &format!("en-{i}"),
-            port,
+            0,
             &format!("az-{i}"),
             &sm_addr,
             &s3_dir,
             None,
             400,
         );
-        nodes.push((addr, Some(ExtentNode::start(cfg).await)));
+        let en = ExtentNode::start(cfg).await;
+        let addr = en.addr().to_string();
+        nodes.push((addr, Some(en)));
     }
     wait_nodes_alive(&sm_addr, 5).await;
 
@@ -830,17 +797,18 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
     let mut cfgs = Vec::new();
     let mut nodes = Vec::new();
     for i in 0..2usize {
-        let port = alloc_local_port();
-        let cfg = make_en_config(
+        let mut cfg = make_en_config(
             &format!("en-{i}"),
-            port,
+            0,
             &format!("az-{i}"),
             &sm_addr,
             &s3_dir,
             None,
             2000,
         );
-        nodes.push(ExtentNode::start(cfg.clone()).await);
+        let en = ExtentNode::start(cfg.clone()).await;
+        cfg.port = en.addr().port();
+        nodes.push(en);
         cfgs.push(cfg);
     }
     wait_nodes_alive(&sm_addr, 2).await;
@@ -999,18 +967,18 @@ async fn repair_stream_skips_healthy_stream_without_bumping_epoch_and_repairs_pr
 
     let mut nodes: Vec<(String, Option<ExtentNode>)> = Vec::new();
     for i in 0..4usize {
-        let port = alloc_local_port();
-        let addr = format!("127.0.0.1:{port}");
         let cfg = make_en_config(
             &format!("en-{i}"),
-            port,
+            0,
             &format!("az-{i}"),
             &sm_addr,
             &s3_dir,
             None,
             30_000,
         );
-        nodes.push((addr, Some(ExtentNode::start(cfg).await)));
+        let en = ExtentNode::start(cfg).await;
+        let addr = en.addr().to_string();
+        nodes.push((addr, Some(en)));
     }
     wait_nodes_alive(&sm_addr, 4).await;
 

@@ -335,35 +335,45 @@ async fn mysql_failover() {
     guard.release().await;
 }
 
-fn configs(dir: &std::path::Path, n: u64) -> Vec<PartitionManagerConfig> {
-    let ports: Vec<_> = (0..n)
-        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    let peers: Vec<_> = ports
+async fn configs_with_listeners(
+    dir: &std::path::Path,
+    n: u64,
+) -> Vec<(PartitionManagerConfig, tokio::net::TcpListener)> {
+    let mut listeners = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        listeners.push(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let peers: Vec<_> = listeners
         .iter()
         .zip(1..)
-        .map(|(p, id)| RaftPeerConfig {
+        .map(|(l, id)| RaftPeerConfig {
             node_id: id,
-            raft_addr: p.local_addr().unwrap().to_string(),
+            raft_addr: l.local_addr().unwrap().to_string(),
             rpc_addr: String::new(),
         })
         .collect();
     (1..=n)
-        .map(|id| PartitionManagerConfig {
-            cluster: "conformance".into(),
-            metadata_backend: MetadataBackendKind::Raft,
-            raft_bootstrap: id == 1,
-            raft: RaftConfig {
-                raft_node_id: id,
-                raft_data_dir: dir.join(id.to_string()).to_string_lossy().to_string(),
-                raft_peers: peers.clone(),
-                raft_heartbeat_interval_ms: 100,
-                raft_election_timeout_min_ms: 350,
-                raft_election_timeout_max_ms: 700,
-                raft_snapshot_logs_threshold: 128,
-                ..RaftConfig::default()
-            },
-            ..PartitionManagerConfig::default()
+        .zip(listeners)
+        .map(|(id, listener)| {
+            (
+                PartitionManagerConfig {
+                    cluster: "conformance".into(),
+                    metadata_backend: MetadataBackendKind::Raft,
+                    raft_bootstrap: id == 1,
+                    raft: RaftConfig {
+                        raft_node_id: id,
+                        raft_data_dir: dir.join(id.to_string()).to_string_lossy().to_string(),
+                        raft_peers: peers.clone(),
+                        raft_heartbeat_interval_ms: 100,
+                        raft_election_timeout_min_ms: 350,
+                        raft_election_timeout_max_ms: 700,
+                        raft_snapshot_logs_threshold: 128,
+                        ..RaftConfig::default()
+                    },
+                    ..PartitionManagerConfig::default()
+                },
+                listener,
+            )
         })
         .collect()
 }
@@ -372,8 +382,16 @@ fn configs(dir: &std::path::Path, n: u64) -> Vec<PartitionManagerConfig> {
 async fn raft_failover() {
     let dir = tempfile::tempdir().unwrap();
     let mut nodes = vec![];
-    for cfg in configs(dir.path(), 3).into_iter().rev() {
-        nodes.push(PartitionManager::start(cfg).await.unwrap());
+    for (cfg, listener) in configs_with_listeners(dir.path(), 3)
+        .await
+        .into_iter()
+        .rev()
+    {
+        nodes.push(
+            PartitionManager::start_with_peer_listener(cfg, Some(listener))
+                .await
+                .unwrap(),
+        );
     }
     through_followers(nodes).await;
 }
@@ -381,7 +399,26 @@ async fn raft_failover() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rocks_reopen_with_pending_operation() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = configs(dir.path(), 1).pop().unwrap();
+    let cfg = PartitionManagerConfig {
+        cluster: "conformance".into(),
+        metadata_backend: MetadataBackendKind::Raft,
+        raft_bootstrap: true,
+        raft: RaftConfig {
+            raft_node_id: 1,
+            raft_data_dir: dir.path().join("1").to_string_lossy().to_string(),
+            raft_peers: vec![RaftPeerConfig {
+                node_id: 1,
+                raft_addr: "127.0.0.1:0".into(),
+                rpc_addr: String::new(),
+            }],
+            raft_heartbeat_interval_ms: 100,
+            raft_election_timeout_min_ms: 350,
+            raft_election_timeout_max_ms: 700,
+            raft_snapshot_logs_threshold: 128,
+            ..RaftConfig::default()
+        },
+        ..PartitionManagerConfig::default()
+    };
     let pm = PartitionManager::start(cfg.clone()).await.unwrap();
     leader(std::slice::from_ref(&pm)).await;
     let old = prepare(&pm).await;
@@ -913,10 +950,16 @@ async fn mysql_and_raft_move_phase_failover_parity() {
 
     // 2. Run the EXACT SAME trace on a 5-voter OpenRaft + RocksDB group!
     let dir = tempfile::tempdir().unwrap();
-    let raft_cfgs = configs(dir.path(), 5);
+    let raft_entries = configs_with_listeners(dir.path(), 5).await;
+    let raft_cfgs: Vec<PartitionManagerConfig> =
+        raft_entries.iter().map(|(c, _)| c.clone()).collect();
     let mut raft_nodes = Vec::new();
-    for cfg in &raft_cfgs {
-        raft_nodes.push(PartitionManager::start(cfg.clone()).await.unwrap());
+    for (cfg, listener) in raft_entries {
+        raft_nodes.push(
+            PartitionManager::start_with_peer_listener(cfg, Some(listener))
+                .await
+                .unwrap(),
+        );
     }
     let raft_result = exercise_move_phases_across_leader_changes(raft_nodes, |stopped_idx| {
         let mut cfg = raft_cfgs[stopped_idx].clone();
@@ -1212,10 +1255,14 @@ async fn mysql_and_raft_automatic_failover_with_forwarded_heartbeats() {
     // 2. OpenRaft + RocksDB backend (3 voters).
     let dir = tempfile::tempdir().unwrap();
     let mut raft_nodes = Vec::new();
-    for mut cfg in configs(dir.path(), 3) {
+    for (mut cfg, listener) in configs_with_listeners(dir.path(), 3).await {
         cfg.cluster = "auto-failover".into();
         cfg.failover = failover.clone();
-        raft_nodes.push(PartitionManager::start(cfg).await.unwrap());
+        raft_nodes.push(
+            PartitionManager::start_with_peer_listener(cfg, Some(listener))
+                .await
+                .unwrap(),
+        );
     }
     let raft_res =
         exercise_auto_failover_with_forwarded_heartbeats("auto-failover", raft_nodes).await;

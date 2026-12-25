@@ -260,11 +260,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn invalid_peer_frames_do_not_execute_or_recurse() {
         let dir = tempfile::tempdir().unwrap();
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap()
-            .local_addr()
-            .unwrap();
         let pm = PartitionManager::start(PartitionManagerConfig {
             cluster: "guard".into(),
             metadata_backend: MetadataBackendKind::Raft,
@@ -274,7 +269,7 @@ mod tests {
                 raft_data_dir: dir.path().to_string_lossy().to_string(),
                 raft_peers: vec![RaftPeerConfig {
                     node_id: 1,
-                    raft_addr: addr.to_string(),
+                    raft_addr: "127.0.0.1:0".into(),
                     rpc_addr: String::new(),
                 }],
                 ..RaftConfig::default()
@@ -283,7 +278,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let mut stream = TcpStream::connect(pm.peer_addr()).await.unwrap();
         stream.write_u32(FORWARD).await.unwrap();
         let end = now_ms().unwrap() + 3000;
         for (cluster, target, hop, deadline_ms) in [

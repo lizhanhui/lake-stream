@@ -50,6 +50,9 @@ pub struct BrokerStartOptions {
     /// Custom [`SecurityServices`] bundle (AuthN, AuthZ, Audit). Defaults to
     /// [`SecurityServices::from_config`].
     pub security: Option<Arc<SecurityServices>>,
+    /// Optional pre-bound TCP listener for the embedded Partition Server host.
+    /// When `Some`, avoids bind-drop-rebind TOCTOU port races in multi-broker tests.
+    pub ps_listener: Option<TcpListener>,
 }
 
 /// Shared protocol-agnostic runtime context for a stateless `lake-broker` node.
@@ -158,14 +161,15 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
-        let (kv, local_partition) = match partition::start(&config, cluster_client.clone()).await {
-            Ok(runtime) => runtime,
-            Err(source) => {
-                mesh.stop().await;
-                registry.stop().await;
-                return Err(source.into());
-            }
-        };
+        let (kv, local_partition) =
+            match partition::start(&config, cluster_client.clone(), options.ps_listener).await {
+                Ok(runtime) => runtime,
+                Err(source) => {
+                    mesh.stop().await;
+                    registry.stop().await;
+                    return Err(source.into());
+                }
+            };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
         let publish_router = Arc::new(PublishRouter::new(
