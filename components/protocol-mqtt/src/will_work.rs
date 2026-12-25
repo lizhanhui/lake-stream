@@ -178,19 +178,6 @@ impl MqttStateStore {
         now_ms: u64,
         after: Option<(u64, Uuid)>,
         limit: u32,
-    ) -> Result<Vec<WillWork>, BrokerError> {
-        Ok(self
-            .list_will_work_page(state, now_ms, after, limit)
-            .await?
-            .rows)
-    }
-
-    pub async fn list_will_work_page(
-        &self,
-        state: WorkState,
-        now_ms: u64,
-        after: Option<(u64, Uuid)>,
-        limit: u32,
     ) -> Result<WillWorkPage, BrokerError> {
         let wake = after.map_or(0, |(wake, _)| wake);
         let id = after
@@ -368,20 +355,20 @@ mod tests {
             .unwrap();
         }
         let first = store
-            .list_will_work_page(WorkState::Ready, 2, None, 2)
+            .list_will_work(WorkState::Ready, 2, None, 2)
             .await
             .unwrap();
         assert!(first.rows.is_empty());
         assert_eq!(first.next, Some((2, ids[1])));
         let second = store
-            .list_will_work_page(WorkState::Ready, 2, first.next, 2)
+            .list_will_work(WorkState::Ready, 2, first.next, 2)
             .await
             .unwrap();
         assert_eq!(second.rows.len(), 1);
         assert_eq!(second.rows[0].will_id, ids[2]);
         assert_eq!(second.next, None);
         let mixed = store
-            .list_will_work_page(WorkState::Ready, 2, None, 4)
+            .list_will_work(WorkState::Ready, 2, None, 4)
             .await
             .unwrap();
         assert_eq!(mixed.rows, second.rows);
@@ -417,12 +404,12 @@ mod tests {
             .list_will_work(WorkState::Staging, wake, None, 256)
             .await
             .unwrap();
-        assert!(due.contains(&work));
+        assert!(due.rows.contains(&work));
         let rest = store
             .list_will_work(WorkState::Staging, wake, Some((wake, id)), 256)
             .await
             .unwrap();
-        assert!(!rest.contains(&work));
+        assert!(!rest.rows.contains(&work));
         assert!(store.reap_will(&work, wake).await.unwrap());
         assert!(!store.abort_will(id).await.unwrap());
         assert!(!store.retry_will(&work, wake + 1).await.unwrap());
