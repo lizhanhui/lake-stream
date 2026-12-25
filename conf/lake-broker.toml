@@ -106,6 +106,7 @@ atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB
 
 # Required for serving MQTT, even when mqtt_retain_available = false.
+# Cover namespaces 1, 2 and 3: any serving broker can recover retained Wills.
 # Use ONE of the following, or disable MQTT. See components/broker-kv/README.md
 # for provisioning and docs/plan/mqtt-testing.md for the fresh-schema cutover.
 #

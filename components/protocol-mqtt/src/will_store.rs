@@ -15,7 +15,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use uuid::Uuid;
 
 use crate::retained::{
-    MAX_WAL_FRAME_BYTES, RetainedIntent, estimate_retained_put_wal_bytes,
+    MAX_WAL_FRAME_BYTES, NS_NORMAL, NS_SYSTEM, RetainedIntent, estimate_retained_put_wal_bytes,
     estimate_single_put_wal_bytes, topic_key,
 };
 use crate::store::{MAX_CLIENT_ID_BYTES, MAX_TOPIC_BYTES, NewWill};
@@ -329,10 +329,14 @@ pub struct WillStore {
     table: TableId,
 }
 
-/// The ordered interval includes every ClientID and may cross multiple PS
-/// ranges. An empty map, gap, or different table must not pass admission.
-fn covers_wills<'a>(table: TableId, ranges: impl IntoIterator<Item = &'a RangePartition>) -> bool {
-    let mut start = PartitionKey::new(NS_WILL, Bytes::new());
+/// Every serving broker can recover a previously accepted retained Will, even
+/// when it no longer accepts new retained messages. Require uninterrupted
+/// coverage of both topic namespaces and the Will namespace across PS ranges.
+fn covers_mqtt_objects<'a>(
+    table: TableId,
+    ranges: impl IntoIterator<Item = &'a RangePartition>,
+) -> bool {
+    let mut start = PartitionKey::new(NS_NORMAL, Bytes::new());
     let end = PartitionKey::new(NS_WILL + 1, Bytes::new());
     for range in ranges {
         if range.table != table || range.upper.as_ref().is_some_and(|hi| hi <= &start) {
@@ -382,7 +386,7 @@ impl WillStore {
                     message: "[local_kv] is single-broker only; use shared [partition] for MQTT clusters",
                 }.fail();
             }
-            covers_wills(table, [&local.range])
+            covers_mqtt_objects(table, [&local.range])
         } else if let Some(partition) = &cfg.partition {
             if partition.managers.cluster != cfg.cluster_id {
                 return InvalidConfigSnafu {
@@ -407,14 +411,14 @@ impl WillStore {
                         || directory.transfers.contains_key(id)
                 })
                 .map(|spec| &spec.range);
-            covers_wills(table, ranges)
+            covers_mqtt_objects(table, ranges)
         } else {
             false
         };
         if !covered {
             return InvalidConfigSnafu {
                 message: format!(
-                    "provision MQTT object table {} covering Will namespace {NS_WILL}",
+                    "provision MQTT object table {} covering retained namespaces {NS_NORMAL}/{NS_SYSTEM} and Will namespace {NS_WILL}",
                     table.0
                 ),
             }
@@ -666,18 +670,38 @@ mod tests {
     }
 
     #[test]
-    fn complete_namespace_required_even_on_a_split_table() {
+    fn local_range_must_cover_retained_recovery_even_when_retain_is_disabled() {
+        let start = |ns| Some(PartitionKey::new(ns, Bytes::new()));
+        let end = start(NS_WILL + 1);
+        let wills_only = range(start(NS_WILL), end.clone());
+        let missing_normal = range(start(NS_SYSTEM), end.clone());
+        let all = range(start(NS_NORMAL), end);
+        assert!(!covers_mqtt_objects(TABLE, [&wills_only]));
+        assert!(!covers_mqtt_objects(TABLE, [&missing_normal]));
+        assert!(covers_mqtt_objects(TABLE, [&all]));
+    }
+
+    #[test]
+    fn split_routes_must_cover_all_topics_and_clients() {
         let cut = PartitionKey::new(NS_WILL, "m");
         let left = range(None, Some(cut.clone()));
         let right = range(Some(cut), None);
-        assert!(covers_wills(TABLE, [&left, &right]));
-        assert!(!covers_wills(TableId(1), [&left, &right]));
-        assert!(!covers_wills(TABLE, [&left]));
-        assert!(!covers_wills(TABLE, [&right]));
-        assert!(!covers_wills(
+        assert!(covers_mqtt_objects(TABLE, [&left, &right]));
+        assert!(!covers_mqtt_objects(TableId(1), [&left, &right]));
+        assert!(!covers_mqtt_objects(TABLE, [&left]));
+        assert!(!covers_mqtt_objects(TABLE, [&right]));
+        assert!(!covers_mqtt_objects(
             TABLE,
             [&left, &range(Some(PartitionKey::new(NS_WILL, "n")), None)]
         ));
+        let system = PartitionKey::new(NS_SYSTEM, Bytes::new());
+        let will = PartitionKey::new(NS_WILL, Bytes::new());
+        let normal = range(None, Some(system.clone()));
+        let system_topics = range(Some(system), Some(will.clone()));
+        let wills = range(Some(will), None);
+        assert!(covers_mqtt_objects(TABLE, [&normal, &system_topics, &wills]));
+        assert!(!covers_mqtt_objects(TABLE, [&normal, &wills]));
+        assert!(!covers_mqtt_objects(TABLE, [&system_topics, &wills]));
     }
 
     #[test]
