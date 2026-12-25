@@ -1,6 +1,8 @@
 # ── Builder stage ─────────────────────────────────────────────────────────────
 # Pin explicit base image versions instead of mutable `latest` tags.
-ARG RUST_IMAGE=rust:1.101-trixie
+# `rust-toolchain.toml` is installed in its own cached layer below so builds do
+# not block when Docker Hub's official `rust:<ver>-trixie` image lags rustup.
+ARG RUST_IMAGE=rust:1.100.1-trixie
 ARG RUNTIME_IMAGE=debian:trixie-slim
 ARG FLATC_VERSION=25.2.10
 ARG BUILD_BENCHMARK=false
@@ -33,6 +35,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
+
+# Install the pinned Rust toolchain from rust-toolchain.toml in its own cached
+# layer (no-op once RUST_IMAGE ships the same version).
+COPY rust-toolchain.toml ./
+RUN rustup toolchain install --profile minimal --no-self-update \
+    && rustc -vV && cargo -vV
+
 COPY . .
 
 # Build release binaries (and optionally the cluster benchmark binary) with --locked.
