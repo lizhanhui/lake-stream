@@ -24,6 +24,7 @@ use crate::sys_topics::spawn_sys_topic_publisher;
 use crate::tailer::StreamTailerManager;
 use crate::transport::{WsMqttStream, build_tls_acceptor, extract_tls_peer_cn};
 use crate::will::WillCoordinator;
+use crate::will_store::WillStore;
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -44,6 +45,7 @@ pub struct MqttServer {
     ctx: Arc<BrokerContext>,
     store: MqttStateStore,
     retained: Arc<RetainedStore>,
+    wills: Arc<WillStore>,
     owns_context: bool,
     local_subs: Arc<LocalSubTrie>,
     will_coord: Arc<WillCoordinator>,
@@ -69,7 +71,13 @@ impl MqttServer {
             },
         )
         .await?;
-        let mut srv = Self::start_with_listeners(listener, extra, ctx).await?;
+        let mut srv = match Self::start_with_listeners(listener, extra, ctx.clone()).await {
+            Ok(server) => server,
+            Err(error) => {
+                ctx.stop().await;
+                return Err(error);
+            }
+        };
         srv.owns_context = true;
         Ok(srv)
     }
@@ -114,8 +122,10 @@ impl MqttServer {
 
         let store = MqttStateStore::new(&ctx.store);
         let local_subs = LocalSubTrie::new(ctx.clone());
+        let wills = WillStore::from_context(&ctx).await?;
         let retained = RetainedStore::from_context(&ctx)?;
-        let will_coord = WillCoordinator::new(ctx.clone(), store.clone(), retained.clone());
+        let will_coord =
+            WillCoordinator::new(ctx.clone(), store.clone(), retained.clone(), wills.clone());
         let active_sessions = Arc::new(ActiveSessions::default());
         let tailer =
             StreamTailerManager::new(ctx.clone(), local_subs.clone(), active_sessions.clone());
@@ -123,7 +133,14 @@ impl MqttServer {
         let mut bg_tasks = Vec::new();
         bg_tasks.push(local_subs.spawn_background(shutdown_rx.clone()));
         bg_tasks.push(tailer.spawn_mesh_dispatcher(shutdown_rx.clone()));
-        bg_tasks.extend(will_coord.spawn_background(shutdown_rx.clone()));
+        if ctx
+            .config
+            .mqtt_server_reference
+            .as_deref()
+            .is_none_or(str::is_empty)
+        {
+            bg_tasks.extend(will_coord.spawn_background(shutdown_rx.clone()));
+        }
         if ctx.config.mqtt_sys_topic_interval_secs > 0 {
             bg_tasks.push(spawn_sys_topic_publisher(
                 ctx.clone(),
@@ -139,6 +156,7 @@ impl MqttServer {
             ctx: ctx.clone(),
             local_subs: local_subs.clone(),
             retained: retained.clone(),
+            wills: wills.clone(),
             will_coord: will_coord.clone(),
             active_sessions,
         });
@@ -201,6 +219,7 @@ impl MqttServer {
             ctx,
             store,
             retained,
+            wills,
             owns_context: false,
             local_subs,
             will_coord,
@@ -237,6 +256,10 @@ impl MqttServer {
 
     pub fn retained_store(&self) -> &Arc<RetainedStore> {
         &self.retained
+    }
+
+    pub fn will_store(&self) -> &Arc<WillStore> {
+        &self.wills
     }
 
     pub fn local_subs(&self) -> &Arc<LocalSubTrie> {

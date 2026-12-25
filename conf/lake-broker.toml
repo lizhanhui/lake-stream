@@ -72,7 +72,7 @@ mqtt_default_receive_maximum = 65535
 mqtt_topic_alias_maximum = 64
 mqtt_max_qos = 2                        # 0, 1, or 2
 mqtt_retain_available = true
-mqtt_retained_table_id = 1              # Object Table ID in Partition Manager for MQTT retained records
+mqtt_retained_table_id = 1              # MQTT object table: retained (namespaces 1/2) and Wills (3)
 mqtt_retained_scan_page_items = 64      # Bounded items per KV scan page
 mqtt_retained_scan_page_bytes = 1048576 # Bounded bytes per KV scan page (1 MiB)
 mqtt_wildcard_sub_available = true
@@ -104,3 +104,25 @@ audit_log_enabled = true
 atg_generalize_thresholds = [100, 10]
 atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB
+
+# MQTT serving requires KV even with mqtt_retain_available = false. Provision
+# the same table and cluster on every broker, including all ClientIDs in
+# namespace 3. Choose exactly one of the following configurations.
+#
+# Cluster: bootstrap and assign the table in Partition Manager first.
+# [partition]
+# managers = { cluster = "lake-stream-cluster", endpoints = ["127.0.0.1:7900"] }
+# rpc_key_env = "LAKE_PS_RPC_KEY"
+# timeout_ms = 5000
+#
+# Single broker only: create once with an empty prefix and a fresh generation
+# UUID. Set mode = "open" on subsequent starts with the same range and binding.
+# [local_kv]
+# mode = "create"
+# generation = "REPLACE_WITH_FRESH_UUID"
+# object_store_url = "file:///var/lib/lake-stream/mqtt/"
+# range = { id = 1, table = 1 }
+# replication_factor = 2
+# max_in_flight = 2
+# keepalive_ms = 86400000
+# storage_class = "journal_s3"

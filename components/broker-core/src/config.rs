@@ -129,7 +129,7 @@ pub struct BrokerConfig {
     pub mqtt_max_qos: u8,
     /// Whether retained messages are supported (`0x25` in `CONNACK`; `false` rejects with `0x9A`).
     pub mqtt_retain_available: bool,
-    /// Object Table ID in the partition layer used for MQTT retained records (default `1`).
+    /// Shared MQTT object table for retained records and Wills (default `1`).
     pub mqtt_retained_table_id: u32,
     /// Maximum number of retained records fetched per KV scan page (default `64`, clamped to `1..=1024`).
     pub mqtt_retained_scan_page_items: usize,
