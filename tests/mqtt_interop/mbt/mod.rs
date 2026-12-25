@@ -17,7 +17,7 @@ mod wire;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use protocol_mqtt::codec::{DisconnectPacket, Packet, ProtocolVersion, QoS, reason};
 
@@ -28,6 +28,7 @@ use wire::ClientSlot;
 struct MbtHarness {
     seed: u64,
     rng: Rng,
+    started: Instant,
     broker_addrs: Vec<SocketAddr>,
     slots: Vec<ClientSlot>,
     retained: BTreeMap<String, RetainedEntry>,
@@ -48,6 +49,7 @@ impl MbtHarness {
         Self {
             seed,
             rng: Rng::new(seed),
+            started: Instant::now(),
             broker_addrs,
             slots,
             retained: BTreeMap::new(),

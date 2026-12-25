@@ -36,6 +36,15 @@ impl<T> ClosedSession<T> {
             .take_if(|(due, _)| *due <= now_ms)
             .map(|(_, message)| message)
     }
+
+    /// Consume the old session decision before arming any replacement. For a live takeover
+    /// `now_ms` is the close instant itself; for an offline session it may be much later.
+    pub(crate) fn reconnect(mut self, now_ms: u64, clean_start: bool) -> (bool, Option<T>) {
+        if clean_start || self.expired(now_ms) {
+            return (false, self.pending.map(|(_, message)| message));
+        }
+        (true, self.take_due(now_ms))
+    }
 }
 
 #[test]
@@ -62,4 +71,35 @@ fn session_end_caps_delay_but_infinite_expiry_does_not_make_delay_infinite() {
     let mut late = ClosedSession::new(u64::MAX - 1, 60, None, Some((1, "late")));
     assert_eq!(late.take_due(u64::MAX - 1), None);
     assert_eq!(late.take_due(u64::MAX), Some("late"));
+}
+
+#[test]
+fn takeover_and_resume_only_cancel_before_due_in_the_same_session() {
+    // Closed at 100ms. The Will is due at 1100ms and the session ends at 2100ms.
+    for (now, clean, present, released) in [
+        (100, false, true, None),
+        (100, true, false, Some("old")),
+        (1099, false, true, None),
+        (1099, true, false, Some("old")),
+        (1100, false, true, Some("old")),
+        (1101, false, true, Some("old")),
+        (2100, false, false, Some("old")),
+        (2101, true, false, Some("old")),
+    ] {
+        let closed = ClosedSession::new(100, 2, None, Some((1, "old")));
+        assert_eq!(closed.reconnect(now, clean), (present, released));
+    }
+    for (delay, expiry, present) in [(0, 60, true), (0, u32::MAX, true), (30, 0, false)] {
+        let closed = ClosedSession::new(100, expiry, None, Some((delay, "old")));
+        assert_eq!(closed.reconnect(100, false), (present, Some("old")));
+    }
+}
+
+#[test]
+fn a_timer_winner_is_not_released_again_or_replaced_on_reconnect() {
+    let mut session = ClosedSession::new(100, 10, Some(4), Some((1, "old")));
+    let released = session.take_due(1100);
+    assert_eq!(session.reconnect(1100, true), (false, None));
+    let mut next = ClosedSession::new(1101, 0, None, Some((0, "new")));
+    assert_eq!([released, next.take_due(1101)], [Some("old"), Some("new")]);
 }

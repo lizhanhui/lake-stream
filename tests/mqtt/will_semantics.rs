@@ -239,3 +239,95 @@ async fn will_delay_is_capped_by_effective_session_expiry_not_message_expiry() {
     expect_quiet(&mut watcher, Duration::from_secs(1)).await;
     cluster.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn takeover_releases_zero_delay_or_ended_session_even_without_a_new_will() {
+    use ProtocolVersion::{V5, V311};
+
+    let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;
+    let addr = cluster.broker(0).mqtt_addr();
+    let mut watcher = observer(addr).await;
+
+    // Old protocol, old expiry, old delay, new protocol, Clean Start, Session Present.
+    for (id, old_version, expiry, delay, version, clean_start, present) in [
+        ("zeroDelay", V5, 60, 0, V5, false, true),
+        ("zeroExpiry", V5, 0, 30, V5, false, false),
+        ("cleanStart", V5, 60, 30, V5, true, false),
+        ("legacyResume", V311, u32::MAX, 0, V311, false, true),
+        ("legacyClean", V311, 0, 0, V5, true, false),
+        ("mixedResume", V311, u32::MAX, 0, V5, false, true),
+        ("mixedClean", V5, 60, 30, V311, true, false),
+    ] {
+        let mut first = publisher(id, expiry, delay);
+        first.version = old_version;
+        // In 3.1.1 Clean Session alone controls persistence.
+        first.clean_start = old_version == V5 || expiry == 0;
+        let mut old = connect(addr, first, false).await;
+        let next = ConnectPacket {
+            version,
+            clean_start,
+            client_id: id.into(),
+            ..Default::default()
+        };
+        let _replacement = connect(addr, next, present).await;
+        if old_version == V5 {
+            assert!(matches!(old.recv(TIMEOUT).await,
+                Some(Packet::Disconnect(d)) if d.reason_code == reason::SESSION_TAKEN_OVER
+            ));
+        }
+        expect_closed(&mut old).await;
+        expect_will(&mut watcher, id).await;
+    }
+    expect_quiet(&mut watcher, Duration::from_millis(500)).await;
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn only_a_timely_resume_cancels_a_delayed_live_or_waiting_will() {
+    let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;
+    let addr = cluster.broker(0).mqtt_addr();
+    let mut watcher = observer(addr).await;
+
+    let mut waiting = connect(addr, publisher("waiting-clean", 60, 30), false).await;
+    disconnect(&mut waiting, reason::DISCONNECT_WITH_WILL, None).await;
+    expect_closed(&mut waiting).await;
+    expect_quiet(&mut watcher, Duration::from_millis(300)).await;
+    let clean = ConnectPacket {
+        client_id: "waiting-clean".into(),
+        clean_start: true,
+        ..Default::default()
+    };
+    let _new = connect(addr, clean, false).await;
+    expect_will(&mut watcher, "waiting-clean").await;
+
+    let mut replacements = Vec::new();
+    for (id, live) in [("live-resume", true), ("waiting-resume", false)] {
+        let mut old = connect(addr, publisher(id, 60, 2), false).await;
+        if !live {
+            disconnect(&mut old, reason::DISCONNECT_WITH_WILL, None).await;
+            expect_closed(&mut old).await;
+        }
+        // Incoming expiry and delay are both zero. They have no bearing on the old Will.
+        let generation = format!("new-{id}");
+        let mut resume = publisher(&generation, 0, 0);
+        resume.client_id = id.into();
+        resume.clean_start = false;
+        let replacement = connect(addr, resume, true).await;
+        if live {
+            assert!(matches!(old.recv(TIMEOUT).await,
+                Some(Packet::Disconnect(d)) if d.reason_code == reason::SESSION_TAKEN_OVER
+            ));
+        }
+        replacements.push((replacement, generation));
+    }
+    // Pass both original deadlines, then prove cancellation did not affect the replacements.
+    expect_quiet(&mut watcher, Duration::from_secs(3)).await;
+    for (replacement, generation) in replacements {
+        drop(replacement);
+        expect_will(&mut watcher, &generation).await;
+    }
+    expect_quiet(&mut watcher, Duration::from_millis(500)).await;
+    cluster.stop().await;
+}

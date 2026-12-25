@@ -29,7 +29,7 @@ impl MbtHarness {
             }
             ProtocolVersion::V5 => {
                 if self.rng.bool() {
-                    120
+                    3600
                 } else {
                     0
                 }
@@ -55,6 +55,13 @@ impl MbtHarness {
                 payload: w_payload,
                 qos: w_qos,
                 retain: w_retain,
+                // Keep positive deadlines beyond a seeded run. Reconnect steps resolve
+                // them; short timers and exact boundaries are tested separately.
+                delay_secs: if version == ProtocolVersion::V5 && self.rng.bool() {
+                    600
+                } else {
+                    0
+                },
                 user_properties: w_uprops,
             })
         } else {
@@ -62,19 +69,14 @@ impl MbtHarness {
         };
 
         let is_takeover = self.slots[idx].live.is_some();
-        let old_persisted = match &self.slots[idx].live {
-            Some(old_live) => old_live.session_expiry > 0,
-            None => self.slots[idx].session.is_some(),
-        };
-        let expected_session_present = !clean_start && old_persisted;
         let cid = self.slots[idx].client_id.clone();
 
         self.log_step(
             step,
             format!(
                 "Connect({cid}, broker={broker_idx}, ver={version:?}, clean={clean_start}, \
-                 exp={session_expiry}, will={}, takeover={is_takeover})",
-                will.is_some()
+                 exp={session_expiry}, will_delay={:?}, takeover={is_takeover})",
+                will.as_ref().map(|w| w.delay_secs)
             ),
         );
 
@@ -84,7 +86,7 @@ impl MbtHarness {
             payload: w.payload.clone(),
             qos: w.qos,
             retain: w.retain,
-            delay_interval_secs: 0,
+            delay_interval_secs: w.delay_secs,
             message_expiry_interval_secs: None,
             payload_format_indicator: None,
             content_type: None,
@@ -114,6 +116,26 @@ impl MbtHarness {
                 connack.reason_code
             ));
         }
+        let now = self.started.elapsed().as_millis() as u64;
+        let slot = &mut self.slots[idx];
+        let previous = if let Some(live) = &mut slot.live {
+            Some(ClosedSession::new(
+                now,
+                live.session_expiry,
+                None,
+                live.will.take().map(|w| (w.delay_secs, w)),
+            ))
+        } else {
+            slot.session.as_mut().map(|s| {
+                s.closed
+                    .take()
+                    .expect("offline session has a close decision")
+            })
+        };
+        let had_session = previous.is_some();
+        let (expected_session_present, released) = previous
+            .map(|old| old.reconnect(now, clean_start))
+            .unwrap_or_default();
         if connack.session_present != expected_session_present {
             self.fail(format!(
                 "Connect({cid}) session_present mismatch: expected {expected_session_present}, got {}",
@@ -121,42 +143,19 @@ impl MbtHarness {
             ));
         }
 
-        // If this was a takeover, verify old connection was kicked (`0x8E` in v5 / EOF in v3.1.1)
-        // and its Will was suppressed!
+        // Socket eviction and Will publication are independent obligations.
         if let Some(mut old_live) = self.slots[idx].live.take() {
-            if old_live.wire.version == ProtocolVersion::V5 {
-                let mut got_taken_over = false;
-                for _ in 0..8 {
-                    match old_live.wire.recv(Duration::from_secs(3)).await {
-                        Some(Packet::Disconnect(d)) => {
-                            if d.reason_code != reason::SESSION_TAKEN_OVER {
-                                self.fail(format!(
-                                    "takeover old conn expected DISCONNECT(0x8E), got {:#x}",
-                                    d.reason_code
-                                ));
-                            }
-                            got_taken_over = true;
-                            break;
-                        }
-                        Some(Packet::Publish(_)) => continue,
-                        None => break,
-                        other => {
-                            self.fail(format!("takeover old conn unexpected packet: {other:?}"))
-                        }
-                    }
-                }
-                if !got_taken_over {
-                    self.fail(format!(
-                        "takeover old conn for {cid} did not receive DISCONNECT(0x8E)"
-                    ));
-                }
-            } else {
-                // v3.1.1 closes the old socket without DISCONNECT.
-                while let Some(Packet::Publish(_)) =
-                    old_live.wire.recv(Duration::from_millis(400)).await
-                {}
+            let packet = tokio::time::timeout(
+                Duration::from_secs(3),
+                old_live.wire.recv(Duration::from_secs(30)),
+            )
+            .await;
+            match (old_live.wire.version, packet) {
+                (ProtocolVersion::V5, Ok(Some(Packet::Disconnect(d))))
+                    if d.reason_code == reason::SESSION_TAKEN_OVER => {}
+                (ProtocolVersion::V311, Ok(None)) => {}
+                other => self.fail(format!("unexpected takeover outcome for {cid}: {other:?}")),
             }
-            drop(old_live);
         }
 
         if !expected_session_present {
@@ -238,6 +237,9 @@ impl MbtHarness {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
         self.slots[idx].live = Some(new_live);
+        if had_session {
+            self.verify_will(&cid, released).await;
+        }
     }
 
     pub(super) async fn step_disconnect(&mut self, step: usize, idx: usize, abnormal: bool) {
@@ -277,12 +279,19 @@ impl MbtHarness {
                 }))
                 .await;
         }
-        let mut closed =
-            ClosedSession::new(0, effective_expiry, code, live.will.take().map(|w| (0, w)));
+        let now = self.started.elapsed().as_millis() as u64;
+        let mut closed = ClosedSession::new(
+            now,
+            effective_expiry,
+            code,
+            live.will.take().map(|w| (w.delay_secs, w)),
+        );
         drop(live);
-        let released = closed.take_due(0);
-        if closed.expired(0) {
+        let released = closed.take_due(now);
+        if closed.expired(now) {
             self.slots[idx].session = None;
+        } else {
+            self.slots[idx].session.as_mut().unwrap().closed = Some(closed);
         }
 
         // Wait briefly for broker disconnect teardown / Will publication.
