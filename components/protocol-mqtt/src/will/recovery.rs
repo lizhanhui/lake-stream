@@ -55,8 +55,7 @@ struct WakePage {
 #[derive(Default)]
 struct OwnerPage {
     after: Option<(i32, u64)>,
-    /// Resume an incomplete owner at the same confirmed death time.
-    sessions: Option<(String, u64)>,
+    sessions: Option<String>,
 }
 
 /// Tick counts at 250 ms resolution. Promotion to controller always starts
@@ -285,14 +284,10 @@ impl WillCoordinator {
             .store
             .list_will_work(state, page.cutoff, page.after, PAGE)
             .await?;
-        page.after = if rows.len() == PAGE as usize {
-            rows.last().and_then(|w| Some((w.next_wake_ms?, w.will_id)))
-        } else {
-            None
-        };
+        page.after = rows.next;
 
         let mut workers = JoinSet::new();
-        for work in rows {
+        for work in rows.rows {
             if !self.ctx.registry.is_registered_alive() {
                 break;
             }
@@ -507,21 +502,17 @@ impl WillCoordinator {
         &self,
         broker: i32,
         incarnation: u64,
-        cursor: Option<(String, u64)>,
+        cursor: Option<String>,
         source: &str,
-    ) -> Result<Option<(String, u64)>, BrokerError> {
-        if !self.ctx.registry.confirm_dead(broker, incarnation).await? {
+    ) -> Result<Option<String>, BrokerError> {
+        // First confirmed loss is durable even when the process stops after
+        // fencing, a page fails, or subsequent incarnations replace this one.
+        let Some(closed_at) = self.ctx.registry.confirm_dead(broker, incarnation).await? else {
             return Ok(None);
-        }
-        // Unknown socket close time: use one database timestamp across all
-        // pages of this confirmed loss. Lifecycle rechecks under its locks.
-        let (after, closed_at) = match cursor {
-            Some((client, at)) => (Some(client), at),
-            None => (None, self.store.will_now_ms().await?),
         };
         let rows = self
             .store
-            .list_connected_sessions_by_broker(broker, incarnation, after.as_deref(), PAGE)
+            .list_connected_sessions_by_broker(broker, incarnation, cursor.as_deref(), PAGE)
             .await?;
         for (client, lease) in &rows {
             match self
@@ -549,7 +540,7 @@ impl WillCoordinator {
             }
         }
         if rows.len() == PAGE as usize {
-            Ok(rows.last().map(|(id, _)| (id.clone(), closed_at)))
+            Ok(rows.last().map(|(id, _)| id.clone()))
         } else {
             Ok(None)
         }
@@ -562,6 +553,9 @@ impl WillCoordinator {
         let mut schedule = Schedule::new(Cadence::METRICS);
         loop {
             schedule.wait(&self).await;
+            if let Err(e) = broker_core::cluster::gc_incarnation_deaths(&self.ctx.store).await {
+                warn!("failed to collect old broker death records: {e}");
+            }
             let mut counts = [0_u64; 5];
             let mut overdue = 0;
             let rows = sqlx::query_as::<_, (u8, u64, Option<u64>)>(

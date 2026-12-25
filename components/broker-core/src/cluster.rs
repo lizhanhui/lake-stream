@@ -1,14 +1,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{error, info, warn};
 use parking_lot::RwLock;
 use snafu::ResultExt;
-use sqlx::Row;
+use sqlx::{MySqlConnection, Row};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::config::BoundBrokerPorts;
@@ -48,6 +48,36 @@ pub struct ExpiredBrokerEvent {
     pub incarnation_id: u64,
 }
 
+/// A positive topology snapshot is not a renewal. Start the TTL before the
+/// SQL write so connection-pool waits and delayed replies cannot extend it.
+#[derive(Clone, Copy)]
+enum Registration {
+    ValidUntil(Instant),
+    InvalidatedAt(Instant),
+}
+
+impl Registration {
+    fn renewed(start: Instant, ttl: Duration) -> Self {
+        start
+            .checked_add(ttl)
+            .map_or(Self::InvalidatedAt(start), Self::ValidUntil)
+    }
+
+    fn renew(&mut self, start: Instant, ttl: Duration) {
+        // A concurrent refresh may have already observed a replacement.
+        if !matches!(self, Self::InvalidatedAt(at) if *at >= start) {
+            *self = Self::renewed(start, ttl);
+        }
+    }
+
+    fn deadline(self, now: Instant) -> Option<Instant> {
+        match self {
+            Self::ValidUntil(deadline) if now < deadline => Some(deadline),
+            _ => None,
+        }
+    }
+}
+
 /// Manages `broker_node` registration, heartbeats, live cluster membership,
 /// incarnation fencing (`KB-003`), expired-node notifications, and deterministic rendezvous
 /// hashing for partition & group soft-affinity.
@@ -57,7 +87,7 @@ pub struct BrokerRegistry {
     cluster_id: String,
     broker_ttl: Duration,
     live: Arc<RwLock<Vec<BrokerNodeInfo>>>,
-    registered_alive: Arc<AtomicBool>,
+    registration: Arc<RwLock<Registration>>,
     expired_tx: broadcast::Sender<ExpiredBrokerEvent>,
     shutdown_tx: watch::Sender<bool>,
     bg_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
@@ -78,7 +108,12 @@ impl BrokerRegistry {
         heartbeat_interval: Duration,
         broker_ttl: Duration,
     ) -> Result<Arc<Self>, BrokerError> {
+        // Also collect history on Kafka-only clusters without a Will sweeper.
+        if let Err(e) = gc_incarnation_deaths(&store).await {
+            warn!("failed to collect old broker death records: {e}");
+        }
         let incarnation_id = generate_incarnation_id();
+        let started = Instant::now();
         let broker_id = if configured_broker_id > 0 {
             upsert_broker_node(
                 &store,
@@ -113,7 +148,11 @@ impl BrokerRegistry {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let (expired_tx, _) = broadcast::channel(256);
         let live = Arc::new(RwLock::new(initial_live));
-        let registered_alive = Arc::new(AtomicBool::new(initially_present));
+        let registration = Arc::new(RwLock::new(if initially_present {
+            Registration::renewed(started, broker_ttl)
+        } else {
+            Registration::InvalidatedAt(Instant::now())
+        }));
 
         let registry = Arc::new(Self {
             store: store.clone(),
@@ -121,7 +160,7 @@ impl BrokerRegistry {
             cluster_id,
             broker_ttl,
             live: live.clone(),
-            registered_alive: registered_alive.clone(),
+            registration: registration.clone(),
             expired_tx: expired_tx.clone(),
             shutdown_tx,
             bg_task: parking_lot::Mutex::new(None),
@@ -130,7 +169,6 @@ impl BrokerRegistry {
         let bg_store = store;
         let bg_local = local.clone();
         let bg_live = live;
-        let bg_alive = registered_alive;
         let bg_expired = expired_tx;
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(heartbeat_interval);
@@ -139,15 +177,18 @@ impl BrokerRegistry {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        let started = Instant::now();
                         match update_broker_heartbeat(&bg_store, bg_local.broker_id, bg_local.incarnation_id).await {
-                            Ok(true) => {}
+                            Ok(true) => registration.write().renew(started, broker_ttl),
                             Ok(false) => {
-                                if bg_alive.swap(false, Ordering::AcqRel) {
+                                let mut guard = registration.write();
+                                if guard.deadline(Instant::now()).is_some() {
                                     error!(
                                         "broker {} incarnation {} heartbeat matched 0 rows (fenced); stepping down as coordinator",
                                         bg_local.broker_id, bg_local.incarnation_id
                                     );
                                 }
+                                *guard = Registration::InvalidatedAt(Instant::now());
                             }
                             Err(e) => {
                                 warn!("broker {} heartbeat failed: {e}", bg_local.broker_id);
@@ -159,7 +200,9 @@ impl BrokerRegistry {
                                     b.broker_id == bg_local.broker_id
                                         && b.incarnation_id == bg_local.incarnation_id
                                 });
-                                bg_alive.store(still_present, Ordering::Release);
+                                if !still_present {
+                                    *registration.write() = Registration::InvalidatedAt(Instant::now());
+                                }
                                 let expired = replace_live_and_diff(&bg_live, nodes);
                                 for ev in expired {
                                     let _ = bg_expired.send(ev);
@@ -205,9 +248,18 @@ impl BrokerRegistry {
         self.expired_tx.subscribe()
     }
 
-    /// True iff this broker's exact `(broker_id, incarnation_id)` is currently alive in MySQL (`KB-003`, `KB-005`).
+    /// Local serving deadline for this exact incarnation. Recheck when the
+    /// deadline fires: a later successful heartbeat can advance it.
+    pub fn registration_deadline(&self) -> Option<Instant> {
+        if *self.shutdown_tx.borrow() {
+            return None;
+        }
+        self.registration.read().deadline(Instant::now())
+    }
+
+    /// False after an unrenewed TTL, even if every topology refresh also fails.
     pub fn is_registered_alive(&self) -> bool {
-        self.registered_alive.load(Ordering::Acquire)
+        self.registration_deadline().is_some()
     }
 
     /// Force an immediate refresh of live brokers from MySQL (useful after cluster changes).
@@ -216,8 +268,9 @@ impl BrokerRegistry {
         let still_present = nodes.iter().any(|b| {
             b.broker_id == self.local.broker_id && b.incarnation_id == self.local.incarnation_id
         });
-        self.registered_alive
-            .store(still_present, Ordering::Release);
+        if !still_present {
+            *self.registration.write() = Registration::InvalidatedAt(Instant::now());
+        }
         let expired = replace_live_and_diff(&self.live, nodes.clone());
         for ev in expired {
             let _ = self.expired_tx.send(ev);
@@ -239,46 +292,21 @@ impl BrokerRegistry {
         &self,
         broker_id: i32,
         incarnation_id: u64,
-    ) -> Result<bool, BrokerError> {
+    ) -> Result<Option<u64>, BrokerError> {
         if !self.is_registered_alive()
             || self
                 .find_broker(broker_id)
                 .is_some_and(|b| b.incarnation_id == incarnation_id)
         {
-            return Ok(false);
+            return Ok(None);
         }
-        let expired = sqlx::query(
-            "UPDATE broker_node SET state = ?
-             WHERE broker_id = ? AND incarnation_id = ? AND state = ?
-               AND last_heartbeat < DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)",
+        mark_dead(
+            &self.store,
+            broker_id,
+            incarnation_id,
+            Some(self.broker_ttl),
         )
-        .bind(BROKER_STATE_DEAD)
-        .bind(broker_id)
-        .bind(incarnation_id)
-        .bind(BROKER_STATE_ALIVE)
-        .bind(ttl_micros(self.broker_ttl))
-        .execute(self.store.pool())
         .await
-        .context(DatabaseSnafu {
-            message: "fence expired broker incarnation",
-        })?;
-        if expired.rows_affected() == 1 {
-            return Ok(true);
-        }
-
-        // Restart, explicit shutdown, or another controller already fenced it.
-        // A missing broker_node row alone is not evidence of death.
-        let row: Option<(u64, u8)> =
-            sqlx::query_as("SELECT incarnation_id, state FROM broker_node WHERE broker_id = ?")
-                .bind(broker_id)
-                .fetch_optional(self.store.pool())
-                .await
-                .context(DatabaseSnafu {
-                    message: "confirm broker incarnation loss",
-                })?;
-        Ok(row.is_some_and(|(current, state)| {
-            current != incarnation_id || state == BROKER_STATE_DEAD
-        }))
     }
 
     pub fn find_broker(&self, broker_id: i32) -> Option<BrokerNodeInfo> {
@@ -341,19 +369,17 @@ impl BrokerRegistry {
     /// Stop background heartbeat loop and mark this broker `Dead` in MySQL so
     /// peers immediately shift rendezvous affinity away on graceful shutdown.
     pub async fn stop(&self) {
-        self.registered_alive.store(false, Ordering::Release);
-        let _ = self.shutdown_tx.send(true);
+        self.shutdown_tx.send_replace(true);
         let handle = self.bg_task.lock().take();
         if let Some(h) = handle {
             let _ = h.await;
         }
-        let res = sqlx::query(
-            "UPDATE broker_node SET state = ? WHERE broker_id = ? AND incarnation_id = ?",
+        let res = mark_dead(
+            &self.store,
+            self.local.broker_id,
+            self.local.incarnation_id,
+            None,
         )
-        .bind(BROKER_STATE_DEAD)
-        .bind(self.local.broker_id)
-        .bind(self.local.incarnation_id)
-        .execute(self.store.pool())
         .await;
         if let Err(e) = res {
             warn!("failed to deregister broker {}: {e}", self.local.broker_id);
@@ -410,6 +436,136 @@ fn generate_incarnation_id() -> u64 {
     (nanos ^ rand_bits).max(1)
 }
 
+/// In a session transaction, check the locked registry row and return the
+/// first confirmed death time, never the time of this particular takeover.
+/// An absent row or an apparently stale heartbeat is not a death decision.
+pub async fn owner_death_ms(
+    conn: &mut MySqlConnection,
+    broker_id: i32,
+    incarnation_id: u64,
+) -> Result<Option<u64>, BrokerError> {
+    let row: Option<(u64, u8)> = sqlx::query_as(
+        "SELECT incarnation_id, state FROM broker_node WHERE broker_id = ? LOCK IN SHARE MODE",
+    )
+    .bind(broker_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .context(DatabaseSnafu {
+        message: "check broker incarnation",
+    })?;
+    if !row.is_some_and(|(current, state)| current != incarnation_id || state == BROKER_STATE_DEAD)
+    {
+        return Ok(None);
+    }
+    // Explicit administrative fencing may have changed the row directly.
+    // The unique key serializes competing first observations in that case.
+    record_death(conn, broker_id, incarnation_id).await?;
+    sqlx::query_scalar(
+        "SELECT died_at_ms FROM broker_incarnation_death
+         WHERE broker_id = ? AND incarnation_id = ? LOCK IN SHARE MODE",
+    )
+    .bind(broker_id)
+    .bind(incarnation_id)
+    .fetch_one(conn)
+    .await
+    .map(Some)
+    .context(DatabaseSnafu {
+        message: "read confirmed broker death time",
+    })
+}
+
+async fn record_death(
+    conn: &mut MySqlConnection,
+    broker_id: i32,
+    incarnation_id: u64,
+) -> Result<(), BrokerError> {
+    sqlx::query(
+        "INSERT INTO broker_incarnation_death (broker_id, incarnation_id, died_at_ms)
+         VALUES (?, ?, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED))
+         ON DUPLICATE KEY UPDATE died_at_ms = died_at_ms",
+    )
+    .bind(broker_id)
+    .bind(incarnation_id)
+    .execute(conn)
+    .await
+    .context(DatabaseSnafu {
+        message: "record first broker incarnation death",
+    })?;
+    Ok(())
+}
+
+/// `ttl = None` is reserved for explicit shutdown of the local incarnation.
+async fn mark_dead(
+    store: &BrokerMetadataStore,
+    broker_id: i32,
+    incarnation_id: u64,
+    ttl: Option<Duration>,
+) -> Result<Option<u64>, BrokerError> {
+    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
+        message: "begin broker death decision",
+    })?;
+    sqlx::query(
+        "UPDATE broker_node SET state = ?
+         WHERE broker_id = ? AND incarnation_id = ? AND state = ?
+           AND (? OR last_heartbeat < DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))",
+    )
+    .bind(BROKER_STATE_DEAD)
+    .bind(broker_id)
+    .bind(incarnation_id)
+    .bind(BROKER_STATE_ALIVE)
+    .bind(ttl.is_none())
+    .bind(ttl.map(ttl_micros).unwrap_or_default())
+    .execute(&mut *tx)
+    .await
+    .context(DatabaseSnafu {
+        message: "fence broker incarnation",
+    })?;
+    let died_at = owner_death_ms(&mut tx, broker_id, incarnation_id).await?;
+    tx.commit().await.context(DatabaseSnafu {
+        message: "commit broker death decision",
+    })?;
+    Ok(died_at)
+}
+
+/// Once fenced, an incarnation cannot acquire new connected sessions: lease
+/// installation takes a shared lock on broker_node. Disconnected sessions
+/// already carry their own close time. Keep recent history for delayed retries.
+/// Use a non-locking discovery read to avoid locking history before sessions.
+pub async fn gc_incarnation_deaths(store: &BrokerMetadataStore) -> Result<(), BrokerError> {
+    let expired: Vec<(i32, u64, u64)> = sqlx::query_as(
+        "SELECT d.broker_id, d.incarnation_id, d.died_at_ms FROM broker_incarnation_death d
+         WHERE d.died_at_ms < CAST(UNIX_TIMESTAMP(NOW(3) - INTERVAL 1 DAY) * 1000 AS UNSIGNED)
+           AND NOT EXISTS (
+             SELECT 1 FROM broker_mqtt_session s
+             WHERE s.broker_id = d.broker_id AND s.incarnation_id = d.incarnation_id
+               AND s.connected = 1)
+         ORDER BY d.died_at_ms LIMIT 256",
+    )
+    .fetch_all(store.pool())
+    .await
+    .context(DatabaseSnafu {
+        message: "discover unreferenced broker deaths",
+    })?;
+    if expired.is_empty() {
+        return Ok(());
+    }
+    let mut delete = sqlx::QueryBuilder::<sqlx::MySql>::new(
+        "DELETE FROM broker_incarnation_death WHERE (broker_id, incarnation_id, died_at_ms) IN",
+    );
+    delete.push_tuples(expired, |mut row, (broker, incarnation, when)| {
+        row.push_bind(broker).push_bind(incarnation).push_bind(when);
+    });
+    delete
+        .build()
+        .persistent(false)
+        .execute(store.pool())
+        .await
+        .context(DatabaseSnafu {
+            message: "collect unreferenced broker deaths",
+        })?;
+    Ok(())
+}
+
 async fn upsert_broker_node(
     store: &BrokerMetadataStore,
     broker_id: i32,
@@ -418,18 +574,15 @@ async fn upsert_broker_node(
     rack: &str,
     incarnation_id: u64,
 ) -> Result<(), BrokerError> {
+    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
+        message: "begin broker registration",
+    })?;
+    // Acquire an exclusive lock even when two new processes start with the
+    // same configured ID. Do not overwrite an incarnation before recording it.
     sqlx::query(
         "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id, last_heartbeat, state)
          VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3), ?)
-         ON DUPLICATE KEY UPDATE
-           host = VALUES(host),
-           kafka_port = VALUES(kafka_port),
-           mqtt_port = VALUES(mqtt_port),
-           mesh_port = VALUES(mesh_port),
-           rack = VALUES(rack),
-           incarnation_id = VALUES(incarnation_id),
-           last_heartbeat = NOW(3),
-           state = VALUES(state)",
+         ON DUPLICATE KEY UPDATE broker_id = broker_id",
     )
     .bind(broker_id)
     .bind(host)
@@ -439,12 +592,43 @@ async fn upsert_broker_node(
     .bind(rack)
     .bind(incarnation_id)
     .bind(BROKER_STATE_ALIVE)
-    .execute(store.pool())
+    .execute(&mut *tx)
     .await
     .context(DatabaseSnafu {
         message: "upsert broker_node",
     })?;
-    Ok(())
+    let previous: u64 =
+        sqlx::query_scalar("SELECT incarnation_id FROM broker_node WHERE broker_id = ? FOR UPDATE")
+            .bind(broker_id)
+            .fetch_one(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "read previous broker incarnation",
+            })?;
+    if previous != incarnation_id {
+        record_death(&mut tx, broker_id, previous).await?;
+        sqlx::query(
+            "UPDATE broker_node SET host = ?, kafka_port = ?, mqtt_port = ?, mesh_port = ?,
+                    rack = ?, incarnation_id = ?, last_heartbeat = NOW(3), state = ?
+             WHERE broker_id = ?",
+        )
+        .bind(host)
+        .bind(ports.kafka_port)
+        .bind(ports.mqtt_port)
+        .bind(ports.mesh_port)
+        .bind(rack)
+        .bind(incarnation_id)
+        .bind(BROKER_STATE_ALIVE)
+        .bind(broker_id)
+        .execute(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "replace broker incarnation",
+        })?;
+    }
+    tx.commit().await.context(DatabaseSnafu {
+        message: "commit broker registration",
+    })
 }
 
 async fn allocate_and_register_broker_node(
@@ -555,6 +739,151 @@ async fn fetch_live_brokers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_expires_without_a_heartbeat_and_rejects_late_replies() {
+        let start = Instant::now();
+        let ttl = Duration::from_secs(3);
+        let mut reg = Registration::renewed(start, ttl);
+        assert_eq!(reg.deadline(start), Some(start + ttl));
+        assert_eq!(reg.deadline(start + ttl), None);
+        reg = Registration::InvalidatedAt(start + ttl);
+        reg.renew(start + Duration::from_secs(1), ttl);
+        assert_eq!(reg.deadline(start + ttl), None);
+        let renewed = start + ttl + Duration::from_secs(1);
+        reg.renew(renewed, ttl);
+        assert_eq!(reg.deadline(renewed), Some(renewed + ttl));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MYSQL_DATABASE"]
+    async fn stale_live_snapshot_cannot_keep_serving_after_database_loss() {
+        let store =
+            BrokerMetadataStore::connect(&crate::config::BrokerConfig::default().mysql_url(), 3)
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        let registry = BrokerRegistry::start(
+            store.clone(),
+            "registration-test".into(),
+            702,
+            "localhost".into(),
+            BoundBrokerPorts::default(),
+            String::new(),
+            Duration::from_millis(50),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        assert!(registry.is_registered_alive());
+        store.pool().close().await;
+        assert!(registry.refresh_now().await.is_err());
+        let deadline = registry.registration_deadline().unwrap();
+        tokio::time::sleep_until(deadline).await;
+        assert!(registry.find_broker(registry.local().broker_id).is_some());
+        assert!(!registry.is_registered_alive());
+        assert!(!registry.is_controller());
+        registry.stop().await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires an isolated MYSQL_DATABASE"]
+    async fn incarnation_death_survives_replacements_and_retries_until_unreferenced() {
+        let store =
+            BrokerMetadataStore::connect(&crate::config::BrokerConfig::default().mysql_url(), 3)
+                .await
+                .unwrap();
+        store.migrate().await.unwrap();
+        let id = 701;
+        let first = generate_incarnation_id();
+        let second = generate_incarnation_id();
+        let ttl = Some(Duration::from_secs(60));
+        let register = |inc| {
+            upsert_broker_node(
+                &store,
+                id,
+                "localhost",
+                BoundBrokerPorts::default(),
+                "",
+                inc,
+            )
+        };
+        register(first).await.unwrap();
+        assert_eq!(mark_dead(&store, id, first, ttl).await.unwrap(), None);
+        sqlx::query("UPDATE broker_node SET last_heartbeat = NOW(3) - INTERVAL 2 MINUTE WHERE broker_id = ?")
+            .bind(id).execute(store.pool()).await.unwrap();
+        let death = mark_dead(&store, id, first, ttl).await.unwrap().unwrap();
+        assert!(!update_broker_heartbeat(&store, id, first).await.unwrap());
+        register(second).await.unwrap();
+        register(generate_incarnation_id()).await.unwrap();
+        let mut tx = store.pool().begin().await.unwrap();
+        assert_eq!(
+            owner_death_ms(&mut tx, id, first).await.unwrap(),
+            Some(death)
+        );
+        let replaced = owner_death_ms(&mut tx, id, second).await.unwrap().unwrap();
+        assert!(replaced >= death);
+        tx.commit().await.unwrap();
+        assert_eq!(
+            mark_dead(&store, id, second, None).await.unwrap(),
+            Some(replaced)
+        );
+
+        // One session on the final page of an interrupted recovery keeps
+        // the death record alive, even past the history retention interval.
+        let mut insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "INSERT INTO broker_mqtt_session
+             (client_id, session_epoch, broker_id, incarnation_id, conn_id, connected) ",
+        );
+        insert.push_values(0..257, |mut row, n| {
+            row.push_bind(format!("history-{first}-{n:03}"))
+                .push_bind(1)
+                .push_bind(id)
+                .push_bind(first)
+                .push_bind(n)
+                .push_bind(1);
+        });
+        insert.build().execute(store.pool()).await.unwrap();
+        let removed = sqlx::query(
+            "DELETE FROM broker_mqtt_session WHERE broker_id = ? AND incarnation_id = ? LIMIT 256",
+        )
+        .bind(id)
+        .bind(first)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(removed.rows_affected(), 256);
+        assert_eq!(
+            mark_dead(&store, id, first, ttl).await.unwrap(),
+            Some(death)
+        );
+        sqlx::query(
+            "UPDATE broker_incarnation_death SET died_at_ms = 1
+                     WHERE broker_id = ? AND incarnation_id IN (?, ?)",
+        )
+        .bind(id)
+        .bind(first)
+        .bind(second)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        gc_incarnation_deaths(&store).await.unwrap();
+        let retained: Vec<u64> = sqlx::query_scalar(
+            "SELECT incarnation_id FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id IN (?, ?)",
+        ).bind(id).bind(first).bind(second).fetch_all(store.pool()).await.unwrap();
+        assert_eq!(retained, vec![first]);
+        sqlx::query("DELETE FROM broker_mqtt_session WHERE broker_id = ? AND incarnation_id = ?")
+            .bind(id)
+            .bind(first)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        gc_incarnation_deaths(&store).await.unwrap();
+        let gone: Option<u64> = sqlx::query_scalar(
+            "SELECT died_at_ms FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id = ?",
+        ).bind(id).bind(first).fetch_optional(store.pool()).await.unwrap();
+        assert_eq!(gone, None);
+    }
 
     #[test]
     fn rendezvous_distribution_is_deterministic_and_balanced() {
