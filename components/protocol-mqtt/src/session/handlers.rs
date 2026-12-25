@@ -1353,7 +1353,7 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     }
 
     let now_ms = unix_now_ms();
-    let Some(mut props) = PublishProperties::from_record_meta(&delivery.meta, now_ms) else {
+    let Some(mut props) = PublishProperties::from_record_metadata(&delivery.meta, now_ms) else {
         return Ok(());
     };
     props.subscription_identifiers = delivery.sub_ids.clone();

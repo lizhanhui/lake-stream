@@ -148,7 +148,7 @@ pub struct NewWill {
     /// Relative Will Message Expiry Interval (seconds) computed from Will publish time (§3.1.3.2.4).
     pub message_expiry_secs: Option<u32>,
     pub topic: String,
-    pub meta: MqttRecordMetadata,
+    pub metadata: MqttRecordMetadata,
     pub payload: Bytes,
 }
 

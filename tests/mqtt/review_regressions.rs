@@ -835,7 +835,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 delay_secs: 0,
                 message_expiry_secs: None,
                 topic: "m11/orphan".into(),
-                meta: broker_core::record_batch::MqttRecordMetadata {
+                metadata: broker_core::record_batch::MqttRecordMetadata {
                     qos: 1,
                     publisher_client_id: Some("m11-orphan".into()),
                     ..Default::default()
@@ -1283,7 +1283,7 @@ async fn takeover_after_owner_death_honors_original_deadline_before_recovery_swe
                     delay_secs: delay,
                     message_expiry_secs: None,
                     topic: topic.clone(),
-                    meta: MqttRecordMetadata {
+                    metadata: MqttRecordMetadata {
                         qos: 1,
                         retain: true,
                         publisher_client_id: Some(client_id.into()),
@@ -1366,7 +1366,7 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
             delay_secs: 0,
             message_expiry_secs: None,
             topic: TOPIC.into(),
-            meta: MqttRecordMetadata {
+            metadata: MqttRecordMetadata {
                 qos: 1,
                 publisher_client_id: Some(CLIENT.into()),
                 ..Default::default()

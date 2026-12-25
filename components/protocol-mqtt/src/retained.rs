@@ -191,19 +191,19 @@ fn guarded_batch(current: Mutation, condition: Condition) -> [Mutation; 2] {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RetainedRecordValue {
     timestamp_ms: u64,
-    meta: MqttRecordMetadata,
+    metadata: MqttRecordMetadata,
     payload: Bytes,
 }
 
 impl RetainedRecordValue {
     fn encode(&self) -> Bytes {
-        let meta_bytes = self.meta.encode();
-        let cap = 1 + 8 + 4 + meta_bytes.len() + 4 + self.payload.len();
+        let metadata_bytes = self.metadata.encode();
+        let cap = 1 + 8 + 4 + metadata_bytes.len() + 4 + self.payload.len();
         let mut buf = BytesMut::with_capacity(cap);
         buf.put_u8(VALUE_CODEC_VERSION);
         buf.put_u64(self.timestamp_ms);
-        buf.put_u32(meta_bytes.len() as u32);
-        buf.extend_from_slice(&meta_bytes);
+        buf.put_u32(metadata_bytes.len() as u32);
+        buf.extend_from_slice(&metadata_bytes);
         buf.put_u32(self.payload.len() as u32);
         buf.extend_from_slice(&self.payload);
         buf.freeze()
@@ -224,12 +224,12 @@ impl RetainedRecordValue {
             return Err(corrupt(&format!("unsupported codec version {version}")));
         }
         let timestamp_ms = src.get_u64();
-        let meta_len = src.get_u32() as usize;
-        if src.len() < meta_len + 4 {
+        let metadata_len = src.get_u32() as usize;
+        if src.len() < metadata_len + 4 {
             return Err(corrupt("truncated metadata"));
         }
-        let meta_raw = src.split_to(meta_len);
-        let meta = MqttRecordMetadata::decode(&meta_raw)
+        let raw_metadata = src.split_to(metadata_len);
+        let metadata = MqttRecordMetadata::decode(&raw_metadata)
             .ok_or_else(|| corrupt("invalid MqttRecordMeta"))?;
         let payload_len = src.get_u32() as usize;
         if src.len() != payload_len {
@@ -237,7 +237,7 @@ impl RetainedRecordValue {
         }
         Ok(Self {
             timestamp_ms,
-            meta,
+            metadata,
             payload: src,
         })
     }
@@ -379,9 +379,9 @@ impl RetainedStore {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMetadata,
+        metadata: MqttRecordMetadata,
     ) -> Result<u64, BrokerError> {
-        self.put_or_delete_with_op(Uuid::new_v4(), topic, payload, meta, unix_now_ms())
+        self.put_or_delete_with_op(Uuid::new_v4(), topic, payload, metadata, unix_now_ms())
             .await
     }
 
@@ -392,14 +392,14 @@ impl RetainedStore {
         op_id: Uuid,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMetadata,
+        metadata: MqttRecordMetadata,
         timestamp_ms: u64,
     ) -> Result<u64, BrokerError> {
         let started = Instant::now();
         let is_delete =
-            payload.is_empty() || meta.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
+            payload.is_empty() || metadata.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
         let kv = self.require_kv()?;
-        let batch = self.build_batch(topic, payload, meta, timestamp_ms, Condition::Any)?;
+        let batch = self.build_batch(topic, payload, metadata, timestamp_ms, Condition::Any)?;
         let res = kv
             .write_batch(op_id, &batch)
             .await
@@ -480,12 +480,12 @@ impl RetainedStore {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMetadata,
+        metadata: MqttRecordMetadata,
         intent: &RetainedIntent,
     ) -> Result<ApplyIntentOutcome, BrokerError> {
         let started = Instant::now();
         let is_delete = payload.is_empty()
-            || meta
+            || metadata
                 .expiry_at_ms
                 .is_some_and(|exp| exp <= intent.timestamp_ms);
         let kv = self.require_kv()?;
@@ -494,7 +494,7 @@ impl RetainedStore {
         } else {
             Condition::Revision(intent.observed_rev)
         };
-        let batch = self.build_batch(topic, payload, meta, intent.timestamp_ms, condition)?;
+        let batch = self.build_batch(topic, payload, metadata, intent.timestamp_ms, condition)?;
         let res = match kv.write_batch(intent.op_id, &batch).await {
             Ok(rev) => Ok(ApplyIntentOutcome::Applied(rev)),
             Err(e @ KvError::Conflict { .. }) => {
@@ -623,7 +623,7 @@ impl RetainedStore {
                             {
                                 let expired = rec
                                     .expires_at_ms
-                                    .or(val.meta.expiry_at_ms)
+                                    .or(val.metadata.expiry_at_ms)
                                     .is_some_and(|exp| exp <= read_time_ms);
                                 if expired {
                                     let _ =
@@ -665,20 +665,20 @@ impl RetainedStore {
         &self,
         topic: &str,
         payload: Bytes,
-        meta: MqttRecordMetadata,
+        metadata: MqttRecordMetadata,
         timestamp_ms: u64,
         condition: Condition,
     ) -> Result<[Mutation; 2], BrokerError> {
         let key = topic_key(self.config.table_id, topic);
-        let already_expired = meta.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
+        let already_expired = metadata.expiry_at_ms.is_some_and(|exp| exp <= timestamp_ms);
         if payload.is_empty() || already_expired {
             return Ok(guarded_batch(Mutation::delete(key), condition));
         }
 
-        let expiry_at_ms = meta.expiry_at_ms;
+        let expiry_at_ms = metadata.expiry_at_ms;
         let encoded = RetainedRecordValue {
             timestamp_ms,
-            meta,
+            metadata,
             payload,
         }
         .encode();
@@ -707,7 +707,7 @@ impl RetainedStore {
         let val = RetainedRecordValue::decode(rec.value)?;
         let expired = rec
             .expires_at_ms
-            .or(val.meta.expiry_at_ms)
+            .or(val.metadata.expiry_at_ms)
             .is_some_and(|exp| exp <= read_time_ms);
         if expired {
             if let Err(e) = self.cleanup_expired_revision(topic, rec.revision).await {
@@ -720,7 +720,7 @@ impl RetainedStore {
             timestamp_ms: val.timestamp_ms,
             revision: rec.revision,
             payload: val.payload,
-            meta: val.meta,
+            meta: val.metadata,
         }))
     }
 }
@@ -1639,7 +1639,7 @@ mod tests {
     async fn pending_intent_cannot_resurrect_an_absent_topic_after_put_delete_or_expiry() {
         let store = build_multi_range_retained(1).await;
         let ts = unix_now_ms();
-        let meta = MqttRecordMetadata {
+        let metadata = MqttRecordMetadata {
             retain: true,
             ..Default::default()
         };
@@ -1648,7 +1648,7 @@ mod tests {
             let stale = store.prepare_intent(topic, ts).await.unwrap();
             assert_eq!(stale.observed_rev, 0);
             if topic == "expired" {
-                let mut expiring = meta.clone();
+                let mut expiring = metadata.clone();
                 expiring.expiry_at_ms = Some(ts + 60_000);
                 let rev = store
                     .put_or_delete(topic, payload.clone(), expiring)
@@ -1659,18 +1659,18 @@ mod tests {
             } else {
                 if topic == "gone" {
                     store
-                        .put_or_delete(topic, payload.clone(), meta.clone())
+                        .put_or_delete(topic, payload.clone(), metadata.clone())
                         .await
                         .unwrap();
                 }
                 store
-                    .put_or_delete(topic, Bytes::new(), meta.clone())
+                    .put_or_delete(topic, Bytes::new(), metadata.clone())
                     .await
                     .unwrap();
             }
             assert_eq!(
                 store
-                    .apply_intent(topic, payload.clone(), meta.clone(), &stale)
+                    .apply_intent(topic, payload.clone(), metadata.clone(), &stale)
                     .await
                     .unwrap(),
                 ApplyIntentOutcome::Superseded
@@ -1711,7 +1711,7 @@ mod tests {
         let ts = unix_now_ms();
         let old = RetainedRecordValue {
             timestamp_ms: ts,
-            meta: Default::default(),
+            metadata: Default::default(),
             payload: Bytes::from_static(b"legacy"),
         };
         let key = topic_key(TEST_TABLE, topic);
@@ -1728,7 +1728,7 @@ mod tests {
         let intent = store.prepare_intent(topic, ts).await.unwrap();
         assert_eq!(intent.observed_rev, 0);
         let outcome = store
-            .apply_intent(topic, Bytes::new(), old.meta, &intent)
+            .apply_intent(topic, Bytes::new(), old.metadata, &intent)
             .await
             .unwrap();
         let ApplyIntentOutcome::Applied(rev) = outcome else {
@@ -1742,14 +1742,14 @@ mod tests {
     async fn retained_wal_budget_includes_guard_at_exact_boundary() {
         let store = build_multi_range_retained(1).await;
         let key = topic_key(TEST_TABLE, "boundary/topic");
-        let meta = MqttRecordMetadata::default();
-        let overhead = estimate_retained_put_wal_bytes(&key, 17 + meta.encode().len());
+        let metadata = MqttRecordMetadata::default();
+        let overhead = estimate_retained_put_wal_bytes(&key, 17 + metadata.encode().len());
         let max_payload = MAX_WAL_FRAME_BYTES - overhead;
         store
             .put_or_delete(
                 "boundary/topic",
                 Bytes::from(vec![1; max_payload]),
-                meta.clone(),
+                metadata.clone(),
             )
             .await
             .unwrap();
@@ -1757,7 +1757,7 @@ mod tests {
             .put_or_delete(
                 "boundary/topic",
                 Bytes::from(vec![1; max_payload + 1]),
-                meta,
+                metadata,
             )
             .await
             .unwrap_err();

@@ -365,8 +365,8 @@ impl PublishProperties {
         }
     }
 
-    pub fn from_record_meta(meta: &MqttRecordMetadata, now_ms: u64) -> Option<Self> {
-        let message_expiry_interval = match meta.expiry_at_ms {
+    pub fn from_record_metadata(metadata: &MqttRecordMetadata, now_ms: u64) -> Option<Self> {
+        let message_expiry_interval = match metadata.expiry_at_ms {
             Some(exp_ms) => {
                 if exp_ms <= now_ms {
                     return None; // expired
@@ -376,14 +376,14 @@ impl PublishProperties {
             None => None,
         };
         Some(Self {
-            payload_format_indicator: meta.payload_format_indicator,
+            payload_format_indicator: metadata.payload_format_indicator,
             message_expiry_interval,
             topic_alias: None,
-            response_topic: meta.response_topic.clone(),
-            correlation_data: meta.correlation_data.clone(),
+            response_topic: metadata.response_topic.clone(),
+            correlation_data: metadata.correlation_data.clone(),
             subscription_identifiers: Vec::new(),
-            content_type: meta.content_type.clone(),
-            user_properties: meta.user_properties.clone(),
+            content_type: metadata.content_type.clone(),
+            user_properties: metadata.user_properties.clone(),
         })
     }
 }

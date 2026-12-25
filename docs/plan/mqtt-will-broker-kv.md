@@ -406,8 +406,8 @@ use ATG. Other matching Kafka bindings can receive copies. Live delivery uses `D
 for QoS 0, `StreamAdvance` for stream delivery and `SharedDeliver` for shared subscribers.
 Unbound QoS 0 needs no stream append. Success does not mean every subscriber acknowledged.
 
-`publish_meta` reconstructs absolute expiry from `publish_ms`. The [outbound codec](../../components/protocol-mqtt/src/codec/mod.rs)
-uses `PublishProperties::from_record_meta` for remaining lifetime. No retry restarts
+`publish_metadata` reconstructs absolute expiry from `publish_ms`. The [outbound codec](../../components/protocol-mqtt/src/codec/mod.rs)
+uses `PublishProperties::from_record_metadata` for remaining lifetime. No retry restarts
 message expiry. Will Delay is not forwarded as a PUBLISH property.
 
 Retain false does not touch topic state. For retain true, `prepare_intent` observes

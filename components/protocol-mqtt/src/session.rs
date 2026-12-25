@@ -178,17 +178,17 @@ fn retained_delivery(
     sub_ids: &[u32],
     no_local_client: Option<&str>,
 ) -> Option<SessionDelivery> {
-    let mut meta = item.meta;
-    if no_local_client.is_some() && meta.publisher_client_id.as_deref() == no_local_client {
+    let mut metadata = item.meta;
+    if no_local_client.is_some() && metadata.publisher_client_id.as_deref() == no_local_client {
         return None;
     }
-    let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
-    meta.retain = true;
+    let msg_qos = QoS::from_u8(metadata.qos).unwrap_or(QoS::AtMostOnce);
+    metadata.retain = true;
     Some(SessionDelivery {
         topic: item.topic,
         payload: item.payload,
-        publisher_client_id: meta.publisher_client_id.clone(),
-        meta,
+        publisher_client_id: metadata.publisher_client_id.clone(),
+        meta: metadata,
         granted_qos: granted_qos.min_qos(msg_qos),
         retain_as_published: true,
         sub_ids: sub_ids.to_vec(),
