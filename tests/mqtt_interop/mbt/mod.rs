@@ -12,6 +12,7 @@ mod fanout;
 mod model;
 mod pubsub_steps;
 mod session_steps;
+mod will;
 mod wire;
 
 use std::collections::BTreeMap;
