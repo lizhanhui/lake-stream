@@ -1,6 +1,7 @@
 //! The session row serializes every decision about an attached Will. Lock it
 //! first, then its work rows in UUID order. No KV or router calls in this module.
 
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use broker_core::cluster::{BROKER_STATE_ALIVE, owner_death_ms};
@@ -88,17 +89,35 @@ struct EffectiveClose<'a> {
     cursors: &'a [(StreamId, u64)],
 }
 
+/// The server sampled its clock somewhere between send and receive. Using
+/// only receive time would subtract reply latency from the observed close.
+struct ClockSample {
+    sent: Instant,
+    db_ms: u64,
+    received: Instant,
+}
+
+impl ClockSample {
+    fn observation_ms(&self, observed: Instant) -> RangeInclusive<u64> {
+        let estimate = |sample: Instant| {
+            self.db_ms
+                .saturating_sub(sample.saturating_duration_since(observed).as_millis() as u64)
+        };
+        estimate(self.received)..=estimate(self.sent)
+    }
+}
+
 impl<'a> Close<'a> {
     fn effective(
         self,
-        now: u64,
+        clock: &ClockSample,
         death: Option<u64>,
         original_expiry: u32,
     ) -> Option<EffectiveClose<'a>> {
         if let Self::Local(c) = self {
-            // A close can predate the fence even if its SQL retry does not.
-            let closed = now.saturating_sub(c.observed.elapsed().as_millis() as u64);
-            if death.is_none_or(|d| closed <= d) {
+            // Only a provably earlier close can override a confirmed death.
+            let closed = *clock.observation_ms(c.observed).end();
+            if death.is_none_or(|d| closed < d) {
                 return Some(EffectiveClose {
                     closed,
                     expiry: c.expiry_secs,
@@ -110,7 +129,7 @@ impl<'a> Close<'a> {
         // Never apply an expiry override, cancellation or cursor batch from
         // a socket whose authority was already lost at the time of close.
         Some(EffectiveClose {
-            closed: death?.min(now),
+            closed: death?.min(clock.db_ms),
             expiry: original_expiry,
             decision: CloseDecision::Trigger,
             cursors: &[],
@@ -572,13 +591,19 @@ impl MqttStateStore {
         }
         let work = LockedWill::attached(&mut tx, client_id, expected).await?;
         let death = owner_death_ms(&mut tx, expected.broker_id, expected.incarnation_id).await?;
+        let sent = Instant::now();
         let now = db_now_ms(&mut tx).await?;
+        let clock = ClockSample {
+            sent,
+            db_ms: now,
+            received: Instant::now(),
+        };
         let Some(EffectiveClose {
             closed,
             expiry,
             decision,
             cursors,
-        }) = close.effective(now, death, expected.expiry_secs)
+        }) = close.effective(&clock, death, expected.expiry_secs)
         else {
             return Ok(DisconnectOutcome::Superseded);
         };
@@ -785,7 +810,13 @@ mod tests {
     use broker_core::metadata::BrokerMetadataStore;
 
     #[test]
-    fn confirmed_death_supersedes_only_late_local_closes() {
+    fn delayed_sql_reply_cannot_backdate_cancel_before_confirmed_death() {
+        let start = Instant::now();
+        let clock = ClockSample {
+            sent: start + Duration::from_secs(20),
+            db_ms: 20_000,
+            received: start + Duration::from_secs(25),
+        };
         let mut close = PendingClose {
             client_id: "fenced".into(),
             lease: SessionLease {
@@ -799,27 +830,30 @@ mod tests {
                 expires_at_ms: None,
                 active_will_id: Some(Uuid::new_v4()),
             },
-            observed: Instant::now(),
+            observed: start + Duration::from_secs(12),
             expiry_secs: 0,
             decision: CloseDecision::Cancel,
             cursors: vec![(StreamId(1), 3)],
         };
-        let late = Close::Local(&close)
-            .effective(20_000, Some(10_000), 60)
-            .unwrap();
-        assert_eq!(
-            (late.closed, late.expiry, late.decision),
-            (10_000, 60, CloseDecision::Trigger)
-        );
-        assert!(late.cursors.is_empty());
-        close.observed -= Duration::from_secs(15);
+        assert_eq!(clock.observation_ms(close.observed), 7_000..=12_000);
+        for death in [10_000, 12_000] {
+            let late = Close::Local(&close)
+                .effective(&clock, Some(death), 60)
+                .unwrap();
+            assert_eq!(
+                (late.closed, late.expiry, late.decision),
+                (death, 60, CloseDecision::Trigger)
+            );
+            assert!(late.cursors.is_empty());
+        }
+        close.observed = start + Duration::from_millis(9_999);
         let retry = Close::Local(&close)
-            .effective(20_000, Some(10_000), 60)
+            .effective(&clock, Some(10_000), 60)
             .unwrap();
-        assert!(retry.closed <= 5_000);
+        assert_eq!(retry.closed, 9_999);
         assert_eq!((retry.expiry, retry.decision), (0, CloseDecision::Cancel));
         assert_eq!(retry.cursors, close.cursors);
-        assert!(Close::Orphan.effective(20_000, None, 60).is_none());
+        assert!(Close::Orphan.effective(&clock, None, 60).is_none());
     }
 
     #[test]
