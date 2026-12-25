@@ -39,6 +39,22 @@ pub(super) enum InboundAction {
     CloseAbrupt,
 }
 
+/// A reservation alone cannot distinguish a lost append reply from no append.
+/// Neither a positive PUBREC nor a second append is safe without that evidence.
+fn unresolved_qos2(stage: Qos2Stage, pid: u16) -> Option<InboundAction> {
+    if stage != Qos2Stage::Reserved {
+        return None;
+    }
+    let message = format!(
+        "QoS 2 packet {pid}: publish outcome unknown; reconcile delivery before resetting the session with Clean Start"
+    );
+    warn!("{message}");
+    Some(InboundAction::DisconnectWithError {
+        reason_code: reason::UNSPECIFIED_ERROR,
+        reason_string: Some(message),
+    })
+}
+
 /// MQTT 5 Table 3-10 and §3.14.2.2.2. The codec accepts packets from
 /// either direction, but only a valid *client* normal close cancels a Will.
 fn client_disconnect(
@@ -430,6 +446,8 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                     reason::PACKET_IDENTIFIER_IN_USE,
                                     Some(format!("packet identifier {pid} is already in use")),
                                 )
+                            } else if let Some(action) = unresolved_qos2(existing.stage, pid) {
+                                return action;
                             } else if existing.stage == Qos2Stage::Completed {
                                 state.inbound_qos2_inflight.insert(pid);
                                 (reason::SUCCESS, None)
@@ -1529,6 +1547,20 @@ async fn complete_qos2_retained(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dup_never_turns_a_reservation_into_an_ack_or_retained_update() {
+        let Some(InboundAction::DisconnectWithError {
+            reason_code: reason::UNSPECIFIED_ERROR,
+            reason_string: Some(message),
+        }) = unresolved_qos2(Qos2Stage::Reserved, 17)
+        else {
+            panic!("ambiguous retransmission must disconnect without PUBREC");
+        };
+        assert!(message.contains("17") && message.contains("Clean Start"));
+        assert!(unresolved_qos2(Qos2Stage::Published, 17).is_none());
+        assert!(unresolved_qos2(Qos2Stage::Completed, 17).is_none());
+    }
 
     #[test]
     fn only_valid_normal_client_disconnect_cancels() {
