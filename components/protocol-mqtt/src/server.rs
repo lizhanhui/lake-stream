@@ -133,14 +133,7 @@ impl MqttServer {
         let mut bg_tasks = Vec::new();
         bg_tasks.push(local_subs.spawn_background(shutdown_rx.clone()));
         bg_tasks.push(tailer.spawn_mesh_dispatcher(shutdown_rx.clone()));
-        if ctx
-            .config
-            .mqtt_server_reference
-            .as_deref()
-            .is_none_or(str::is_empty)
-        {
-            bg_tasks.extend(will_coord.spawn_background(shutdown_rx.clone()));
-        }
+        bg_tasks.extend(will_coord.spawn_background(shutdown_rx.clone()));
         if ctx.config.mqtt_sys_topic_interval_secs > 0 {
             bg_tasks.push(spawn_sys_topic_publisher(
                 ctx.clone(),

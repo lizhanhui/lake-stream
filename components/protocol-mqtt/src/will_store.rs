@@ -811,6 +811,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lost_stage_claim_and_cleanup_replies_replay_identical_requests() {
+        use broker_kv::{Cursor, Page, PageLimit, Query, Record, UnknownOutcomeSnafu};
+        use std::sync::Mutex;
+
+        struct LoseFirstReply {
+            db: Arc<PartitionStore>,
+            pending: Mutex<Option<Uuid>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Partition for LoseFirstReply {
+            async fn get(&self, key: &Key) -> broker_kv::Result<Option<Record>> {
+                self.db.get(key).await
+            }
+            async fn multi_get(&self, keys: &[Key]) -> broker_kv::Result<Vec<Option<Record>>> {
+                self.db.multi_get(keys).await
+            }
+            async fn scan(
+                &self,
+                query: Query,
+                limit: PageLimit,
+                cursor: Option<Cursor>,
+            ) -> broker_kv::Result<Page> {
+                self.db.scan(query, limit, cursor).await
+            }
+            async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> broker_kv::Result<u64> {
+                let rev = self.db.write_batch(id, ops).await?;
+                let mut pending = self.pending.lock().unwrap();
+                if let Some(original) = pending.take() {
+                    assert_eq!(original, id);
+                    return Ok(rev);
+                }
+                *pending = Some(id);
+                UnknownOutcomeSnafu.fail()
+            }
+        }
+
+        let db = open().await;
+        let client = PartitionClient::local(Arc::new(LoseFirstReply {
+            db: db.clone(),
+            pending: Mutex::default(),
+        }));
+        let store = WillStore::new(client, TABLE);
+        let id = Uuid::new_v4();
+        store.stage(CLIENT, id, &will()).await.unwrap();
+        let pair = store.load(CLIENT, id).await.unwrap().unwrap();
+        let next = WillProgress {
+            claim: Some(WillClaim {
+                token: Uuid::new_v4(),
+                until_ms: 123,
+            }),
+            ..pair.progress
+        };
+        assert!(
+            store
+                .cas_progress(CLIENT, id, &pair, next)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        store.cleanup(CLIENT, id).await.unwrap();
+        assert!(store.load(CLIENT, id).await.unwrap().is_none());
+        assert_eq!(db.metrics_snapshot().idempotent_replays_total, 3);
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn receipts_cas_and_cleanup_preserve_other_generations() {
         let db = open().await;
         let store = WillStore::new(PartitionClient::local(db.clone()), TABLE);
