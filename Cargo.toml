@@ -135,7 +135,7 @@ required-features = ["fault-injection"]
 
 [features]
 default = []
-fault-injection = ["common/fault-injection"]
+fault-injection = ["common/fault-injection", "protocol-mqtt/fault-injection"]
 tracing = [
     "dep:fastrace",
     "fastrace/enable",
@@ -156,6 +156,7 @@ tracing = [
 tikv-jemallocator = { workspace = true }
 
 [dev-dependencies]
+protocol-mqtt = { path = "components/protocol-mqtt", features = ["fault-injection"] }
 fail = { version = "0.5.1", features = ["failpoints"] }
 futures-util = { workspace = true }
 tokio-util = { workspace = true }
