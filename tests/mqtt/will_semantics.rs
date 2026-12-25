@@ -4,7 +4,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use broker_core::record_batch::parse_and_validate_record_batch;
 use bytes::Bytes;
+use kafka_protocol::records::Compression;
 use protocol_mqtt::codec::{
     ConnectPacket, DisconnectPacket, Packet, ProtocolVersion, PublishPacket, QoS, SubscribeFilter,
     SubscribePacket, WillMessage, reason,
@@ -12,7 +14,7 @@ use protocol_mqtt::codec::{
 use serial_test::serial;
 use tokio::time::{Instant, timeout};
 
-use crate::helpers::{RawMqttClient, UnifiedTestCluster};
+use crate::helpers::{RawMqttClient, UnifiedTestCluster, encode_kafka_batch};
 
 const TOPIC: &str = "semantics/will";
 const TIMEOUT: Duration = Duration::from_secs(4);
@@ -61,24 +63,31 @@ async fn observer(addr: SocketAddr) -> RawMqttClient {
         false,
     )
     .await;
+    subscribe(&mut client, &[TOPIC], QoS::AtMostOnce, false).await;
+    client
+}
+
+async fn subscribe(client: &mut RawMqttClient, filters: &[&str], max_qos: QoS, no_local: bool) {
     client
         .send(&Packet::Subscribe(SubscribePacket {
             packet_id: 1,
             subscription_identifier: None,
-            filters: vec![SubscribeFilter {
-                filter: TOPIC.into(),
-                max_qos: QoS::AtMostOnce,
-                no_local: false,
-                retain_as_published: false,
-                retain_handling: 0,
-            }],
+            filters: filters
+                .iter()
+                .map(|&filter| SubscribeFilter {
+                    filter: filter.into(),
+                    max_qos,
+                    no_local,
+                    retain_as_published: false,
+                    retain_handling: 0,
+                })
+                .collect(),
         }))
         .await;
     assert!(matches!(
         client.recv(TIMEOUT).await,
-        Some(Packet::SubAck(ack)) if ack.reason_codes == [0]
+        Some(Packet::SubAck(ack)) if ack.reason_codes == vec![max_qos as u8; filters.len()]
     ));
-    client
 }
 
 async fn expect_will(observer: &mut RawMqttClient, generation: &str) -> PublishPacket {
@@ -329,5 +338,184 @@ async fn only_a_timely_resume_cancels_a_delayed_live_or_waiting_will() {
         expect_will(&mut watcher, &generation).await;
     }
     expect_quiet(&mut watcher, Duration::from_millis(500)).await;
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn no_local_filters_retained_will_replay_by_original_client_id() {
+    const OTHER: &str = "semantics/z-other";
+    let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;
+    let broker = cluster.broker(0);
+    let addr = broker.mqtt_addr();
+
+    // Two matching topics force the wildcard query through the streaming worker instead
+    // of the single-item fast path. The second Will must pass even for the first publisher.
+    for (id, topic) in [("author", TOPIC), ("other", OTHER)] {
+        let mut packet = publisher(id, 0, 0);
+        let will = packet.will.as_mut().unwrap();
+        will.retain = true;
+        will.topic = topic.into();
+        let client = connect(addr, packet, false).await;
+        let armed = broker.armed_will(id).await;
+        drop(client);
+        broker.wait_will_removed(id, armed).await;
+    }
+
+    for filters in [&[TOPIC, OTHER][..], &["semantics/+"][..]] {
+        for id in ["control", "author"] {
+            let mut client = connect(
+                addr,
+                ConnectPacket {
+                    client_id: id.into(),
+                    ..Default::default()
+                },
+                false,
+            )
+            .await;
+            subscribe(&mut client, filters, QoS::AtMostOnce, true).await;
+            let mut expected = vec![(OTHER, "other")];
+            if id == "control" {
+                expected.push((TOPIC, "author"));
+            }
+            while !expected.is_empty() {
+                let Some(Packet::Publish(p)) = client.recv(TIMEOUT).await else {
+                    panic!("missing retained Wills for {id} on {filters:?}: {expected:?}");
+                };
+                assert!(p.retain);
+                let index = expected
+                    .iter()
+                    .position(|&(topic, payload)| {
+                        p.topic == topic && p.payload.as_ref() == payload.as_bytes()
+                    })
+                    .unwrap_or_else(|| panic!("unexpected replay for {id} on {filters:?}: {p:?}"));
+                expected.swap_remove(index);
+            }
+            expect_quiet(&mut client, Duration::from_millis(100)).await;
+            disconnect(&mut client, reason::NORMAL_DISCONNECTION, None).await;
+            expect_closed(&mut client).await;
+        }
+    }
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn replay_beyond_delivery_capacity_does_not_block_will_close_or_takeover() {
+    const BACKLOG: &str = "semantics/backlog";
+    // Fill the 2048-slot delivery queue even after sending one unacknowledged PUBLISH.
+    const COUNT: usize = 2050;
+    let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;
+    let broker = cluster.broker(0);
+    let addr = broker.mqtt_addr();
+    let topic = broker
+        .ctx
+        .catalog
+        .get_or_auto_create_topic("semantics.backlog")
+        .await
+        .unwrap();
+    broker.ctx.bindings.reload().await.unwrap();
+    let sid = topic.stream_id_for_partition(0).unwrap();
+
+    for (id, qos) in [
+        ("eof", QoS::AtLeastOnce),
+        ("kick", QoS::AtLeastOnce),
+        ("drain", QoS::AtMostOnce),
+    ] {
+        let mut client = connect(
+            addr,
+            ConnectPacket {
+                client_id: id.into(),
+                session_expiry_interval: 600,
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        subscribe(&mut client, &[BACKLOG], qos, false).await;
+        disconnect(&mut client, reason::NORMAL_DISCONNECTION, None).await;
+        expect_closed(&mut client).await;
+        assert!(broker.mqtt.state_store().has_cursor(id, sid).await.unwrap());
+    }
+
+    // One durable batch, no live fan-out: only the offline replay path can deliver it.
+    let payloads: Vec<_> = (0..COUNT).map(|index| index.to_string()).collect();
+    let records: Vec<_> = payloads
+        .iter()
+        .map(|payload| (1_700_000_000_000, "key", payload.as_str()))
+        .collect();
+    let batch = parse_and_validate_record_batch(
+        encode_kafka_batch(&records, Compression::None),
+        topic.max_message_bytes as usize,
+    )
+    .unwrap();
+    let appended = broker
+        .ctx
+        .log_manager
+        .append_record_batch(sid, topic.timestamp_type, batch, None)
+        .await
+        .unwrap();
+    assert_eq!(appended.next_offset - appended.base_offset, COUNT as i64);
+
+    let mut watcher = observer(addr).await;
+    for id in ["eof", "kick"] {
+        let mut resume = publisher(id, 600, 0);
+        resume.clean_start = false;
+        resume.receive_maximum = Some(1);
+        let mut client = connect(addr, resume, true).await;
+        let armed = broker.armed_will(id).await;
+        // Withhold PUBACK so the replay worker cannot drain before the close.
+        assert!(
+            matches!(
+                client.recv(TIMEOUT).await,
+                Some(Packet::Publish(p)) if p.topic == BACKLOG && p.qos == QoS::AtLeastOnce
+                    && p.payload.as_ref() == b"0"
+            ),
+            "{id}: replay did not start"
+        );
+        if id == "kick" {
+            let mut next = publisher("replacement", 0, 0);
+            next.client_id = id.into();
+            let replacement = connect(addr, next, false).await;
+            let next_id = broker.armed_will(id).await;
+            assert_ne!(next_id, armed);
+            assert!(matches!(client.recv(TIMEOUT).await,
+                Some(Packet::Disconnect(d)) if d.reason_code == reason::SESSION_TAKEN_OVER
+            ));
+            expect_closed(&mut client).await;
+            expect_will(&mut watcher, id).await;
+            assert_eq!(broker.armed_will(id).await, next_id);
+            drop(replacement);
+            expect_will(&mut watcher, "replacement").await;
+            broker.wait_will_removed(id, next_id).await;
+        } else {
+            drop(client);
+            expect_will(&mut watcher, id).await;
+        }
+        broker.wait_will_removed(id, armed).await;
+    }
+
+    // A responsive socket must not come at the cost of truncating replay. Drain a QoS 0
+    // control session to check the whole batch without thousands of SQL inflight writes.
+    let mut drain = connect(
+        addr,
+        ConnectPacket {
+            client_id: "drain".into(),
+            clean_start: false,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    for payload in &payloads {
+        assert!(
+            matches!(drain.recv(TIMEOUT).await,
+                Some(Packet::Publish(p)) if p.topic == BACKLOG && p.payload.as_ref() == payload.as_bytes()
+            ),
+            "missing or out-of-order replay at record {payload}"
+        );
+    }
+    expect_quiet(&mut drain, Duration::from_millis(100)).await;
+    expect_quiet(&mut watcher, Duration::from_millis(100)).await;
     cluster.stop().await;
 }
