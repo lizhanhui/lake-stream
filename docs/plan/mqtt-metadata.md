@@ -1,5 +1,10 @@
 # Remove TiKV and KVStore, Unify MQTT Metadata on MySQL / OceanBase
 
+> Historical plan. Retained messages and Will bodies and dispatch progress now use
+> [broker KV](partition-layer.md). SQL still owns session decisions and the non-cascading
+> Will work index. See [Will cutover](mqtt-testing.md#will-qualification-and-cutover)
+> before provisioning an MQTT broker.
+
 ## Goal
 
 Eliminate `tikv-client` and the `components/kv-store` crate completely, and migrate `broker-core`'s subscription route checkpoints and all `protocol-mqtt` persistent state (sessions, subscriptions, cursors, filter floors, QoS 1/2 inflight/dedup, Wills, and retained messages) onto typed relational tables in `components/broker-core/migrations/V1__broker_initial_schema.sql` backed by `broker-core`'s existing `sqlx::MySqlPool` (MySQL 8.4 in dev / distributed OceanBase in production).

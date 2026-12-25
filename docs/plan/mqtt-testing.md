@@ -4,6 +4,110 @@
 
 Validate `components/protocol-mqtt` and `lake-broker` against both an independent third-party wire implementation ([`eclipse-paho/paho.mqtt.testing`](https://github.com/eclipse-paho/paho.mqtt.testing)) and a deterministic, seeded Rust Model-Based Testing (MBT) state-machine suite inspired by [Ian Craggs's "A Story of MQTT 5.0"](https://modelbasedtesting.co.uk/2018/04/09/a-story-of-mqtt-5-0/), wired into a dedicated `tests/mqtt_interop.rs` target and a separate `mqtt-interop` GitHub Actions CI job (keeping default `cargo test` fast and Python-free).
 
+## Will qualification and cutover
+
+This is a **fresh-schema, coordinated cutover**, not a rolling upgrade. The earlier
+[SQL design](mqtt-metadata.md) describes the old writer. See the [partition layout](partition-layer.md)
+and [broker configuration](../../conf/lake-broker.toml) for the new writer.
+
+### Test prerequisites
+
+Use the repository Rust toolchain, `flatc` 25.2.10, Clang/libclang, Python 3 and an isolated
+MySQL 8.4 database. Set `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASSWORD` and
+`MYSQL_DATABASE` in the environment. **The integration harness drops tables.** Give each
+concurrent test process a separate disposable database with schema and data privileges.
+Run from the repository root on a host with journal I/O support:
+
+```sh
+git submodule update --init tests/paho_mqtt_testing
+cargo test --locked -p protocol-mqtt
+cargo test --locked -p broker-kv -p partition-server
+cargo test --locked --test mqtt
+cargo test --locked --test mqtt_interop -- --ignored --nocapture
+```
+
+Record the seed (`MQTT_MBT_SEED` for replay) on model failures. The historical counts below
+describe earlier CI runs, not a pass for the new writer.
+
+### Release gates
+
+- Exercise both 3.1.1 and 5.0. A normal client DISCONNECT cancels; abnormal closure and
+  nonzero v5 reasons including `0x04` trigger, subject to delay. The deadline is the earlier
+  of Will Delay and session end. Only resuming the same session **before** that deadline can
+  cancel. Clean Start, zero delay and session end release the old Will even on takeover.
+  Check the old socket, subscriber and durable state. Denied, oversized or unsupported Wills
+  must not displace an existing owner. Write authorization is checked at CONNECT.
+- Run the local and split-range fixtures. Check QoS 0/1/2, property order, no-local, offline
+  replay and Kafka-bound streams. Race activations, timers, expiry and competing dispatchers.
+  Require one route per released generation in fault-free runs, none for cancellations, and
+  no early publication. Reusing ClientID and epoch must not redirect an old cleanup.
+- Interrupt staging, owner loss, routing, retained application and cleanup. Move an active
+  range and restart without the original death event. Recheck subscriber packets and stream
+  offsets: an uncertain append **before** the `Routed` checkpoint may duplicate, but retry
+  **after** it must not append again. Message lifetime starts at first publication and cannot
+  restart. Neither a later retained value nor a put/delete cycle may be undone.
+- Require recovery to drain abandoned staging, overdue work, expired claims and cleanup
+  across more than one page. Verify SQL and KV independently: no leaked pairs or session
+  pointers after quiescence; corrupt active work must remain visible and alarmed. A failed
+  scan or unavailable store is not evidence of absence. Never count retained guards or
+  operation receipts as live Wills.
+- Set latency, recovery-throughput and storage budgets **before** comparison. Use the same
+  broker counts, payload sizes, retained ratios and offered load on the old and new writers.
+  Report CONNECT/close p50/p95/p99, original deadline to first attempt, completions, backlog,
+  memory, SQL contention and KV writes/receipts. Include a disconnect burst, a hot ClientID,
+  slow retained operations and a controller restart. Do not substitute subscriber arrival for
+  first attempt. See [KV profiling](../testing/profiling-kv.md).
+
+### Operator checklist
+
+1. Fence new admission. Drain connections and unfinished work **on the old binaries** with
+   their controller still running. On the primary, both counts below must be zero. Also
+   reconcile pending QoS exchanges and persistent sessions. If any session, retained history
+   or outstanding work must survive a reset, stop: preservation needs a separate procedure.
+
+   ```sql
+   SELECT COUNT(*) AS connected FROM broker_mqtt_session WHERE connected = 1;
+   SELECT COUNT(*) AS old_wills FROM broker_mqtt_will;
+   ```
+
+2. Stop all old writers. Bootstrap a fresh V1 schema and fresh MQTT object storage; there
+   is no SQL migration, backfill, or mixed-version SQL/mesh protocol. Do not reuse an old
+   retained table without generation guards. `r` values and persistent `v` guards share a
+   topic group; guard storage scales with distinct topics, including deleted topics.
+3. Provision exactly one [KV backend](../../components/broker-kv/README.md). Use `[partition]`
+   for a cluster and `[local_kv]` only for one externally isolated broker. Verify matching
+   cluster identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and
+   complete coverage of namespaces 1/2 (retained) and 3 (Wills). Verify actual routes are
+   serving, not merely assigned. Keep the same table on restart. Disabling retained messages
+   does not remove this requirement. A redirect-only listener may omit KV; keep at least one
+   MQTT broker serving with KV to run recovery.
+
+   A serving MQTT controller checks work every 250 ms and owners every second. Other serving
+   MQTT brokers with KV stagger work checks at one second and owner checks at two seconds,
+   so a Kafka-only or redirect-only controller does not block recovery. Sweeps take up to
+   256 rows per state and prompt dispatch on promotion. These are idle discovery intervals,
+   **not** delivery deadlines; backlog, retry delays, fencing and storage latency add time.
+   Exercise a non-serving controller and a backlog beyond a page before enabling traffic.
+4. Before reopening admission, confirm startup refusal without KV, successful Will CONNECT,
+   normal cancellation, abrupt close, delayed publication and cleanup. Inspect the primary:
+
+   ```sql
+   SELECT state, COUNT(*) AS jobs, MIN(due_at_ms) AS oldest_deadline_ms,
+          MIN(next_wake_ms) AS next_wake_ms, MAX(retry_count) AS most_retries
+   FROM broker_mqtt_will_work GROUP BY state;
+   SELECT COUNT(*) AS attached FROM broker_mqtt_session WHERE active_will_id IS NOT NULL;
+   ```
+
+   States are `0` staging, `1` armed, `2` waiting, `3` ready and `4` cleanup. While serving,
+   monitor overdue age, retries, missing bodies, claim conflicts and cleanup backlog. A KV
+   outage must reject new Will-bearing connections before takeover, not fall back to SQL.
+   Investigate owner fencing and storage health before intervention. Failure detection can
+   delay the recorded close; a process lost before durably recording a normal DISCONNECT
+   may leave an armed Will. Dispatch retries do not guarantee QoS 0 delivery.
+5. Roll back binary, schema and matching object storage together only while fenced and
+   drained. After accepting new work, drain it under the new writer first or forward-fix.
+   Never delete an unresolved job to permit rollback.
+
 ## Architecture Overview
 
 ```mermaid
@@ -79,7 +183,7 @@ Because upstream `paho.mqtt.testing`'s `interoperability/specifications/MQTTV5.p
 - `tests/mqtt_interop/mbt/model.rs`: Constants (`TOPICS`, `FILTERS`, `CLIENT_IDS`), deterministic `SplitMix64` `Rng` (zero extra crate dependencies, overridable via `MQTT_MBT_SEED=<u64>`), independent OASIS §4.7 topic filter matcher (`parse_share`, `topic_matches` with `[MQTT-4.7.2-1]` `$`-isolation), reference model types (`ModelSub`, `ModelWill`, `RetainedEntry`, `ExpectedMsg`, `ModelSession`), and `match_non_shared`.
 - `tests/mqtt_interop/mbt/wire.rs`: Raw TCP `WireClient` (with `pending` buffer for interleaved `PUBCOMP`/`PUBREL` packets), `LiveClient`, `ClientSlot`, and `recv_until_control`.
 - `tests/mqtt_interop/mbt/fanout.rs`: `verify_publish_fanout` oracle validating retained store updates, non-shared delivery (merged max QoS, `no_local`, `retain_as_published`, `subscription_identifiers`, User Properties, Payload Format Indicator, Content Type), exactly-once `$share` group routing, offline persistent queuing, and zero stray deliveries.
-- `tests/mqtt_interop/mbt/session_steps.rs`: `step_connect` (v3.1.1 & v5.0, persistent sessions, Wills, live same-ClientID takeovers verifying `0x8E` + Will suppression, and offline QoS 1/2 replay), `step_disconnect` (`DisconnectClean` with optional v5 `session_expiry=0` override + Will suppression check, `DisconnectWithWill(0x04)`, `AbruptTcpDrop` + Will delivery), `step_ping`, and `step_negative_probe` (ephemeral v5 client exercising invalid Topic Alias `0`, client `PUBLISH` with `sub_id`, duplicate `CONNECT` -> asserts normative `DISCONNECT` reason code + Will delivery).
+- `tests/mqtt_interop/mbt/session_steps.rs`: `step_connect` (v3.1.1 & v5.0, persistent sessions, Wills, live same-ClientID takeovers verifying v5 `0x8E` and the old Will's delay/session-end rules, and offline QoS 1/2 replay), `step_disconnect` (`DisconnectClean` with optional v5 `session_expiry=0` override + Will suppression check, `DisconnectWithWill(0x04)`, `AbruptTcpDrop` + Will delivery), `step_ping`, and `step_negative_probe` (ephemeral v5 client exercising invalid Topic Alias `0`, client `PUBLISH` with `sub_id`, duplicate `CONNECT` -> asserts normative `DISCONNECT` reason code + Will delivery).
 - `tests/mqtt_interop/mbt/pubsub_steps.rs`: `step_subscribe` (exact, `+`, `#`, `$share`, `no_local`, `retain_as_published`, `retain_handling` 0/1/2, `sub_id`, retained snapshot verification), `step_unsubscribe` (v5 `0x00`/`0x11`), and `step_publish` (QoS 0/1/2 handshakes, empty-payload retained deletion, v5 inbound Topic Alias binding & reuse).
 
 **Test Cases:**
