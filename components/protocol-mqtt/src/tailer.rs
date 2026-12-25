@@ -2,6 +2,7 @@
 //! Session catch-up replay with zero-allocation `peek_canonical_topic` filtering.
 
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -376,7 +377,14 @@ impl StreamTailerManager {
     }
 }
 
-/// Replay missed records on `stream_id` starting at `from_offset` for a reconnecting Persistent
+/// Only entries inside the snapshot are eligible, even if a later read
+/// returns a batch straddling the cutoff or a whole page of newer records.
+fn replay_batch(remaining: &Range<u64>, batch: Range<u64>) -> Option<Range<u64>> {
+    let offsets = remaining.start.max(batch.start)..remaining.end.min(batch.end);
+    (!offsets.is_empty()).then_some(offsets)
+}
+
+/// Replay missed records on `stream_id` within `offsets` for a reconnecting Persistent
 /// Session, using zero-allocation [`peek_canonical_topic`] to skip non-matching `ATG` entries
 /// before decoding payloads.
 #[allow(clippy::too_many_arguments)]
@@ -385,7 +393,7 @@ pub async fn replay_stream_for_session(
     client_id: &str,
     stream_id: StreamId,
     fallback_routing_topic: Option<&str>,
-    from_offset: u64,
+    offsets: Range<u64>,
     filter: &TopicFilter,
     max_qos: QoS,
     no_local: bool,
@@ -393,10 +401,13 @@ pub async fn replay_stream_for_session(
     sub_ids: &[u32],
     tx: &mpsc::Sender<SessionDelivery>,
 ) -> u64 {
-    let mut cursor = from_offset;
+    let mut cursor = offsets.start;
     let now_ms = unix_now_ms();
 
     for _ in 0..64 {
+        if cursor >= offsets.end {
+            break;
+        }
         let Ok((records, hwm)) = ctx
             .log_manager
             .read_raw_entries(stream_id, cursor, 512, 4 * 1024 * 1024)
@@ -405,27 +416,30 @@ pub async fn replay_stream_for_session(
             break;
         };
         if records.is_empty() {
-            cursor = cursor.max(hwm);
+            cursor = cursor.max(hwm.min(offsets.end));
             break;
         }
         for rec in records {
             let rec_base = rec.offset.0;
             let rec_next = rec.next_offset().0;
-            if rec_next <= cursor {
-                continue;
+            if rec_base >= offsets.end {
+                return offsets.end;
             }
+            let Some(eligible) = replay_batch(&(cursor..offsets.end), rec_base..rec_next) else {
+                continue;
+            };
             if fallback_routing_topic.is_none()
                 && let Some(peeked) = peek_canonical_topic(&rec.payload)
                 && !filter.matches(peeked)
             {
-                cursor = rec_next;
+                cursor = eligible.end;
                 continue;
             }
             if let Ok(decoded) = decode_record_batch_to_canonical(rec.payload) {
                 let fallback = fallback_routing_topic.unwrap_or("");
                 for (rel_off, msg) in decoded {
                     let abs_offset = rec_base.saturating_add(rel_off.max(0) as u64);
-                    if abs_offset < cursor {
+                    if !eligible.contains(&abs_offset) {
                         continue;
                     }
                     if is_secondary_copy(&msg) {
@@ -460,7 +474,7 @@ pub async fn replay_stream_for_session(
                     }
                 }
             }
-            cursor = rec_next;
+            cursor = eligible.end;
         }
         if cursor >= hwm {
             break;
@@ -551,6 +565,17 @@ fn unix_now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_cannot_follow_a_growing_stream_after_unsuback() {
+        // A full replay queue delays the second page until after UNSUBACK.
+        // Neither the tail of that page nor a newer page belongs to the old filter.
+        let remaining = 512..600;
+        assert_eq!(replay_batch(&remaining, 500..576), Some(512..576));
+        assert_eq!(replay_batch(&remaining, 576..640), Some(576..600));
+        assert_eq!(replay_batch(&remaining, 600..640), None);
+        assert_eq!(replay_batch(&remaining, 640..1024), None);
+    }
 
     #[test]
     fn offset_window_does_not_skip_undelivered_gap_on_large_out_of_order_jump() {
