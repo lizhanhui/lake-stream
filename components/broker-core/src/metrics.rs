@@ -147,6 +147,23 @@ pub struct BrokerMetrics {
     pub mqtt_subscribes_total: AtomicU64,
     pub mqtt_session_takeovers_total: AtomicU64,
     pub mqtt_wills_fired_total: AtomicU64,
+    pub mqtt_will_claim_conflicts_total: AtomicU64,
+    pub mqtt_will_renewal_losses_total: AtomicU64,
+    pub mqtt_will_missing_bodies_total: AtomicU64,
+    pub mqtt_will_uncertain_routes_total: AtomicU64,
+    pub mqtt_will_retained_replays_total: AtomicU64,
+    pub mqtt_will_retained_conflicts_total: AtomicU64,
+    pub mqtt_will_close_retries_total: AtomicU64,
+    pub mqtt_will_retries_total: AtomicU64,
+    pub mqtt_will_orphan_recoveries_total: AtomicU64,
+    pub mqtt_will_staging_timeouts_total: AtomicU64,
+    pub mqtt_will_orphan_cleanups_total: AtomicU64,
+    pub mqtt_will_stale_cursor_restarts_total: AtomicU64,
+    /// Controller's last sample, indexed by durable work state (0..=4).
+    pub mqtt_will_work: [AtomicU64; 5],
+    pub mqtt_will_oldest_overdue_ms: AtomicU64,
+    will_activation_latency: CoreLocal<LogHistogram>,
+    will_dispatch_lag: CoreLocal<LogHistogram>,
     pub mqtt_retained_puts_total: AtomicU64,
     pub mqtt_retained_deletes_total: AtomicU64,
     pub mqtt_retained_gets_total: AtomicU64,
@@ -244,6 +261,88 @@ impl BrokerMetrics {
             shard[op_idx].merge_into(&mut snap);
         }
         snap
+    }
+
+    /// Time from starting Will staging to successful lease activation.
+    pub fn record_mqtt_will_activation_latency(&self, duration: Duration) {
+        if self.histograms_enabled() {
+            self.will_activation_latency
+                .get()
+                .add(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
+        }
+    }
+
+    /// Time from the MQTT deadline (not the retry hint) to first publication.
+    pub fn record_mqtt_will_dispatch_lag(&self, duration: Duration) {
+        if self.histograms_enabled() {
+            self.will_dispatch_lag
+                .get()
+                .add(u64::try_from(duration.as_micros()).unwrap_or(u64::MAX));
+        }
+    }
+
+    fn render_will_metrics(&self, out: &mut String) {
+        for (name, counter) in [
+            ("claim_conflicts", &self.mqtt_will_claim_conflicts_total),
+            ("renewal_losses", &self.mqtt_will_renewal_losses_total),
+            ("missing_bodies", &self.mqtt_will_missing_bodies_total),
+            ("uncertain_routes", &self.mqtt_will_uncertain_routes_total),
+            ("retained_replays", &self.mqtt_will_retained_replays_total),
+            (
+                "retained_conflicts",
+                &self.mqtt_will_retained_conflicts_total,
+            ),
+            ("close_retries", &self.mqtt_will_close_retries_total),
+            ("retries", &self.mqtt_will_retries_total),
+            ("orphan_recoveries", &self.mqtt_will_orphan_recoveries_total),
+            ("staging_timeouts", &self.mqtt_will_staging_timeouts_total),
+            ("orphan_cleanups", &self.mqtt_will_orphan_cleanups_total),
+            (
+                "stale_cursor_restarts",
+                &self.mqtt_will_stale_cursor_restarts_total,
+            ),
+        ] {
+            let _ = writeln!(out, "# TYPE lake_broker_mqtt_will_{name}_total counter");
+            let _ = writeln!(
+                out,
+                "lake_broker_mqtt_will_{name}_total {}",
+                counter.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_will_work gauge");
+        let states = ["staging", "armed", "waiting", "ready", "cleanup"];
+        for (name, gauge) in states.iter().zip(&self.mqtt_will_work) {
+            let _ = writeln!(
+                out,
+                "lake_broker_mqtt_will_work{{state=\"{name}\"}} {}",
+                gauge.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(out, "# TYPE lake_broker_mqtt_will_oldest_overdue_ms gauge");
+        let _ = writeln!(
+            out,
+            "lake_broker_mqtt_will_oldest_overdue_ms {}",
+            self.mqtt_will_oldest_overdue_ms.load(Ordering::Relaxed)
+        );
+        for (name, hist) in [
+            (
+                "lake_broker_mqtt_will_activation_duration_us",
+                &self.will_activation_latency,
+            ),
+            (
+                "lake_broker_mqtt_will_dispatch_lag_us",
+                &self.will_dispatch_lag,
+            ),
+        ] {
+            let mut snapshot = LogHistogramSnapshot::default();
+            for shard in hist.iter() {
+                shard.merge_into(&mut snapshot);
+            }
+            if !snapshot.is_empty() {
+                let _ = writeln!(out, "# TYPE {name} histogram");
+                snapshot.write_prometheus(out, name, "");
+            }
+        }
     }
 
     pub fn format_slow_events(&self) -> String {
@@ -384,6 +483,7 @@ impl BrokerMetrics {
             "lake_broker_mqtt_wills_fired_total {}",
             self.mqtt_wills_fired_total.load(Ordering::Relaxed)
         );
+        self.render_will_metrics(&mut out);
         let _ = writeln!(out, "# TYPE lake_broker_mqtt_retained_ops_total counter");
         let _ = writeln!(
             out,
@@ -822,6 +922,22 @@ mod tests {
     use common::stats::StatsLevel;
 
     use super::*;
+
+    #[test]
+    fn will_metrics_export_retry_counts_and_deadline_lag() {
+        let metrics = BrokerMetrics::default();
+        metrics.mqtt_will_work[4].store(8, Ordering::Relaxed);
+        metrics.mqtt_will_retries_total.store(3, Ordering::Relaxed);
+        metrics
+            .mqtt_will_oldest_overdue_ms
+            .store(500, Ordering::Relaxed);
+        metrics.record_mqtt_will_dispatch_lag(Duration::from_millis(250));
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("lake_broker_mqtt_will_work{state=\"cleanup\"} 8\n"));
+        assert!(prom.contains("lake_broker_mqtt_will_retries_total 3\n"));
+        assert!(prom.contains("lake_broker_mqtt_will_oldest_overdue_ms 500\n"));
+        assert!(prom.contains("lake_broker_mqtt_will_dispatch_lag_us_sum 250000\n"));
+    }
 
     #[test]
     fn lock_free_histogram_exports_fetch_and_slow_produce() {
