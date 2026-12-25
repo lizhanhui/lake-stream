@@ -278,7 +278,7 @@ machine, wildcard scan semantics and large-object lifetime. These decisions do n
 
 | Follow-up | Deferred work |
 |---|---|
-| M6 | MQTT session leases, subscriptions, filter floors, cursors, QoS in-flight records, delayed Wills and shared-subscription cursors. Design parent epoch checks and child updates together. |
+| M6 | MQTT session leases, subscriptions, filter floors, cursors, QoS in-flight records, Will scheduling decisions and shared-subscription cursors. Design parent epoch checks and child updates together. Will bodies and dispatch progress already use KV. |
 | M7 | Kafka group offsets and metadata; future SQS-style leases, receipts and deduplication; AMQP unsettled delivery and redelivery state. |
 | Later design | Online split/merge, geo-replication and optional standalone PS deployment. |
 | Not planned | Public KV endpoint, external SDK, general-purpose distributed transactions, SQL migration tooling or a requirement for dedicated PS or WAL nodes. |
@@ -327,8 +327,9 @@ consecutive groups. A PS incarnation hosts zero or more RangePartitions. Never b
 
 | Object Table | PartitionKey | RowKey examples |
 |---|---|---|
-| MQTT retained (M4) | Full topic bytes within a scope, separating system topics | Current record, operation receipt |
-| MQTT sessions (M6) | Client ID | Session root, subscription filter, cursor, packet exchange, Will |
+| MQTT retained (M4) | Full topic bytes within a scope, separating system topics | Current record, persistent guard, operation receipt |
+| MQTT Wills | Client ID, namespace 3 | Body and dispatch progress per UUID, operation receipts |
+| MQTT sessions (M6) | Client ID | Session root, subscription filter, cursor, packet exchange, active Will reference |
 | Kafka groups (M7) | Group ID | Group metadata, topic and partition offset |
 | SQS-style queues (future) | Queue or explicit queue bucket; FIFO group where required | Message, deadline index, receipt and deduplication record |
 | AMQP (future) | Queue or link identity according to settlement scope | Delivery incarnation, unsettled record and retry index |
@@ -545,14 +546,30 @@ retained records directly in the partition KV layer (`TableId(1)` default; `NS_N
 versioned value encoding, full WAL batch preflight against the 1 MiB frame limit, exact single-range
 reads, literal-prefix multi-range wildcard streaming with `Receive Maximum` backpressure and
 `StaleCursor` restart from `[last_seen_topic, 0x00]`, live counting for `$SYS/broker/retained/count`,
-and conditional expired cleanup (`delete_if_version`). Removed `broker_mqtt_retained`, the local
+and conditional expired cleanup. Removed `broker_mqtt_retained`, the local
 topic index, startup hydration and `MeshMsg::RetainedChanged`. QoS 2 (`broker_mqtt_qos2_in` 3-stage
-`Reserved -> Published -> Completed`) and retained Wills (`broker_mqtt_will`) persist durable
-`RetainedIntent` (`op_id`, fixed timestamp, observed revision) before mutating KV so retries resume
-incomplete updates without double-appending, overwriting newer values or resurrecting deletions.
+`Reserved -> Published -> Completed`) and retained Wills (KV progress) persist a durable
+`RetainedIntent` (`op_id`, fixed timestamp, observed guard revision) before mutating KV. The
+guard row `b"v"` is updated in the same batch as every retained mutation. It survives deletion
+and expiry; scans and counts ignore it. A receipt protects a committed operation, whereas the
+guard also protects an uncommitted intent if a later put and delete leave the value absent.
 Large-value (> 1 MiB) external object offload is deferred (AWS IoT Core caps payloads at 128 KiB,
 and LakeStream plans larger extent / `RecordBatch` capacity); oversized retained publishes return
 `PACKET_TOO_LARGE` without harming the shard.
+
+**Will storage before M6:** [`WillStore`](../../components/protocol-mqtt/src/will_store.rs)
+uses the same object table with namespace 3. One atomic group is the exact ClientID bytes.
+Rows `b"b" || UUID` and `b"p" || UUID` store the immutable body and mutable progress; both
+use binary UUIDs and no TTL. A new generation cannot collide with work from a deleted session,
+even if the SQL epoch restarts. Preflight the entire two-row WAL frame, including escaped keys,
+revision and receipt, as well as the eventual retained mutation.
+
+SQL reserves `Staging` before the conditional KV batch. Session transactions attach `Armed`
+work, schedule `Waiting` or detach `Ready`/`Cleanup`. The SQL work index discovers deadlines;
+namespace scans are for orphan reconciliation only. A KV claim fences progress updates, not
+in-flight appends to other streams. `Pending → Prepared → Routed → Done` preserves one publish
+time and retained intent across claim changes. Conditional pair deletion precedes SQL cleanup.
+For failure windows and deployment prerequisites see [Will cutover](mqtt-testing.md#will-qualification-and-cutover).
 
 **M5 implementation & qualification:**
 - **WAL retention & replay:** [`slatedb-wal`](../../components/slatedb-wal/src/lib.rs) recovers and
