@@ -119,6 +119,22 @@ describe earlier CI runs, not a pass for the new writer.
    drained. After accepting new work, drain it under the new writer first or forward-fix.
    Never delete an unresolved job to permit rollback.
 
+### Ambiguous inbound QoS 2
+
+If a retransmitted QoS 2 PUBLISH finds only a `Reserved` marker, the broker cannot
+distinguish an append that lost its reply from an append that never happened. It
+does **not** append again or send a successful PUBREC. MQTT 5 clients receive
+DISCONNECT `0x80` (Unspecified error); MQTT 3.1.1 clients see the connection close.
+This differs from MQTT 5 reusing an active packet identifier without DUP (`0x91`).
+
+Pause the publisher's retry loop. Preserve the ClientID, packet identifier, session
+epoch and application message ID. Check `broker_mqtt_qos2_in` and reconcile the
+original publication externally against the destination stream and downstream
+records **before** resetting the session. A zero offset or a reservation alone
+does not establish absence. Do not delete the marker or blindly republish. Once
+reconciled, coordinate Clean Start (3.1.1: Clean Session) with the client; it also
+discards other session state. Account for any attached Will before the reset.
+
 ## Architecture Overview
 
 ```mermaid
