@@ -81,6 +81,43 @@ enum Close<'a> {
     Orphan,
 }
 
+struct EffectiveClose<'a> {
+    closed: u64,
+    expiry: u32,
+    decision: CloseDecision,
+    cursors: &'a [(StreamId, u64)],
+}
+
+impl<'a> Close<'a> {
+    fn effective(
+        self,
+        now: u64,
+        death: Option<u64>,
+        original_expiry: u32,
+    ) -> Option<EffectiveClose<'a>> {
+        if let Self::Local(c) = self {
+            // A close can predate the fence even if its SQL retry does not.
+            let closed = now.saturating_sub(c.observed.elapsed().as_millis() as u64);
+            if death.is_none_or(|d| closed <= d) {
+                return Some(EffectiveClose {
+                    closed,
+                    expiry: c.expiry_secs,
+                    decision: c.decision,
+                    cursors: &c.cursors,
+                });
+            }
+        }
+        // Never apply an expiry override, cancellation or cursor batch from
+        // a socket whose authority was already lost at the time of close.
+        Some(EffectiveClose {
+            closed: death?.min(now),
+            expiry: original_expiry,
+            decision: CloseDecision::Trigger,
+            cursors: &[],
+        })
+    }
+}
+
 /// Only the fields needed for session decisions; the body is never read here.
 struct LockedWill {
     id: Uuid,
@@ -534,34 +571,16 @@ impl MqttStateStore {
             return Ok(DisconnectOutcome::Superseded);
         }
         let work = LockedWill::attached(&mut tx, client_id, expected).await?;
-        // The sweep's observation time is only a hint. Recheck the exact
-        // incarnation and its first durable death under the registry lock.
-        let (now, closed, expiry, decision, cursors) = match close {
-            Close::Local(c) => {
-                let now = db_now_ms(&mut tx).await?;
-                (
-                    now,
-                    now.saturating_sub(c.observed.elapsed().as_millis() as u64),
-                    c.expiry_secs,
-                    c.decision,
-                    c.cursors.as_slice(),
-                )
-            }
-            Close::Orphan => {
-                let Some(death) =
-                    owner_death_ms(&mut tx, expected.broker_id, expected.incarnation_id).await?
-                else {
-                    return Ok(DisconnectOutcome::Superseded);
-                };
-                let now = db_now_ms(&mut tx).await?;
-                (
-                    now,
-                    death.min(now),
-                    expected.expiry_secs,
-                    CloseDecision::Trigger,
-                    &[][..],
-                )
-            }
+        let death = owner_death_ms(&mut tx, expected.broker_id, expected.incarnation_id).await?;
+        let now = db_now_ms(&mut tx).await?;
+        let Some(EffectiveClose {
+            closed,
+            expiry,
+            decision,
+            cursors,
+        }) = close.effective(now, death, expected.expiry_secs)
+        else {
+            return Ok(DisconnectOutcome::Superseded);
         };
         let end = compute_expires_at(closed, expiry);
         let mut attached = None;
@@ -764,6 +783,44 @@ mod tests {
     use super::*;
     use broker_core::config::BrokerConfig;
     use broker_core::metadata::BrokerMetadataStore;
+
+    #[test]
+    fn confirmed_death_supersedes_only_late_local_closes() {
+        let mut close = PendingClose {
+            client_id: "fenced".into(),
+            lease: SessionLease {
+                session_epoch: 1,
+                broker_id: 2,
+                incarnation_id: 3,
+                conn_id: 4,
+                connected: true,
+                expiry_secs: 60,
+                disconnected_at_ms: 0,
+                expires_at_ms: None,
+                active_will_id: Some(Uuid::new_v4()),
+            },
+            observed: Instant::now(),
+            expiry_secs: 0,
+            decision: CloseDecision::Cancel,
+            cursors: vec![(StreamId(1), 3)],
+        };
+        let late = Close::Local(&close)
+            .effective(20_000, Some(10_000), 60)
+            .unwrap();
+        assert_eq!(
+            (late.closed, late.expiry, late.decision),
+            (10_000, 60, CloseDecision::Trigger)
+        );
+        assert!(late.cursors.is_empty());
+        close.observed -= Duration::from_secs(15);
+        let retry = Close::Local(&close)
+            .effective(20_000, Some(10_000), 60)
+            .unwrap();
+        assert!(retry.closed <= 5_000);
+        assert_eq!((retry.expiry, retry.decision), (0, CloseDecision::Cancel));
+        assert_eq!(retry.cursors, close.cursors);
+        assert!(Close::Orphan.effective(20_000, None, 60).is_none());
+    }
 
     #[test]
     fn takeover_before_recovery_uses_confirmed_death_for_both_clocks() {
