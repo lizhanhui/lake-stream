@@ -14,8 +14,8 @@ use base64::Engine;
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::security::{
-    AllowAllAuthorizer, AllowAnonymousAuthenticator, NoopAuditSink, ScramSha256Authenticator,
-    SecurityServices,
+    AclOperation, AclResource, AclRule, AllowAllAuthorizer, AllowAnonymousAuthenticator,
+    NoopAuditSink, ScramSha256Authenticator, SecurityServices, StaticAclAuthorizer,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::StorageClass;
@@ -32,7 +32,7 @@ use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::helpers::{RawMqttClient, UnifiedTestCluster};
+use crate::helpers::{RawMqttClient, UnifiedTestCluster, test_will};
 
 fn connect_v5(client_id: &str, clean_start: bool, expiry: u32) -> Packet {
     Packet::Connect(ConnectPacket {
@@ -88,6 +88,104 @@ fn scram_client_final(
         base64::engine::general_purpose::STANDARD.encode(proof)
     );
     (client_final, expected_v)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn rejected_wills_do_not_displace_owner_or_leave_staged_data() {
+    let security = SecurityServices::new(
+        Arc::new(AllowAnonymousAuthenticator::new(true)),
+        Arc::new(StaticAclAuthorizer::new(
+            true,
+            vec![AclRule::deny(
+                None::<String>,
+                AclOperation::Write,
+                AclResource::mqtt_topic("will/denied"),
+            )],
+        )),
+        Arc::new(NoopAuditSink),
+    );
+    let cluster = UnifiedTestCluster::start_with_security(2, vec![100, 10], security).await;
+    let b1 = cluster.broker(0);
+    let b2 = cluster.broker(1);
+    let client_id = "will-rejection";
+    let mut owner = RawMqttClient::connect_will(
+        b1.mqtt_addr(),
+        client_id,
+        test_will("will/allowed", b"original"),
+    )
+    .await;
+    let id = b1.armed_will(client_id).await;
+    // A valid MQTT packet below the configured 16 MiB packet limit can still
+    // exceed the partition WAL budget when the properties are encoded.
+    let oversized = WillMessage {
+        retain: true,
+        user_properties: vec![("large".into(), "x".repeat(60_000)); 18],
+        ..test_will("will/allowed", b"rejected")
+    };
+    for (version, will, expected) in [
+        (
+            ProtocolVersion::V311,
+            test_will("will/denied", b"bad"),
+            0x05,
+        ),
+        (
+            ProtocolVersion::V5,
+            test_will("will/denied", b"bad"),
+            reason::NOT_AUTHORIZED,
+        ),
+        (ProtocolVersion::V5, oversized, reason::PACKET_TOO_LARGE),
+    ] {
+        let mut candidate = RawMqttClient::connect_tcp(b2.mqtt_addr(), version).await;
+        candidate
+            .send(&Packet::Connect(ConnectPacket {
+                version,
+                client_id: client_id.into(),
+                will: Some(will),
+                ..Default::default()
+            }))
+            .await;
+        match candidate.recv(Duration::from_secs(5)).await {
+            Some(Packet::ConnAck(ack)) => assert_eq!(ack.reason_code, expected),
+            other => panic!("expected CONNECT rejection {expected:#x}, got {other:?}"),
+        }
+        owner.send(&Packet::PingReq).await;
+        assert!(matches!(
+            owner.recv(Duration::from_secs(3)).await,
+            Some(Packet::PingResp)
+        ));
+        assert_eq!(b2.armed_will(client_id).await, id);
+    }
+    owner.send(&Packet::Disconnect(Default::default())).await;
+    b2.wait_will_removed(client_id, id).await;
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM broker_mqtt_will_work")
+        .fetch_one(b1.ctx.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let remaining = b1
+        .ctx
+        .kv
+        .as_ref()
+        .unwrap()
+        .scan(
+            partition_api::Query {
+                table: partition_api::TableId(b1.ctx.config.mqtt_retained_table_id),
+                scan: partition_api::Scan::Rows {
+                    partition: partition_api::PartitionKey::new(
+                        protocol_mqtt::will_store::NS_WILL,
+                        client_id,
+                    ),
+                    prefix: Bytes::new(),
+                },
+            },
+            Default::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(remaining.rows.is_empty() && remaining.next.is_none());
+    cluster.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -771,6 +869,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
         mqtt_max_session_expiry_secs: Some(120),
         mqtt_max_qos: 1,
         mqtt_retain_available: false,
+        partition: Some(cluster.client_partition_config()),
         mqtt_wildcard_sub_available: true,
         mqtt_sub_id_available: false,
         mqtt_shared_sub_available: false,
@@ -792,6 +891,38 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
     let b2_mqtt = MqttServer::start_with_context(b2_listener, b2_ctx.clone())
         .await
         .unwrap();
+
+    // Retain availability does not opt a serving broker out of Will storage.
+    let mut c = RawMqttClient::connect_will(
+        b2_mqtt.addr(),
+        "no-retain-will",
+        test_will("policy/allowed", b"ok"),
+    )
+    .await;
+    let id = b1.armed_will("no-retain-will").await;
+    for (qos, retain, expected) in [
+        (QoS::ExactlyOnce, false, reason::QOS_NOT_SUPPORTED),
+        (QoS::AtLeastOnce, true, reason::RETAIN_NOT_SUPPORTED),
+    ] {
+        let mut denied = RawMqttClient::connect_tcp(b2_mqtt.addr(), ProtocolVersion::V5).await;
+        denied
+            .send(&Packet::Connect(ConnectPacket {
+                client_id: "no-retain-will".into(),
+                will: Some(WillMessage {
+                    qos,
+                    retain,
+                    ..test_will("policy/denied", b"no")
+                }),
+                ..Default::default()
+            }))
+            .await;
+        assert!(
+            matches!(denied.recv(Duration::from_secs(3)).await, Some(Packet::ConnAck(a)) if a.reason_code == expected)
+        );
+        assert_eq!(b1.armed_will("no-retain-will").await, id);
+    }
+    c.send(&Packet::Disconnect(Default::default())).await;
+    b1.wait_will_removed("no-retain-will", id).await;
 
     // Verify Broker 2 hydrated `$share/pool/jobs/#` from MySQL on startup!
     assert!(
@@ -988,6 +1119,34 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
 
     b3_mqtt.stop().await;
     b3_ctx.stop().await;
+    // A serving node has no redirect exemption, even with retained disabled.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let no_kv = BrokerContext::start(
+        BrokerConfig {
+            broker_id: 4,
+            mqtt_port: port,
+            kafka_port: 0,
+            health_port: 0,
+            mesh_port: 0,
+            mqtt_retain_available: false,
+            stream_manager_addrs: vec![cluster.sm_addr.clone()],
+            ..Default::default()
+        },
+        BoundBrokerPorts {
+            mqtt_port: port,
+            kafka_port: 0,
+            mesh_port: 0,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        MqttServer::start_with_context(listener, no_kv.clone())
+            .await
+            .is_err()
+    );
+    no_kv.stop().await;
     b2_mqtt.stop().await;
     b2_ctx.stop().await;
     cluster.stop().await;

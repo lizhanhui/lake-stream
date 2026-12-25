@@ -27,11 +27,15 @@ use partition_api::{
     control::{Change, Command, PartitionSpec, Server},
 };
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, HostedRange, OpenMode};
+use partition_server::{HostConfig, HostedRange, LocalConfig, OpenMode};
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
-use protocol_mqtt::codec::{MqttFrameReader, Packet, ProtocolVersion, write_packet};
+use protocol_mqtt::codec::{
+    ConnectPacket, MqttFrameReader, Packet, ProtocolVersion, QoS, WillMessage, write_packet,
+};
 use protocol_mqtt::retained::NS_NORMAL;
+use protocol_mqtt::will_store::{NS_WILL, WillPair, WillStep};
+use protocol_mqtt::will_work::WorkState;
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -76,6 +80,74 @@ impl UnifiedBrokerNode {
         self.mqtt.addr()
     }
 
+    pub(crate) async fn armed_will(&self, client_id: &str) -> Uuid {
+        let store = self.mqtt.state_store();
+        let lease = store.load_session(client_id).await.unwrap().unwrap();
+        assert!(lease.connected);
+        let id = lease
+            .active_will_id
+            .expect("CONNACK requires a Will reference");
+        let work = store.load_will_work(id).await.unwrap().unwrap();
+        assert_eq!(work.client_id, client_id);
+        assert_eq!(work.session_epoch, Some(lease.session_epoch));
+        assert_eq!(work.state, WorkState::Armed);
+        id
+    }
+
+    pub(crate) async fn wait_will_step(
+        &self,
+        client_id: &str,
+        id: Uuid,
+        step: WillStep,
+    ) -> WillPair {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let pair = self
+                    .mqtt
+                    .will_store()
+                    .load(client_id, id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if pair.progress.step == step {
+                    return pair;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Will {id} did not reach {step:?}"))
+    }
+
+    /// SQL removal is the last boundary. Check for orphan rows independently so
+    /// a missing work record cannot disguise incomplete KV cleanup.
+    pub(crate) async fn wait_will_removed(&self, client_id: &str, id: Uuid) {
+        let store = self.mqtt.state_store();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while store.load_will_work(id).await.unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("Will {id} not cleaned up"));
+        assert!(
+            self.mqtt
+                .will_store()
+                .load(client_id, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_ne!(
+            store
+                .load_session(client_id)
+                .await
+                .unwrap()
+                .and_then(|s| s.active_will_id),
+            Some(id)
+        );
+    }
+
     pub(crate) async fn stop(self) {
         self.mqtt.stop().await;
         self.kafka.stop().await;
@@ -96,6 +168,13 @@ pub(crate) struct UnifiedTestCluster {
     pub(crate) tmp_dir: TempDir,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TestKv {
+    Local,
+    Routed,
+    SplitWills,
+}
+
 impl UnifiedTestCluster {
     pub(crate) async fn start(num_brokers: usize, atg_thresholds: Vec<u32>) -> Self {
         Self::start_with_options(num_brokers, atg_thresholds, None).await
@@ -114,6 +193,17 @@ impl UnifiedTestCluster {
         atg_thresholds: Vec<u32>,
         security: Option<Arc<broker_core::security::SecurityServices>>,
     ) -> Self {
+        Self::start_with_kv(num_brokers, atg_thresholds, security, TestKv::Routed).await
+    }
+
+    pub(crate) async fn start_with_kv(
+        num_brokers: usize,
+        atg_thresholds: Vec<u32>,
+        security: Option<Arc<broker_core::security::SecurityServices>>,
+        kv: TestKv,
+    ) -> Self {
+        assert!(kv != TestKv::Local || num_brokers == 1);
+        assert!(kv != TestKv::SplitWills || num_brokers >= 2);
         support::init_logging("warn");
         ensure_test_ps_rpc_key();
         let tmp_dir = TempDir::new().expect("create test tempdir");
@@ -221,7 +311,7 @@ impl UnifiedTestCluster {
                 managed_failover: true,
             }
         };
-        let partitions = if num_brokers >= 2 {
+        let mut partitions = if num_brokers >= 2 {
             vec![
                 spec(1, None, Some(PartitionKey::new(NS_NORMAL, "factory/"))),
                 spec(
@@ -237,6 +327,11 @@ impl UnifiedTestCluster {
                 spec(2, Some(PartitionKey::new(NS_NORMAL, "m")), None),
             ]
         };
+        if kv == TestKv::SplitWills {
+            let split = PartitionKey::new(NS_WILL, "m");
+            partitions.last_mut().unwrap().range.upper = Some(split.clone());
+            partitions.push(spec(4, Some(split), None));
+        }
         Self::pm_exec(&pm, Change::Bootstrap { table, partitions }).await;
 
         let mut ps_servers = Vec::with_capacity(num_brokers);
@@ -255,10 +350,11 @@ impl UnifiedTestCluster {
         }
 
         // Assign each initial range to a broker PS.
-        let initial_assignments: Vec<(u64, usize)> = if num_brokers >= 2 {
-            vec![(1, 0), (2, 1), (3, 0)]
-        } else {
-            vec![(1, 0), (2, 0)]
+        let initial_assignments: Vec<(u64, usize)> = match kv {
+            TestKv::Local => vec![],
+            TestKv::SplitWills => vec![(1, 0), (2, 1), (3, 0), (4, 1)],
+            TestKv::Routed if num_brokers >= 2 => vec![(1, 0), (2, 1), (3, 0)],
+            TestKv::Routed => vec![(1, 0), (2, 0)],
         };
         for &(pid, b_idx) in &initial_assignments {
             let srv = &ps_servers[b_idx];
@@ -307,7 +403,22 @@ impl UnifiedTestCluster {
                 default_replication_factor: 2,
                 default_storage_class: StorageClass::Memory.as_u8(),
                 atg_generalize_thresholds: atg_thresholds.clone(),
-                partition: Some(PartitionConfig {
+                local_kv: (kv == TestKv::Local).then(|| LocalConfig {
+                    mode: OpenMode::Create,
+                    object_store_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+                    generation: Uuid::new_v4().to_string(),
+                    range: RangePartition {
+                        id: PartitionId(1),
+                        table,
+                        lower: None,
+                        upper: None,
+                    },
+                    replication_factor: 2,
+                    max_in_flight: 1,
+                    keepalive_ms: 5_000,
+                    storage_class: Default::default(),
+                }),
+                partition: (kv != TestKv::Local).then_some(PartitionConfig {
                     managers: Managers {
                         cluster: TEST_CLUSTER_ID.into(),
                         endpoints: vec![pm_addr.clone()],
@@ -546,7 +657,41 @@ pub(crate) struct RawMqttClient {
     version: ProtocolVersion,
 }
 
+pub(crate) fn test_will(topic: &str, payload: &'static [u8]) -> WillMessage {
+    WillMessage {
+        topic: topic.to_owned(),
+        payload: Bytes::from_static(payload),
+        qos: QoS::AtLeastOnce,
+        retain: false,
+        delay_interval_secs: 0,
+        message_expiry_interval_secs: None,
+        payload_format_indicator: None,
+        content_type: None,
+        response_topic: None,
+        correlation_data: None,
+        user_properties: Vec::new(),
+    }
+}
+
 impl RawMqttClient {
+    pub(crate) async fn connect_will(addr: SocketAddr, client_id: &str, will: WillMessage) -> Self {
+        let mut client = Self::connect_tcp(addr, ProtocolVersion::V5).await;
+        client
+            .send(&Packet::Connect(ConnectPacket {
+                version: ProtocolVersion::V5,
+                client_id: client_id.into(),
+                clean_start: true,
+                keep_alive: 60,
+                will: Some(will),
+                ..Default::default()
+            }))
+            .await;
+        assert!(
+            matches!(client.recv(Duration::from_secs(5)).await, Some(Packet::ConnAck(a)) if a.reason_code == 0)
+        );
+        client
+    }
+
     pub(crate) async fn connect_tcp(addr: SocketAddr, version: ProtocolVersion) -> Self {
         let stream = TcpStream::connect(addr).await.expect("connect mqtt tcp");
         stream.set_nodelay(true).unwrap();
