@@ -4,6 +4,20 @@ This is a correctness check and a single-host cost comparison, not a production
 capacity estimate. The [release and cutover checklist](../plan/mqtt-testing.md)
 still applies. No latency, throughput or storage budget was specified.
 
+## Final integration run
+
+At `8726847` (broker code `45ac788`), `cargo test --locked --test mqtt`
+passed all 40 tests. `cargo test --locked --test mqtt_interop` passed five
+model tests. Adding `-- --ignored --nocapture` passed the five remaining
+cases: capped expiry, Eclipse Paho 3.1.1 (11 cases) and 5.0 (27 cases), and
+the single- and multi-broker models (four × 60 and three × 50 steps).
+Paho was pinned at `fdab9d2b1ce125385135e5d9f282a0ad315268cc`.
+
+The earlier model failed seed `2964332582` at step 27: it expected a
+returning client to receive its own retained 3.1.1 Will despite MQTT 5
+No Local. The corrected model checks the original publisher ClientID;
+the final run passed all 60 steps of that seed.
+
 ## Disconnect burst method
 
 - One Linux VM (4 vCPUs, 16 GiB), loopback TCP. Each writer gets a separate
@@ -59,7 +73,57 @@ polling overhead. Each rate and duration is the median of the five rounds.
 Shard writes use the delta of `lake_ps_shard_writes_total` divided by jobs;
 these are logical writes, not WAL bytes or physical I/O operations.
 
-## Measurements at `e58937b`
+## Final measurements at `45ac788`
+
+**Admission failure in the first attempt:** On the first 288-client KV
+batch the driver stopped at a CONNACK `0x88` (Server unavailable). The
+broker logged MySQL error 1213 (deadlock) installing a session lease, then
+a heartbeat deadlock. After the driver closed its sockets, 261 matching
+session rows remained, none connected or pointing at a Will, and the work
+table was empty. This does not verify delivery for the interrupted batch.
+The rejection is a capacity risk even on loopback; do not assume every
+CONNECT succeeds during a burst.
+
+The repeat used new databases and object stores on a separate MySQL
+instance with no concurrent builds or test suites. Both writers' clients
+could retry `0x88` twice, with a 100 ms pause and retry time included in
+CONNECT latency. The incomplete attempt above is excluded from timings.
+
+All 1,760 measured Wills per writer arrived in the repeat. The fired
+counters matched, with no observed duplicates, no remaining SQL jobs
+and no session pointing to a Will. SQL rejected no CONNECTs. KV returned
+one `0x88` in the fourth immediate batch (one of 1,761 publisher attempts),
+then accepted the retry. The KV broker logged one lease-install and four
+heartbeat deadlocks; SQL logged neither. This is an admission problem,
+not a lost accepted Will in the measured rounds.
+
+| Burst | Writer | CONNECT ms | Close ms | Delivery lag ms | Admitted/s | Drained/s |
+|---|---|---:|---:|---:|---:|---:|
+| 288 delayed | SQL | 11 / 48 / 90 | 43 / 81 / 82 | 499 / 842 / 880 | 853 | 150 |
+| 288 delayed | KV | 25 / 110 / 160 | 62 / 106 / 107 | 863 / 1,383 / 1,429 | 415 | 105 |
+| 64 immediate | SQL | 15 / 47 / 88 | 50 / 64 / 65 | 35 / 44 / 47 | 550 | 677 |
+| 64 immediate | KV | 24 / 118 / 168 | 95 / 105 / 106 | 57 / 68 / 71 | 234 | 232 |
+
+- Median DISCONNECT burst widths (SQL/KV) were 3.66/4.24 ms delayed and
+  0.95/0.86 ms immediate; median drain took 1,918/2,746 ms and 95/276 ms.
+  The 100 ms polling interval limits precision for short drains.
+- Across rounds, delayed p95 delivery lag ranged from 728–869 ms on SQL
+  and 1,193–1,400 ms on KV. Immediate KV CONNECT p95 varied from 77 to
+  255 ms; the high end included the retry. Mean KV dispatch lag across
+  individual jobs was 809 ms delayed and 39 ms immediate. Immediate KV
+  recorded 47 claim conflicts and 47 work retries, delayed KV none.
+  Neither workload reported uncertain routes, renewal losses or close retries.
+- InnoDB row lock waits during the five delayed rounds totaled 2,363
+  (2,200 ms) on SQL and 2,811 (5,295 ms) on KV; immediate totals were
+  583 (687 ms) and 608 (1,156 ms). These are instance-wide counter
+  deltas during each writer's rounds, including both clusters' background
+  work. The windows differ in duration; these are not per-query timings.
+- Maximum sampled broker RSS (SQL/KV) was 74/89 MiB delayed and 87/113 MiB
+  immediate. Samples were taken before publisher admission, after admission,
+  after EOF and after drain. They include accumulated broker state, not just
+  queues, and can miss peaks.
+
+## Earlier measurements at `e58937b`
 
 All 1,760 measured Wills per writer arrived, with no observed duplicates
 or remaining SQL Will rows. The broker fired counters agreed. The only
@@ -82,7 +146,9 @@ delayed and 42 ms immediate. The immediate trials reported 64 claim
 conflicts and 63 work retries, versus none delayed. Neither KV workload
 reported uncertain routes, renewal losses or close retries.
 
-**Interpretation, not a profile.** KV recorded 6.5 shard writes per Will
+## Likely costs, not a profile
+
+Both comparisons measured a median of 6.5 shard writes per Will on KV
 versus 0.5 on SQL in both workloads. This is consistent with six extra
 durable operations (stage, claim, prepare, route checkpoint, done, delete)
 plus the retained half of the workload. CONNECT now awaits reservation,
@@ -90,13 +156,14 @@ durable staging and activation. Delayed work also passes through promotion
 and a ready sweep with four workers per state and 256-row pages. Those
 round trips and bounded concurrency are plausible contributors to the
 higher tail latencies. Immediate claim conflicts are consistent with the
-fast path racing discovery, not evidence of duplicate delivery. The
-measurements do not isolate any one cause.
+fast path racing discovery, not evidence of duplicate delivery. The lease
+transaction also takes a shared lock on the registration row updated by
+heartbeats. Lock contention merits investigation, but the observed errors
+do not establish the exact deadlock cycle or isolate any one latency cost.
 
 ## Fault coverage and outstanding gates
 
-The MQTT integration suite on `e58937b` with the first-death regression
-passed all 40 cases. It includes V5 retained No Local replay, blocked replay
+The MQTT integration suite includes V5 retained No Local replay, blocked replay
 of 2,050 records, denied and oversized Will CONNECTs, dead-owner takeover
 after the original delay or session end, two concurrent activations, and a
 retain-disabled non-controller draining a peer's retained Will plus 257
