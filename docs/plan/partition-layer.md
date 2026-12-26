@@ -1,15 +1,18 @@
 # Partition layer — broker KV integration
 
-**Approved scope:** `feat/partition-layer` covers M1–M5. Broker KV is an internal storage
-primitive for protocol implementations. It has no public API, client SDK or external KV listener.
-MQTT retained messages are the first consumer. M6 and M7 are follow-up work, not merge criteria.
+**Current status (2026-12-26):** **M1–M6 (Retained `NS 1..=2`, Wills `NS 3`, Zero-SQL MQTT
+Sessions/Share Cursors/Discovery Indexes `NS 4..=6`) + Automatic PS Failover are implemented and
+qualified on a 3-host cluster** (see [`../testing/profiling-kv.md`](../testing/profiling-kv.md)
+and [`../testing/profiling-mqtt.md`](../testing/profiling-mqtt.md)). Broker KV is an internal
+storage primitive for protocol implementations with no public API, client SDK, or external KV
+listener. Follow-up work: M7 (Kafka/queue state).
 
 **Architecture decision (2026-12-23):** adopt the Windows Azure Storage (WAS) partition model.
 An independent Partition Manager (PM) assigns ordered ranges to Partition Servers (PSs). A PS
-initially runs inside a broker and hosts multiple SlateDB instances, one per RangePartition.
-The broker is the front end. Sections 6–10 specify the target design, not features already shipped.
-M1 supplies the local engine. M1.5 defines ordered ranges and logical transaction groups.
-Sizing and performance budgets still need validation.
+runs embedded inside a broker and hosts multiple SlateDB instances, one per RangePartition.
+The broker is the front end. Sections 1–10 below preserve the original M1–M5 design record, while
+the consolidated zero-SQL MQTT metadata architecture (`NS 1..=6`) lives in
+[`mqtt-metadata.md`](mqtt-metadata.md).
 
 See the [WAL design](slatedb-wal.md) and [current adapter contract](../../components/slatedb-wal/README.md).
 This plan supersedes the earlier SQL shadow and migration proposal for this development branch.
@@ -20,13 +23,13 @@ A message log answers “what follows this offset?” A retained subscription ne
 unexpired value for this topic?” Provide both operations in the broker without replaying the message
 log for each lookup or relying on the RAM of the broker that served the publisher.
 
-| Authority | Responsibility on this branch |
+| Authority | Current Responsibility |
 |---|---|
 | `PartitionLogManager` and Lake Stream | Ordered message publication, fetch and delivery offsets. |
-| Partition Server and SlateDB | Mutable broker state. Initially only MQTT retained records and their indexes, revisions and retry metadata. |
+| Partition Server and SlateDB (`broker-kv`, `NS 1..=6`) | All mutable MQTT protocol state: retained messages (`NS 1..=2`), Will bodies/progress (`NS 3`), per-`ClientID` sessions/subscriptions/cursors/floors/chunked inflight/QoS 2/Will decisions (`NS 4`), `$share` cursors (`NS 5`), and secondary discovery/wake queues (`NS 6`), plus per-group revisions and bounded idempotency receipts. |
 | PM metadata backend | PS sessions, partition map, assignments and transitions. Separate MySQL/OceanBase schema or independent OpenRaft group with RocksDB. |
-| Broker SQL | Broker membership, catalog, ATG, exchanges, bindings, authentication and authorization. Existing protocol state outside M4 stays here. |
-| Object storage | SlateDB SSTs and manifests, immutable large retained values and Lake Stream's own extent objects, in separate namespaces. |
+| Broker SQL (`broker-core`) | Broker membership (`broker_node`, `broker_incarnation_death`), topic catalog, ATG, exchanges/bindings, tier-2 broker routes (`broker_sub_route`, `broker_shared_sub_route`), authentication/authorization, and Kafka consumer groups (M7). Zero `broker_mqtt_*` tables remain. |
+| Object storage | SlateDB SSTs and manifests (resolved via scheme-scoped env vars in `parse_url_opts`) and Lake Stream's own extent objects, in separate namespaces. |
 
 Breaking changes are acceptable. Prefer readable code and consistent terminology over compatibility
 wrappers. Maintain one authority per state domain. Edit the [initial SQL schema](../../components/broker-core/migrations/V1__broker_initial_schema.sql)
@@ -647,11 +650,14 @@ For failure windows and deployment prerequisites see [Will cutover](mqtt-testing
   shared-subscription cursors into `NS_SHARE_CURSOR = 5`, and all Will/owner/expiry/purge secondary
   discovery queues into `NS_INDEX = 6` ([`index_store.rs`](../../components/protocol-mqtt/src/index_store.rs)).
 - Removed `sqlx` from `components/protocol-mqtt/Cargo.toml` and deleted all `broker_mqtt_*` tables
-  from `V1__broker_initial_schema.sql` (see [`mqtt-session-broker-kv.md`](mqtt-session-broker-kv.md)
-  and [`mqtt-zero-sql-broker-kv.md`](mqtt-zero-sql-broker-kv.md)). Verified with 51/51 zero-MySQL
+  from `V1__broker_initial_schema.sql` (see [`mqtt-metadata.md`](mqtt-metadata.md)). Verified with 51/51 zero-MySQL
   unit tests, 43/43 `--test mqtt` integration tests, 5/5 `--test mqtt_interop` (Paho v3.1.1/v5.0 +
-  Rust MBT), and release benchmark [`mqtt_session_bench.rs`](../../examples/mqtt_session_bench.rs)
-  (128-client Will burst: `0` errors / `1,058.3 ops/s`; persistent QoS 1: `3,395.9 ops/s`, `p50 = 0.14 ms`;
-  4 MiB chunked cross-broker inflight restore: `59.95 ms`).
+  Rust MBT), single-host loopback [`mqtt_session_bench.rs`](../../examples/mqtt_session_bench.rs),
+  and 3-host RF=3 cluster benchmarks [`mqtt_cluster_bench.rs`](../../examples/mqtt_cluster_bench.rs)
+  (0 errors across B1–B7; `JournalS3`: `17,346 ops/s` 64w QoS 1 / `2,515 ops/s` 288-client Will burst;
+  `S3`: `64,738 ops/s` 64w QoS 1 / `0.68 ms` cross-host E2E p50 — see
+  [`../testing/profiling-mqtt.md`](../testing/profiling-mqtt.md)). Also updated
+  `partition-server`'s `parse_and_resolve_store` to forward scheme-scoped `AWS_*`/`GOOGLE_*`/`AZURE_*`
+  environment variables via `object_store::parse_url_opts` for multi-host `s3://` range bindings.
 
 **Approved M1–M6 + Automatic PS Failover scope complete.** Follow-up work: M7 (Kafka/queue state).
