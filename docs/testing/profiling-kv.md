@@ -2,7 +2,7 @@
 
 **Complete · 2026-12-24 UTC+8 · `v0.28.0` (`e361279`).** Measures and profiles the partition KV data plane (`broker-kv` -> `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster and single-host loopback harnesses.
 
-[Partition layer plan](../plan/partition-layer.md) · [Broker KV README](../../components/broker-kv/README.md) · [SlateDB WAL README](../../components/slatedb-wal/README.md) · [Kafka cluster matrix](profiling.md)
+[Partition layer plan](../plan/partition-layer.md) · [Broker KV README](../../components/broker-kv/README.md) · [SlateDB WAL README](../../components/slatedb-wal/README.md) · [Kafka cluster matrix](profiling-kafka-throughput.md) · [MQTT cluster report](profiling-mqtt.md)
 
 ## 1. Test Topologies
 

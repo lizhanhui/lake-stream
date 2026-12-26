@@ -11,7 +11,7 @@ A successor can commit before the manager applies the rollover notification. The
 
 ## Original qualification · `375b3ff`
 
-**SLA harness: 31/31 passed. Original release decision: HOLD.** Across both metadata backends, the failover driver verified **400,405 acknowledged records**, including 3,661 in the election case. It reported zero missing ACKs, corrupt records, offset gaps or live corruption. That does not clear the separate Raft read-after-ACK failures below or the [RF=3 Kafka failures](profiling.md).
+**SLA harness: 31/31 passed. Original release decision: HOLD.** Across both metadata backends, the failover driver verified **400,405 acknowledged records**, including 3,661 in the election case. It reported zero missing ACKs, corrupt records, offset gaps or live corruption. That does not clear the separate Raft read-after-ACK failures below or the [RF=3 Kafka failures](profiling-kafka-throughput.md).
 
 [Previous reports](sla-history.md) · [Readiness procedure](readiness.md) · [JournalS3 design](../plan/eager-journal-initialization.md)
 
@@ -127,7 +127,7 @@ cargo test --locked --test journal_s3_durability --test stream_force_seal_repair
 PYTHONPATH=scripts python3 -m unittest discover -s scripts/test_harness/tests
 ```
 
-Local supporting checks: 426 library tests, 10 JournalS3 durability tests, six force-seal repair tests, one three-node Raft HA test and 40 Python harness tests passed. The SSH socket-length test needs a short default `TMPDIR`: it failed with the long session path (143 bytes vs. a 108-byte limit), then passed with a short alias to the same directory. These are targeted checks, not a claim about every protocol or integration target. See [profiling](profiling.md), [chaos](chaos-testing.md) and [density](stream-density.md) for independent gates.
+Local supporting checks: 426 library tests, 10 JournalS3 durability tests, six force-seal repair tests, one three-node Raft HA test and 40 Python harness tests passed. The SSH socket-length test needs a short default `TMPDIR`: it failed with the long session path (143 bytes vs. a 108-byte limit), then passed with a short alias to the same directory. These are targeted checks, not a claim about every protocol or integration target. See [profiling](profiling-kafka-throughput.md), [chaos](chaos-testing.md) and [density](stream-density.md) for independent gates.
 
 ## Evidence index
 

@@ -111,7 +111,7 @@ flowchart TD
 - The window is a stream policy, not a guarantee of replica availability. A dead node, in-window hole or network partition is not a retention decision. Use the normal recovery path for those failures.
 - Existing streams acquire the refined floor on the next applicable mutation or reconciliation. There is no eager scan of all historical rows at upgrade. Disabling or increasing a retention limit cannot recover already dropped bytes.
 - A larger cache buys time for a burst of lag. It cannot make a permanently slower reader catch up. Estimate required headroom per partition and account for replication when budgeting RAM. Use durable storage when readers need replay beyond that window.
-- **Storage correctness and measurement validity are distinct.** Expiring an old offset is correct even if it invalidates a lossless throughput measurement. A live benchmark must distinguish sustained delivery from a stall and from a successful reset that skips records. See [profiling validation](../testing/profiling.md). No benchmark setting controls the SM floor.
+- **Storage correctness and measurement validity are distinct.** Expiring an old offset is correct even if it invalidates a lossless throughput measurement. A live benchmark must distinguish sustained delivery from a stall and from a successful reset that skips records. See [profiling validation](../testing/profiling-kafka-throughput.md). No benchmark setting controls the SM floor.
 
 ## 5. Verification and test plan
 

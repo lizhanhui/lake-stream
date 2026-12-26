@@ -1,4 +1,4 @@
-"""Performance Profiling & Benchmark suite (``docs/testing/profiling.md``).
+"""Performance Profiling & Benchmark suite (``docs/testing/profiling-kafka-throughput.md``).
 
 Orchestrates:
 - ``store_append`` (Criterion in-process micro-benchmark: 64 B / 256 B / 1 KiB / 4 KiB)

@@ -163,4 +163,4 @@ TMPDIR=/data/tmp python3 -m unittest discover -s scripts/test_harness/tests -v
 ## Additional Resources
 
 - Architecture and design specification: [../docs/plan/cluster-test-harness.md](../docs/plan/cluster-test-harness.md)
-- Suite specifications: [../docs/testing/sla.md](../docs/testing/sla.md), [../docs/testing/chaos-testing.md](../docs/testing/chaos-testing.md), [../docs/testing/stream-density.md](../docs/testing/stream-density.md), [../docs/testing/profiling.md](../docs/testing/profiling.md)
+- Suite specifications: [../docs/testing/sla.md](../docs/testing/sla.md), [../docs/testing/chaos-testing.md](../docs/testing/chaos-testing.md), [../docs/testing/stream-density.md](../docs/testing/stream-density.md), [../docs/testing/profiling-kafka-throughput.md](../docs/testing/profiling-kafka-throughput.md)

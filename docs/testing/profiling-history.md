@@ -1,6 +1,6 @@
 # Profiling History & Optimization Progression
 
-This archive preserves historical benchmark runs and milestone-by-milestone optimization logs that have been superseded by newer measurements. For the **latest results per scenario**, see [docs/testing/profiling.md](profiling.md).
+This archive preserves historical benchmark runs and milestone-by-milestone optimization logs that have been superseded by newer measurements. For the **latest results per scenario**, see [docs/testing/profiling-kafka-throughput.md](profiling-kafka-throughput.md).
 
 ---
 
@@ -454,7 +454,7 @@ Archived prior to RocksDB-style per-core `quanta` histograms (`7417d32` / `db328
 
 ## Archived before the 2026-12-19 UTC qualification
 
-Snapshot of [profiling.md](profiling.md) at `375b3ff`, retained verbatim below. Its dates, environment, measurements and references to the latest version are historical.
+Snapshot of [profiling.md](profiling-kafka-throughput.md) at `375b3ff`, retained verbatim below. Its dates, environment, measurements and references to the latest version are historical.
 
 # Lake Stream Performance Profile (Latest Results)
 
@@ -970,4 +970,4 @@ Three concurrent `kafka_cluster` tiers ran simultaneously in `BENCH_MODE=both` (
 4. **Zero control-plane or object-store bottleneck:** `mgr.cloud` stayed flat at **`2.2%` CPU** (`stream-manager` `17.1 MiB` RSS, `mysqld` `630.9 MiB` RSS, **`0` SM log warnings/errors**), and the dedicated `s3-io` runtime uploaded **`15,440 / 15,440` (`100%`)** v4 SST extents to Tencent COS with **`0` upload errors** (`~8.6` extents/sec sustained).
 
 
-[Return to the current performance qualification report](profiling.md)
+[Return to the current performance qualification report](profiling-kafka-throughput.md)

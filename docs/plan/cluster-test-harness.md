@@ -88,7 +88,7 @@ flowchart LR
 - **Markdown report (`report.md` & `diff.md`)**:
   - Metadata header (git SHA, branch, dirty status, cluster topology, metadata backend, runtime).
   - Executive summary (pass/fail/regression counts, broken cases, top performance deltas).
-  - Per-suite tables matching the structure of [docs/testing/sla.md](../testing/sla.md), [docs/testing/chaos-testing.md](../testing/chaos-testing.md), [docs/testing/stream-density.md](../testing/stream-density.md), and [docs/testing/profiling.md](../testing/profiling.md) so release notes can copy directly from the generated report.
+  - Per-suite tables matching the structure of [docs/testing/sla.md](../testing/sla.md), [docs/testing/chaos-testing.md](../testing/chaos-testing.md), [docs/testing/stream-density.md](../testing/stream-density.md), and [docs/testing/profiling-kafka-throughput.md](../testing/profiling-kafka-throughput.md) so release notes can copy directly from the generated report.
 
 ## 4. Verification Plan
 

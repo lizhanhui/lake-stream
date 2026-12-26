@@ -600,7 +600,7 @@ For uniformly timed sparse writes with periodic flushing alone, the mean wait to
 about 50 ms. A size threshold, explicit flush or a different timer changes this. It is not a
 measurement of durable write latency.
 
-The [Lake Stream profiling matrix](../testing/profiling.md#L103) reports `journal_s3-rf3-t1-p1`:
+The [Lake Stream profiling matrix](../testing/profiling-kafka-throughput.md#L103) reports `journal_s3-rf3-t1-p1`:
 105,271 records/s, 102.80 MiB/s and 15.5 ms produce p99. This is Kafka, 1 KiB payloads, four
 producers, pipeline 256, `acks=all`, `linger.ms=5`, with concurrent consumption. Neither the p99
 nor throughput predicts native per-shard KV performance. Do not subtract producer linger from p99.

@@ -13,7 +13,7 @@ Both fixtures regained capacity and every sealed extent had an S3 key. Silo stop
 
 ## Original COS campaign
 
-**37 executions passed; 36,845,483 / 36,845,483 ACKs verified.** No missing or duplicate ACKs, corrupt records, live corruption or offset gaps were reported. K2 was outside this campaign. K1 stressed the manager disk rather than the backing disks of managed COS. These S3 tests are separate from [Raft readiness](sla.md) and [Kafka JournalS3](profiling.md).
+**37 executions passed; 36,845,483 / 36,845,483 ACKs verified.** No missing or duplicate ACKs, corrupt records, live corruption or offset gaps were reported. K2 was outside this campaign. K1 stressed the manager disk rather than the backing disks of managed COS. These S3 tests are separate from [Raft readiness](sla.md) and [Kafka JournalS3](profiling-kafka-throughput.md).
 
 [Previous reports](chaos-testing-history.md) · [Readiness procedure](readiness.md) · [JournalS3 design](../plan/eager-journal-initialization.md)
 

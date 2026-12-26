@@ -6,7 +6,7 @@
 
 ## 1. Benchmark-Anchored Cloud Workloads
 
-All estimates are anchored directly to two **30-minute 6-host Tencent Cloud VPC + Tencent COS `RF = 3` Kafka benchmarks** recorded in [docs/testing/profiling.md](testing/profiling.md):
+All estimates are anchored directly to two **30-minute 6-host Tencent Cloud VPC + Tencent COS `RF = 3` Kafka benchmarks** recorded in [docs/testing/profiling-kafka-throughput.md](testing/profiling-kafka-throughput.md):
 
 | Dimension | **Workload A — High-Throughput `5 Gbps` (`v0.24.0`, Sec. 10.3)** | **Workload B — Compact `1.5 Gbps` (`e51fb1f`, Sec. 10.1)** |
 |---|---|---|
@@ -22,7 +22,7 @@ All estimates are anchored directly to two **30-minute 6-host Tencent Cloud VPC 
 
 ## 2. Monthly Cost Comparison — Workload A (`476 MB/s` Sustained, `1.2 PB/mo` Ingest)
 
-Anchored to the **`v0.24.0`** 30-minute `5 Gbps` skewed `10 × 10` cloud benchmark ([Section 10.3](testing/profiling.md#103-30-minute-5-gbps-cloud-kafka-benchmark--skewed-10--10-100-partitions-rf--3-storageclasss3-v0240)): **`288 TB` logical 7-day retention** (`41.2 TB` 1-day).
+Anchored to the **`v0.24.0`** 30-minute `5 Gbps` skewed `10 × 10` cloud benchmark ([Section 10.3](testing/profiling-kafka-throughput.md#103-30-minute-5-gbps-cloud-kafka-benchmark--skewed-10--10-100-partitions-rf--3-storageclasss3-v0240)): **`288 TB` logical 7-day retention** (`41.2 TB` 1-day).
 
 | Platform / Offering | Compute / Bandwidth | 7-Day Storage (`288 TB` logical) | Cross-AZ Replication Tax | **Est. Total (7-Day)** | **Est. Total (1-Day Only)** |
 |---|---:|---:|---:|---:|---:|
@@ -40,7 +40,7 @@ Anchored to the **`v0.24.0`** 30-minute `5 Gbps` skewed `10 × 10` cloud benchma
 
 ## 3. Monthly Cost Comparison — Workload B (`70 MB/s` Sustained, `180 TB/mo` Ingest)
 
-Anchored to the compact `1.5 Gbps` un-overloaded 30-minute benchmark ([Section 10.1](testing/profiling.md#101-un-overloaded-30-minute-run-15-gbps-nic-safe-bench_producers2-bench_pipeline96)): **`42 TB` logical 7-day retention** (`6 TB` 1-day).
+Anchored to the compact `1.5 Gbps` un-overloaded 30-minute benchmark ([Section 10.1](testing/profiling-kafka-throughput.md#101-un-overloaded-30-minute-run-15-gbps-nic-safe-bench_producers2-bench_pipeline96)): **`42 TB` logical 7-day retention** (`6 TB` 1-day).
 
 | Platform / Offering | Compute / Bandwidth | 7-Day Storage (`42 TB` logical) | Cross-AZ Replication Tax | **Est. Total (7-Day)** | **Est. Total (1-Day Only)** |
 |---|---:|---:|---:|---:|---:|
@@ -64,7 +64,7 @@ Anchored to the compact `1.5 Gbps` un-overloaded 30-minute benchmark ([Section 1
 - **Longer retention amplifies the gap:** At 30-day retention (`1.2 PB` logical on Workload A), traditional Kafka SSD costs exceed `~$360k–$500k/month`, whereas Lake Stream stays around `~$11k–$26k/month` (and lower with S3/COS Intelligent-Tiering or Standard-IA lifecycle rules).
 
 ### 4.2 Rust Compute & NIC Density (~4–6× Fewer vCPUs)
-- In [Section 10.3](testing/profiling.md#103-30-minute-5-gbps-cloud-kafka-benchmark--skewed-10--10-100-partitions-rf--3-storageclasss3-v0240), **only `16` data-plane vCPUs (`4 × 4C15G`)** saturated **5 Gbps full-duplex NICs** (`4.24–4.91 Gbps` RX and `4.06–5.10 Gbps` TX per EN) to sustain **`476.5 MB/s` Produce + `476.4 MB/s` Live Consume (`952.9 MB/s` logical Kafka I/O)** at **`40–50%` average CPU** — yielding **`~30 MB/s` of `RF = 3` S3 Produce + Consume per data-plane vCPU** with `lake-broker` holding `28–68 MiB` RSS and `mgr.cloud` at **`2.2%` CPU** (`stream-manager` `17.1 MiB` RSS, `0` SM errors).
+- In [Section 10.3](testing/profiling-kafka-throughput.md#103-30-minute-5-gbps-cloud-kafka-benchmark--skewed-10--10-100-partitions-rf--3-storageclasss3-v0240), **only `16` data-plane vCPUs (`4 × 4C15G`)** saturated **5 Gbps full-duplex NICs** (`4.24–4.91 Gbps` RX and `4.06–5.10 Gbps` TX per EN) to sustain **`476.5 MB/s` Produce + `476.4 MB/s` Live Consume (`952.9 MB/s` logical Kafka I/O)** at **`40–50%` average CPU** — yielding **`~30 MB/s` of `RF = 3` S3 Produce + Consume per data-plane vCPU** with `lake-broker` holding `28–68 MiB` RSS and `mgr.cloud` at **`2.2%` CPU** (`stream-manager` `17.1 MiB` RSS, `0` SM errors).
 - Even at `~475 MB/s`, compute stays around **`~$700–$950/month`** on-demand (compared to `~$4.2k–$12k/month` for equivalent managed Kafka broker fleets), and drops to `~$400–$550/month` on 1-year reserved or spot instances using `IsolateMode::Panic` + `SIGTERM` S3 drain.
 - **Elastic memory footprint for skewed topics:** With `cache_extents = 4`, `max_extent_capacity = 64 MiB`, and `flushed_cache_ttl_secs = 30`, 50 idle partitions consumed negligible RSS alongside 20 hot partitions (`4.8–5.8 GiB` peak RSS across 75 replicas/EN, reclaiming down to **`49–366 MiB`** once idle).
 
@@ -79,6 +79,6 @@ Anchored to the compact `1.5 Gbps` un-overloaded 30-minute benchmark ([Section 1
 
 ## 5. Related Documents
 
-- [docs/testing/profiling.md](testing/profiling.md) — Measured 3-host LAN and 6-host Tencent Cloud VPC + COS benchmark data backing these estimates (Sections 10.1 & 10.3)
+- [docs/testing/profiling-kafka-throughput.md](testing/profiling-kafka-throughput.md) — Measured 3-host LAN and 6-host Tencent Cloud VPC + COS benchmark data backing these estimates (Sections 10.1 & 10.3)
 - [docs/design.md](design.md) — Replicated volatile RAM + S3 v4 SST architecture
 - [docs/arch-comparison.md](arch-comparison.md) — Architectural trade-offs vs. WAS, Alibaba Pangu 2.0, and Facebook Tectonic

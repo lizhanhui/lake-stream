@@ -2,7 +2,7 @@
 
 **Complete · 2026-12-26 UTC+8 · `v0.30.0`.** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
 
-[Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling.md)
+[Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling-kafka-throughput.md)
 
 ## 1. Test Topologies
 

@@ -204,7 +204,7 @@ Measured across **2-node** and **3-node** Linux clusters (`Intel Xeon Platinum 8
 | **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **2** | **`120,297`** | **`469.9 MB/s`** | — | `1.5–2.6 ms` / `5.6–6.6 ms` | `451` (32 MiB) |
 | **9-stream (`3 + 3 + 3` primaries)** | **4 KiB** | **3** | **`106,940`** | **`417.7 MB/s`** (`1.25 GB/s` repl.) | — | `2.6–2.7 ms` / `8.1–9.9 ms` | `437` (32 MiB) |
 
-Key cluster-level optimizations and live failover/chaos behavior validated on this testbed (see [docs/testing/profiling.md](docs/testing/profiling.md), [docs/testing/sla.md](docs/testing/sla.md), and [docs/testing/chaos-testing.md](docs/testing/chaos-testing.md)):
+Key cluster-level optimizations and live failover/chaos behavior validated on this testbed (see [docs/testing/profiling-kafka-throughput.md](docs/testing/profiling-kafka-throughput.md), [docs/testing/sla.md](docs/testing/sla.md), and [docs/testing/chaos-testing.md](docs/testing/chaos-testing.md)):
 - **RF=3 hedged quorum advantage:** Single-stream RF=3 runs **~2× faster** at **-49% avg latency** than RF=2 (`133.8k` vs `69.1k ops/s`, `462 µs` vs `907 µs` at 1 KiB) because broadcast quorum ACKs on `Primary + fastest 1 of 2 secondaries`.
 - **Interleaved heap `SparseExtentIndex` + pool recycling + async standby pre-allocation** eliminated per-extent `mmap`/`munmap` VMAs, kept 256 MiB Primary `seal_and_create` at **`2–15 µs`**, and cut index memory by **57×–134×** (`<= 1 MiB` for 256 MiB extents).
 - **Off-lock `spawn_blocking` single-pass v4 SST encoding + zero-copy `Bytes` uploads** cut S3 encode latency **3.7×** (`~906 ms → ~246 ms`) and eliminated `300–600 ms` tail stalls.
@@ -218,7 +218,7 @@ Under RF=2 loopback pipelining, throughput is **pipeline-depth-bound** (Little's
 
 ### Kafka Protocol Benchmarks (`kafka_cluster`, `confluent-kafka`)
 
-Measured with `benches/kafka_cluster.rs` using `confluent-kafka 1.1.0` (`AdminClient`, `KafkaProducer` with `ByteArraySerializer`, `KafkaConsumer` with zero-copy `BytesDeserializer`, `acks=all`, **`0` errors / `0` reconnects** across all cases; see [docs/testing/profiling.md](docs/testing/profiling.md) Sections 6, 7, 9, and 10 for full matrices and [docs/cost-comparison.md](docs/cost-comparison.md) for cloud TCO analysis):
+Measured with `benches/kafka_cluster.rs` using `confluent-kafka 1.1.0` (`AdminClient`, `KafkaProducer` with `ByteArraySerializer`, `KafkaConsumer` with zero-copy `BytesDeserializer`, `acks=all`, **`0` errors / `0` reconnects** across all cases; see [docs/testing/profiling-kafka-throughput.md](docs/testing/profiling-kafka-throughput.md) Sections 6, 7, 9, and 10 for full matrices and [docs/cost-comparison.md](docs/cost-comparison.md) for cloud TCO analysis):
 
 | Environment | Case | Payload / `batch.size` / Codec | Produce rec/s (MB/s) | Consume rec/s (MB/s) | Produce Avg / p99 (Max) | E2E Avg / p50 / p99 |
 |---|---|---|---|---|---|---|
@@ -285,7 +285,7 @@ lake-stream/
 └── docs/                           # Design docs, plans, testing reports, and reference papers
     ├── design.md                   # Core architecture & protocol design
     ├── plan/                       # Architecture & feature design plans (incl. `partition-layer.md`, `slatedb-wal.md`)
-    ├── testing/                    # Profiling (`profiling.md`, `profiling-kv.md`), SLA, chaos-testing, and density reports
+    ├── testing/                    # Profiling (`profiling-kafka-throughput.md`, `profiling-kv.md`, `profiling-mqtt.md`), SLA, chaos-testing, and density reports
     ├── papers/                     # Reference papers (WAS, Pangu 2.0, Tectonic, Tail at Scale)
     └── archive/                    # Historical design notes & issue audits
 ```
@@ -461,4 +461,4 @@ Unless required by applicable law or agreed to in writing, software distributed 
 - [Facebook's Tectonic Filesystem: Efficiency from Exascale](https://www.usenix.org/conference/fast21/presentation/pan) ([PDF](docs/papers/fast21-pan.pdf)) -- USENIX FAST '21
 - [The Tail at Scale](https://cacm.acm.org/magazines/2013/2/160173-the-tail-at-scale/fulltext) ([PDF](docs/papers/TheTailAtScale.pdf)) -- CACM 2013
 - Linux memory reclaim & latency notes: [memory-direct-reclaim-latency.pdf](docs/papers/memory-direct-reclaim-latency.pdf), [memory-reclaim.pdf](docs/papers/memory-reclaim.pdf)
-- Architecture & evaluation docs: [docs/design.md](docs/design.md), [docs/plan/partition-layer.md](docs/plan/partition-layer.md), [docs/arch-comparison.md](docs/arch-comparison.md), [docs/testing/profiling.md](docs/testing/profiling.md), [docs/testing/profiling-kv.md](docs/testing/profiling-kv.md), [docs/testing/sla.md](docs/testing/sla.md), [docs/testing/chaos-testing.md](docs/testing/chaos-testing.md), [docs/testing/stream-density.md](docs/testing/stream-density.md)
+- Architecture & evaluation docs: [docs/design.md](docs/design.md), [docs/plan/partition-layer.md](docs/plan/partition-layer.md), [docs/arch-comparison.md](docs/arch-comparison.md), [docs/testing/profiling-kafka-throughput.md](docs/testing/profiling-kafka-throughput.md), [docs/testing/profiling-kv.md](docs/testing/profiling-kv.md), [docs/testing/profiling-mqtt.md](docs/testing/profiling-mqtt.md), [docs/testing/sla.md](docs/testing/sla.md), [docs/testing/chaos-testing.md](docs/testing/chaos-testing.md), [docs/testing/stream-density.md](docs/testing/stream-density.md)
