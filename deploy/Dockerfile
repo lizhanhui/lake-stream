@@ -53,7 +53,8 @@ RUN mkdir -p /out \
     && cp /build/target/release/lake-broker /out/lake-broker \
     && if [ "${BUILD_BENCHMARK}" = "true" ]; then \
         cargo build --release --locked --bench pipeline_append_cluster \
-        && bench_bin="$(find /build/target/release/deps -maxdepth 1 -type f -executable -name 'pipeline_append_cluster-*' | head -n 1)" \
+        && bench_bin="$(find /build/target/release -type f -executable -name 'pipeline_append_cluster-*' ! -name '*.d' | head -n 1)" \
+        && test -n "${bench_bin}" \
         && cp "${bench_bin}" /out/pipeline_append_cluster; \
        fi
 
