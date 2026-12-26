@@ -2,7 +2,7 @@
 
 **Complete · 2026-12-26 UTC+8 · `v0.30.0`.** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
 
-[Zero-SQL MQTT plan](../plan/mqtt-zero-sql-broker-kv.md) · [Session KV plan](../plan/mqtt-session-broker-kv.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling.md)
+[Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling.md)
 
 ## 1. Test Topologies
 
@@ -148,3 +148,64 @@ cargo run --release --locked --example mqtt_session_bench
      --duration-secs 10 \
      --will-burst 288
    ```
+
+---
+
+## Appendix A: Test Case Descriptions
+
+### 3-Host Cluster Workloads (`examples/mqtt_cluster_bench.rs`)
+
+- **B1 — 288-client Will `CONNECT` + `DISCONNECT` burst (3 hosts):**
+  Spawns 288 concurrent MQTT v5 clients evenly across `tx1`, `tx2`, and `tx3` (96/broker). Each client connects with `clean_start = true`, `session_expiry_interval = 0`, and a QoS 1 Will message (`bench/will/b1/{i}`, `delay = 0`), measures TCP connect through `CONNACK` latency, and immediately sends a normal `DISCONNECT` (`0x00`) to cancel the Will.
+  *Exercises:* High-concurrency group-commit coalescing in `PartitionStore`, atomic Will staging/arming/cancellation across `NS_WILL = 3`, `NS_SESSION = 4`, and `NS_INDEX = 6` (`b"C"`, `b"O"`, `b"W"`, `b"T"`), and zero `0x88` / deadlock behavior under bursty connection storms.
+
+- **B2a / B2b — Cross-broker QoS 1 fan-out (`tx1 -> tx2 + tx3`, 1 KiB):**
+  Subscribes two remote QoS 1 clients to `bench/b2/cross` (one on `tx2`, one on `tx3`) and publishes 300 sequential 1 KiB QoS 1 messages from `tx1`.
+  - **B2a** times publisher `PUBLISH -> PUBACK` (durable RF=3 LakeStream append + ATG/route lookup).
+  - **B2b** times end-to-end delivery from publisher `PUBLISH` until both remote subscribers on `tx2` and `tx3` receive the message and send `PUBACK`.
+  *Exercises:* LakeStream append durability vs. cross-host `BrokerMesh` live fan-out overhead (`B2b - B2a`).
+
+- **B3a / B3b — Concurrent persistent QoS 1 (`32w` / `64w`, 3 brokers, 1 KiB):**
+  Runs 32 (**B3a**) or 64 (**B3b**) concurrent persistent MQTT v5 clients (`session_expiry_interval = 3600`) spread round-robin across all 3 brokers for `10 s`. Each worker publishes 1 KiB QoS 1 messages in a closed loop (`PUBLISH -> PUBACK`) to `bench/b3/q1/w{w % 8}` and disconnects cleanly at the end.
+  *Exercises:* Sustained multi-host LakeStream RF=3 write throughput and latency scaling under concurrent persistent publisher load.
+
+- **B3c / B3d — Concurrent persistent QoS 2 (`16w` / `32w`, 3 brokers, 1 KiB):**
+  Same topology as B3a/B3b with 16 (**B3c**) or 32 (**B3d**) persistent workers executing the full 4-way MQTT QoS 2 handshake (`PUBLISH -> PUBREC -> PUBREL -> PUBCOMP`) for `10 s` on `bench/b3/q2/w{w % 8}`.
+  *Exercises:* 3-stage durable inbound QoS 2 deduplication markers (`I` rows) in `NS_SESSION = 4` combined with LakeStream append durability across 3 hosts.
+
+- **B4a — Cross-broker Retained `PUBLISH` (`16w`, 1 KiB):**
+  16 concurrent publishers across all 3 brokers publish 1 KiB QoS 1 retained messages (`retain = true`) for `8 s`, alternating across 64 `factory/line-{0..3}/t-{00..15}` and 64 `sensors/line-{0..3}/t-{00..15}` topics (`128` distinct retained keys total).
+  *Exercises:* Multi-broker concurrent retained writes, durable intent/generation guarding, and group commit on `NS_NORMAL = 1`.
+
+- **B4b — Wildcard Retained `SUBSCRIBE` `factory/#` (`64 × 1 KiB`):**
+  Immediately after B4a, a client on `tx2` issues 50 sequential `SUBSCRIBE` requests for `factory/#` (`retain_handling = 0`), timing each `SUBSCRIBE -> SUBACK + all 64 retained PUBLISH deliveries`.
+  *Exercises:* Multi-range ordered KV `Scan` across `NS_NORMAL = 1` (potentially spanning multiple PartitionServers) and streaming wildcard retained snapshot delivery.
+
+- **B5 — `$share/workers/bench/b5/#` 6-consumer QoS 1 balanced delivery (`NS_SHARE_CURSOR = 5`):**
+  Connects 6 QoS 1 consumers (2 per broker across `tx1`, `tx2`, `tx3`) subscribed to `$share/workers/bench/b5/#`, then publishes 600 sequential 1 KiB QoS 1 messages from `tx1` across `bench/b5/job-{0..15}`. Measures publish-to-`PUBACK` latency and verifies total delivery count and per-consumer balance.
+  *Exercises:* Shared-subscription routing across brokers (`BrokerMesh::SharedDeliver`) and monotonic per-group cursor persistence in `NS_SHARE_CURSOR = 5`.
+
+- **B6a — O(1) Clean Start `tx1 -> tx2` (1,000 old subscriptions):**
+  Connects persistent client `b6-clean-1k` (`session_expiry_interval = 3600`) on `tx1` and subscribes to 1,000 durable filters (`bench/b6/f/0000`..`0999` in 10 batches of 100). Then reconnects the same `ClientID` on `tx2` with `clean_start = true` and times `CONNECT -> CONNACK` (asserting `session_present = false`).
+  *Exercises:* Cross-broker live session eviction over `BrokerMesh`, **O(1)** generation swap + purge tombstone write in `NS_SESSION = 4`, and asynchronous background deletion of all 1,000 orphaned generation rows via `NS_INDEX = 6` (`b"G"`/`b"P"`), verified via `lake_broker_mqtt_session_purge_rows_deleted_total == 1000`.
+
+- **B6b — Persistent `SUB` + `UNSUB` churn (`tx2`, zero SQL):**
+  On the persistent session established in B6a on `tx2`, executes 100 sequential `SUBSCRIBE -> SUBACK -> UNSUBSCRIBE -> UNSUBACK` pairs for `bench/b6/churn/{1..100}`.
+  *Exercises:* Durable subscription insert/delete mutations (`S` rows) in `NS_SESSION = 4` plus tier-2 route updates without any `broker_mqtt_*` SQL tables.
+
+- **B6c — Hot `ClientID` 3-broker takeover storm (60 steps):**
+  Repeatedly reconnects a single persistent `ClientID` (`b6-hot-3host`, `clean_start = false`, `session_expiry_interval = 3600`) in round-robin order `tx1 -> tx2 -> tx3 -> tx1 -> ...` for 60 consecutive takeovers, dropping the previous TCP connection only *after* the new broker returns `CONNACK`.
+  *Exercises:* `SessionRoot` epoch/CAS fencing in `NS_SESSION = 4`, cross-broker `SessionTakeover` eviction, and concurrent `NS_INDEX = 6` pointer synchronization (`sync_session_index` / `reconcile_session_index_from_kv`) under contention.
+
+- **B7 — 768 KiB chunked outbound QoS 1 inflight cross-broker redelivery (`tx3 -> tx1 -> tx2`):**
+  Subscribes persistent client `b7-big-sub` (`session_expiry_interval = 3600`) on `tx1` to `bench/b7/768kib`, publishes a single **768 KiB** QoS 1 message from `tx3` (exceeding `INFLIGHT_CHUNK_BYTES = 512 KiB` while fitting within `JournalS3`'s 1 MiB single-record journal cap), reads the initial delivery on `tx1` *without* sending `PUBACK`, abruptly drops `tx1`'s TCP socket, and reconnects `b7-big-sub` with `clean_start = false` on `tx2`. Verifies `session_present = true`, `dup = true`, and exact 768 KiB payload integrity on redelivery + `PUBACK`.
+  *Exercises:* Cross-broker large-message persistence, unacked outbound QoS 1 inflight storage/rehydration in `NS_SESSION = 4`, and crash-style disconnect redelivery on a different broker.
+
+### Single-Host Loopback Companion Workloads (`examples/mqtt_session_bench.rs`)
+
+- **W1:** 128-client concurrent Will `CONNECT` + `DISCONNECT` burst across 2 local brokers (loopback counterpart of B1).
+- **W2a / W2b:** Single-client persistent QoS 1 pipelined publish (**W2a**) and sequential QoS 2 4-way handshake (**W2b**) with 1 KiB payloads (loopback counterparts of B3).
+- **W3a / W3b:** O(1) `Clean Start` over 1,000 old subscriptions (**W3a**) and 100 persistent `SUB` + `UNSUB` pairs (**W3b**) across 2 local brokers (loopback counterparts of B6a/B6b).
+- **W4:** Hot `ClientID` rapid cross-broker takeover storm across 2 local brokers (loopback counterpart of B6c).
+- **W5:** 4 MiB chunked outbound QoS 1 inflight (`8 × 512 KiB` `K` chunk rows in `NS_SESSION = 4`) cross-broker disconnect and redelivery (larger-payload loopback counterpart of B7, exceeding `JournalS3`'s 1 MiB extent-node journal limit by writing via chunked KV inflight paths).
+

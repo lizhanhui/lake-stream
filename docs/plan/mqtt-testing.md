@@ -6,11 +6,11 @@ Validate `components/protocol-mqtt` and `lake-broker` against both an independen
 
 ## Will qualification and cutover
 
-This is a **fresh-schema, coordinated cutover**, not a rolling upgrade. The earlier
-[SQL design](mqtt-metadata.md) describes the old writer. See the [partition layout](partition-layer.md)
-and [broker configuration](../../conf/lake-broker.toml) for the new writer. The
-[qualification notes](../testing/mqtt-will-qualification.md) cover the measured costs
-and the remaining test gaps.
+This is a **fresh-schema, coordinated cutover**, not a rolling upgrade. See the
+[zero-SQL MQTT metadata architecture](mqtt-metadata.md), [partition layout](partition-layer.md),
+and [broker configuration](../../conf/lake-broker.toml) for the current writer. The
+[qualification notes](../testing/mqtt-will-qualification.md) and
+[3-host MQTT benchmarks](../testing/profiling-mqtt.md) cover measured costs and qualification gates.
 
 ### Test prerequisites
 
@@ -57,39 +57,40 @@ describe earlier CI runs, not a pass for the new writer.
 - Set latency, recovery-throughput and storage budgets **before** comparison. Use the same
   broker counts, payload sizes, retained ratios and offered load on the old and new writers.
   Report CONNECT/close p50/p95/p99, original deadline to first attempt, completions, backlog,
-  memory, SQL contention and KV writes/receipts. Include a disconnect burst, a hot ClientID,
+  memory, KV contention and KV writes/receipts. Include a disconnect burst, a hot ClientID,
   slow retained operations and a controller restart. Do not substitute subscriber arrival for
-  first attempt. See [KV profiling](../testing/profiling-kv.md).
+  first attempt. See [KV profiling](../testing/profiling-kv.md) and
+  [MQTT profiling](../testing/profiling-mqtt.md).
 
 ### Operator checklist
 
 1. Fence new admission. Drain connections and unfinished work **on the old binaries** with
-   their controller still running. On the primary, both counts below must be zero. Also
+   their controller still running. When upgrading from a legacy pre-M6 SQL schema, confirm on
+   the primary that zero connected sessions and zero pending Wills remain before stopping old
+   writers (if upgrading from a zero-SQL `NS 1..=6` cluster, verify via Prometheus that
+   `lake_broker_mqtt_will_work == 0` and `lake_broker_mqtt_session_purge_backlog == 0`). Also
    reconcile pending QoS exchanges and persistent sessions. If any session, retained history
    or outstanding work must survive a reset, stop: preservation needs a separate procedure.
 
-   ```sql
-   SELECT COUNT(*) AS connected FROM broker_mqtt_session WHERE connected = 1;
-   SELECT COUNT(*) AS old_wills FROM broker_mqtt_will;
-   ```
-
-2. Stop all old writers. Bootstrap a fresh V1 schema and fresh MQTT object storage; there
-   is no SQL migration, backfill, or mixed-version SQL/mesh protocol. Upgrade **all** registry
-   writers together, including Kafka-only and redirect-only brokers. V1 now records the first
-   confirmed owner loss in `broker_incarnation_death(broker_id, incarnation_id, died_at_ms)`,
-   including incarnation replacement. Older writers can replace a broker without recording
-   the death time. Do not reuse an old retained table without generation guards. `r` values
-   and persistent `v` guards share a topic group; guard storage scales with distinct topics,
-   including deleted topics.
+2. Stop all old writers. Bootstrap a fresh V1 schema (containing zero `broker_mqtt_*` tables)
+   and fresh MQTT object storage; there is no SQL migration, backfill, or mixed-version
+   SQL/mesh protocol. Upgrade **all** registry writers together, including Kafka-only and
+   redirect-only brokers. V1 records the first confirmed owner loss in
+   `broker_incarnation_death(broker_id, incarnation_id, died_at_ms)`, including incarnation
+   replacement. Older writers can replace a broker without recording the death time. Do not
+   reuse an old retained table without generation guards. `r` values and persistent `v` guards
+   share a topic group; guard storage scales with distinct topics, including deleted topics.
 3. Provision exactly one [KV backend](../../components/broker-kv/README.md). Use `[partition]`
    for a cluster and `[local_kv]` only for one externally isolated broker. Verify matching
    cluster identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and
-   complete coverage of namespaces 1/2 (ordinary and `$` retained topics) and 3 (Wills) on
-   **every serving broker**. Even with `mqtt_retain_available = false`, a broker must finish
-   retained Wills accepted by other brokers. A namespace-3-only range is insufficient. Verify
-   actual routes are serving, not merely assigned. Keep the same table on restart. A
-   redirect-only listener may omit KV; keep at least one MQTT broker serving with KV to run
-   recovery.
+   complete uninterrupted coverage of **all 6 namespaces `NS 1..=6`** (`covers_mqtt_objects`:
+   `NS_NORMAL = 1`, `NS_SYSTEM = 2`, `NS_WILL = 3`, `NS_SESSION = 4`, `NS_SHARE_CURSOR = 5`,
+   `NS_INDEX = 6`) on **every serving broker**. Even with `mqtt_retain_available = false`, a
+   broker must finish retained Wills accepted by other brokers. Verify actual routes are
+   serving, not merely assigned. Keep the same table on restart. Configure
+   `HostConfig::concurrency >= 512` on Partition Servers hosting `NS_SESSION` / `NS_INDEX` for
+   bursty Will/session traffic. A redirect-only listener may omit KV; keep at least one MQTT
+   broker serving with KV to run recovery.
 
    A serving MQTT controller checks work every 250 ms and owners every second. Other serving
    MQTT brokers with KV stagger work checks at one second and owner checks at two seconds,
@@ -98,20 +99,20 @@ describe earlier CI runs, not a pass for the new writer.
    **not** delivery deadlines; backlog, retry delays, fencing and storage latency add time.
    Exercise a non-serving controller and a backlog beyond a page before enabling traffic.
 4. Before reopening admission, confirm startup refusal without KV, successful Will CONNECT,
-   normal cancellation, abrupt close, delayed publication and cleanup. Inspect the primary:
+   normal cancellation, abrupt close, delayed publication and cleanup. Inspect the broker
+   Prometheus `/metrics` endpoint (`:9812/metrics`) rather than MySQL (there are zero
+   `broker_mqtt_*` SQL tables):
 
-   ```sql
-   SELECT state, COUNT(*) AS jobs, MIN(due_at_ms) AS oldest_deadline_ms,
-          MIN(next_wake_ms) AS next_wake_ms, MAX(retry_count) AS most_retries
-   FROM broker_mqtt_will_work GROUP BY state;
-   SELECT COUNT(*) AS attached FROM broker_mqtt_session WHERE active_will_id IS NOT NULL;
-   ```
+   - `lake_broker_mqtt_will_work{state="staging|armed|waiting|ready|cleanup"}` — sampled KV
+     `NS_INDEX` counts per state (`0` staging, `1` armed, `2` waiting, `3` ready, `4` cleanup;
+     shared view across brokers, do not sum across pods).
+   - `lake_broker_mqtt_session_purge_backlog`, `lake_broker_mqtt_session_corrupt_records_total`,
+     `lake_broker_mqtt_session_epoch_mismatches_total`, `lake_broker_mqtt_session_unknown_outcomes_total`.
 
-   States are `0` staging, `1` armed, `2` waiting, `3` ready and `4` cleanup. While serving,
-   monitor overdue age, retries, missing bodies, claim conflicts and cleanup backlog. A KV
-   outage must reject new Will-bearing connections before takeover, not fall back to SQL.
-   Investigate owner fencing and storage health before intervention. For an orphan, check
-   the exact broker ID and incarnation: recovery uses the first confirmed death, not the
+   While serving, monitor overdue age, retries, missing bodies, claim conflicts and cleanup
+   backlog. A KV outage must reject new Will-bearing connections before takeover, not fall back
+   to SQL. Investigate owner fencing and storage health before intervention. For an orphan,
+   check the exact broker ID and incarnation: recovery uses the first confirmed death, not the
    time of a later sweep. Failure detection can lag a network break. A process lost before
    durably recording a normal DISCONNECT may leave an armed Will. Dispatch retries do not
    guarantee QoS 0 delivery.

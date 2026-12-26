@@ -1,6 +1,19 @@
 # Unified Multi-Protocol Stream Platform on LakeStream: Stateless MQTT Design
 
-> **Update:** The external `KvStore` / TiKV tier originally proposed in Section 5 below has been removed and unified onto typed MySQL / OceanBase tables (`broker_mqtt_*` and `broker_sub_route`) inside `broker-core`'s shared metadata pool; see [`mqtt-metadata.md`](mqtt-metadata.md) for the current schema and `MqttStateStore` design.
+> **Architecture update (current zero-SQL `protocol-mqtt` implementation):**
+> The external TiKV `KvStore` tier originally proposed in Section 5 below (and the intermediate
+> `broker_mqtt_*` MySQL tables) have both been superseded by LakeStream's internal WAS-style
+> partition KV layer (`broker-kv` + embedded `partition-server` + SlateDB + LakeStream WAL).
+> **`protocol-mqtt` has zero `sqlx` dependency and zero `broker_mqtt_*` MySQL tables**: all MQTT
+> state lives in `broker-kv` across `NS 1..=6` (`NS_NORMAL = 1`, `NS_SYSTEM = 2` Retained;
+> `NS_WILL = 3` Will bodies/progress; `NS_SESSION = 4` sessions, subscriptions, cursors, floors,
+> chunked inflight, QoS 2 markers, and Will decisions; `NS_SHARE_CURSOR = 5` `$share` cursors;
+> `NS_INDEX = 6` secondary discovery & wake queues). `broker-core` MySQL/OceanBase retains only
+> cluster membership (`broker_node`, `broker_incarnation_death`), topic catalog/bindings/ATG,
+> Kafka consumer groups, and tier-2 route tables (`broker_sub_route`, `broker_shared_sub_route`).
+> See [`mqtt-metadata.md`](mqtt-metadata.md), [`partition-layer.md`](partition-layer.md), and
+> [`../testing/profiling-mqtt.md`](../testing/profiling-mqtt.md) for the authoritative storage
+> design and 3-host benchmarks.
 
 ## 1. Motivation, Goals & Architectural Vision
 

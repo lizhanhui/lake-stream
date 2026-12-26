@@ -1,5 +1,13 @@
 # Full OASIS MQTT v3.1.1 & v5.0 Spec Parity (`unified-broker-mqtt-2`)
 
+> **Storage update:** All MQTT protocol metadata (`broker_mqtt_will`, `broker_mqtt_inflight`,
+> sessions, subscriptions, cursors, retained messages, `$share` cursors, and discovery indexes)
+> was subsequently migrated out of MySQL into `broker-kv` (`NS 1..=6`; zero `broker_mqtt_*` SQL
+> tables remain and `sqlx` was removed from `protocol-mqtt`). Only `broker_shared_sub_route`
+> remains in `broker-core`'s MySQL schema (`V1__broker_initial_schema.sql`). See
+> [`mqtt-metadata.md`](mqtt-metadata.md) for the current KV codecs preserving
+> the exact v5 properties (`message_expiry_secs`, `PublishProperties`, `sub_ids`) added here.
+
 ## Goal
 
 Close every normative compliance violation, partial-support gap, and missing feature identified by auditing `components/protocol-mqtt` and `components/broker-core` against the official [OASIS MQTT v5.0](https://docs.oasis-open.org/mqtt/mqtt/v5.0/mqtt-v5.0.html) and [OASIS MQTT v3.1.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html) specifications.
@@ -18,7 +26,7 @@ flowchart LR
         Codec["Strict v3.1.1 / v5.0 Codec\n(varint, duplicate props, AUTH, MaxPacketSize)"]
         Session["Generic serve_mqtt_stream\n(Flow Control, Aliases, AUTH, Policy, Redirection)"]
         Sys["SysTopicPublisher\n($SYS/broker/*)"]
-        Store["MqttStateStore\n(SQL: inflight metadata, will expiry_secs)"]
+        Store["MqttStateStore\n(broker-kv NS 1..=6: sessions, inflight metadata, Wills, indexes)"]
     end
 
     subgraph core [broker-core]

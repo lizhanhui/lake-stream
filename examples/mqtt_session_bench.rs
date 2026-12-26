@@ -2,7 +2,7 @@
 //!
 //! Spins up an isolated 2-broker cluster (StreamManager + 2 JournalS3 ExtentNodes +
 //! single-voter Raft PartitionManager + 4 ranges covering NS 1..=6 across 2 brokers)
-//! and measures W1–W5 from `docs/plan/mqtt-session-broker-kv.md` / `mqtt-zero-sql-broker-kv.md`:
+//! and measures W1–W5 for the zero-SQL MQTT metadata layer (`docs/plan/mqtt-metadata.md`):
 //! - **W1:** Concurrent Will `CONNECT` + immediate `DISCONNECT` burst (0 `0x88` rejections, 0 SQL deadlocks)
 //! - **W2:** Sustained QoS 1 & QoS 2 publish/ACK (`NS_SESSION` inflight/QoS 2/cursors, 0 SQL hot-path QPS)
 //! - **W3:** `SUBSCRIBE`/`UNSUBSCRIBE` churn + 1,000-sub O(1) `Clean Start` takeover & background purge
