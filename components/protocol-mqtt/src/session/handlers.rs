@@ -331,7 +331,7 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                             Err(e) => warn!("mqtt QoS 0 retained publish failed: {e}"),
                         }
                     } else if state
-                        .qos0_tx
+                        .ensure_qos0_tx(rt)
                         .send(Qos0ForwardJob {
                             topic: p.topic,
                             payload: p.payload,
@@ -1341,7 +1341,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
     // Stream multi-item / multi-page wildcard retained scans through the bounded per-connection
     // retained worker with end-to-end backpressure.
     for job in retained_stream_jobs {
-        if state.retained_jobs_tx.send(job).await.is_err() {
+        if state.ensure_retained_jobs_tx().send(job).await.is_err() {
             return Ok(InboundAction::CloseAbrupt);
         }
     }
@@ -1436,13 +1436,41 @@ pub(super) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         return Ok(());
     }
 
+    let retain_flag = delivery.retain_as_published && delivery.meta.retain;
+
+    // Fast path for high-fanout QoS 0 broadcasts: write the shared pre-encoded MQTT v5 PUBLISH
+    // frame directly with zero per-subscriber encoding or BytesMut allocation.
+    if let Some(raw) = delivery.preencoded_v5_qos0.as_ref()
+        && state.version == ProtocolVersion::V5
+        && delivery.granted_qos == QoS::AtMostOnce
+        && !retain_flag
+        && delivery.sub_ids.is_empty()
+        && state.outbound_topic_aliases.is_none()
+        && state.request_problem_information
+    {
+        if state
+            .peer_max_packet_size
+            .is_some_and(|max| raw.len() > max as usize)
+        {
+            if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+                record_cursor_advance(rt, state, sid, off + 1).await;
+            }
+            return Ok(());
+        }
+        use tokio::io::AsyncWriteExt;
+        writer.write_all(raw).await?;
+        writer.flush().await?;
+        if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+            record_cursor_advance(rt, state, sid, off + 1).await;
+        }
+        return Ok(());
+    }
+
     let now_ms = unix_now_ms();
     let Some(mut props) = PublishProperties::from_record_metadata(&delivery.meta, now_ms) else {
         return Ok(());
     };
     props.subscription_identifiers = delivery.sub_ids.clone();
-
-    let retain_flag = delivery.retain_as_published && delivery.meta.retain;
 
     // Outbound Server-to-Client Topic Alias resolution (§3.3.2.3.4): prepare before send and
     // commit ONLY if the packet is actually sent (not discarded by Maximum Packet Size).

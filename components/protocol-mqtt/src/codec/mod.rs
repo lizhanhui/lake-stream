@@ -477,7 +477,7 @@ impl MqttFrameReader {
 
     pub fn with_strict_unicode(max_packet_bytes: usize, reject_disallowed_unicode: bool) -> Self {
         Self {
-            buf: BytesMut::with_capacity(4096),
+            buf: BytesMut::with_capacity(256),
             max_packet_bytes: max_packet_bytes.max(128),
             reject_disallowed_unicode,
             partial_started_at: None,
@@ -498,6 +498,9 @@ impl MqttFrameReader {
         reader: &mut R,
     ) -> std::io::Result<usize> {
         let was_empty = self.buf.is_empty();
+        if self.buf.capacity() - self.buf.len() < 128 {
+            self.buf.reserve(if was_empty { 256 } else { 4096 });
+        }
         let n = reader.read_buf(&mut self.buf).await?;
         if was_empty && n > 0 {
             self.partial_started_at = Some(Instant::now());
@@ -535,6 +538,9 @@ impl MqttFrameReader {
         let frame = self.buf.split_to(total_len).freeze();
         if self.buf.is_empty() {
             self.partial_started_at = None;
+            if self.buf.capacity() > 4096 {
+                self.buf = BytesMut::with_capacity(256);
+            }
         } else {
             self.partial_started_at = Some(Instant::now());
         }

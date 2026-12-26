@@ -551,6 +551,7 @@ mod tests {
             stream_origin: Some((StreamId(1), offset)),
             share_group: None,
             publisher_client_id: None,
+            preencoded_v5_qos0: None,
         }
     }
 

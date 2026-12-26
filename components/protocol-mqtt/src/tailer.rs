@@ -469,6 +469,7 @@ pub async fn replay_stream_for_session(
                         stream_origin: Some((stream_id, abs_offset)),
                         share_group: None,
                         publisher_client_id: pub_cid,
+                        preencoded_v5_qos0: None,
                     };
                     if tx.send(delivery).await.is_err() {
                         return cursor;

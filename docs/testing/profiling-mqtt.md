@@ -144,6 +144,28 @@ emqtt_bench conn -h 172.17.0.9,172.17.0.15,172.17.0.4,172.17.0.5,172.17.0.3 \
 | `en4.cloud` | 40,075 | 3.17 GiB (`3,322,556 KiB`) | ~83.0 KiB | 441% (55%) |
 | `en5.cloud` | 40,075 | 3.09 GiB (`3,244,844 KiB`) | ~81.1 KiB | 421% (53%) |
 
+### Optimization Pass Impact (Before vs. After on 6-Host Tencent Cloud VPC + COS, RF=3 `S3`)
+
+Five targeted bottlenecks identified from the initial cloud profile were implemented and re-measured on the identical 6-host cluster:
+1. **Idle connection CPU storm (`session.rs`, `cluster.rs`):** Guarded 100 ms `cursor_tick` behind `if !state.pending_cursors.is_empty()` (eliminating `400k` wakeups/s/broker at 40k idle conns), replaced per-connection `wait_for_fence` timers with 1 shared `BrokerRegistry::subscribe_fenced()` watch channel, and relaxed `next_owner_check` to `30 s + jitter`.
+2. **Zero-MySQL normal `CONNECT` & fewer KV RTTs (`cluster.rs`, `index_store.rs`, `store/sessions.rs`):** Fast-pathed self-incarnation liveness via `BrokerRegistry::is_registered_alive()` and skipped `get(b"C")` via direct `Condition::Absent` put on brand-new ClientIDs.
+3. **Lazy per-connection workers & lean idle buffers (`session.rs`, `codec/mod.rs`):** Lazily spawned `qos0_worker` and `retained_worker` on first use (removing `400,000` idle Tokio tasks at 200k clients) and shrunk idle `MqttFrameReader` buffer to `256 B`.
+4. **SlateDB Moka cache + LZ4 + compactor tuning (`slatedb-wal/Cargo.toml`, `partition-server/src/storage.rs`):** Enabled SlateDB `moka` block/meta cache + `CompressionCodec::Lz4`, raised `l0_max_ssts = 24` / `l0_max_ssts_per_key = 16`, and set `CompactorOptions::poll_interval = 1 s`.
+5. **High-fanout broadcast fast path (`sub_trie.rs`, `session/handlers.rs`):** Added zero-`HashMap` single-node `LocalSubTrie` traversal and zero-copy shared pre-encoded MQTT v5 QoS 0 `PUBLISH` wire `Bytes`.
+
+| Metric (6-Host Cloud, RF=3 `S3`) | Before | After | Improvement |
+| --- | ---: | ---: | --- |
+| **Idle CPU at 200,000 live conns** (`40k`/broker, `en1..en3`) | `369%–392%` | **`14.5%–23.3%`** (`en4/5`: `56%–76%`) | **Up to `27×` lower idle CPU** |
+| **Broker RSS at 200,000 live conns** (`40k`/broker) | `2.82–3.17 GiB` (`74–83 KiB/conn`) | **`1.59–1.89 GiB` (`41–49 KiB/conn`)** | **`-44%` RSS (`6.5 GiB` saved)** |
+| **B8: 100k `CONNECT + 2 SUB` ramp** (0 err) | `23,775 conn/s` (p99 `106.4 ms`) | **`37,285 conn/s` (p99 `38.4 ms`)** | **`+56.8%` rate, `2.77×` lower p99** |
+| **B9a: `PINGREQ` under 100k conns** (0 err) | p50 `0.30 ms` / p99 `1.80 ms` | **p50 `0.17 ms` / p99 `0.27 ms`** | **`6.7×` lower p99** |
+| **B9b: 32w QoS 1 under 100k conns** (0 err) | `48,996 ops/s` (p99 `2.35 ms`) | **`80,949 ops/s` (p99 `0.62 ms`)** | **`+65.2%` ops/s, `3.8×` lower p99** |
+| **B10a: `1 -> 100k` broadcast** (0 err) | `506,704 deliv/s` (`197.5 ms`) | **`584,837 deliv/s` (`171.8 ms`)** | **`+15.4%` fan-out throughput** |
+| **B1: 500-client Will burst** | `366/500` (`627/s`, 134 err) | **`500/500` (`5,019/s`, `0` err)** | **`8.0×` faster, `0` errors** |
+| **B3d: 32w Persistent QoS 2** | `2,525 ops/s` (27 err, max `4,444 ms`) | **`6,712 ops/s` (`0` err, max `13.4 ms`)** | **`2.66×` ops/s, `332×` lower max** |
+| **B4b: Wildcard Retained `factory/#` (after 105k COS writes)** | `0.8 ops/s` (p50 `1,288 ms`) | **`214.2 ops/s` (p50 `4.51 ms`, p99 `7.04 ms`)** | **`268×` faster, `286×` lower p50** |
+| **KV `profile_put` / `profile_rw` (64w, 10 s COS)** | `30.8k` / `71.5k ops/s` (max `3.59 s`) | **`74.7k` / `175.1k ops/s` (max `10.0 ms`)** | **`2.42×–2.45×` ops/s, `359×` lower max** |
+
 ---
 
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
