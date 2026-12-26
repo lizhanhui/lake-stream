@@ -13,12 +13,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use broker_core::errors::{BrokerError, DatabaseSnafu};
+use broker_core::errors::BrokerError;
 use broker_kv::{Cursor, Key, PageLimit, Query, Scan, TableId};
 use bytes::Bytes;
 use log::{info, warn};
-use snafu::ResultExt;
-use sqlx::{MySql, QueryBuilder};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
@@ -679,7 +677,7 @@ impl WillCoordinator {
         // recovers immediately upon confirmed death without waiting 30 s!
         let staging = self
             .store
-            .list_staging_wills_by_owner(broker, incarnation, None, PAGE)
+            .list_staging_wills_by_owner(broker, incarnation, PAGE)
             .await?;
         let now = if staging.is_empty() {
             0
@@ -735,31 +733,28 @@ impl WillCoordinator {
         let mut schedule = Schedule::new(Cadence::METRICS);
         loop {
             schedule.wait(&self).await;
-            if let Err(e) = broker_core::cluster::gc_incarnation_deaths(&self.ctx.store).await {
+            let active_owners: HashSet<(i32, u64)> = self
+                .store
+                .list_connected_owners(None, 1024)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            if let Err(e) =
+                broker_core::cluster::gc_incarnation_deaths_except(&self.ctx.store, &active_owners)
+                    .await
+            {
                 warn!("failed to collect old broker death records: {e}");
             }
-            let mut counts = [0_u64; 5];
-            let mut overdue = 0;
-            let rows = sqlx::query_as::<_, (u8, u64, Option<u64>)>(
-                "SELECT state, CAST(COUNT(*) AS UNSIGNED), MIN(due_at_ms)
-                     FROM broker_mqtt_will_work GROUP BY state",
-            )
-            .fetch_all(self.store.pool())
-            .await;
-            let (Ok(rows), Ok(now)) = (rows, self.store.will_now_ms().await) else {
+            let Ok(now) = self.store.will_now_ms().await else {
+                warn!("failed to sample MQTT Will clock");
+                continue;
+            };
+            let Ok((counts, overdue)) = self.store.index_store().sample_will_backlog(now).await
+            else {
                 warn!("failed to sample MQTT Will backlog");
                 continue;
             };
-            for (state, count, due) in rows {
-                if let Some(slot) = counts.get_mut(usize::from(state)) {
-                    *slot = count;
-                }
-                if (state == WorkState::Waiting as u8 || state == WorkState::Ready as u8)
-                    && let Some(due) = due
-                {
-                    overdue = overdue.max(now.saturating_sub(due));
-                }
-            }
             for (gauge, count) in metrics.mqtt_will_work.iter().zip(counts) {
                 gauge.store(count, Ordering::Relaxed);
             }
@@ -1019,27 +1014,10 @@ impl WillCoordinator {
         if candidates.is_empty() {
             return Ok(());
         }
-        // One batched primary-key lookup for a healthy page, not a round
-        // trip per row. Every stage reserves its never-reused UUID first.
-        let mut query = QueryBuilder::<MySql>::new(
-            "SELECT will_id FROM broker_mqtt_will_work WHERE will_id IN (",
-        );
-        let mut ids = query.separated(", ");
-        for (_, id) in &candidates {
-            ids.push_bind(id.as_bytes().as_slice());
-        }
-        ids.push_unseparated(")");
-        let known: HashSet<Vec<u8>> = query
-            .build_query_scalar::<Vec<u8>>()
-            .persistent(false)
-            .fetch_all(self.store.pool())
-            .await
-            .context(DatabaseSnafu {
-                message: "check MQTT Will audit candidates",
-            })?
-            .into_iter()
-            .collect();
-        candidates.retain(|(_, id)| !known.contains(id.as_bytes().as_slice()));
+        // One batched primary-key multi_get against NS_INDEX `b"W"` (zero SQL).
+        let ids: Vec<Uuid> = candidates.iter().map(|(_, id)| *id).collect();
+        let known = self.store.index_store().existing_will_ids(&ids).await?;
+        candidates.retain(|(_, id)| !known.contains(id));
         if candidates.is_empty() {
             return Ok(());
         }

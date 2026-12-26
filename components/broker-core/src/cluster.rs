@@ -108,9 +108,19 @@ impl BrokerRegistry {
         heartbeat_interval: Duration,
         broker_ttl: Duration,
     ) -> Result<Arc<Self>, BrokerError> {
-        // Also collect history on Kafka-only clusters without a Will sweeper.
-        if let Err(e) = gc_incarnation_deaths(&store).await {
-            warn!("failed to collect old broker death records: {e}");
+        // Also collect history on pure Kafka-only clusters without an MQTT sweeper.
+        if ports.mqtt_port == 0 {
+            let has_mqtt_peers: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM broker_node WHERE mqtt_port > 0)")
+                    .fetch_one(store.pool())
+                    .await
+                    .unwrap_or(true);
+            if !has_mqtt_peers
+                && let Err(e) =
+                    gc_incarnation_deaths_except(&store, &std::collections::HashSet::new()).await
+            {
+                warn!("failed to collect old broker death records: {e}");
+            }
         }
         let incarnation_id = generate_incarnation_id();
         let started = Instant::now();
@@ -307,6 +317,38 @@ impl BrokerRegistry {
             Some(self.broker_ttl),
         )
         .await
+    }
+
+    /// Authoritative cluster wall clock (Unix milliseconds).
+    pub async fn now_ms(&self) -> Result<u64, BrokerError> {
+        cluster_now_ms(&self.store).await
+    }
+
+    /// Read confirmed death timestamp for `(broker_id, incarnation_id)` together with
+    /// the authoritative cluster clock sample.
+    pub async fn owner_death_and_now_ms(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<(Option<u64>, u64), BrokerError> {
+        owner_death_and_now(&self.store, broker_id, incarnation_id).await
+    }
+
+    /// Check whether `(broker_id, incarnation_id)` is currently registered `ALIVE` in `broker_node`.
+    pub async fn is_incarnation_alive(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<bool, BrokerError> {
+        let row: Option<(u64, u8)> =
+            sqlx::query_as("SELECT incarnation_id, state FROM broker_node WHERE broker_id = ?")
+                .bind(broker_id)
+                .fetch_optional(self.store.pool())
+                .await
+                .context(DatabaseSnafu {
+                    message: "check broker incarnation liveness",
+                })?;
+        Ok(row == Some((incarnation_id, BROKER_STATE_ALIVE)))
     }
 
     pub fn find_broker(&self, broker_id: i32) -> Option<BrokerNodeInfo> {
@@ -527,22 +569,46 @@ async fn mark_dead(
     Ok(died_at)
 }
 
-/// Once fenced, an incarnation cannot acquire new connected sessions: lease
-/// installation takes a shared lock on broker_node. Disconnected sessions
-/// already carry their own close time. Keep recent history for delayed retries.
-/// Use a non-locking discovery read to avoid locking history before sessions.
-pub async fn gc_incarnation_deaths(store: &BrokerMetadataStore) -> Result<(), BrokerError> {
+/// Authoritative cluster wall clock (Unix milliseconds) from the metadata store.
+pub async fn cluster_now_ms(store: &BrokerMetadataStore) -> Result<u64, BrokerError> {
+    sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)")
+        .fetch_one(store.pool())
+        .await
+        .context(DatabaseSnafu {
+            message: "read authoritative cluster clock",
+        })
+}
+
+/// Read confirmed incarnation death time together with the authoritative cluster clock.
+pub async fn owner_death_and_now(
+    store: &BrokerMetadataStore,
+    broker_id: i32,
+    incarnation_id: u64,
+) -> Result<(Option<u64>, u64), BrokerError> {
+    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
+        message: "begin broker death/clock read",
+    })?;
+    let death = owner_death_ms(&mut tx, broker_id, incarnation_id).await?;
+    let now: u64 =
+        sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)")
+            .fetch_one(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "read cluster clock with broker death",
+            })?;
+    let _ = tx.rollback().await;
+    Ok((death, now))
+}
+
+/// Collect expired `broker_incarnation_death` rows (> 24 h old) except any `(broker_id,
+/// incarnation_id)` still referenced by active sessions or staging Wills in `active_owners`.
+pub async fn gc_incarnation_deaths_except(
+    store: &BrokerMetadataStore,
+    active_owners: &std::collections::HashSet<(i32, u64)>,
+) -> Result<(), BrokerError> {
     let expired: Vec<(i32, u64, u64)> = sqlx::query_as(
         "SELECT d.broker_id, d.incarnation_id, d.died_at_ms FROM broker_incarnation_death d
          WHERE d.died_at_ms < CAST(UNIX_TIMESTAMP(NOW(3) - INTERVAL 1 DAY) * 1000 AS UNSIGNED)
-           AND NOT EXISTS (
-             SELECT 1 FROM broker_mqtt_session_index s
-             WHERE s.broker_id = d.broker_id AND s.incarnation_id = d.incarnation_id
-               AND s.connected = 1)
-           AND NOT EXISTS (
-             SELECT 1 FROM broker_mqtt_will_work w
-             WHERE w.state = 0 AND w.owner_broker_id = d.broker_id
-               AND w.owner_incarnation_id = d.incarnation_id)
          ORDER BY d.died_at_ms LIMIT 256",
     )
     .fetch_all(store.pool())
@@ -550,13 +616,17 @@ pub async fn gc_incarnation_deaths(store: &BrokerMetadataStore) -> Result<(), Br
     .context(DatabaseSnafu {
         message: "discover unreferenced broker deaths",
     })?;
-    if expired.is_empty() {
+    let deletable: Vec<(i32, u64, u64)> = expired
+        .into_iter()
+        .filter(|(broker, incarnation, _)| !active_owners.contains(&(*broker, *incarnation)))
+        .collect();
+    if deletable.is_empty() {
         return Ok(());
     }
     let mut delete = sqlx::QueryBuilder::<sqlx::MySql>::new(
         "DELETE FROM broker_incarnation_death WHERE (broker_id, incarnation_id, died_at_ms) IN",
     );
-    delete.push_tuples(expired, |mut row, (broker, incarnation, when)| {
+    delete.push_tuples(deletable, |mut row, (broker, incarnation, when)| {
         row.push_bind(broker).push_bind(incarnation).push_bind(when);
     });
     delete
@@ -833,33 +903,8 @@ mod tests {
             Some(replaced)
         );
 
-        // One session on the final page of an interrupted recovery keeps
-        // the death record alive, even past the history retention interval.
-        let mut insert = sqlx::QueryBuilder::<sqlx::MySql>::new(
-            "INSERT INTO broker_mqtt_session_index
-             (client_id, kv_revision, generation, session_epoch, broker_id, incarnation_id, conn_id, connected) ",
-        );
-        let gen_bytes = [1u8; 16];
-        insert.push_values(0..257, |mut row, n| {
-            row.push_bind(format!("history-{first}-{n:03}"))
-                .push_bind(1)
-                .push_bind(gen_bytes.as_slice())
-                .push_bind(1)
-                .push_bind(id)
-                .push_bind(first)
-                .push_bind(n)
-                .push_bind(1);
-        });
-        insert.build().execute(store.pool()).await.unwrap();
-        let removed = sqlx::query(
-            "DELETE FROM broker_mqtt_session_index WHERE broker_id = ? AND incarnation_id = ? LIMIT 256",
-        )
-        .bind(id)
-        .bind(first)
-        .execute(store.pool())
-        .await
-        .unwrap();
-        assert_eq!(removed.rows_affected(), 256);
+        // One active owner passed in `active_owners` keeps the death record
+        // alive, even past the history retention interval.
         assert_eq!(
             mark_dead(&store, id, first, ttl).await.unwrap(),
             Some(death)
@@ -874,20 +919,15 @@ mod tests {
         .execute(store.pool())
         .await
         .unwrap();
-        gc_incarnation_deaths(&store).await.unwrap();
+        let active = std::collections::HashSet::from([(id, first)]);
+        gc_incarnation_deaths_except(&store, &active).await.unwrap();
         let retained: Vec<u64> = sqlx::query_scalar(
             "SELECT incarnation_id FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id IN (?, ?)",
         ).bind(id).bind(first).bind(second).fetch_all(store.pool()).await.unwrap();
         assert_eq!(retained, vec![first]);
-        sqlx::query(
-            "DELETE FROM broker_mqtt_session_index WHERE broker_id = ? AND incarnation_id = ?",
-        )
-        .bind(id)
-        .bind(first)
-        .execute(store.pool())
-        .await
-        .unwrap();
-        gc_incarnation_deaths(&store).await.unwrap();
+        gc_incarnation_deaths_except(&store, &std::collections::HashSet::new())
+            .await
+            .unwrap();
         let gone: Option<u64> = sqlx::query_scalar(
             "SELECT died_at_ms FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id = ?",
         ).bind(id).bind(first).fetch_optional(store.pool()).await.unwrap();

@@ -358,7 +358,7 @@ impl InteropCluster {
                         replication_factor: 2,
                         max_in_flight: 1,
                         keepalive_ms: 5_000,
-                        concurrency: 8,
+                        concurrency: 64,
                         l0_flush_interval_secs: 300,
                         storage_class: Default::default(),
                         failure_domain: String::new(),

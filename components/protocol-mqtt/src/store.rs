@@ -1,28 +1,25 @@
-//! MQTT session, child-state, Will discovery, and fenced shared-cursor facade (`MqttStateStore`).
+//! Pure `broker-kv` MQTT state facade (`MqttStateStore`) with ZERO direct SQL / MySQL dependency.
 //!
-//! Per-ClientID session state (`SessionRoot`, `WillDecision`, `PurgeMarker`, subscriptions,
-//! cursors, filter floors, outbound QoS 1/2 inflight, inbound QoS 2 markers) lives exclusively
-//! in `broker-kv` (`NS_SESSION = 4` via [`SessionStore`]) with zero SQL hot-path queries.
-//! SQL (`BrokerMetadataStore`) holds only monotonically revision-fenced discovery indexes
-//! (`broker_mqtt_session_index`, `broker_mqtt_will_work`, `broker_mqtt_purge_work`) and
-//! deferred `broker_mqtt_share_cursor` (protected by a two-layer KV + SQL `FOR UPDATE` fence).
+//! - `NS_SESSION = 4` ([`SessionStore`]): authoritative per-ClientID session root, Will decisions,
+//!   generation purge tombstones, subscriptions, cursors, filter floors, outbound QoS 1/2 inflight
+//!   (inline & chunked), and 3-stage inbound QoS 2 markers.
+//! - `NS_SHARE_CURSOR = 5` ([`IndexStore`]): shared-subscription cursors (`$share/{group}/{filter}`).
+//! - `NS_INDEX = 6` ([`IndexStore`]): monotonically revision-fenced, self-healing KV discovery &
+//!   wake queues (connected owners, session expiry, Will work, and generation purge queues).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
-use broker_core::cluster::BROKER_STATE_ALIVE;
-use broker_core::errors::{BrokerError, DatabaseSnafu, InternalSnafu};
-use broker_core::metadata::{BrokerMetadataStore, is_retryable_mysql_lock_error};
+use broker_core::cluster::BrokerRegistry;
+use broker_core::errors::{BrokerError, InternalSnafu};
 use broker_core::metrics::BrokerMetrics;
 use broker_core::record_batch::MqttRecordMetadata;
 use bytes::Bytes;
 use common::types::StreamId;
-use snafu::ResultExt;
-use sqlx::{MySqlPool, Row};
 use uuid::Uuid;
 
+use crate::index_store::IndexStore;
 use crate::retained::RetainedIntent;
 use crate::session_store::SessionStore;
 
@@ -95,11 +92,8 @@ pub struct InflightOut {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Qos2Stage {
-    /// Initial reservation before `publish_mqtt`.
     Reserved = 0,
-    /// `publish_mqtt` committed; retained KV mutation is still pending completion.
     Published = 1,
-    /// All required effects committed; safe to acknowledge `PUBREC`.
     Completed = 2,
 }
 
@@ -113,19 +107,13 @@ pub struct InflightIn {
     pub retain_intent: Option<RetainedIntent>,
 }
 
-/// Outcome of atomic revision-fenced QoS 2 inbound reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qos2ReserveOutcome {
-    /// Fresh marker inserted at `Qos2Stage::Reserved`; caller owns this `packet_id`.
     Reserved,
-    /// Marker already exists; caller inspects `stage` & `retain_intent`
-    /// to resume an incomplete retained update or ACK a completed exchange without re-appending.
     AlreadyExists(InflightIn),
-    /// Session lease was superseded by a newer KV revision; caller must abort.
     EpochMismatch,
 }
 
-/// Outcome of revision-fenced QoS 2 inbound marker deletion (`PUBREL` / rollback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qos2DeleteOutcome {
     Deleted,
@@ -137,32 +125,32 @@ pub enum Qos2DeleteOutcome {
 #[derive(Debug, Clone)]
 pub struct NewWill {
     pub delay_secs: u32,
-    /// Relative Will Message Expiry Interval (seconds) computed from Will publish time (§3.1.3.2.4).
     pub message_expiry_secs: Option<u32>,
     pub topic: String,
     pub metadata: MqttRecordMetadata,
     pub payload: Bytes,
 }
 
-/// Shared MQTT state store composing KV [`SessionStore`] (authoritative sessions & child state)
-/// and SQL [`MySqlPool`] (discovery indexes & deferred `broker_mqtt_share_cursor`).
+/// Pure KV MQTT state store (`NS_SESSION = 4`, `NS_SHARE_CURSOR = 5`, `NS_INDEX = 6`) with
+/// optional [`BrokerRegistry`] handle for cluster clock / confirmed-death / liveness checks.
 #[derive(Clone)]
 pub struct MqttStateStore {
-    pool: MySqlPool,
     sessions: Arc<SessionStore>,
+    indexes: Arc<IndexStore>,
+    registry: Option<Arc<BrokerRegistry>>,
     metrics: Option<Arc<BrokerMetrics>>,
     pub(crate) socket: Option<SocketId>,
-    /// Deterministic test failpoints.
     fail_next_qos2_in_inserts: Arc<AtomicUsize>,
     fail_next_disconnects: Arc<AtomicUsize>,
     fail_next_orphan_recoveries: Arc<AtomicUsize>,
 }
 
 impl MqttStateStore {
-    pub fn new(metadata: &BrokerMetadataStore, sessions: Arc<SessionStore>) -> Self {
+    pub fn new(sessions: Arc<SessionStore>, indexes: Arc<IndexStore>) -> Self {
         Self {
-            pool: metadata.pool().clone(),
             sessions,
+            indexes,
+            registry: None,
             metrics: None,
             socket: None,
             fail_next_qos2_in_inserts: Arc::new(AtomicUsize::new(0)),
@@ -171,42 +159,37 @@ impl MqttStateStore {
         }
     }
 
-    pub fn with_metrics(mut self, metrics: Arc<BrokerMetrics>) -> Self {
-        self.metrics = Some(metrics);
+    pub fn with_registry(mut self, registry: Arc<BrokerRegistry>) -> Self {
+        self.registry = Some(registry);
         self
     }
 
-    pub fn pool(&self) -> &MySqlPool {
-        &self.pool
+    pub fn with_metrics(mut self, metrics: Arc<BrokerMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 
     pub fn session_store(&self) -> &Arc<SessionStore> {
         &self.sessions
     }
 
-    /// Arm a deterministic transient failure on the next `count` calls to
-    /// [`Self::reserve_qos2_in`] (used by MQTT-009 fault-injection regression tests).
+    pub fn index_store(&self) -> &Arc<IndexStore> {
+        &self.indexes
+    }
+
     pub fn arm_fail_qos2_in_inserts(&self, count: usize) {
         self.fail_next_qos2_in_inserts
             .store(count, Ordering::Relaxed);
     }
 
-    /// Arm a deterministic transient failure on the next `count` calls to
-    /// [`Self::disconnect_session`] (used by MQTT-011 regression tests).
     pub fn arm_fail_disconnects(&self, count: usize) {
         self.fail_next_disconnects.store(count, Ordering::Relaxed);
     }
 
-    /// Arm a deterministic transient failure on the next `count` calls to
-    /// [`Self::recover_orphaned_session`] (used by MQTT-011 regression tests).
     pub fn arm_fail_orphan_recoveries(&self, count: usize) {
         self.fail_next_orphan_recoveries
             .store(count, Ordering::Relaxed);
     }
-
-    // -------------------------------------------------------------------------
-    // Generation-scoped Subscriptions, Cursors, & Filter Floors (zero SQL)
-    // -------------------------------------------------------------------------
 
     pub async fn list_subscriptions(
         &self,
@@ -285,7 +268,6 @@ impl MqttStateStore {
             .await
     }
 
-    /// Convenience lookup for callers/tests inspecting the current active session's cursor.
     pub async fn has_cursor_for_client(
         &self,
         client_id: &str,
@@ -330,13 +312,20 @@ impl MqttStateStore {
     }
 
     // -------------------------------------------------------------------------
-    // Deferred Shared-Subscription Cursors (SQL with 2-layer stale-writer fence, §11)
+    // M6b: Shared-Subscription Cursors (`NS_SHARE_CURSOR = 5`, zero SQL)
     // -------------------------------------------------------------------------
 
-    /// Two-layer stale-writer fenced shared-subscription cursor advance (deferred to M6b):
-    /// 1. Layer 1 (KV): verifies `NS_SESSION` `b"s"` matches `(lease_rev, generation, session_epoch, connected)`.
-    /// 2. Layer 2 (SQL): locks `broker_mqtt_session_index FOR UPDATE` inside the same SQL transaction
-    ///    and verifies `(kv_revision, generation, session_epoch, socket, connected = 1)` plus live `broker_node`.
+    pub async fn get_share_cursor(
+        &self,
+        share_group: &str,
+        filter: &str,
+        stream_id: StreamId,
+    ) -> Result<Option<u64>, BrokerError> {
+        self.indexes
+            .get_share_cursor(share_group, filter, stream_id)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn upsert_share_cursor(
         &self,
@@ -350,7 +339,6 @@ impl MqttStateStore {
         ack_offset: u64,
         updated_at_ms: u64,
     ) -> Result<bool, BrokerError> {
-        // Layer 1: authoritative KV check.
         let kv_ok = match self.load_session(client_id).await? {
             Some(cur) => {
                 cur.connected
@@ -368,114 +356,31 @@ impl MqttStateStore {
             }
             return Ok(false);
         }
-
-        // Layer 2: transactional SQL fence on `broker_mqtt_session_index FOR UPDATE`.
-        let committed = retry_lock_txn(client_id, "upsert_share_cursor", || async {
-            let cid = client_id.as_bytes();
-            let mut tx = self.pool.begin().await.context(DatabaseSnafu {
-                message: "begin upsert_share_cursor txn",
-            })?;
-            let row = sqlx::query(
-                "SELECT kv_revision, generation, session_epoch, broker_id, incarnation_id, \
-                        conn_id, connected \
-                 FROM broker_mqtt_session_index WHERE client_id = ? FOR UPDATE",
-            )
-            .bind(cid)
-            .fetch_optional(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "lock broker_mqtt_session_index for share cursor fence",
-            })?;
-
-            let Some(row) = row else {
-                let _ = tx.rollback().await;
-                return Ok(false);
-            };
-            let idx_rev: u64 = row.try_get("kv_revision").context(DatabaseSnafu {
-                message: "decode session index kv_revision",
-            })?;
-            let idx_gen_raw: Vec<u8> = row.try_get("generation").context(DatabaseSnafu {
-                message: "decode session index generation",
-            })?;
-            let idx_epoch: u64 = row.try_get("session_epoch").context(DatabaseSnafu {
-                message: "decode session index session_epoch",
-            })?;
-            let idx_broker: i32 = row.try_get("broker_id").context(DatabaseSnafu {
-                message: "decode session index broker_id",
-            })?;
-            let idx_inc: u64 = row.try_get("incarnation_id").context(DatabaseSnafu {
-                message: "decode session index incarnation_id",
-            })?;
-            let idx_conn: u64 = row.try_get("conn_id").context(DatabaseSnafu {
-                message: "decode session index conn_id",
-            })?;
-            let idx_connected: i8 = row.try_get("connected").context(DatabaseSnafu {
-                message: "decode session index connected",
-            })?;
-
-            let matches_socket = self.socket.is_none_or(|s| {
-                s.broker_id == idx_broker && s.incarnation_id == idx_inc && s.conn_id == idx_conn
-            });
-            if idx_connected == 0
-                || idx_rev != lease_rev
-                || idx_gen_raw.as_slice() != generation.as_bytes()
-                || idx_epoch != session_epoch
-                || !matches_socket
-            {
-                let _ = tx.rollback().await;
-                return Ok(false);
+        if let (Some(sock), Some(reg)) = (self.socket, &self.registry)
+            && !reg
+                .is_incarnation_alive(sock.broker_id, sock.incarnation_id)
+                .await?
+        {
+            if let Some(m) = &self.metrics {
+                m.mqtt_session_share_cursor_fence_rejects_total
+                    .fetch_add(1, Ordering::Relaxed);
             }
-
-            if let Some(sock) = self.socket {
-                let live: Option<(u64, u8)> = sqlx::query_as(
-                    "SELECT incarnation_id, state FROM broker_node WHERE broker_id = ?",
-                )
-                .bind(sock.broker_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "verify broker_node for share cursor fence",
-                })?;
-                if live != Some((sock.incarnation_id, BROKER_STATE_ALIVE)) {
-                    let _ = tx.rollback().await;
-                    return Ok(false);
-                }
-            }
-
-            sqlx::query(
-                "INSERT INTO broker_mqtt_share_cursor \
-                 (share_group, topic_filter, stream_id, ack_offset, updated_at_ms) \
-                 VALUES (?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 ack_offset = GREATEST(ack_offset, VALUES(ack_offset)), \
-                 updated_at_ms = VALUES(updated_at_ms)",
-            )
-            .bind(share_group.as_bytes())
-            .bind(filter.as_bytes())
-            .bind(stream_id.0)
-            .bind(ack_offset)
-            .bind(updated_at_ms)
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "upsert broker_mqtt_share_cursor",
-            })?;
-            tx.commit().await.context(DatabaseSnafu {
-                message: "commit upsert_share_cursor txn",
-            })?;
-            Ok(true)
-        })
-        .await?;
-
-        if !committed && let Some(m) = &self.metrics {
-            m.mqtt_session_share_cursor_fence_rejects_total
-                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
         }
-        Ok(committed)
+        self.indexes
+            .upsert_share_cursor_monotonic(
+                share_group,
+                filter,
+                stream_id,
+                ack_offset,
+                updated_at_ms,
+            )
+            .await?;
+        Ok(true)
     }
 
     // -------------------------------------------------------------------------
-    // Outbound Inflight & Inbound QoS 2 Dedup (KV NS_SESSION, zero SQL)
+    // Outbound Inflight & Inbound QoS 2 Dedup (`NS_SESSION = 4`, zero SQL)
     // -------------------------------------------------------------------------
 
     pub async fn list_inflight_out(
@@ -670,31 +575,4 @@ fn take_failpoint(counter: &AtomicUsize) -> bool {
         }
     }
     false
-}
-
-/// Retry a bounded number of times on transient MySQL lock-wait timeout (1205) / deadlock (1213).
-async fn retry_lock_txn<T, F, Fut>(
-    client_id: &str,
-    op_name: &str,
-    mut f: F,
-) -> Result<T, BrokerError>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<T, BrokerError>>,
-{
-    for attempt in 0..MAX_TXN_RETRIES {
-        match f().await {
-            Ok(v) => return Ok(v),
-            Err(ref err) if is_retryable_mysql_lock_error(err) && attempt + 1 < MAX_TXN_RETRIES => {
-                let backoff_ms = 5u64 << attempt.min(3);
-                log::debug!(
-                    "retrying MQTT {op_name} for '{client_id}' after transient MySQL lock error (attempt {}): {err}",
-                    attempt + 1
-                );
-                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!("loop always returns on last attempt")
 }

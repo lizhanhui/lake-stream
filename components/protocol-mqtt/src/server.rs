@@ -16,6 +16,7 @@ use tokio::sync::{Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
 
+use crate::index_store::IndexStore;
 use crate::retained::RetainedStore;
 use crate::session::{ActiveSessions, MqttRuntime, serve_mqtt_connection, serve_mqtt_stream};
 use crate::session_store::SessionStore;
@@ -122,7 +123,14 @@ impl MqttServer {
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
         let sessions = SessionStore::from_context(&ctx).await?;
-        let store = MqttStateStore::new(&ctx.store, sessions).with_metrics(ctx.metrics.clone());
+        let indexes = if sessions.is_enabled() {
+            IndexStore::new(sessions.client()?.clone(), sessions.table())
+        } else {
+            IndexStore::disabled(sessions.table())
+        };
+        let store = MqttStateStore::new(sessions, indexes)
+            .with_registry(ctx.registry.clone())
+            .with_metrics(ctx.metrics.clone());
         let local_subs = LocalSubTrie::new(ctx.clone());
         let wills = WillStore::from_context(&ctx).await?;
         let retained = RetainedStore::from_context(&ctx)?;

@@ -1,17 +1,13 @@
 //! Authoritative KV session lease and Will lifecycle transitions (`NS_SESSION = 4`),
-//! paired with monotonic revision-fenced SQL discovery projections (`broker_mqtt_session_index`,
-//! `broker_mqtt_will_work`, and `broker_mqtt_purge_work`).
+//! paired with monotonic revision-fenced KV discovery indexes (`NS_INDEX = 6`) — zero SQL.
 
 use std::ops::RangeInclusive;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use broker_core::cluster::{BROKER_STATE_ALIVE, owner_death_ms};
-use broker_core::errors::{BrokerError, DatabaseSnafu, InternalSnafu};
+use broker_core::errors::{BrokerError, InternalSnafu};
 use broker_kv::{Condition, Error as KvError, Mutation};
 use common::types::StreamId;
-use snafu::ResultExt;
-use sqlx::{MySqlConnection, Row, mysql::MySqlRow};
 use uuid::Uuid;
 
 use super::decisions::{
@@ -22,7 +18,7 @@ use crate::session_store::{
     AttachedWill, CursorRecord, MAX_CLOSE_INLINE_CURSORS, PurgeMarker, SessionRoot, WillDecision,
     cursor_key, purge_marker_key, root_key, will_decision_key,
 };
-use crate::will_work::{WillWork, WorkState, db_now_ms};
+use crate::will_work::{WillWork, WorkState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SocketId {
@@ -56,8 +52,6 @@ impl SessionLease {
         }
     }
 
-    /// Recovery may still be paging through this broker's sessions. A known
-    /// death starts both clocks even when the session itself is still Armed.
     fn apply_owner_death(&mut self, death_ms: u64, now: u64) {
         self.connected = false;
         self.disconnected_at_ms = death_ms.min(now);
@@ -78,7 +72,6 @@ pub struct LeaseAcquireOutcome {
     pub(crate) lease: SessionLease,
 }
 
-/// A retry keeps both the original close observation and the final cursor batch.
 #[derive(Debug, Clone)]
 pub struct PendingClose {
     pub client_id: String,
@@ -113,8 +106,6 @@ struct EffectiveClose<'a> {
     cursors: &'a [(StreamId, u64)],
 }
 
-/// The server sampled its clock somewhere between send and receive. Using
-/// only receive time would subtract reply latency from the observed close.
 struct ClockSample {
     sent: Instant,
     db_ms: u64,
@@ -139,7 +130,6 @@ impl<'a> Close<'a> {
         original_expiry: u32,
     ) -> Option<EffectiveClose<'a>> {
         if let Self::Local(c) = self {
-            // Only a provably earlier close can override a confirmed death.
             let closed = *clock.observation_ms(c.observed).end();
             if death.is_none_or(|d| closed < d) {
                 return Some(EffectiveClose {
@@ -150,8 +140,6 @@ impl<'a> Close<'a> {
                 });
             }
         }
-        // Never apply an expiry override, cancellation or cursor batch from
-        // a socket whose authority was already lost at the time of close.
         Some(EffectiveClose {
             closed: death?.min(clock.db_ms),
             expiry: original_expiry,
@@ -166,38 +154,6 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-async fn read_death_and_now(
-    pool: &sqlx::MySqlPool,
-    broker_id: i32,
-    incarnation_id: u64,
-) -> Result<(Option<u64>, ClockSample), BrokerError> {
-    let mut tx = pool.begin().await.context(DatabaseSnafu {
-        message: "begin MQTT death/clock read",
-    })?;
-    let death = owner_death_ms(&mut tx, broker_id, incarnation_id).await?;
-    let sent = Instant::now();
-    let db_ms = db_now_ms(&mut tx).await?;
-    let received = Instant::now();
-    let _ = tx.rollback().await;
-    Ok((
-        death,
-        ClockSample {
-            sent,
-            db_ms,
-            received,
-        },
-    ))
-}
-
-async fn read_sql_now(pool: &sqlx::MySqlPool) -> Result<u64, BrokerError> {
-    let mut conn: sqlx::pool::PoolConnection<sqlx::MySql> =
-        pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire MQTT clock connection",
-        })?;
-    let inner: &mut MySqlConnection = &mut conn;
-    db_now_ms(inner).await
 }
 
 fn will_decision_from_action(
@@ -229,7 +185,38 @@ fn will_decision_from_action(
 }
 
 impl MqttStateStore {
-    /// Load the authoritative session lease from KV `NS_SESSION = 4` (`b"s"`). Zero SQL.
+    pub(crate) async fn cluster_now_ms(&self) -> Result<u64, BrokerError> {
+        match &self.registry {
+            Some(reg) => reg.now_ms().await,
+            None => Ok(unix_now_ms()),
+        }
+    }
+
+    async fn owner_death_and_clock(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<(Option<u64>, ClockSample), BrokerError> {
+        let sent = Instant::now();
+        let (death, db_ms) = match &self.registry {
+            Some(reg) => {
+                reg.owner_death_and_now_ms(broker_id, incarnation_id)
+                    .await?
+            }
+            None => (None, unix_now_ms()),
+        };
+        let received = Instant::now();
+        Ok((
+            death,
+            ClockSample {
+                sent,
+                db_ms,
+                received,
+            },
+        ))
+    }
+
+    /// Load the authoritative session lease from KV `NS_SESSION = 4` (`b"s"`).
     pub async fn load_session(&self, client_id: &str) -> Result<Option<SessionLease>, BrokerError> {
         let Some((root, rev)) = self.sessions.get_root(client_id).await? else {
             return Ok(None);
@@ -282,8 +269,6 @@ impl MqttStateStore {
         Ok(outcome)
     }
 
-    /// Acquire a session lease atomically in KV `NS_SESSION = 4`, then project forward into SQL
-    /// discovery indexes before returning. Never retries an ambiguous commit as another takeover.
     pub(crate) async fn acquire_connection(
         &self,
         client_id: &str,
@@ -337,12 +322,13 @@ impl MqttStateStore {
 
             let (death, now) = match &old_kv {
                 Some((root, _)) if root.connected => {
-                    let (d, clock) =
-                        read_death_and_now(&self.pool, root.broker_id, root.incarnation_id).await?;
+                    let (d, clock) = self
+                        .owner_death_and_clock(root.broker_id, root.incarnation_id)
+                        .await?;
                     (d, clock.db_ms)
                 }
-                Some(_) => (None, read_sql_now(&self.pool).await?),
-                None if staged.is_some() => (None, read_sql_now(&self.pool).await?),
+                Some(_) => (None, self.cluster_now_ms().await?),
+                None if staged.is_some() => (None, self.cluster_now_ms().await?),
                 None => (None, unix_now_ms()),
             };
 
@@ -390,7 +376,6 @@ impl MqttStateStore {
                 }),
             };
 
-            // Build single-group atomic KV batch (§7.1).
             let mut ops = Vec::with_capacity(4);
             let root_cond = match &old_kv {
                 Some((_, old_rev)) => Condition::Revision(*old_rev),
@@ -502,7 +487,6 @@ impl MqttStateStore {
                         m.mqtt_session_unknown_outcomes_total
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    // Reload `b"s"` to see whether our atomic lease actually committed!
                     if let Some((cur_root, cur_rev)) = self.sessions.get_root(client_id).await?
                         && cur_root.broker_id == socket.broker_id
                         && cur_root.incarnation_id == socket.incarnation_id
@@ -534,21 +518,29 @@ impl MqttStateStore {
                 lease,
             };
 
-            // Pre-CONNACK SQL discovery sync & broker-liveness barrier (§10.2).
+            // Pre-CONNACK KV discovery index sync & broker-liveness barrier.
             let sync_result = async {
-                let inserted = self
-                    .sync_session_index_connected(
-                        client_id,
-                        &new_root,
-                        commit_rev,
-                        self.socket.is_some(),
-                    )
+                let synced = self
+                    .indexes
+                    .sync_session_index(client_id, &new_root, commit_rev)
                     .await?;
-                if self.socket.is_some() && !inserted {
-                    return InternalSnafu {
-                        message: "fenced MQTT broker incarnation or superseded lease",
+                if self.socket.is_some() {
+                    if !synced {
+                        return InternalSnafu {
+                            message: "superseded MQTT session lease during index sync",
+                        }
+                        .fail();
                     }
-                    .fail();
+                    if let Some(reg) = &self.registry
+                        && !reg
+                            .is_incarnation_alive(socket.broker_id, socket.incarnation_id)
+                            .await?
+                    {
+                        return InternalSnafu {
+                            message: "fenced MQTT broker incarnation",
+                        }
+                        .fail();
+                    }
                 }
                 if let Some((_, staged_id, armed)) = staged_op_idx {
                     self.sync_will_work_from_decision(client_id, staged_id, armed, commit_rev, now)
@@ -585,88 +577,6 @@ impl MqttStateStore {
         unreachable!("last lease attempt always returns")
     }
 
-    /// Single-statement, deadlock-free `broker_mqtt_session_index` upsert (§10.2).
-    /// When `require_broker_alive` is true, joins `broker_node` (`state = ALIVE`) so a fenced
-    /// incarnation returns `Ok(false)` (0 rows affected) and never sends `CONNACK`.
-    async fn sync_session_index_connected(
-        &self,
-        client_id: &str,
-        root: &SessionRoot,
-        kv_revision: u64,
-        require_broker_alive: bool,
-    ) -> Result<bool, BrokerError> {
-        let active_will = root.active_will.map(|w| w.will_id);
-        let result = if require_broker_alive {
-            sqlx::query(
-                "INSERT INTO broker_mqtt_session_index \
-                 (client_id, kv_revision, generation, session_epoch, \
-                  broker_id, incarnation_id, conn_id, connected, expires_at_ms, active_will_id) \
-                 SELECT ?, ?, ?, ?, ?, ?, ?, 1, NULL, ? \
-                 FROM broker_node AS bn \
-                 WHERE bn.broker_id = ? AND bn.incarnation_id = ? AND bn.state = ? \
-                 ON DUPLICATE KEY UPDATE \
-                 generation     = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(generation), broker_mqtt_session_index.generation), \
-                 session_epoch  = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(session_epoch), broker_mqtt_session_index.session_epoch), \
-                 broker_id      = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(broker_id), broker_mqtt_session_index.broker_id), \
-                 incarnation_id = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(incarnation_id), broker_mqtt_session_index.incarnation_id), \
-                 conn_id        = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(conn_id), broker_mqtt_session_index.conn_id), \
-                 connected      = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(connected), broker_mqtt_session_index.connected), \
-                 expires_at_ms  = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(expires_at_ms), broker_mqtt_session_index.expires_at_ms), \
-                 active_will_id = IF(VALUES(kv_revision) > broker_mqtt_session_index.kv_revision, VALUES(active_will_id), broker_mqtt_session_index.active_will_id), \
-                 kv_revision    = GREATEST(broker_mqtt_session_index.kv_revision, VALUES(kv_revision))",
-            )
-            .bind(client_id.as_bytes())
-            .bind(kv_revision)
-            .bind(root.generation.as_bytes().as_slice())
-            .bind(root.session_epoch)
-            .bind(root.broker_id)
-            .bind(root.incarnation_id)
-            .bind(root.conn_id)
-            .bind(active_will.as_ref().map(|id| id.as_bytes().as_slice()))
-            .bind(root.broker_id)
-            .bind(root.incarnation_id)
-            .bind(BROKER_STATE_ALIVE)
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "sync connected MQTT session index",
-            })?
-        } else {
-            sqlx::query(
-                "INSERT INTO broker_mqtt_session_index \
-                 (client_id, kv_revision, generation, session_epoch, \
-                  broker_id, incarnation_id, conn_id, connected, expires_at_ms, active_will_id) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE \
-                 generation     = IF(VALUES(kv_revision) > kv_revision, VALUES(generation), generation), \
-                 session_epoch  = IF(VALUES(kv_revision) > kv_revision, VALUES(session_epoch), session_epoch), \
-                 broker_id      = IF(VALUES(kv_revision) > kv_revision, VALUES(broker_id), broker_id), \
-                 incarnation_id = IF(VALUES(kv_revision) > kv_revision, VALUES(incarnation_id), incarnation_id), \
-                 conn_id        = IF(VALUES(kv_revision) > kv_revision, VALUES(conn_id), conn_id), \
-                 connected      = IF(VALUES(kv_revision) > kv_revision, VALUES(connected), connected), \
-                 expires_at_ms  = IF(VALUES(kv_revision) > kv_revision, VALUES(expires_at_ms), expires_at_ms), \
-                 active_will_id = IF(VALUES(kv_revision) > kv_revision, VALUES(active_will_id), active_will_id), \
-                 kv_revision    = GREATEST(kv_revision, VALUES(kv_revision))",
-            )
-            .bind(client_id.as_bytes())
-            .bind(kv_revision)
-            .bind(root.generation.as_bytes().as_slice())
-            .bind(root.session_epoch)
-            .bind(root.broker_id)
-            .bind(root.incarnation_id)
-            .bind(root.conn_id)
-            .bind(u8::from(root.connected))
-            .bind(root.expires_at_ms)
-            .bind(active_will.as_ref().map(|id| id.as_bytes().as_slice()))
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "sync MQTT session index",
-            })?
-        };
-        Ok(result.rows_affected() > 0)
-    }
-
     pub(crate) async fn reconcile_session_index_from_kv(
         &self,
         client_id: &str,
@@ -674,7 +584,8 @@ impl MqttStateStore {
         kv_revision: u64,
     ) -> Result<(), BrokerError> {
         let _ = self
-            .sync_session_index_connected(client_id, root, kv_revision, false)
+            .indexes
+            .sync_session_index(client_id, root, kv_revision)
             .await?;
         Ok(())
     }
@@ -684,21 +595,11 @@ impl MqttStateStore {
         client_id: &str,
         kv_revision: u64,
     ) -> Result<(), BrokerError> {
-        sqlx::query(
-            "DELETE FROM broker_mqtt_session_index WHERE client_id = ? AND kv_revision <= ?",
-        )
-        .bind(client_id.as_bytes())
-        .bind(kv_revision)
-        .execute(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "delete ended MQTT session index",
-        })?;
-        Ok(())
+        self.indexes
+            .delete_session_index_up_to(client_id, kv_revision)
+            .await
     }
 
-    /// Lock-free linearizable registration recheck (zero SQL): confirms KV `b"s"` is still at
-    /// `lease.root_revision` and belongs to `lease.socket()`.
     pub(crate) async fn confirm_lease_current(
         &self,
         client_id: &str,
@@ -757,9 +658,15 @@ impl MqttStateStore {
 
         for attempt in 0..MAX_TXN_RETRIES {
             let Some((root, cur_rev)) = self.sessions.get_root(client_id).await? else {
-                // Reconcile any stale SQL index row left behind by a crashed prior close.
                 let _ = self
                     .delete_session_index_up_to(client_id, expected.root_revision)
+                    .await;
+                self.indexes
+                    .delete_owner_session_pointer(
+                        expected.broker_id,
+                        expected.incarnation_id,
+                        client_id,
+                    )
                     .await;
                 return Ok(DisconnectOutcome::Superseded);
             };
@@ -774,6 +681,18 @@ impl MqttStateStore {
                 if cur_rev > expected.root_revision {
                     let _ = self
                         .reconcile_session_index_from_kv(client_id, &root, cur_rev)
+                        .await;
+                }
+                if !root.connected
+                    || root.broker_id != expected.broker_id
+                    || root.incarnation_id != expected.incarnation_id
+                {
+                    self.indexes
+                        .delete_owner_session_pointer(
+                            expected.broker_id,
+                            expected.incarnation_id,
+                            client_id,
+                        )
                         .await;
                 }
                 return Ok(DisconnectOutcome::Superseded);
@@ -800,8 +719,9 @@ impl MqttStateStore {
                 None => None,
             };
 
-            let (death, clock) =
-                read_death_and_now(&self.pool, expected.broker_id, expected.incarnation_id).await?;
+            let (death, clock) = self
+                .owner_death_and_clock(expected.broker_id, expected.incarnation_id)
+                .await?;
             let now = clock.db_ms;
             let Some(EffectiveClose {
                 closed,
@@ -816,7 +736,6 @@ impl MqttStateStore {
             let end = compute_expires_at(closed, expiry);
             let session_ended = end.is_some_and(|e| e <= now);
 
-            // If > 64 final cursors and session remains persisted, pre-flush excess chunks first.
             let inline_cursors = if !session_ended && cursors.len() > MAX_CLOSE_INLINE_CURSORS {
                 let split = cursors.len() - MAX_CLOSE_INLINE_CURSORS;
                 let ok = self
@@ -966,7 +885,6 @@ impl MqttStateStore {
                 Err(e) => return Err(e.into()),
             };
 
-            // Project forward to SQL discovery indexes.
             if let Some(next_root) = &disconnected_root {
                 self.reconcile_session_index_from_kv(client_id, next_root, close_rev)
                     .await?;
@@ -991,7 +909,7 @@ impl MqttStateStore {
             return Ok(false);
         }
         let table = self.sessions.table();
-        let now = read_sql_now(&self.pool).await?;
+        let now = self.cluster_now_ms().await?;
 
         let Some((will_dec, will_rev)) = self
             .sessions
@@ -1009,7 +927,6 @@ impl MqttStateStore {
                 ..
             } => (generation, session_epoch, closed_at_ms, due_at_ms),
             other => {
-                // KV already moved past Waiting (e.g. Ready/Cancelled after crash before SQL sync).
                 self.sync_will_work_from_decision(
                     &work.client_id,
                     work.will_id,
@@ -1018,7 +935,7 @@ impl MqttStateStore {
                     now,
                 )
                 .await?;
-                return Ok(matches!(other, WillDecision::Ready { .. }));
+                return Ok(false);
             }
         };
         if due > now {
@@ -1079,12 +996,15 @@ impl MqttStateStore {
             return Ok(None);
         }
         let table = self.sessions.table();
-        let now = read_sql_now(&self.pool).await?;
+        let now = self.cluster_now_ms().await?;
 
         let Some((root, cur_rev)) = self.sessions.get_root(client_id).await? else {
             let _ = self
                 .delete_session_index_up_to(client_id, expected.root_revision)
                 .await;
+            if let Some(exp) = expected.expires_at_ms {
+                self.indexes.delete_expiry_pointer(exp, client_id).await;
+            }
             return Ok(None);
         };
         if root.connected || cur_rev != expected.root_revision {
@@ -1092,6 +1012,11 @@ impl MqttStateStore {
                 let _ = self
                     .reconcile_session_index_from_kv(client_id, &root, cur_rev)
                     .await;
+            }
+            if let Some(exp) = expected.expires_at_ms
+                && (root.connected || root.expires_at_ms != Some(exp))
+            {
+                self.indexes.delete_expiry_pointer(exp, client_id).await;
             }
             return Ok(None);
         }
@@ -1165,60 +1090,17 @@ impl MqttStateStore {
         after: Option<(u64, &str)>,
         limit: u32,
     ) -> Result<Vec<(String, SessionLease)>, BrokerError> {
-        let (expiry, client_id) = after.unwrap_or_default();
-        sqlx::query(
-            "SELECT client_id, kv_revision, generation, session_epoch, broker_id, incarnation_id, \
-                    conn_id, connected, expires_at_ms, active_will_id \
-             FROM broker_mqtt_session_index \
-             WHERE connected = 0 AND expires_at_ms <= ? AND \
-                   (expires_at_ms > ? OR (expires_at_ms = ? AND client_id > ?)) \
-             ORDER BY expires_at_ms, client_id LIMIT ?",
-        )
-        .bind(now_ms)
-        .bind(expiry)
-        .bind(expiry)
-        .bind(client_id.as_bytes())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "page expired MQTT session index",
-        })?
-        .iter()
-        .map(session_index_entry)
-        .collect()
+        self.indexes
+            .list_expired_sessions(now_ms, after, limit)
+            .await
     }
 
-    /// Discover connected owners from BOTH `broker_mqtt_session_index (connected = 1)` AND
-    /// `broker_mqtt_will_work (Staging)` so crashed-after-KV-commit Will-bearing connects are
-    /// discovered immediately on broker death without waiting 30 s.
     pub async fn list_connected_owners(
         &self,
         after: Option<(i32, u64)>,
         limit: u32,
     ) -> Result<Vec<(i32, u64)>, BrokerError> {
-        let (broker, incarnation) = after.unwrap_or((i32::MIN, 0));
-        sqlx::query_as(
-            "SELECT broker_id, incarnation_id FROM ( \
-                SELECT DISTINCT broker_id, incarnation_id FROM broker_mqtt_session_index \
-                WHERE connected = 1 \
-                UNION \
-                SELECT DISTINCT owner_broker_id AS broker_id, owner_incarnation_id AS incarnation_id \
-                FROM broker_mqtt_will_work \
-                WHERE state = 0 AND owner_broker_id IS NOT NULL AND owner_incarnation_id IS NOT NULL \
-             ) owners \
-             WHERE (broker_id > ? OR (broker_id = ? AND incarnation_id > ?)) \
-             ORDER BY broker_id, incarnation_id LIMIT ?",
-        )
-        .bind(broker)
-        .bind(broker)
-        .bind(incarnation)
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "page connected MQTT owners",
-        })
+        self.indexes.list_connected_owners(after, limit).await
     }
 
     pub async fn list_connected_sessions_by_broker(
@@ -1228,108 +1110,25 @@ impl MqttStateStore {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<(String, SessionLease)>, BrokerError> {
-        sqlx::query(
-            "SELECT client_id, kv_revision, generation, session_epoch, broker_id, incarnation_id, \
-                    conn_id, connected, expires_at_ms, active_will_id \
-             FROM broker_mqtt_session_index \
-             WHERE connected = 1 AND broker_id = ? AND incarnation_id = ? AND client_id > ? \
-             ORDER BY client_id LIMIT ?",
-        )
-        .bind(broker_id)
-        .bind(incarnation_id)
-        .bind(after.unwrap_or_default().as_bytes())
-        .bind(limit)
-        .fetch_all(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "page MQTT owner session index",
-        })?
-        .iter()
-        .map(session_index_entry)
-        .collect()
+        self.indexes
+            .list_connected_sessions_by_broker(broker_id, incarnation_id, after, limit)
+            .await
     }
-}
-
-fn session_index_entry(row: &MySqlRow) -> Result<(String, SessionLease), BrokerError> {
-    let id: Vec<u8> = row.try_get("client_id").context(DatabaseSnafu {
-        message: "decode MQTT client ID",
-    })?;
-    let client_id = String::from_utf8(id).map_err(|_| {
-        InternalSnafu {
-            message: "invalid MQTT client ID in session index",
-        }
-        .build()
-    })?;
-    let gen_raw: Vec<u8> = row.try_get("generation").context(DatabaseSnafu {
-        message: "decode session index generation",
-    })?;
-    let generation = Uuid::from_slice(&gen_raw).map_err(|_| {
-        InternalSnafu {
-            message: "invalid generation UUID in session index",
-        }
-        .build()
-    })?;
-    let active_will_raw: Option<Vec<u8>> =
-        row.try_get("active_will_id").context(DatabaseSnafu {
-            message: "decode session index active_will_id",
-        })?;
-    let active_will_id = active_will_raw
-        .map(|b| {
-            Uuid::from_slice(&b).map_err(|_| {
-                InternalSnafu {
-                    message: "invalid active_will_id UUID in session index",
-                }
-                .build()
-            })
-        })
-        .transpose()?;
-    let connected_raw: i8 = row.try_get("connected").context(DatabaseSnafu {
-        message: "decode session index connected",
-    })?;
-    Ok((
-        client_id,
-        SessionLease {
-            generation,
-            root_revision: row.try_get("kv_revision").context(DatabaseSnafu {
-                message: "decode session index kv_revision",
-            })?,
-            session_epoch: row.try_get("session_epoch").context(DatabaseSnafu {
-                message: "decode session index session_epoch",
-            })?,
-            broker_id: row.try_get("broker_id").context(DatabaseSnafu {
-                message: "decode session index broker_id",
-            })?,
-            incarnation_id: row.try_get("incarnation_id").context(DatabaseSnafu {
-                message: "decode session index incarnation_id",
-            })?,
-            conn_id: row.try_get("conn_id").context(DatabaseSnafu {
-                message: "decode session index conn_id",
-            })?,
-            connected: connected_raw != 0,
-            expiry_secs: 0,
-            disconnected_at_ms: 0,
-            expires_at_ms: row.try_get("expires_at_ms").context(DatabaseSnafu {
-                message: "decode session index expires_at_ms",
-            })?,
-            active_will_id,
-        },
-    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index_store::IndexStore;
     use crate::session_store::SessionStore;
-    use broker_core::config::BrokerConfig;
-    use broker_core::metadata::BrokerMetadataStore;
     use broker_kv::{PartitionClient, PartitionId, RangePartition, TableId};
     use object_store::memory::InMemory;
     use partition_server::PartitionStore;
     use slatedb_wal::slatedb::{Db, config::Settings};
     use std::sync::Arc;
 
-    async fn mem_sessions() -> Arc<SessionStore> {
-        let db = Db::builder("sessions-tests", Arc::new(InMemory::new()))
+    async fn mem_store() -> MqttStateStore {
+        let db = Db::builder("sessions-kv-tests", Arc::new(InMemory::new()))
             .with_settings(Settings {
                 compactor_options: None,
                 garbage_collector_options: None,
@@ -1352,7 +1151,11 @@ mod tests {
             .await
             .unwrap(),
         );
-        SessionStore::new(PartitionClient::local(ps), TableId(1))
+        let client = PartitionClient::local(ps);
+        MqttStateStore::new(
+            SessionStore::new(client.clone(), TableId(1)),
+            IndexStore::new(client, TableId(1)),
+        )
     }
 
     #[test]
@@ -1432,13 +1235,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires an isolated MYSQL_DATABASE"]
-    async fn stale_closes_and_timers_cannot_touch_a_recreated_epoch() {
-        let metadata = BrokerMetadataStore::connect(&BrokerConfig::default().mysql_url(), 2)
-            .await
-            .unwrap();
-        metadata.migrate().await.unwrap();
-        let store = MqttStateStore::new(&metadata, mem_sessions().await);
+    async fn stale_closes_and_timers_cannot_touch_a_recreated_epoch_in_kv() {
+        let store = mem_store().await;
         let client = Uuid::new_v4().to_string();
         let id = Uuid::new_v4();
         store.reserve_will(&client, id, 60).await.unwrap();
@@ -1473,7 +1271,6 @@ mod tests {
         );
         assert!(!store.promote_waiting_will(&waiting).await.unwrap());
 
-        // End the session early and then delete its zero-expiry replacement.
         let clean = store
             .acquire_session_lease(&client, 1, 10, 2, true, 0, None)
             .await
