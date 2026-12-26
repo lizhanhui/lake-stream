@@ -498,7 +498,19 @@ fn parse_and_resolve_store(
             "use a persistent store and credentials outside the URL",
         ));
     }
-    let (store, prefix) = object_store::parse_url(&url).map_err(storage_error)?;
+    let env_opts: Vec<(String, String)> = match url.scheme() {
+        "s3" => std::env::vars()
+            .filter(|(k, _)| k.starts_with("AWS_"))
+            .collect(),
+        "gs" => std::env::vars()
+            .filter(|(k, _)| k.starts_with("GOOGLE_") || k == "SERVICE_ACCOUNT")
+            .collect(),
+        "az" => std::env::vars()
+            .filter(|(k, _)| k.starts_with("AZURE_") || k == "MSI_ENDPOINT")
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (store, prefix) = object_store::parse_url_opts(&url, env_opts).map_err(storage_error)?;
     if prefix.as_ref().is_empty() {
         return Err(invalid("a dedicated object prefix is required"));
     }

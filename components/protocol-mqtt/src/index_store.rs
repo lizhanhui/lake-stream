@@ -614,7 +614,8 @@ impl IndexStore {
     // -------------------------------------------------------------------------
 
     /// Monotonically project `SessionRoot` at `kv_revision` into `NS_INDEX` (`b"C"` + `b"O"`/`b"E"`).
-    /// Returns `Ok(true)` if the pointer advanced, `Ok(false)` if a newer `kv_revision` already won.
+    /// Returns `Ok(true)` if `kv_revision` is current (advanced or already at this exact revision),
+    /// and `Ok(false)` only if a strictly newer `kv_revision` already superseded it.
     pub async fn sync_session_index(
         &self,
         client_id: &str,
@@ -635,8 +636,16 @@ impl IndexStore {
             let cond = match kv.get(&ckey).await? {
                 Some(rec) => {
                     let existing = ClientIndexPointer::decode(rec.value)?;
-                    if existing.kv_revision >= kv_revision {
+                    if existing.kv_revision > kv_revision {
                         return Ok(false);
+                    }
+                    if existing.kv_revision == kv_revision {
+                        // Exact same revision was already projected (e.g. by a concurrent
+                        // evicted broker's `reconcile_session_index_from_kv`); keep `old_ptr`
+                        // as `None` and still idempotently ensure the active secondary pointer
+                        // exists before returning `Ok(true)`.
+                        old_ptr = None;
+                        break;
                     }
                     old_ptr = Some(existing);
                     Condition::Revision(rec.revision)
@@ -1839,6 +1848,8 @@ mod tests {
             expires_at_ms: None,
             active_will: None,
         };
+        assert!(idx.sync_session_index("c1", &conn_root, 10).await.unwrap());
+        // Re-syncing the exact same revision (e.g. concurrent evicted-broker reconcile) is idempotent.
         assert!(idx.sync_session_index("c1", &conn_root, 10).await.unwrap());
         assert_eq!(
             idx.list_connected_owners(None, 16).await.unwrap(),
