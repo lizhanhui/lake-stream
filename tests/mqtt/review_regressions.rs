@@ -1492,13 +1492,14 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
     let empty = Uuid::new_v4();
     s1.reserve_will(CLIENT, empty, 0).await.unwrap();
     let abandoned = stage(b2, b"abandoned").await;
-    sqlx::query(
-        "UPDATE broker_mqtt_will_work SET next_wake_ms = created_at_ms WHERE client_id = ?",
-    )
-    .bind(CLIENT.as_bytes())
-    .execute(b1.ctx.store.pool())
-    .await
-    .unwrap();
+    let now_exp = s1.will_now_ms().await.unwrap();
+    assert_eq!(
+        s1.index_store()
+            .expire_staging_wills_for_client(CLIENT, now_exp)
+            .await
+            .unwrap(),
+        2
+    );
     b1.wait_will_removed(CLIENT, empty).await;
     b1.wait_will_removed(CLIENT, abandoned).await;
 
@@ -1566,14 +1567,16 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
     assert!(!broker.ctx.registry.is_controller());
     assert!(!broker.ctx.config.mqtt_retain_available);
     let store = broker.mqtt.state_store();
-    let pool = broker.ctx.store.pool();
     // Expire more than a full page of reservations at exactly the same wake
     // time. The second page must drain even without a controller MQTT task.
-    for _ in 0..257 {
-        store
-            .reserve_will("staging", uuid::Uuid::new_v4(), 0)
-            .await
-            .unwrap();
+    for chunk in (0..257).collect::<Vec<_>>().chunks(4) {
+        futures_util::future::try_join_all(
+            chunk
+                .iter()
+                .map(|_| store.reserve_will("staging", uuid::Uuid::new_v4(), 0)),
+        )
+        .await
+        .unwrap();
     }
     // The controller accepts a retained Will; only the retain-disabled peer
     // will be serving MQTT when it comes due. Both need all three namespaces.
@@ -1611,14 +1614,12 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
     .unwrap();
     // Leave Kafka, the registry heartbeat and both partition servers running.
     controller.mqtt.stop().await;
-    let expired =
-        sqlx::query("UPDATE broker_mqtt_will_work SET next_wake_ms = ? WHERE client_id = ?")
-            .bind(store.will_now_ms().await.unwrap())
-            .bind(b"staging".as_slice())
-            .execute(pool)
-            .await
-            .unwrap();
-    assert_eq!(expired.rows_affected(), 257);
+    let expired = store
+        .index_store()
+        .expire_staging_wills_for_client("staging", store.will_now_ms().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(expired, 257);
     broker.wait_will_removed("delayed", id).await;
     let value = broker
         .mqtt
@@ -1640,10 +1641,7 @@ async fn non_controller_mqtt_broker_recovers_delayed_will_and_multiple_pages() {
     );
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM broker_mqtt_will_work")
-                .fetch_one(pool)
-                .await
-                .unwrap();
+            let count = store.index_store().count_will_work().await.unwrap();
             if count == 0 {
                 break;
             }

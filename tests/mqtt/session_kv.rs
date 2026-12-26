@@ -310,11 +310,9 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
         "late CONNECT must fail after Staging reaper committed WillDecision::Aborted"
     );
 
-    // 2. Two-layer `upsert_share_cursor` fence:
-    //    - Valid live lease succeeds.
-    //    - Stale revision rejected (Layer 1 KV).
-    //    - Even if SQL index is flipped to `connected = 0` while KV still appears live (simulating
-    //      concurrent index advancement/fencing), Layer 2 SQL `FOR UPDATE` rejects it!
+    // 2. M6b `NS_SHARE_CURSOR = 5` monotonic GREATEST + KV stale-writer fence:
+    //    - Valid live lease advances cursor monotonically in KV (100 -> 50 ignored -> 150).
+    //    - Stale revision or superseded takeover is rejected and leaves cursor untouched!
     let sc_client = "m6a-share-fence";
     let lease = store
         .acquire_session_lease(sc_client, 1, inc1, 10, true, 60, None)
@@ -336,7 +334,38 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
             .await
             .unwrap()
     );
-    // Layer 1 reject on stale revision.
+    assert_eq!(
+        store
+            .get_share_cursor("grp", "sensors/#", StreamId(5))
+            .await
+            .unwrap(),
+        Some(100)
+    );
+    // Lower offset must never rewind.
+    assert!(
+        store
+            .upsert_share_cursor(
+                sc_client,
+                lease.generation,
+                lease.root_revision,
+                lease.session_epoch,
+                "grp",
+                "sensors/#",
+                StreamId(5),
+                50,
+                now + 1,
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_share_cursor("grp", "sensors/#", StreamId(5))
+            .await
+            .unwrap(),
+        Some(100)
+    );
+    // Stale revision rejected.
     assert!(
         !store
             .upsert_share_cursor(
@@ -348,17 +377,17 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
                 "sensors/#",
                 StreamId(5),
                 200,
-                now + 1,
+                now + 2,
             )
             .await
             .unwrap()
     );
-    // Layer 2 reject when SQL `broker_mqtt_session_index` is disconnected/superseded.
-    sqlx::query("UPDATE broker_mqtt_session_index SET connected = 0 WHERE client_id = ?")
-        .bind(sc_client.as_bytes())
-        .execute(b1.ctx.store.pool())
+    // Takeover invalidates old lease -> old lease rejected by KV fence!
+    let lease2 = store
+        .acquire_session_lease(sc_client, 1, inc1, 11, false, 60, None)
         .await
         .unwrap();
+    assert!(lease2.root_revision > lease.root_revision);
     assert!(
         !store
             .upsert_share_cursor(
@@ -370,10 +399,17 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
                 "sensors/#",
                 StreamId(5),
                 300,
-                now + 2,
+                now + 3,
             )
             .await
             .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_share_cursor("grp", "sensors/#", StreamId(5))
+            .await
+            .unwrap(),
+        Some(100)
     );
     assert!(
         b1.ctx
@@ -381,6 +417,19 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
             .mqtt_session_share_cursor_fence_rejects_total
             .load(Ordering::Relaxed)
             >= 2
+    );
+
+    // 3. Zero `broker_mqtt_*` tables exist in MySQL!
+    let mqtt_tables: Vec<String> = sqlx::query_scalar(
+        "SELECT TABLE_NAME FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'broker_mqtt_%'",
+    )
+    .fetch_all(b1.ctx.store.pool())
+    .await
+    .unwrap();
+    assert!(
+        mqtt_tables.is_empty(),
+        "expected ZERO broker_mqtt_* tables in MySQL, found: {mqtt_tables:?}"
     );
 
     // Confirm KV root exists and Prometheus exports all M6a session metrics cleanly.

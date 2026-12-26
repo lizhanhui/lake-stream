@@ -158,8 +158,11 @@ async fn rejected_wills_do_not_displace_owner_or_leave_staged_data() {
     }
     owner.send(&Packet::Disconnect(Default::default())).await;
     b2.wait_will_removed(client_id, id).await;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM broker_mqtt_will_work")
-        .fetch_one(b1.ctx.store.pool())
+    let count = b1
+        .mqtt
+        .state_store()
+        .index_store()
+        .count_will_work()
         .await
         .unwrap();
     assert_eq!(count, 0);

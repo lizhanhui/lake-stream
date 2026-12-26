@@ -3309,7 +3309,6 @@ dependencies = [
  "smallvec",
  "snafu",
  "snafu-virtstack",
- "sqlx",
  "tokio",
  "tokio-rustls",
  "uuid",

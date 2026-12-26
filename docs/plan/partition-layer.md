@@ -638,4 +638,20 @@ For failure windows and deployment prerequisites see [Will cutover](mqtt-testing
     retention beyond `metadata_retention_secs`. Large retained values (`> 1 MiB` WAL frame) and
     online split/merge remain deferred.
 
-**Approved M1–M5 + Automatic PS Failover scope complete.** Follow-up work: M6 (MQTT session state) and M7 (Kafka/queue state).
+**M6a + M6b + M6c implementation (Zero-SQL `protocol-mqtt`):**
+- Added partition-engine primitives `Mutation::check` (`MutationAction::Check`, zero WAL data bytes),
+  `Scan::RowRange`, and bounded 48-byte idempotency receipt retention (`receipt_ttl_ms`, default 1 h,
+  via SlateDB `Ttl::ExpireAfterMillis` + read-time expiry).
+- Relocated all per-`ClientID` MQTT session state into `NS_SESSION = 4` ([`session_store.rs`](../../components/protocol-mqtt/src/session_store.rs),
+  O(1) generation-scoped Clean Start with bounded purge and 512 KiB chunked outbound QoS 1/2 inflight),
+  shared-subscription cursors into `NS_SHARE_CURSOR = 5`, and all Will/owner/expiry/purge secondary
+  discovery queues into `NS_INDEX = 6` ([`index_store.rs`](../../components/protocol-mqtt/src/index_store.rs)).
+- Removed `sqlx` from `components/protocol-mqtt/Cargo.toml` and deleted all `broker_mqtt_*` tables
+  from `V1__broker_initial_schema.sql` (see [`mqtt-session-broker-kv.md`](mqtt-session-broker-kv.md)
+  and [`mqtt-zero-sql-broker-kv.md`](mqtt-zero-sql-broker-kv.md)). Verified with 51/51 zero-MySQL
+  unit tests, 43/43 `--test mqtt` integration tests, 5/5 `--test mqtt_interop` (Paho v3.1.1/v5.0 +
+  Rust MBT), and release benchmark [`mqtt_session_bench.rs`](../../examples/mqtt_session_bench.rs)
+  (128-client Will burst: `0` errors / `1,058.3 ops/s`; persistent QoS 1: `3,395.9 ops/s`, `p50 = 0.14 ms`;
+  4 MiB chunked cross-broker inflight restore: `59.95 ms`).
+
+**Approved M1–M6 + Automatic PS Failover scope complete.** Follow-up work: M7 (Kafka/queue state).

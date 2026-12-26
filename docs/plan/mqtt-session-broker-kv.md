@@ -1,6 +1,6 @@
 # MQTT Session State on broker-kv (M6a)
 
-**Status: implemented on `feat/migrate-session` (Phases 0–4 complete; Phase 5 unit/integration/MBT gates verified; release benchmarks W1–W6 and full Paho interop pending sign-off).**
+**Status: completed and superseded into zero-SQL `protocol-mqtt` (M6a + M6b + M6c) on `feat/migrate-session` — see [`mqtt-zero-sql-broker-kv.md`](mqtt-zero-sql-broker-kv.md) for M6b (`NS_SHARE_CURSOR = 5`), M6c (`NS_INDEX = 6`), complete `sqlx` removal from `protocol-mqtt`, and release W1–W5 benchmark results.**
 M6a relocates all per-`ClientID` MQTT session state—session root (`broker_mqtt_session`),
 subscriptions (`broker_mqtt_subscription`), stream ACK cursors (`broker_mqtt_cursor`),
 per-filter offset floors (`broker_mqtt_filter_floor`), outbound QoS 1/2 inflight records

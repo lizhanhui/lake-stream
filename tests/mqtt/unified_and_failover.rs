@@ -752,19 +752,14 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
         )
         .await
         .unwrap();
-    let changed = sqlx::query(
-        "UPDATE broker_mqtt_session_index SET incarnation_id = ?, kv_revision = ? \
-         WHERE client_id = ? AND broker_id = ? AND incarnation_id = ? AND connected = 1",
-    )
-    .bind(old_inc)
-    .bind(new_rev)
-    .bind(b"orphan-client".as_slice())
-    .bind(b2_local.broker_id)
-    .bind(b2_local.incarnation_id)
-    .execute(b1.ctx.store.pool())
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
+    assert!(
+        b1.mqtt
+            .state_store()
+            .index_store()
+            .sync_session_index("orphan-client", &kv_root, new_rev)
+            .await
+            .unwrap()
+    );
     match watcher.recv(Duration::from_secs(15)).await {
         Some(Packet::Publish(p)) => {
             assert_eq!(p.topic, "will/crash");
