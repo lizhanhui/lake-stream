@@ -15,7 +15,7 @@ common = { path = "../common" }
 crc32fast = { workspace = true }
 futures-util = { workspace = true }
 parking_lot = { workspace = true }
-slatedb = { git = "https://github.com/slatedb/slatedb.git", rev = "786e8ee3b64aece68d8a5ce76ad7f7bf7225687f", default-features = false }
+slatedb = { git = "https://github.com/slatedb/slatedb.git", rev = "786e8ee3b64aece68d8a5ce76ad7f7bf7225687f", default-features = false, features = ["moka", "lz4"] }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 tokio = { workspace = true }

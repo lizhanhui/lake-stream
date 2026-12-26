@@ -519,10 +519,11 @@ impl MqttStateStore {
             };
 
             // Pre-CONNACK KV discovery index sync & broker-liveness barrier.
+            let expect_absent = old_kv.is_none();
             let sync_result = async {
                 let synced = self
                     .indexes
-                    .sync_session_index(client_id, &new_root, commit_rev)
+                    .sync_session_index_with_hint(client_id, &new_root, commit_rev, expect_absent)
                     .await?;
                 if self.socket.is_some() {
                     if !synced {

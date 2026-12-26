@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::codec::{
@@ -64,12 +65,35 @@ static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Re-read on every deadline: a successful heartbeat may have extended it.
 /// This future must run independently of socket and database progress.
+#[cfg(test)]
 async fn wait_for_fence(deadline: impl Fn() -> Option<tokio::time::Instant>) {
     while let Some(until) = deadline() {
         if until <= tokio::time::Instant::now() {
             return;
         }
         tokio::time::sleep_until(until).await;
+    }
+}
+
+/// Wait on the broker-wide shared incarnation fence channel (1 timer per broker instead of
+/// 1 timer per connection, eliminating tens of thousands of timer-wheel entries at scale).
+async fn wait_for_broker_fence(mut fenced_rx: watch::Receiver<bool>) {
+    if *fenced_rx.borrow() {
+        return;
+    }
+    while fenced_rx.changed().await.is_ok() {
+        if *fenced_rx.borrow() {
+            return;
+        }
+    }
+}
+
+async fn next_retained_delivery(
+    rx: &mut Option<mpsc::Receiver<Result<SessionDelivery, BrokerError>>>,
+) -> Option<Result<SessionDelivery, BrokerError>> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -219,6 +243,7 @@ fn retained_delivery(
         sub_ids: sub_ids.to_vec(),
         stream_origin: None,
         share_group: None,
+        preencoded_v5_qos0: None,
     })
 }
 
@@ -317,14 +342,91 @@ pub(super) struct SessionState {
     pub(super) known_filters: HashMap<String, DurableSub>,
     /// Queued retained or deferred deliveries waiting for `inflight_out.len() < peer_receive_maximum`.
     pub(super) deferred_outbound: VecDeque<SessionDelivery>,
-    /// Ordered per-session QoS 0 forward queue so non-retained QoS 0 Kafka/Mesh publishes
-    /// pipeline cleanly without stalling the TCP read loop on per-packet quorum RTTs.
-    pub(super) qos0_tx: mpsc::Sender<Qos0ForwardJob>,
-    /// Bounded queue feeding the per-connection paginated retained-message streamer.
-    pub(super) retained_jobs_tx: mpsc::Sender<RetainedStreamJob>,
+    /// Ordered per-session QoS 0 forward queue (lazily spawned on first QoS 0 publish so idle
+    /// connections pay zero background task/channel memory).
+    pub(super) qos0_tx: Option<mpsc::Sender<Qos0ForwardJob>>,
+    pub(super) qos0_worker: Option<JoinHandle<()>>,
+    /// Bounded queue feeding the per-connection paginated retained-message streamer (lazily
+    /// spawned on first wildcard retained subscribe).
+    pub(super) retained_jobs_tx: Option<mpsc::Sender<RetainedStreamJob>>,
+    pub(super) retained_rx: Option<mpsc::Receiver<Result<SessionDelivery, BrokerError>>>,
+    pub(super) retained_worker: Option<JoinHandle<()>>,
 }
 
 impl SessionState {
+    pub(super) fn ensure_qos0_tx(&mut self, rt: &MqttRuntime) -> &mpsc::Sender<Qos0ForwardJob> {
+        if self.qos0_tx.is_none() {
+            let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
+            let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
+            let qos0_rt = rt.clone();
+            let handle = tokio::spawn(async move {
+                while let Some(job) = qos0_rx.recv().await {
+                    if !qos0_rt.ctx.registry.is_registered_alive() {
+                        break;
+                    }
+                    if let Err(e) = qos0_rt
+                        .ctx
+                        .publish_router
+                        .publish_mqtt(MqttPublishInput {
+                            topic: job.topic,
+                            payload: job.payload,
+                            meta: job.meta,
+                        })
+                        .await
+                    {
+                        warn!("mqtt QoS 0 pipelined publish failed: {e}");
+                    }
+                }
+            });
+            self.qos0_tx = Some(qos0_tx);
+            self.qos0_worker = Some(handle);
+        }
+        self.qos0_tx.as_ref().expect("qos0_tx initialized")
+    }
+
+    pub(super) fn ensure_retained_jobs_tx(&mut self) -> &mpsc::Sender<RetainedStreamJob> {
+        if self.retained_jobs_tx.is_none() {
+            let (retained_jobs_tx, mut retained_jobs_rx) =
+                mpsc::channel::<RetainedStreamJob>(RETAINED_STREAM_JOBS_CAP);
+            let (retained_tx, retained_rx) =
+                mpsc::channel::<Result<SessionDelivery, BrokerError>>(RETAINED_DELIVERY_CAP);
+            let handle = tokio::spawn(async move {
+                while let Some(mut job) = retained_jobs_rx.recv().await {
+                    loop {
+                        match job.stream.next_page().await {
+                            Ok(Some(items)) => {
+                                for item in items {
+                                    let Some(delivery) = retained_delivery(
+                                        item,
+                                        job.granted_qos,
+                                        &job.sub_ids,
+                                        job.no_local_client.as_deref(),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if retained_tx.send(Ok(delivery)).await.is_err() {
+                                        return;
+                                    }
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = retained_tx.send(Err(e)).await;
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+            self.retained_jobs_tx = Some(retained_jobs_tx);
+            self.retained_rx = Some(retained_rx);
+            self.retained_worker = Some(handle);
+        }
+        self.retained_jobs_tx
+            .as_ref()
+            .expect("retained_jobs_tx initialized")
+    }
+
     pub(super) fn alloc_packet_id(&mut self) -> u16 {
         for _ in 0..u16::MAX {
             let pid = self.next_packet_id;
@@ -991,61 +1093,6 @@ pub async fn serve_mqtt_stream<S>(
     });
 
     let (delivery_tx, mut delivery_rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
-    let (retained_jobs_tx, mut retained_jobs_rx) =
-        mpsc::channel::<RetainedStreamJob>(RETAINED_STREAM_JOBS_CAP);
-    let (retained_tx, mut retained_rx) =
-        mpsc::channel::<Result<SessionDelivery, BrokerError>>(RETAINED_DELIVERY_CAP);
-    let retained_worker = tokio::spawn(async move {
-        while let Some(mut job) = retained_jobs_rx.recv().await {
-            loop {
-                match job.stream.next_page().await {
-                    Ok(Some(items)) => {
-                        for item in items {
-                            let Some(delivery) = retained_delivery(
-                                item,
-                                job.granted_qos,
-                                &job.sub_ids,
-                                job.no_local_client.as_deref(),
-                            ) else {
-                                continue;
-                            };
-                            if retained_tx.send(Ok(delivery)).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = retained_tx.send(Err(e)).await;
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
-    let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
-    let qos0_rt = rt.clone();
-    let qos0_worker = tokio::spawn(async move {
-        while let Some(job) = qos0_rx.recv().await {
-            if !qos0_rt.ctx.registry.is_registered_alive() {
-                break;
-            }
-            if let Err(e) = qos0_rt
-                .ctx
-                .publish_router
-                .publish_mqtt(MqttPublishInput {
-                    topic: job.topic,
-                    payload: job.payload,
-                    meta: job.meta,
-                })
-                .await
-            {
-                warn!("mqtt QoS 0 pipelined publish failed: {e}");
-            }
-        }
-    });
 
     let peer_receive_maximum = connect.receive_maximum.unwrap_or(65_535).max(1) as usize;
     let outbound_topic_aliases = if version == ProtocolVersion::V5 {
@@ -1084,8 +1131,11 @@ pub async fn serve_mqtt_stream<S>(
         outbound_topic_aliases,
         known_filters: HashMap::new(),
         deferred_outbound: VecDeque::new(),
-        qos0_tx,
-        retained_jobs_tx,
+        qos0_tx: None,
+        qos0_worker: None,
+        retained_jobs_tx: None,
+        retained_rx: None,
+        retained_worker: None,
     };
 
     let serve = async {
@@ -1122,16 +1172,17 @@ pub async fn serve_mqtt_stream<S>(
 
         let mut decision = CloseDecision::Trigger;
         let mut takeover = None;
-        // Mesh eviction is a hint. Recheck SQL periodically so a lost kick
-        // cannot leave an old owner serving indefinitely after a partition.
-        let mut next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
+        // Mesh eviction is a hint. Recheck KV periodically (30s + per-conn jitter) so a lost kick
+        // cannot leave an old owner serving indefinitely after a partition without burning idle CPU.
+        let owner_check_period = Duration::from_secs(30 + (socket.conn_id % 10));
+        let mut next_owner_check = tokio::time::Instant::now() + owner_check_period;
 
         'conn: loop {
             if !rt.ctx.registry.is_registered_alive() {
                 break 'conn;
             }
             if tokio::time::Instant::now() >= next_owner_check {
-                next_owner_check = tokio::time::Instant::now() + Duration::from_secs(5);
+                next_owner_check = tokio::time::Instant::now() + owner_check_period;
                 if let Ok(current) = rt.store.load_session(&client_id).await
                     && current.as_ref() != Some(&lease_res.lease)
                 {
@@ -1245,6 +1296,8 @@ pub async fn serve_mqtt_stream<S>(
 
             let can_recv_delivery =
                 state.can_send_outbound_qos() && state.deferred_outbound.is_empty();
+            let has_retained_rx = state.retained_rx.is_some();
+            let has_pending_cursors = !state.pending_cursors.is_empty();
 
             tokio::select! {
                 read_res = frame_reader.read_more(&mut reader) => {
@@ -1257,7 +1310,7 @@ pub async fn serve_mqtt_stream<S>(
                         }
                     }
                 }
-                Some(ret_res) = retained_rx.recv(), if can_recv_delivery => {
+                Some(ret_res) = next_retained_delivery(&mut state.retained_rx), if can_recv_delivery && has_retained_rx => {
                     match ret_res {
                         Ok(delivery) => {
                             if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
@@ -1289,9 +1342,10 @@ pub async fn serve_mqtt_stream<S>(
                         break 'conn;
                     }
                 }
-                _ = cursor_tick.tick() => {
+                _ = cursor_tick.tick(), if has_pending_cursors => {
                     flush_pending_cursors(&rt, &mut state).await;
                 }
+                _ = tokio::time::sleep_until(next_owner_check) => {}
                 _ = partial_sleep => {
                     debug!("mqtt {peer_addr} client '{}' partial frame read timed out", state.client_id);
                     if version == ProtocolVersion::V5 {
@@ -1373,24 +1427,30 @@ pub async fn serve_mqtt_stream<S>(
         }
         decision
     };
-    // A blocked SQL operation must not let the broker continue serving past
-    // the last heartbeat lease. Close the transport before any SQL retries.
+    // A blocked KV operation must not let the broker continue serving past
+    // the last heartbeat lease. Close the transport before any disconnect retries.
     let decision = serve_until_fenced(
         serve,
-        wait_for_fence(|| rt.ctx.registry.registration_deadline()),
+        wait_for_broker_fence(rt.ctx.registry.subscribe_fenced()),
     )
     .await;
     let observed = std::time::Instant::now();
+    let qos0_worker = state.qos0_worker.take();
+    let retained_worker = state.retained_worker.take();
     let transport = if decision.is_some() && rt.ctx.registry.is_registered_alive() {
         Some((reader, writer))
     } else {
         drop(reader);
         drop(writer);
-        qos0_worker.abort();
-        retained_worker.abort();
+        if let Some(ref w) = qos0_worker {
+            w.abort();
+        }
+        if let Some(ref w) = retained_worker {
+            w.abort();
+        }
         None
     };
-    // Only the locked SQL decision can establish supersession. Include final
+    // Only the locked KV decision can establish supersession. Include final
     // monotonic cursor writes in the close before draining pipelined QoS 0.
     cleanup_disconnect(
         &rt,
@@ -1404,9 +1464,12 @@ pub async fn serve_mqtt_stream<S>(
     .await;
     drop(state);
     drop(transport);
-    drop(retained_rx);
-    retained_worker.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(2), qos0_worker).await;
+    if let Some(w) = retained_worker {
+        w.abort();
+    }
+    if let Some(w) = qos0_worker {
+        let _ = tokio::time::timeout(Duration::from_secs(2), w).await;
+    }
     if let Some(task) = takeover_dispatch {
         let _ = task.await;
     }

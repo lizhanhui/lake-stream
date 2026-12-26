@@ -11,7 +11,7 @@ use slatedb_wal::{
     slatedb::{
         CompactorBuilder, Db,
         admin::AdminBuilder,
-        config::{CompactorOptions, EpochClaim, Settings},
+        config::{CompactorOptions, CompressionCodec, EpochClaim, Settings},
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -394,15 +394,24 @@ impl PartitionStore {
             }
         };
 
+        let compactor_opts = CompactorOptions {
+            poll_interval: Duration::from_secs(1),
+            max_concurrent_compactions: 4,
+            ..CompactorOptions::default()
+        };
         let mut builder = if let Some(expected_compactor) = expected_compactor_epoch {
             let settings = Settings {
                 garbage_collector_options: None,
                 compactor_options: None,
                 flush_interval: None,
+                compression_codec: Some(CompressionCodec::Lz4),
+                l0_max_ssts: 24,
+                l0_max_ssts_per_key: 16,
+                l0_flush_parallelism: 4,
                 ..Settings::default()
             };
             let compactor = CompactorBuilder::new(db_path.clone(), store.clone())
-                .with_options(CompactorOptions::default())
+                .with_options(compactor_opts)
                 .with_expected_epoch(expected_compactor);
             Db::builder(db_path.clone(), store.clone())
                 .with_settings(settings)
@@ -411,6 +420,11 @@ impl PartitionStore {
             let settings = Settings {
                 garbage_collector_options: None,
                 flush_interval: None,
+                compression_codec: Some(CompressionCodec::Lz4),
+                l0_max_ssts: 24,
+                l0_max_ssts_per_key: 16,
+                l0_flush_parallelism: 4,
+                compactor_options: Some(compactor_opts),
                 ..Settings::default()
             };
             Db::builder(db_path.clone(), store.clone()).with_settings(settings)

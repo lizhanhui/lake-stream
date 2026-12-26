@@ -10,14 +10,16 @@ use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
-use bytes::Bytes;
 use common::types::StreamId;
 use log::warn;
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::codec::QoS;
+use crate::codec::{
+    Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, encode_packet_with_policy,
+};
+use bytes::{Bytes, BytesMut};
 
 const RELIABLE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -33,6 +35,10 @@ pub struct SessionDelivery {
     pub stream_origin: Option<(StreamId, u64)>,
     pub share_group: Option<(String, String)>,
     pub publisher_client_id: Option<String>,
+    /// Optional pre-encoded MQTT v5 QoS 0 `PUBLISH` frame shared zero-copy across
+    /// high-fanout local subscribers (used when `retain == false`, `sub_ids.is_empty()`,
+    /// and no outbound topic alias applies).
+    pub preencoded_v5_qos0: Option<Bytes>,
 }
 
 /// One local client subscription entry inside [`LocalSubTrie`].
@@ -111,28 +117,47 @@ impl LocalTrieNode {
             && self.plus_child.is_none()
     }
 
-    fn match_segments(
-        &self,
+    fn collect_matching_maps<'a>(
+        &'a self,
         segments: &[&str],
         idx: usize,
-        matched: &mut HashMap<String, MatchedLocalSub>,
+        out: &mut Vec<&'a HashMap<String, LocalSubscriber>>,
     ) {
-        for sub in self.hash_subs.values() {
-            merge_matched(matched, sub);
+        if !self.hash_subs.is_empty() {
+            out.push(&self.hash_subs);
         }
         if idx >= segments.len() {
-            for sub in self.exact_subs.values() {
-                merge_matched(matched, sub);
+            if !self.exact_subs.is_empty() {
+                out.push(&self.exact_subs);
             }
             return;
         }
         if let Some(child) = self.children.get(segments[idx]) {
-            child.match_segments(segments, idx + 1, matched);
+            child.collect_matching_maps(segments, idx + 1, out);
         }
         if let Some(ref plus) = self.plus_child {
-            plus.match_segments(segments, idx + 1, matched);
+            plus.collect_matching_maps(segments, idx + 1, out);
         }
     }
+}
+
+fn preencode_v5_qos0(topic: &str, payload: &Bytes, meta: &MqttRecordMetadata) -> Option<Bytes> {
+    if meta.expiry_at_ms.is_some() {
+        return None;
+    }
+    let props = PublishProperties::from_record_metadata(meta, 0)?;
+    let pkt = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::AtMostOnce,
+        retain: false,
+        topic: topic.to_string(),
+        packet_id: None,
+        payload: payload.clone(),
+        properties: props,
+    });
+    let mut buf = BytesMut::with_capacity(topic.len() + payload.len() + 32);
+    encode_packet_with_policy(ProtocolVersion::V5, &pkt, true, None, &mut buf).ok()?;
+    Some(buf.freeze())
 }
 
 pub struct MatchedLocalSub {
@@ -650,27 +675,85 @@ impl LocalSubTrie {
         meta: &MqttRecordMetadata,
         publisher_client_id: Option<&str>,
     ) {
-        let matched = self.collect_matched(topic);
-        if matched.is_empty() {
+        if topic.is_empty() {
             return;
         }
         let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
+        let segments: Vec<&str> = topic.split('/').collect();
+        let st = self.state.read();
+        let mut maps = Vec::new();
+        if topic.starts_with('$') {
+            st.dollar_root
+                .collect_matching_maps(&segments, 0, &mut maps);
+        } else {
+            st.standard_root
+                .collect_matching_maps(&segments, 0, &mut maps);
+        }
+        if maps.is_empty() {
+            return;
+        }
+        // Single-node fast path (zero HashMap allocation, zero client_id clones, shared pre-encoded
+        // QoS 0 frame across all matching subscribers).
+        if maps.len() == 1 {
+            let map = maps[0];
+            let preencoded = (msg_qos == QoS::AtMostOnce && map.len() >= 4)
+                .then(|| preencode_v5_qos0(topic, &payload, meta))
+                .flatten();
+            for sub in map.values() {
+                if sub.no_local
+                    && publisher_client_id.is_some_and(|pub_cid| pub_cid == sub.client_id)
+                {
+                    continue;
+                }
+                let granted_qos = sub.max_qos.min_qos(msg_qos);
+                let delivery = SessionDelivery {
+                    topic: topic.to_string(),
+                    payload: payload.clone(),
+                    meta: meta.clone(),
+                    granted_qos,
+                    retain_as_published: sub.retain_as_published,
+                    sub_ids: sub.sub_id.into_iter().collect(),
+                    stream_origin: None,
+                    share_group: None,
+                    publisher_client_id: publisher_client_id.map(str::to_string),
+                    preencoded_v5_qos0: (granted_qos == QoS::AtMostOnce)
+                        .then(|| preencoded.clone())
+                        .flatten(),
+                };
+                let _ = sub.tx.try_send(delivery);
+            }
+            return;
+        }
+        let mut matched = HashMap::new();
+        for map in maps {
+            for sub in map.values() {
+                merge_matched(&mut matched, sub);
+            }
+        }
+        drop(st);
+        let preencoded = (msg_qos == QoS::AtMostOnce && matched.len() >= 4)
+            .then(|| preencode_v5_qos0(topic, &payload, meta))
+            .flatten();
         for (_, m) in matched {
             if m.all_no_local
                 && publisher_client_id.is_some_and(|pub_cid| pub_cid == m.sub.client_id)
             {
                 continue;
             }
+            let granted_qos = m.max_qos.min_qos(msg_qos);
             let delivery = SessionDelivery {
                 topic: topic.to_string(),
                 payload: payload.clone(),
                 meta: meta.clone(),
-                granted_qos: m.max_qos.min_qos(msg_qos),
+                granted_qos,
                 retain_as_published: m.retain_as_published,
                 sub_ids: m.sub_ids,
                 stream_origin: None,
                 share_group: None,
                 publisher_client_id: publisher_client_id.map(str::to_string),
+                preencoded_v5_qos0: (granted_qos == QoS::AtMostOnce)
+                    .then(|| preencoded.clone())
+                    .flatten(),
             };
             let _ = m.sub.tx.try_send(delivery);
         }
@@ -694,6 +777,9 @@ impl LocalSubTrie {
             return true;
         }
         let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
+        let preencoded = (matched.len() >= 4)
+            .then(|| preencode_v5_qos0(topic, &payload, meta))
+            .flatten();
         let mut all_delivered = true;
         let mut backpressured = Vec::new();
 
@@ -714,6 +800,9 @@ impl LocalSubTrie {
                 stream_origin,
                 share_group: None,
                 publisher_client_id: publisher_client_id.map(str::to_string),
+                preencoded_v5_qos0: (granted == QoS::AtMostOnce)
+                    .then(|| preencoded.clone())
+                    .flatten(),
             };
             match m.sub.tx.try_send(delivery) {
                 Ok(()) => {}
@@ -745,10 +834,18 @@ impl LocalSubTrie {
         }
         let segments: Vec<&str> = topic.split('/').collect();
         let st = self.state.read();
+        let mut maps = Vec::new();
         if topic.starts_with('$') {
-            st.dollar_root.match_segments(&segments, 0, &mut matched);
+            st.dollar_root
+                .collect_matching_maps(&segments, 0, &mut maps);
         } else {
-            st.standard_root.match_segments(&segments, 0, &mut matched);
+            st.standard_root
+                .collect_matching_maps(&segments, 0, &mut maps);
+        }
+        for map in maps {
+            for sub in map.values() {
+                merge_matched(&mut matched, sub);
+            }
         }
         matched
     }
@@ -794,6 +891,7 @@ impl LocalSubTrie {
                 stream_origin,
                 share_group: Some((share_group.to_string(), filter.to_string())),
                 publisher_client_id: meta.publisher_client_id.clone(),
+                preencoded_v5_qos0: None,
             };
             if granted == QoS::AtMostOnce {
                 if chosen.tx.try_send(delivery).is_ok() {

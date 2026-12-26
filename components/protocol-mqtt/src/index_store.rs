@@ -622,6 +622,20 @@ impl IndexStore {
         root: &SessionRoot,
         kv_revision: u64,
     ) -> Result<bool, BrokerError> {
+        self.sync_session_index_with_hint(client_id, root, kv_revision, false)
+            .await
+    }
+
+    /// Like [`Self::sync_session_index`], skipping the initial `get(b"C")` round-trip when
+    /// `expect_absent` is `true` (e.g. first `CONNECT` for a brand-new `ClientID`, falling back
+    /// to read-modify-CAS on `Conflict`).
+    pub async fn sync_session_index_with_hint(
+        &self,
+        client_id: &str,
+        root: &SessionRoot,
+        kv_revision: u64,
+        expect_absent: bool,
+    ) -> Result<bool, BrokerError> {
         let kv = self.client()?;
         let ckey = client_ptr_key(self.table, client_id);
         let new_ptr = ClientIndexPointer {
@@ -633,26 +647,31 @@ impl IndexStore {
         };
         let mut old_ptr: Option<ClientIndexPointer> = None;
         for attempt in 0..MAX_CAS_RETRIES {
-            let cond = match kv.get(&ckey).await? {
-                Some(rec) => {
-                    let existing = ClientIndexPointer::decode(rec.value)?;
-                    if existing.kv_revision > kv_revision {
-                        return Ok(false);
+            let cond = if attempt == 0 && expect_absent {
+                old_ptr = None;
+                Condition::Absent
+            } else {
+                match kv.get(&ckey).await? {
+                    Some(rec) => {
+                        let existing = ClientIndexPointer::decode(rec.value)?;
+                        if existing.kv_revision > kv_revision {
+                            return Ok(false);
+                        }
+                        if existing.kv_revision == kv_revision {
+                            // Exact same revision was already projected (e.g. by a concurrent
+                            // evicted broker's `reconcile_session_index_from_kv`); keep `old_ptr`
+                            // as `None` and still idempotently ensure the active secondary pointer
+                            // exists before returning `Ok(true)`.
+                            old_ptr = None;
+                            break;
+                        }
+                        old_ptr = Some(existing);
+                        Condition::Revision(rec.revision)
                     }
-                    if existing.kv_revision == kv_revision {
-                        // Exact same revision was already projected (e.g. by a concurrent
-                        // evicted broker's `reconcile_session_index_from_kv`); keep `old_ptr`
-                        // as `None` and still idempotently ensure the active secondary pointer
-                        // exists before returning `Ok(true)`.
+                    None => {
                         old_ptr = None;
-                        break;
+                        Condition::Absent
                     }
-                    old_ptr = Some(existing);
-                    Condition::Revision(rec.revision)
-                }
-                None => {
-                    old_ptr = None;
-                    Condition::Absent
                 }
             };
             match kv

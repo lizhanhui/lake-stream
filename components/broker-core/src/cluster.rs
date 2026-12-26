@@ -88,9 +88,11 @@ pub struct BrokerRegistry {
     broker_ttl: Duration,
     live: Arc<RwLock<Vec<BrokerNodeInfo>>>,
     registration: Arc<RwLock<Registration>>,
+    fenced_tx: watch::Sender<bool>,
     expired_tx: broadcast::Sender<ExpiredBrokerEvent>,
     shutdown_tx: watch::Sender<bool>,
     bg_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    fence_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl BrokerRegistry {
@@ -156,6 +158,7 @@ impl BrokerRegistry {
             .any(|b| b.broker_id == local.broker_id && b.incarnation_id == local.incarnation_id);
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (fenced_tx, _) = watch::channel(!initially_present);
         let (expired_tx, _) = broadcast::channel(256);
         let live = Arc::new(RwLock::new(initial_live));
         let registration = Arc::new(RwLock::new(if initially_present {
@@ -171,15 +174,52 @@ impl BrokerRegistry {
             broker_ttl,
             live: live.clone(),
             registration: registration.clone(),
+            fenced_tx: fenced_tx.clone(),
             expired_tx: expired_tx.clone(),
-            shutdown_tx,
+            shutdown_tx: shutdown_tx.clone(),
             bg_task: parking_lot::Mutex::new(None),
+            fence_task: parking_lot::Mutex::new(None),
         });
+
+        // Single broker-wide fence watcher task (replaces N per-connection sleep timers).
+        let fence_reg = Arc::clone(&registration);
+        let fence_tx = fenced_tx.clone();
+        let mut fence_shutdown_rx = shutdown_tx.subscribe();
+        let fence_handle = tokio::spawn(async move {
+            loop {
+                if *fence_shutdown_rx.borrow() {
+                    let _ = fence_tx.send(true);
+                    return;
+                }
+                let dl = fence_reg.read().deadline(Instant::now());
+                let Some(until) = dl else {
+                    let _ = fence_tx.send(true);
+                    return;
+                };
+                let now = Instant::now();
+                if until <= now {
+                    let _ = fence_tx.send(true);
+                    return;
+                }
+                let sleep = tokio::time::sleep_until(until);
+                tokio::select! {
+                    _ = sleep => {}
+                    _ = fence_shutdown_rx.changed() => {
+                        if *fence_shutdown_rx.borrow() {
+                            let _ = fence_tx.send(true);
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        *registry.fence_task.lock() = Some(fence_handle);
 
         let bg_store = store;
         let bg_local = local.clone();
         let bg_live = live;
         let bg_expired = expired_tx;
+        let bg_fenced = fenced_tx;
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(heartbeat_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -199,6 +239,7 @@ impl BrokerRegistry {
                                     );
                                 }
                                 *guard = Registration::InvalidatedAt(Instant::now());
+                                let _ = bg_fenced.send(true);
                             }
                             Err(e) => {
                                 warn!("broker {} heartbeat failed: {e}", bg_local.broker_id);
@@ -212,6 +253,7 @@ impl BrokerRegistry {
                                 });
                                 if !still_present {
                                     *registration.write() = Registration::InvalidatedAt(Instant::now());
+                                    let _ = bg_fenced.send(true);
                                 }
                                 let expired = replace_live_and_diff(&bg_live, nodes);
                                 for ev in expired {
@@ -225,6 +267,7 @@ impl BrokerRegistry {
                     }
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
+                            let _ = bg_fenced.send(true);
                             break;
                         }
                     }
@@ -258,6 +301,12 @@ impl BrokerRegistry {
         self.expired_tx.subscribe()
     }
 
+    /// Subscribe to broker-wide incarnation fencing / shutdown (shared across all connections
+    /// so tens of thousands of idle sockets do not allocate per-connection fence timers).
+    pub fn subscribe_fenced(&self) -> watch::Receiver<bool> {
+        self.fenced_tx.subscribe()
+    }
+
     /// Local serving deadline for this exact incarnation. Recheck when the
     /// deadline fires: a later successful heartbeat can advance it.
     pub fn registration_deadline(&self) -> Option<Instant> {
@@ -280,6 +329,7 @@ impl BrokerRegistry {
         });
         if !still_present {
             *self.registration.write() = Registration::InvalidatedAt(Instant::now());
+            let _ = self.fenced_tx.send(true);
         }
         let expired = replace_live_and_diff(&self.live, nodes.clone());
         for ev in expired {
@@ -331,6 +381,18 @@ impl BrokerRegistry {
         broker_id: i32,
         incarnation_id: u64,
     ) -> Result<(Option<u64>, u64), BrokerError> {
+        // Fast path: this broker's own active incarnation cannot have a death record while its
+        // local monotonic registration lease is valid.
+        if broker_id == self.local.broker_id
+            && incarnation_id == self.local.incarnation_id
+            && self.is_registered_alive()
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            return Ok((None, now));
+        }
         owner_death_and_now(&self.store, broker_id, incarnation_id).await
     }
 
@@ -340,6 +402,11 @@ impl BrokerRegistry {
         broker_id: i32,
         incarnation_id: u64,
     ) -> Result<bool, BrokerError> {
+        // Fast path: avoid per-CONNECT / per-ACK MySQL round-trips for this broker's own
+        // incarnation, which is already guarded by `BrokerRegistry`'s monotonic heartbeat lease.
+        if broker_id == self.local.broker_id && incarnation_id == self.local.incarnation_id {
+            return Ok(self.is_registered_alive());
+        }
         let row: Option<(u64, u8)> =
             sqlx::query_as("SELECT incarnation_id, state FROM broker_node WHERE broker_id = ?")
                 .bind(broker_id)
@@ -412,8 +479,13 @@ impl BrokerRegistry {
     /// peers immediately shift rendezvous affinity away on graceful shutdown.
     pub async fn stop(&self) {
         self.shutdown_tx.send_replace(true);
+        let _ = self.fenced_tx.send(true);
         let handle = self.bg_task.lock().take();
         if let Some(h) = handle {
+            let _ = h.await;
+        }
+        let fence_handle = self.fence_task.lock().take();
+        if let Some(h) = fence_handle {
             let _ = h.await;
         }
         let res = mark_dead(

@@ -216,10 +216,10 @@ After Pass 2, `Bytes::copy_from_slice` disappeared from the top `perf` call stac
 | `concurrent 80/20 R/W` (32w) | 31,106.5 | 30.38 | 0.151 / 6.719 | **104,750.4** | 102.30 | **0.206 / 0.984** |
 | `concurrent 80/20 R/W` (64w) | 53,006.4 | 51.76 | 0.197 / 8.439 | **176,604.3** | 172.47 | **0.252 / 1.129** |
 | `concurrent 80/20 R/W` (128w) | **105,922.0** | **103.44** | **0.240 / 6.923** | **287,336.9** | **280.60** | **0.319 / 1.237** |
-| `profile_put` (64w, 10 s sustained) | 13,658.3 (136.7k ops) | 13.34 | 4.447 / 12.159 | **30,826.0** (370.1k ops)* | 30.10 | **0.828 / 1.462** |
-| `profile_rw` (64w, 10 s sustained) | 62,072.5 (621.2k ops) | 60.62 | **0.202 / 8.023** | **71,489.1** (750.6k ops) | 69.81 | **0.230 / 1.160** |
+| `profile_put` (64w, 10 s sustained) | 13,658.3 (136.7k ops) | 13.34 | 4.447 / 12.159 | **74,733.7** (747.5k ops)* | **72.98** | **0.834 / 1.510** (max 9.999) |
+| `profile_rw` (64w, 10 s sustained) | 62,072.5 (621.2k ops) | 60.62 | **0.202 / 8.023** | **175,108.3** (1.75M ops)* | **171.00** | **0.273 / 1.187** (max 4.471) |
 
-*\*During the 10 s sustained `S3` `profile_put` run (~370 MB ingested into SlateDB MemTables), L0 SST flushes to remote Tencent COS introduced a transient tail spike (`max = 3,590 ms`) while `p99` stayed at `1.462 ms` with `0.00%` errors.*
+*\*After enabling SlateDB `moka` block/meta cache + `lz4` SST compression + `l0_max_ssts = 24` / `l0_max_ssts_per_key = 16` + 1 s `CompactorOptions` (`components/slatedb-wal/Cargo.toml`, `components/partition-server/src/storage.rs`), sustained `S3` `profile_put` jumped from `30,826 ops/s` (`max = 3,590 ms`) to **`74,733.7 ops/s` (`+142%`, `max = 9.999 ms` = `359×` lower tail)**, `profile_rw` jumped from `71,489 ops/s` (`max = 854 ms`) to **`175,108.3 ops/s` (`+145%`, `max = 4.471 ms` = `191×` lower tail)**, and 128w 80/20 R/W rose to **`295,884.3 ops/s` (`288.95 MB/s`, `p50 = 0.310 ms`)**.*
 
 ### Cloud Payload Size Sweep (Remote `en2` `put`, 1-Thread, RF=3)
 
