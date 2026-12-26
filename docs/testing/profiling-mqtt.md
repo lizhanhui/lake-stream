@@ -74,6 +74,78 @@ All 7 workloads (**B1–B7**) completed with **0 errors (`0.00%`)** on both `Jou
 
 ---
 
+## 2B. 6-Host Tencent Cloud VPC + Tencent COS Results (5 Brokers, 10 Ranges, 100k–200k Clients)
+
+### Cloud Topology
+
+| Role | Host | IP | Specs | Services |
+| --- | --- | --- | --- | --- |
+| Control Plane | `mgr.cloud` | `172.17.48.4` | 4 vCPU AMD EPYC 9K65, 7.4 GiB RAM, 200 GiB `/data` | MySQL 8.4, StreamManager (`:9800`, Raft), PartitionManager (`:7900`, Raft) |
+| Broker + Storage Nodes (5×) | `en1..en5.cloud` | `172.17.0.{9,15,4,5,3}` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC, 196 GiB `/data` | 5× `extent-node` (`az-1..az-5`, `max_memory_bytes = 12 GiB`, Tencent COS `ap-shanghai`), 5× `lake-broker` (`MQTT :1883`, `mesh :19093`, `max_connections = 100000`, `mysql_max_connections = 20`, embedded PS hosting 2 ranges/host = 10 ranges covering `NS 1..=6`, RF=3) |
+| Client Driver | `en6.cloud` | `172.17.0.2` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC | `mqtt_cluster_bench` (`run` B1–B7 & `scale` B8–B11) and `emqx/emqtt-bench 0.6.4` (`ulimit -n 524288`, `net.ipv4.ip_local_port_range="1025 65534"`, `ERL_MAX_PORTS=524288`) |
+
+- Inter-host ICMP RTT from `en6.cloud`: **`0.136–0.248 ms`** to `en1..en5.cloud`, **`1.161 ms`** to `mgr.cloud`.
+
+### Functional & Throughput Suite (`B1–B7`, 5 Brokers / 10 Ranges, RF=3)
+
+| Workload | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p99 (ms) | `S3` ops/s (MiB/s) | `S3` p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B2a:** Cross-broker QoS 1 `PUB->PUBACK` (`en1`, 1 KiB) | 358.5 (0.35) | 2.21 / 7.49 | **1,342.1** (1.31) | **0.44 / 0.50** |
+| **B2b:** Cross-broker QoS 1 E2E (`en1 -> en2..en5`, 4 remote brokers) | 358.5 (0.35) | 2.34 / 7.63 | **1,342.0** (1.31) | **0.54 / 0.75** |
+| **B3a:** Persistent QoS 1 (32w, 5 brokers, 1 KiB) | 10,686.6 (10.44) | 2.78 / 7.24 | **81,656.5** (79.74) | **0.36 / 0.62** |
+| **B3b:** Persistent QoS 1 (64w, 5 brokers, 1 KiB) | **20,767.9** (20.28) | 2.88 / 7.74 | **146,013.9** (142.59) | **0.42 / 0.69** (max 4.36) |
+| **B3c:** Persistent QoS 2 (16w, 5 brokers, 1 KiB) | 1,056.8 (1.03) | 14.68 / 22.64 | **5,537.2** (5.41) | **2.80 / 3.81** |
+| **B3d:** Persistent QoS 2 (32w, 5 brokers, 1 KiB) | 1,806.0 (1.76) | 17.34 / 24.35 | 2,524.9* (2.47) | 4.09 / 5.70 |
+| **B4a:** Cross-broker Retained `PUB` (16w, 1 KiB) | 2,264.6 (2.21) | 6.08 / 17.71 | **11,857.5** (11.58) | **1.15 / 1.64** |
+| **B4b:** Wildcard Retained `SUB` `factory/#` (64 × 1 KiB) | **100.6** (6.29) | **9.21 / 16.34** | 0.8* (0.05) | 1,288 / 1,720 |
+| **B5:** `$share/workers/bench/b5/#` 10-consumer (2/broker, `NS_SHARE_CURSOR`) | 278.5 (`[60×10]`) | 2.21 / 44.09 | **621.2** (`[60×10]`) | **0.48 / 41.92** |
+| **B6a:** O(1) Clean Start `en1 -> en2` (1,000 old subs) | 1 op | 20.99 ms | 1 op | **10.95 ms** |
+| **B6b:** Persistent `SUB`+`UNSUB` churn (zero SQL, 100 pairs) | 224.9 | 4.11 / 8.29 | **1,047.0** | **0.87 / 2.74** |
+| **B6c:** Hot `ClientID` 5-broker takeover storm (60 steps) | 59.0 | 16.98 / 19.82 | **100.0** | **9.97 / 11.71** |
+| **B7:** 768 KiB cross-broker QoS 1 inflight (`en3->en1->en2`) | pub 67.85 ms | restore **14.16 ms** | pub 62.13 ms | restore **9.52 ms** |
+
+*\*Notes on cloud B1–B7 edge cases:*
+- *B4b on `S3`: after B4a ingested `104,186 × 1 KiB` (~104 MiB) in 8 s on Tencent COS, SlateDB flushed L0 SSTs (> 64 MiB) to remote COS, causing uncompacted multi-L0 COS GETs during B4b's `factory/#` range scans.*
+- *B3d on `S3`: 27 of 54,894 ops timed out at `5,000 ms` during a single-range (`R5`) SlateDB L0 flush stall on Tencent COS (all `b3-q2-*` workers shared one `NS_SESSION` range before the 4-range `NS_SESSION` hex-sharded layout was applied).*
+- *B1 (500-client simultaneous Will burst) initially hit `MySQL 1040: Too many connections` (`5 × 32 = 160 > MySQL default 151`) when brokers used default `mysql_max_connections = 32` — resolved by setting `mysql_max_connections = 20` (`5 × 20 = 100 < 151`), verified with **0 errors** across 100,000–200,000 concurrent connections below.*
+
+### High-Connection-Scale Suite (`B8–B11`: 100,000 Concurrent Live Clients, RF=3 `S3`, `0` Errors)
+
+Sharded 10-range layout (`NS_SESSION` split across 4 ranges on 4 hosts; `NS_INDEX` split across 2 ranges on 2 hosts), `HostConfig::concurrency = 2048`, `mysql_max_connections = 20`:
+
+| Workload | Completed / Errors | Throughput | p50 / p95 / p99 / max (ms) |
+| --- | ---: | ---: | ---: |
+| **B8:** `100,000`-client `CONNECT` + `2 SUBSCRIBE` ramp (5 brokers) | **100,000 / 0** | **23,774.7 conn/s** | **29.82 / 100.61 / 106.43 / 124.48** |
+| **B9a:** `PINGREQ -> PINGRESP` under `100,000` live conns (1,000 sampled) | **1,000 / 0** | 8,421.9 ops/s | **0.30 / 1.17 / 1.80 / 2.09** |
+| **B9b:** 32w Persistent QoS 1 (1 KiB) under `100,000` live conns (10 s) | **490,009 / 0** | **48,996.0 ops/s** (47.85 MiB/s) | **0.59 / 1.04 / 2.35 / 262.91** |
+| **B10a:** `1 -> 100,000` Cross-broker broadcast (`fleet/broadcast/all`, 3 × 128 B) | **300,000 / 0** | **506,703.5 deliveries/s** (61.85 MiB/s) | **197.50 / 197.63 / 197.63 / 197.63** |
+| **B10b:** 100-shard targeted fan-out (`fleet/shard/{00..99}`, 100k subs, 128 B) | **100,000 / 0** | **574,861.2 deliveries/s** (70.17 MiB/s) | **173.95 ms** total |
+| **B11:** `10,000`-client simultaneous cross-broker reconnect wave (90k steady) | **10,000 / 0** | **7,465.8 reconnects/s** | **45.18 / 838.65 / 920.58 / 940.03** |
+
+- Prometheus at `100,000` live connections across all 5 brokers: `sql_index_sync_errors_total = 0`, `epoch_mismatches = 0`, `unknown_outcomes = 0`, `corrupt_records = 0`, `purge_backlog = 0`.
+- Per-broker RSS at `~20,000` live connections/broker: **`1.54–1.66 GiB`** (`~80–85 KiB` per live connection).
+
+### Industry-Standard `emqx/emqtt-bench 0.6.4`: `200,000` Concurrent Live MQTT v5 Connections (`0` Errors)
+
+Executed from `en6.cloud` (`ulimit -n 524288`, `net.ipv4.ip_local_port_range="1025 65534"`, `ERL_MAX_PORTS=524288`):
+```sh
+emqtt_bench conn -h 172.17.0.9,172.17.0.15,172.17.0.4,172.17.0.5,172.17.0.3 \
+  -p 1883 -V 5 -c 200000 -R 8000 -k 300 -l true --shortids
+```
+
+- **Result:** **`200,000 / 200,000`** live MQTT v5 connections established in **`1m 23s`** with **`0` connect errors** (`40,000` connections per broker).
+- **Per-broker footprint at `200,000` concurrent live connections (`40,000`/broker):**
+
+| Broker Host | Open FDs | RSS | RSS / Connection | CPU (of 800% / 8 vCPU) |
+| --- | ---: | ---: | ---: | ---: |
+| `en1.cloud` | 40,075 | 2.86 GiB (`2,994,476 KiB`) | ~74.8 KiB | 377% (47%) |
+| `en2.cloud` | 40,062 | 2.82 GiB (`2,961,516 KiB`) | ~74.0 KiB | 369% (46%) |
+| `en3.cloud` | 40,065 | 2.83 GiB (`2,963,580 KiB`) | ~74.1 KiB | 392% (49%) |
+| `en4.cloud` | 40,075 | 3.17 GiB (`3,322,556 KiB`) | ~83.0 KiB | 441% (55%) |
+| `en5.cloud` | 40,075 | 3.09 GiB (`3,244,844 KiB`) | ~81.1 KiB | 421% (53%) |
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
 2 brokers, 4 KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, `0.00%` errors:
@@ -101,9 +173,12 @@ Running on real multi-host Silo S3 + fast RF=3 `S3` replication surfaced two pro
    - `sync_session_index` returned `Ok(false)` when `existing.kv_revision >= kv_revision`. During B6c on RF=3 `S3`, the evicted broker's `reconcile_session_index_from_kv` could race ahead and project the new owner's exact `commit_rev`, causing the new owner's `acquire_session_lease` to reject its own valid `CONNECT` with `0x88` (`Server Unavailable`: `"superseded MQTT session lease during index sync"`).
    - **Fix:** Only return `Ok(false)` when `existing.kv_revision > kv_revision`; when `existing.kv_revision == kv_revision`, treat the `b"C"` pointer as already current, idempotently ensure the active secondary pointer (`b"O"`/`b"E"`) exists, and return `Ok(true)`. Covered by unit test `index_store::tests::share_cursor_monotonic_cas_and_all_kv_indexes_roundtrip`.
 
-### Operational Sizing Notes Observed on 3 Hosts
+### Operational Sizing Notes Observed Across 3-Host & 6-Host Cloud Clusters
 
-- **PartitionServer `concurrency >= 512`:** Required for `NS_SESSION` / `NS_INDEX` hosts so concurrent Will/session bursts (B1: 288 clients) coalesce smoothly inside `PartitionStore`'s group-commit queue without fail-fast `Overloaded`.
+- **PartitionServer `concurrency >= 512` (`>= 2048` for 100k+ scale bursts):** Required for `NS_SESSION` / `NS_INDEX` hosts so concurrent Will/session bursts (B1: 288 clients; B8: 100,000 clients) coalesce smoothly inside `PartitionStore`'s group-commit queue without fail-fast `Overloaded`.
+- **Shard `NS_SESSION` & `NS_INDEX` across hosts for 100k+ fleets:** Splitting `NS_SESSION` across 4 ranges (`0..4`, `4..8`, `8..c`, `c..`) and `NS_INDEX` across 2 ranges (`"".."O"`, `"O"..+inf`) across 5 brokers raised 100k-client ramp throughput from `5,315 conn/s` to **`23,775 conn/s`** with `0` errors.
+- **Size `mysql_max_connections` against MySQL server `max_connections`:** Even though `protocol-mqtt` has zero `sqlx` dependency, `BrokerRegistry::now_ms()` / `is_incarnation_alive()` and `broker_sub_route` still use `broker-core`'s MySQL pool. On 5+ brokers against MySQL's default `max_connections = 151`, default `mysql_max_connections = 32` (`5 × 32 = 160 > 151`) triggers MySQL `1040: Too many connections` (`CONNACK 0x88`); setting `mysql_max_connections = 20` (`5 × 20 = 100`) or raising MySQL's `max_connections` completely eliminates `0x88` rejections.
+- **Client/driver kernel tuning for 100k–200k+ concurrent connections (`en6.cloud`):** Set `ulimit -n 524288`, `net.ipv4.ip_local_port_range="1025 65534"` (~64.5k ephemeral ports × 5 broker IPs = ~322k unique 4-tuples), `net.core.somaxconn=65535`, `net.ipv4.tcp_max_syn_backlog=65535`, `net.ipv4.tcp_tw_reuse=1`, and `ERL_MAX_PORTS=524288` for `emqtt_bench`.
 - **ExtentNode `JournalS3` max single-record batch size (`1,052,640` B):** Single MQTT QoS 1/2 payloads exceeding ~1 MiB are rejected by `JournalS3`'s extent-node journal even when `max_message_bytes` is larger; payloads between `512 KiB` (`INFLIGHT_CHUNK_BYTES`) and `1 MiB` (e.g., B7's `768 KiB`) fit cleanly in `JournalS3` while still exercising multi-chunk `NS_SESSION` inflight storage.
 - **Avoid port `9093` for `mesh_port` when Prometheus/Alertmanager runs locally:** Host monitors probing `:9093` with HTTP `HEAD` produce `BrokerMesh invalid frame length` warnings; binding `mesh_port = 19093` avoids port collisions.
 
@@ -200,6 +275,27 @@ cargo run --release --locked --example mqtt_session_bench
 - **B7 — 768 KiB chunked outbound QoS 1 inflight cross-broker redelivery (`tx3 -> tx1 -> tx2`):**
   Subscribes persistent client `b7-big-sub` (`session_expiry_interval = 3600`) on `tx1` to `bench/b7/768kib`, publishes a single **768 KiB** QoS 1 message from `tx3` (exceeding `INFLIGHT_CHUNK_BYTES = 512 KiB` while fitting within `JournalS3`'s 1 MiB single-record journal cap), reads the initial delivery on `tx1` *without* sending `PUBACK`, abruptly drops `tx1`'s TCP socket, and reconnects `b7-big-sub` with `clean_start = false` on `tx2`. Verifies `session_present = true`, `dup = true`, and exact 768 KiB payload integrity on redelivery + `PUBACK`.
   *Exercises:* Cross-broker large-message persistence, unacked outbound QoS 1 inflight storage/rehydration in `NS_SESSION = 4`, and crash-style disconnect redelivery on a different broker.
+
+### High-Connection-Scale Workloads (`examples/mqtt_cluster_bench.rs scale` & `emqtt_bench 0.6.4`)
+
+- **B8 — `100,000`-client `CONNECT` + `2 SUBSCRIBE` ramp (5 brokers):**
+  Establishes 100,000 concurrent live MQTT v5 connections evenly across all 5 brokers (`20,000`/broker, `ramp_concurrency = 1024`, leading-hex-nibble ClientIDs `{0..f}-scale-{i:06}`) and subscribes every client to both `fleet/broadcast/all` and `fleet/shard/{i % 100}` (`200,000` live subscriptions total).
+  *Exercises:* Connection admission throughput (`conn/s`), per-connection memory footprint, sharded `NS_SESSION` + `NS_INDEX` write concurrency, and broker-aggregated `ClusterSubRouter` efficiency.
+
+- **B9a / B9b — Steady-State Keep-Alive & Active QoS 1 Data Plane Under `100,000` Live Connections:**
+  While holding all 100,000 connections live, **B9a** samples 1,000 evenly distributed clients for `PINGREQ -> PINGRESP` RTT, and **B9b** runs 32 concurrent persistent QoS 1 publishers (1 KiB payload, `10 s`) across all 5 brokers.
+  *Exercises:* Isolation between idle connection scale and active data-plane throughput/tail latency.
+
+- **B10a / B10b — `1 -> 100,000` Cross-Broker Broadcast & 100-Shard Targeted Fan-Out (128 B):**
+  Publishes 3 QoS 0 broadcast messages to `fleet/broadcast/all` (**B10a**, `300,000` total deliveries) and 100 targeted QoS 0 messages to `fleet/shard/{00..99}` (**B10b**, `1,000` subscribers/shard = `100,000` deliveries) from `en1`, timing until 100% of all 100,000 live subscribers across all 5 brokers receive every message.
+  *Exercises:* `BrokerMesh` cross-broker live fan-out + `LocalSubTrie` high-fanout dispatch throughput (`deliveries/s`).
+
+- **B11 — `10,000`-client Simultaneous Cross-Broker Reconnect Wave:**
+  While 90,000 clients remain steadily connected, 10,000 clients simultaneously drop their TCP sockets and reconnect to the *next* broker in the ring (`addrs[(i + 1) % 5]`).
+  *Exercises:* Cluster-wide thundering-herd takeover resilience, `SessionRoot` CAS fencing, and `NS_INDEX` pointer reconciliation under load.
+
+- **`emqx/emqtt-bench 0.6.4` (`200,000` Concurrent Live MQTT v5 Connections):**
+  Independent third-party Erlang/BEAM MQTT load generator ramping 200,000 simultaneous live MQTT v5 clients (`40,000`/broker across `en1..en5.cloud`, `--shortids -k 300 -l true`), validating zero-error admission and per-broker RSS / FD / CPU scaling at 200k concurrent connections.
 
 ### Single-Host Loopback Companion Workloads (`examples/mqtt_session_bench.rs`)
 

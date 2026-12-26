@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use broker_kv::Managers;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use clap::{Parser, Subcommand};
 use hdrhistogram::Histogram;
 use partition_api::{
@@ -24,11 +24,12 @@ use partition_api::{
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion,
     PublishPacket, PublishProperties, QoS, SubscribeFilter, SubscribePacket, UnsubscribePacket,
-    WillMessage, reason, write_packet,
+    WillMessage, encode_packet_with_policy, reason, write_packet,
 };
-use protocol_mqtt::index_store::NS_INDEX;
+use protocol_mqtt::index_store::{NS_INDEX, NS_SHARE_CURSOR};
 use protocol_mqtt::retained::NS_NORMAL;
 use protocol_mqtt::session_store::NS_SESSION;
+use protocol_mqtt::will_store::NS_WILL;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -69,6 +70,33 @@ enum Cmd {
         /// Number of concurrent Will clients for B1 burst.
         #[arg(long, default_value_t = 288)]
         will_burst: usize,
+    },
+    /// High-connection-scale MQTT benchmark (B8-B11: 100k-200k+ concurrent live clients).
+    Scale {
+        /// Comma-separated MQTT `host:port` endpoints across brokers.
+        #[arg(long)]
+        brokers: String,
+        /// Optional comma-separated HTTP health/metrics `host:port` endpoints.
+        #[arg(long, default_value = "")]
+        health_addrs: String,
+        /// Total concurrent live MQTT v5 clients to establish across all brokers.
+        #[arg(long, default_value_t = 100_000)]
+        clients: usize,
+        /// Max concurrent in-flight CONNECT+SUBSCRIBE handshakes during ramp-up.
+        #[arg(long, default_value_t = 1024)]
+        ramp_concurrency: usize,
+        /// Session expiry interval for scaled clients (0 = ephemeral, >0 = persistent in NS_SESSION).
+        #[arg(long, default_value_t = 0)]
+        session_expiry_secs: u32,
+        /// Number of QoS 0 broadcast messages fanned out to all `clients` subscribers (B10a).
+        #[arg(long, default_value_t = 3)]
+        fanout_msgs: usize,
+        /// Number of clients performing a simultaneous cross-broker reconnect wave (B11).
+        #[arg(long, default_value_t = 10_000)]
+        reconnect_wave: usize,
+        /// Duration in seconds for background 32w persistent QoS 1 load under full connections (B9).
+        #[arg(long, default_value_t = 10)]
+        qos1_duration_secs: u64,
     },
 }
 
@@ -221,7 +249,7 @@ async fn main() {
                     }
                 })
                 .collect();
-            assert_eq!(parsed_servers.len(), 3, "expected 3 servers");
+            assert!(!parsed_servers.is_empty(), "expected at least 1 server");
 
             let spec =
                 |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| PartitionSpec {
@@ -235,42 +263,97 @@ async fn main() {
                     binding: binding_template.replace("{id}", &id.to_string()),
                     managed_failover: true,
                 };
-            // 6 ranges covering NS 1..=6 balanced evenly across 3 hosts (2 ranges per host):
-            //   R1 (tx1): -inf .. (NS_NORMAL, "m")
-            //   R2 (tx2): (NS_NORMAL, "m") .. (NS_SESSION, "")      [upper retained + NS_SYSTEM + NS_WILL]
-            //   R3 (tx3): (NS_SESSION, "") .. (NS_SESSION, "h")
-            //   R4 (tx1): (NS_SESSION, "h") .. (NS_SESSION, "q")
-            //   R5 (tx2): (NS_SESSION, "q") .. (NS_INDEX, "")       [upper sessions + NS_SHARE_CURSOR]
-            //   R6 (tx3): (NS_INDEX, "") .. +inf                    [NS_INDEX discovery & wake queues]
+            let partitions: Vec<PartitionSpec> = if parsed_servers.len() == 5 {
+                // 10 ranges covering NS 1..=6 balanced evenly across 5 hosts (2 ranges/host),
+                // sharding both NS_SESSION (4 ranges) and NS_INDEX (2 ranges) across hosts:
+                //   R1  (s0): -inf .. (NS_NORMAL, "m")
+                //   R2  (s1): (NS_NORMAL, "m") .. (NS_WILL, "")
+                //   R3  (s2): (NS_WILL, "") .. (NS_SESSION, "")
+                //   R4  (s3): (NS_SESSION, "") .. (NS_SESSION, "4")
+                //   R5  (s4): (NS_SESSION, "4") .. (NS_SESSION, "8")
+                //   R6  (s0): (NS_SESSION, "8") .. (NS_SESSION, "c")
+                //   R7  (s1): (NS_SESSION, "c") .. (NS_SHARE_CURSOR, "")
+                //   R8  (s2): (NS_SHARE_CURSOR, "") .. (NS_INDEX, "")
+                //   R9  (s3): (NS_INDEX, "") .. (NS_INDEX, "O")       [C/E/G index keys]
+                //   R10 (s4): (NS_INDEX, "O") .. +inf                 [O/P/T/W index keys]
+                vec![
+                    spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
+                    spec(
+                        2,
+                        Some(PartitionKey::new(NS_NORMAL, "m")),
+                        Some(PartitionKey::new(NS_WILL, "")),
+                    ),
+                    spec(
+                        3,
+                        Some(PartitionKey::new(NS_WILL, "")),
+                        Some(PartitionKey::new(NS_SESSION, "")),
+                    ),
+                    spec(
+                        4,
+                        Some(PartitionKey::new(NS_SESSION, "")),
+                        Some(PartitionKey::new(NS_SESSION, "4")),
+                    ),
+                    spec(
+                        5,
+                        Some(PartitionKey::new(NS_SESSION, "4")),
+                        Some(PartitionKey::new(NS_SESSION, "8")),
+                    ),
+                    spec(
+                        6,
+                        Some(PartitionKey::new(NS_SESSION, "8")),
+                        Some(PartitionKey::new(NS_SESSION, "c")),
+                    ),
+                    spec(
+                        7,
+                        Some(PartitionKey::new(NS_SESSION, "c")),
+                        Some(PartitionKey::new(NS_SHARE_CURSOR, "")),
+                    ),
+                    spec(
+                        8,
+                        Some(PartitionKey::new(NS_SHARE_CURSOR, "")),
+                        Some(PartitionKey::new(NS_INDEX, "")),
+                    ),
+                    spec(
+                        9,
+                        Some(PartitionKey::new(NS_INDEX, "")),
+                        Some(PartitionKey::new(NS_INDEX, "O")),
+                    ),
+                    spec(10, Some(PartitionKey::new(NS_INDEX, "O")), None),
+                ]
+            } else {
+                // 6 ranges covering NS 1..=6 balanced round-robin across servers (default 3 hosts):
+                vec![
+                    spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
+                    spec(
+                        2,
+                        Some(PartitionKey::new(NS_NORMAL, "m")),
+                        Some(PartitionKey::new(NS_SESSION, "")),
+                    ),
+                    spec(
+                        3,
+                        Some(PartitionKey::new(NS_SESSION, "")),
+                        Some(PartitionKey::new(NS_SESSION, "h")),
+                    ),
+                    spec(
+                        4,
+                        Some(PartitionKey::new(NS_SESSION, "h")),
+                        Some(PartitionKey::new(NS_SESSION, "q")),
+                    ),
+                    spec(
+                        5,
+                        Some(PartitionKey::new(NS_SESSION, "q")),
+                        Some(PartitionKey::new(NS_INDEX, "")),
+                    ),
+                    spec(6, Some(PartitionKey::new(NS_INDEX, "")), None),
+                ]
+            };
+            let n_ranges = partitions.len();
             pm_exec(
                 &pm_addr,
                 &managers,
                 Change::Bootstrap {
                     table: TableId(1),
-                    partitions: vec![
-                        spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
-                        spec(
-                            2,
-                            Some(PartitionKey::new(NS_NORMAL, "m")),
-                            Some(PartitionKey::new(NS_SESSION, "")),
-                        ),
-                        spec(
-                            3,
-                            Some(PartitionKey::new(NS_SESSION, "")),
-                            Some(PartitionKey::new(NS_SESSION, "h")),
-                        ),
-                        spec(
-                            4,
-                            Some(PartitionKey::new(NS_SESSION, "h")),
-                            Some(PartitionKey::new(NS_SESSION, "q")),
-                        ),
-                        spec(
-                            5,
-                            Some(PartitionKey::new(NS_SESSION, "q")),
-                            Some(PartitionKey::new(NS_INDEX, "")),
-                        ),
-                        spec(6, Some(PartitionKey::new(NS_INDEX, "")), None),
-                    ],
+                    partitions,
                 },
             )
             .await;
@@ -278,8 +361,9 @@ async fn main() {
             for srv in &parsed_servers {
                 pm_exec(&pm_addr, &managers, Change::Register(srv.clone())).await;
             }
-            for (pid, s_idx) in [(1, 0), (2, 1), (3, 2), (4, 0), (5, 1), (6, 2)] {
-                let srv = &parsed_servers[s_idx];
+            for idx in 0..n_ranges {
+                let pid = (idx + 1) as u64;
+                let srv = &parsed_servers[idx % parsed_servers.len()];
                 pm_exec(
                     &pm_addr,
                     &managers,
@@ -293,7 +377,8 @@ async fn main() {
                 .await;
             }
             println!(
-                "Bootstrapped 6-range MQTT TableId(1) (NS 1..=6) across 3 PS hosts successfully."
+                "Bootstrapped {n_ranges}-range MQTT TableId(1) (NS 1..=6) across {} PS hosts successfully.",
+                parsed_servers.len()
             );
         }
 
@@ -717,12 +802,13 @@ async fn main() {
                 );
             }
 
-            // ── B5: `$share/workers/jobs/#` 6-consumer (2/broker) balanced QoS 1 delivery (M6b) ──
+            // ── B5: `$share/workers/bench/b5/#` 2/broker balanced QoS 1 delivery (M6b) ──
             {
+                let consumers = addrs.len() * 2;
                 let expected = 600usize;
                 let received = Arc::new(AtomicUsize::new(0));
                 let mut consumer_tasks = Vec::new();
-                for c in 0..6usize {
+                for c in 0..consumers {
                     let addr = addrs[c % addrs.len()];
                     let recv_cnt = Arc::clone(&received);
                     let (mut cli, rc, _) =
@@ -803,14 +889,17 @@ async fn main() {
                     per_consumer.push(t.await.unwrap());
                 }
                 print_row(
-                    "B5: $share QoS 1 6-consumer (NS_SHARE_CURSOR)",
+                    &format!("B5: $share QoS 1 {consumers}-consumer (NS_SHARE_CURSOR)"),
                     expected,
                     expected * 1024,
                     0,
                     t0.elapsed(),
                     &hist,
                 );
-                println!("    $share per-consumer deliveries across 3 brokers: {per_consumer:?}");
+                println!(
+                    "    $share per-consumer deliveries across {} brokers: {per_consumer:?}",
+                    addrs.len()
+                );
             }
 
             // ── B6: Persistent SUB+UNSUB churn + O(1) Clean Start (1,000 subs) + Hot takeover ──
@@ -1052,5 +1141,618 @@ async fn main() {
                 }
             }
         }
+        Cmd::Scale {
+            brokers,
+            health_addrs,
+            clients,
+            ramp_concurrency,
+            session_expiry_secs,
+            fanout_msgs,
+            reconnect_wave,
+            qos1_duration_secs,
+        } => {
+            run_scale_suite(
+                &brokers,
+                &health_addrs,
+                clients,
+                ramp_concurrency.max(1),
+                session_expiry_secs,
+                fanout_msgs,
+                reconnect_wave.min(clients),
+                qos1_duration_secs,
+            )
+            .await;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalePhase {
+    Hold,
+    Ping,
+    ReconnectWave,
+    Shutdown,
+}
+
+/// Zero-heap-retention MQTT v5 packet reader for 100k+ concurrent scale connections.
+/// Reads 1 fixed-header byte (optionally pre-read as `first_byte`), varint remaining length,
+/// and drains the payload using a tiny stack buffer; returns `(pkt_type, second_body_byte)`.
+async fn read_lean_mqtt_packet(
+    stream: &mut TcpStream,
+    first_byte: Option<u8>,
+) -> Result<(u8, u8), String> {
+    let hdr = match first_byte {
+        Some(b) => b,
+        None => {
+            let mut b = [0u8; 1];
+            stream
+                .read_exact(&mut b)
+                .await
+                .map_err(|e| format!("read hdr: {e}"))?;
+            b[0]
+        }
+    };
+    let mut rem_len: usize = 0;
+    let mut mult: usize = 1;
+    for _ in 0..4 {
+        let mut b = [0u8; 1];
+        stream
+            .read_exact(&mut b)
+            .await
+            .map_err(|e| format!("read varint: {e}"))?;
+        rem_len += ((b[0] & 0x7F) as usize) * mult;
+        if (b[0] & 0x80) == 0 {
+            break;
+        }
+        mult *= 128;
+    }
+    let mut second_byte = 0u8;
+    let mut seen = 0usize;
+    let mut left = rem_len;
+    let mut scratch = [0u8; 256];
+    while left > 0 {
+        let n = left.min(scratch.len());
+        stream
+            .read_exact(&mut scratch[..n])
+            .await
+            .map_err(|e| format!("read body: {e}"))?;
+        if seen <= 1 && seen + n > 1 {
+            second_byte = scratch[1 - seen];
+        }
+        seen += n;
+        left -= n;
+    }
+    Ok((hdr & 0xF0, second_byte))
+}
+
+fn encode_v5_bytes(pkt: &Packet) -> Bytes {
+    let mut buf = BytesMut::with_capacity(128);
+    encode_packet_with_policy(ProtocolVersion::V5, pkt, true, None, &mut buf)
+        .expect("encode v5 packet");
+    buf.freeze()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_scale_suite(
+    brokers: &str,
+    health_addrs: &str,
+    clients: usize,
+    ramp_concurrency: usize,
+    session_expiry_secs: u32,
+    fanout_msgs: usize,
+    reconnect_wave: usize,
+    qos1_duration_secs: u64,
+) {
+    let addrs: Vec<SocketAddr> = brokers
+        .split(',')
+        .map(|s| s.trim().parse().expect("valid broker SocketAddr"))
+        .collect();
+    assert!(!addrs.is_empty());
+
+    println!(
+        "=== High-Scale Zero-SQL MQTT Cluster Benchmark (B8-B11: {clients} concurrent clients) ==="
+    );
+    println!(
+        "Brokers: {} ({addrs:?}) | ramp_conc={ramp_concurrency} | session_expiry={session_expiry_secs}s | fanout_msgs={fanout_msgs} | reconnect_wave={reconnect_wave}",
+        addrs.len()
+    );
+    println!();
+
+    // Pre-encode 100 shard SUBSCRIBE packets (each subscribes to `fleet/broadcast/all` + `fleet/shard/{s}`).
+    let sub_packets: Arc<Vec<Bytes>> = Arc::new(
+        (0..100usize)
+            .map(|s| {
+                encode_v5_bytes(&Packet::Subscribe(SubscribePacket {
+                    packet_id: 1,
+                    subscription_identifier: None,
+                    filters: vec![
+                        SubscribeFilter {
+                            filter: "fleet/broadcast/all".into(),
+                            max_qos: QoS::AtMostOnce,
+                            no_local: false,
+                            retain_as_published: false,
+                            retain_handling: 2,
+                        },
+                        SubscribeFilter {
+                            filter: format!("fleet/shard/{s:02}"),
+                            max_qos: QoS::AtMostOnce,
+                            no_local: false,
+                            retain_as_published: false,
+                            retain_handling: 2,
+                        },
+                    ],
+                }))
+            })
+            .collect(),
+    );
+
+    let (phase_tx, phase_rx) = tokio::sync::watch::channel(ScalePhase::Hold);
+    let ramp_sem = Arc::new(tokio::sync::Semaphore::new(ramp_concurrency));
+    let connected_ok = Arc::new(AtomicUsize::new(0));
+    let connect_errs = Arc::new(AtomicUsize::new(0));
+    let fanout_rx = Arc::new(AtomicUsize::new(0));
+    let ping_done = Arc::new(AtomicUsize::new(0));
+    let reconn_ok = Arc::new(AtomicUsize::new(0));
+    let reconn_errs = Arc::new(AtomicUsize::new(0));
+
+    let ramp_hist = Arc::new(std::sync::Mutex::new(Histogram::<u64>::new(3).unwrap()));
+    let ping_hist = Arc::new(std::sync::Mutex::new(Histogram::<u64>::new(3).unwrap()));
+    let reconn_hist = Arc::new(std::sync::Mutex::new(Histogram::<u64>::new(3).unwrap()));
+
+    let ping_stride = (clients / 1000).max(1);
+    let ping_target = clients.div_ceil(ping_stride);
+
+    // ── B8: Ramp up `clients` live MQTT v5 connections + 2 subscriptions each across all brokers ──
+    let b8_t0 = Instant::now();
+    let mut handles = Vec::with_capacity(clients);
+    let addrs_arc = Arc::new(addrs.clone());
+
+    for i in 0..clients {
+        let sem = Arc::clone(&ramp_sem);
+        let addrs_c = Arc::clone(&addrs_arc);
+        let subs_c = Arc::clone(&sub_packets);
+        let mut rx = phase_rx.clone();
+        let conn_ok_c = Arc::clone(&connected_ok);
+        let conn_err_c = Arc::clone(&connect_errs);
+        let fan_rx_c = Arc::clone(&fanout_rx);
+        let ping_done_c = Arc::clone(&ping_done);
+        let reconn_ok_c = Arc::clone(&reconn_ok);
+        let reconn_err_c = Arc::clone(&reconn_errs);
+        let ramp_h = Arc::clone(&ramp_hist);
+        let ping_h = Arc::clone(&ping_hist);
+        let reconn_h = Arc::clone(&reconn_hist);
+        let is_pinger = i % ping_stride == 0;
+        let in_wave = i < reconnect_wave;
+
+        handles.push(tokio::spawn(async move {
+            let permit = sem.clone().acquire_owned().await.unwrap();
+            let addr = addrs_c[i % addrs_c.len()];
+            // Leading hex nibble distributes ClientIDs evenly across NS_SESSION ranges (0..4, 4..8, 8..c, c..).
+            let cid = format!("{:x}-scale-{i:06}", i % 16);
+            let st = Instant::now();
+            let res: Result<TcpStream, String> = async {
+                let mut stream =
+                    tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr))
+                        .await
+                        .map_err(|_| "tcp timeout".to_string())?
+                        .map_err(|e| format!("tcp: {e}"))?;
+                let _ = stream.set_nodelay(true);
+                let mut cpkt = connect_v5(cid.clone(), true, session_expiry_secs);
+                cpkt.keep_alive = 300;
+                let cbytes = encode_v5_bytes(&Packet::Connect(cpkt));
+                stream
+                    .write_all(&cbytes)
+                    .await
+                    .map_err(|e| format!("write connect: {e}"))?;
+                let (pt, rc) =
+                    tokio::time::timeout(Duration::from_secs(20), read_lean_mqtt_packet(&mut stream, None))
+                        .await
+                        .map_err(|_| "connack timeout".to_string())??;
+                if pt != 0x20 || rc != 0 {
+                    return Err(format!("bad connack pt={pt:#x} rc={rc:#x}"));
+                }
+                stream
+                    .write_all(&subs_c[i % 100])
+                    .await
+                    .map_err(|e| format!("write sub: {e}"))?;
+                let (spt, _) =
+                    tokio::time::timeout(Duration::from_secs(20), read_lean_mqtt_packet(&mut stream, None))
+                        .await
+                        .map_err(|_| "suback timeout".to_string())??;
+                if spt != 0x90 {
+                    return Err(format!("bad suback pt={spt:#x}"));
+                }
+                Ok(stream)
+            }
+            .await;
+            drop(permit);
+
+            let mut stream = match res {
+                Ok(s) => {
+                    let us = st.elapsed().as_micros().max(1) as u64;
+                    let _ = ramp_h.lock().unwrap().record(us);
+                    conn_ok_c.fetch_add(1, Ordering::Relaxed);
+                    s
+                }
+                Err(e) => {
+                    if conn_err_c.fetch_add(1, Ordering::Relaxed) < 5 {
+                        eprintln!("  [B8 err client {i}] {e}");
+                    }
+                    return;
+                }
+            };
+
+            let mut ping_sent_at: Option<Instant> = None;
+            let mut one_byte = [0u8; 1];
+
+            loop {
+                tokio::select! {
+                    r = stream.read(&mut one_byte) => {
+                        match r {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                match read_lean_mqtt_packet(&mut stream, Some(one_byte[0])).await {
+                                    Ok((0x30, _)) => {
+                                        fan_rx_c.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Ok((0xD0, _)) => {
+                                        if let Some(pt0) = ping_sent_at.take() {
+                                            let us = pt0.elapsed().as_micros().max(1) as u64;
+                                            let _ = ping_h.lock().unwrap().record(us);
+                                            ping_done_c.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    Ok(_) => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let phase = *rx.borrow_and_update();
+                        match phase {
+                            ScalePhase::Hold => {}
+                            ScalePhase::Ping => {
+                                if is_pinger {
+                                    ping_sent_at = Some(Instant::now());
+                                    let _ = stream.write_all(&[0xC0, 0x00]).await;
+                                }
+                            }
+                            ScalePhase::ReconnectWave => {
+                                if in_wave {
+                                    // Drop old socket abruptly and reconnect to the NEXT broker!
+                                    drop(stream);
+                                    let permit = sem.clone().acquire_owned().await.unwrap();
+                                    let next_addr = addrs_c[(i + 1) % addrs_c.len()];
+                                    let rt0 = Instant::now();
+                                    let rres: Result<TcpStream, String> = async {
+                                        let mut ns = tokio::time::timeout(
+                                            Duration::from_secs(15),
+                                            TcpStream::connect(next_addr),
+                                        )
+                                        .await
+                                        .map_err(|_| "reconn tcp timeout".to_string())?
+                                        .map_err(|e| format!("reconn tcp: {e}"))?;
+                                        let _ = ns.set_nodelay(true);
+                                        let mut cpkt = connect_v5(
+                                            cid.clone(),
+                                            session_expiry_secs == 0,
+                                            session_expiry_secs,
+                                        );
+                                        cpkt.keep_alive = 300;
+                                        let cbytes = encode_v5_bytes(&Packet::Connect(cpkt));
+                                        ns.write_all(&cbytes)
+                                            .await
+                                            .map_err(|e| format!("reconn write: {e}"))?;
+                                        let (pt, rc) = tokio::time::timeout(
+                                            Duration::from_secs(20),
+                                            read_lean_mqtt_packet(&mut ns, None),
+                                        )
+                                        .await
+                                        .map_err(|_| "reconn connack timeout".to_string())??;
+                                        if pt != 0x20 || rc != 0 {
+                                            return Err(format!("reconn bad connack pt={pt:#x} rc={rc:#x}"));
+                                        }
+                                        Ok(ns)
+                                    }
+                                    .await;
+                                    drop(permit);
+                                    match rres {
+                                        Ok(ns) => {
+                                            let us = rt0.elapsed().as_micros().max(1) as u64;
+                                            let _ = reconn_h.lock().unwrap().record(us);
+                                            reconn_ok_c.fetch_add(1, Ordering::Relaxed);
+                                            stream = ns;
+                                        }
+                                        Err(e) => {
+                                            if reconn_err_c.fetch_add(1, Ordering::Relaxed) < 5 {
+                                                eprintln!("  [B11 err client {i}] {e}");
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            ScalePhase::Shutdown => {
+                                let _ = stream.write_all(&[0xE0, 0x00]).await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    // Wait for all `clients` connections to finish ramp-up.
+    let ramp_deadline = Instant::now() + Duration::from_secs(300);
+    while connected_ok.load(Ordering::Relaxed) + connect_errs.load(Ordering::Relaxed) < clients {
+        if Instant::now() > ramp_deadline {
+            eprintln!(
+                "  [B8] ramp timeout: ok={} err={}",
+                connected_ok.load(Ordering::Relaxed),
+                connect_errs.load(Ordering::Relaxed)
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let b8_elapsed = b8_t0.elapsed();
+    let live_clients = connected_ok.load(Ordering::Relaxed);
+    let b8_errs = connect_errs.load(Ordering::Relaxed);
+    print_row(
+        &format!("B8: {clients}-client CONNECT+2 SUB ramp"),
+        live_clients,
+        0,
+        b8_errs,
+        b8_elapsed,
+        &ramp_hist.lock().unwrap(),
+    );
+
+    // Give BrokerMesh 500 ms to settle route deltas across all brokers.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // ── B9a: Sampled PINGREQ->PINGRESP latency while all `live_clients` are connected ──
+    let p_t0 = Instant::now();
+    let _ = phase_tx.send(ScalePhase::Ping);
+    let ping_deadline = Instant::now() + Duration::from_secs(15);
+    while ping_done.load(Ordering::Relaxed) < ping_target && Instant::now() < ping_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let p_done = ping_done.load(Ordering::Relaxed);
+    print_row(
+        &format!("B9a: PINGREQ->PINGRESP under {live_clients} live conns"),
+        p_done,
+        0,
+        ping_target.saturating_sub(p_done),
+        p_t0.elapsed(),
+        &ping_hist.lock().unwrap(),
+    );
+
+    // ── B9b: 32-worker persistent QoS 1 publishing while `live_clients` stay connected ──
+    {
+        let workers = 32usize;
+        let deadline = Instant::now() + Duration::from_secs(qos1_duration_secs);
+        let payload = Bytes::from(vec![b'q'; 1024]);
+        let mut set = tokio::task::JoinSet::new();
+        let t0 = Instant::now();
+        for w in 0..workers {
+            let addr = addrs[w % addrs.len()];
+            let p = payload.clone();
+            set.spawn(async move {
+                let cid = format!("b9-qos1-w{w:02}");
+                let (mut cli, rc, _) =
+                    MqttClient::connect(addr, connect_v5(cid, true, 3600)).await?;
+                if rc != 0 {
+                    return Err(format!("CONNACK rc={rc:#x}"));
+                }
+                let mut hist = Histogram::<u64>::new(3).unwrap();
+                let mut ops = 0usize;
+                let mut errs = 0usize;
+                let mut pid = 1u16;
+                let topic = format!("bench/b9/w{}", w % 8);
+                while Instant::now() < deadline {
+                    let st = Instant::now();
+                    if cli
+                        .send(&Packet::Publish(PublishPacket {
+                            dup: false,
+                            qos: QoS::AtLeastOnce,
+                            retain: false,
+                            topic: topic.clone(),
+                            packet_id: Some(pid),
+                            payload: p.clone(),
+                            properties: PublishProperties::default(),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        errs += 1;
+                        break;
+                    }
+                    if matches!(
+                        cli.recv_timeout(Duration::from_secs(10)).await,
+                        Ok(Packet::PubAck(a)) if a.reason_code < 0x80
+                    ) {
+                        ops += 1;
+                        hist.record(st.elapsed().as_micros().max(1) as u64).unwrap();
+                    } else {
+                        errs += 1;
+                        break;
+                    }
+                    pid = if pid == u16::MAX { 1 } else { pid + 1 };
+                }
+                let _ = cli
+                    .send(&Packet::Disconnect(DisconnectPacket {
+                        reason_code: reason::NORMAL_DISCONNECTION,
+                        session_expiry_interval: Some(0),
+                        ..Default::default()
+                    }))
+                    .await;
+                Ok::<_, String>((ops, errs, hist))
+            });
+        }
+        let mut total_ops = 0usize;
+        let mut total_errs = 0usize;
+        let mut merged = Histogram::<u64>::new(3).unwrap();
+        while let Some(res) = set.join_next().await {
+            match res.unwrap() {
+                Ok((ops, errs, h)) => {
+                    total_ops += ops;
+                    total_errs += errs;
+                    merged.add(&h).unwrap();
+                }
+                Err(e) => {
+                    if total_errs < 5 {
+                        eprintln!("  [B9b err] {e}");
+                    }
+                    total_errs += 1;
+                }
+            }
+        }
+        print_row(
+            &format!("B9b: QoS 1 32w (1 KiB) under {live_clients} conns"),
+            total_ops,
+            total_ops * 1024,
+            total_errs,
+            t0.elapsed(),
+            &merged,
+        );
+    }
+
+    // ── B10a: `1 -> live_clients` Cross-broker broadcast fan-out (`fleet/broadcast/all`, 128 B) ──
+    if fanout_msgs > 0 && live_clients > 0 {
+        let (mut pub_cli, rc, _) =
+            MqttClient::connect(addrs[0], connect_v5("b10-broadcaster".into(), true, 0))
+                .await
+                .unwrap();
+        assert_eq!(rc, 0);
+        let payload = Bytes::from(vec![b'b'; 128]);
+        let mut b10_hist = Histogram::<u64>::new(3).unwrap();
+        let mut total_delivered = 0usize;
+        let b10_t0 = Instant::now();
+
+        for m in 0..fanout_msgs {
+            let before = fanout_rx.load(Ordering::Relaxed);
+            let target = before + live_clients;
+            let mt0 = Instant::now();
+            pub_cli
+                .send(&Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    topic: "fleet/broadcast/all".into(),
+                    packet_id: None,
+                    payload: payload.clone(),
+                    properties: PublishProperties::default(),
+                }))
+                .await
+                .unwrap();
+            let dl = Instant::now() + Duration::from_secs(30);
+            while fanout_rx.load(Ordering::Relaxed) < target && Instant::now() < dl {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let got = fanout_rx.load(Ordering::Relaxed) - before;
+            total_delivered += got;
+            let ms_us = mt0.elapsed().as_micros().max(1) as u64;
+            let _ = b10_hist.record(ms_us);
+            println!(
+                "    B10a broadcast #{}: delivered {got}/{live_clients} across {} brokers in {:.2}ms ({:.0} deliveries/s)",
+                m + 1,
+                addrs.len(),
+                ms_us as f64 / 1000.0,
+                got as f64 / (ms_us as f64 / 1_000_000.0)
+            );
+        }
+        print_row(
+            &format!("B10a: 1->{live_clients} broadcast ({fanout_msgs} msgs, 128 B)"),
+            total_delivered,
+            total_delivered * 128,
+            (fanout_msgs * live_clients).saturating_sub(total_delivered),
+            b10_t0.elapsed(),
+            &b10_hist,
+        );
+
+        // ── B10b: Targeted sharded fan-out (`fleet/shard/{00..99}`, ~live_clients/100 subs each) ──
+        let before_s = fanout_rx.load(Ordering::Relaxed);
+        let st0 = Instant::now();
+        for s in 0..100usize {
+            pub_cli
+                .send(&Packet::Publish(PublishPacket {
+                    dup: false,
+                    qos: QoS::AtMostOnce,
+                    retain: false,
+                    topic: format!("fleet/shard/{s:02}"),
+                    packet_id: None,
+                    payload: payload.clone(),
+                    properties: PublishProperties::default(),
+                }))
+                .await
+                .unwrap();
+        }
+        let target_s = before_s + live_clients;
+        let dl_s = Instant::now() + Duration::from_secs(30);
+        while fanout_rx.load(Ordering::Relaxed) < target_s && Instant::now() < dl_s {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let got_s = fanout_rx.load(Ordering::Relaxed) - before_s;
+        let mut sh_h = Histogram::<u64>::new(3).unwrap();
+        let _ = sh_h.record(st0.elapsed().as_micros().max(1) as u64);
+        print_row(
+            &format!("B10b: 100-shard targeted fan-out ({live_clients} subs)"),
+            got_s,
+            got_s * 128,
+            live_clients.saturating_sub(got_s),
+            st0.elapsed(),
+            &sh_h,
+        );
+    }
+
+    // ── B11: Cross-broker thundering-herd reconnect wave (`reconnect_wave` simultaneous) ──
+    if reconnect_wave > 0 && live_clients > 0 {
+        let wt0 = Instant::now();
+        let _ = phase_tx.send(ScalePhase::ReconnectWave);
+        let dl = Instant::now() + Duration::from_secs(120);
+        while reconn_ok.load(Ordering::Relaxed) + reconn_errs.load(Ordering::Relaxed)
+            < reconnect_wave.min(live_clients)
+            && Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let rok = reconn_ok.load(Ordering::Relaxed);
+        let rerr = reconn_errs.load(Ordering::Relaxed);
+        print_row(
+            &format!("B11: {reconnect_wave}-client cross-broker reconnect wave"),
+            rok,
+            0,
+            rerr,
+            wt0.elapsed(),
+            &reconn_hist.lock().unwrap(),
+        );
+    }
+
+    // ── Scrape Prometheus metrics BEFORE disconnecting so gauges reflect peak live load ──
+    if !health_addrs.is_empty() {
+        println!("\n=== Per-Broker Prometheus Telemetry (at {live_clients} live connections) ===");
+        for ha in health_addrs.split(',').filter(|s| !s.trim().is_empty()) {
+            let body = scrape_metrics(ha.trim()).await;
+            println!("--- {ha} ---");
+            for line in body.lines() {
+                if line.starts_with("lake_broker_mqtt_session_")
+                    || line.starts_with("lake_broker_mqtt_connections")
+                    || line.starts_with("lake_broker_kv_pm_refreshes_total")
+                {
+                    println!("  {line}");
+                }
+            }
+        }
+    }
+
+    // Clean shutdown of all `live_clients` connections.
+    let _ = phase_tx.send(ScalePhase::Shutdown);
+    for h in handles {
+        let _ = h.await;
     }
 }

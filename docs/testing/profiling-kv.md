@@ -182,6 +182,57 @@ After Pass 2, `Bytes::copy_from_slice` disappeared from the top `perf` call stac
 
 ---
 
+## 5B. 6-Host Tencent Cloud VPC + Tencent COS Results (`2026-12-26`, `v0.30.0`, 10 Ranges, RF=3)
+
+### Cloud Topology
+
+| Role | Host | IP | Specs | Services |
+| --- | --- | --- | --- | --- |
+| Control Plane | `mgr.cloud` | `172.17.48.4` | 4 vCPU AMD EPYC 9K65, 7.4 GiB RAM, 200 GiB `/data` | MySQL 8.4, StreamManager (`:9800`, Raft), PartitionManager (`:7900`, Raft) |
+| Data Nodes (5×) | `en1..en5.cloud` | `172.17.0.{9,15,4,5,3}` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC, 196 GiB `/data` | 5× `extent-node` (`az-1..az-5`, `max_memory_bytes = 12 GiB`, 256 MiB Direct I/O journal, Tencent COS `ap-shanghai`), 5× `kv_cluster_bench server` (2 ranges/host = 10 ranges, `concurrency = 512`, `wal_in_flight = 1`) |
+| Client Driver | `en6.cloud` | `172.17.0.2` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC | `kv_cluster_bench bench` (100% remote TCP across all 5 PS hosts) |
+
+- Inter-host ICMP RTT from `en6.cloud`: **`0.136–0.248 ms`** to `en1..en5.cloud`, **`1.161 ms`** to `mgr.cloud`.
+- SlateDB S3 bindings: `s3://<cos-bucket>/kv-bench-<run_id>/r-{id}` via Tencent COS virtual-hosted-style HTTPS (`AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true`, resolved via `object_store::parse_url_opts`).
+- Every workload recorded **`0.00%` errors**, **`0` retries**, and **`0` warm PM map refreshes**.
+
+### Single-Thread, Fan-Out & Concurrency Scaling (`10 Ranges`, `5 PS Hosts`, `RF=3`, 1 KiB Default)
+
+| Workload | `JournalS3` ops/s | `JournalS3` MB/s | `JournalS3` p50 / p99 ms | `S3` ops/s | `S3` MB/s | `S3` p50 / p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `put` remote `en2` (1-thread) | 486.9 | 0.48 | 1.950 / 4.057 | **2,829.6** | 2.76 | **0.348 / 0.438** |
+| `get` remote `en2` / `en3` (1-thread) | 8,654.6 / **9,245.5** | 8.45 / 9.03 | 0.114 / **0.106** (p99 0.129) | 8,500.3 / 7,401.5 | 8.30 / 7.23 | 0.116 / 0.114 |
+| `multi_get` 18-key 5-host fanout | 3,325.2 | 58.45 | 0.311 / 0.348 | **3,576.5** | **62.87** | **0.268 / 0.348** |
+| `cas` remote `en2` (1-thread) | 496.6 | 0.48 | 1.909 / 3.341 | **2,766.9** | 2.70 | **0.355 / 0.567** |
+| `scan` 1-range `en2` (64 keys) | **1,181.1** | **74.97** | **0.831 / 1.011** | 1,143.1 | 72.56 | 0.852 / 1.180 |
+| `scan` all 10 ranges 5-host (640 keys) | **197.7** | **123.76** | **4.991 / 5.563** | 192.6 | 120.56 | 5.111 / 6.299 |
+| `concurrent put` (8w, 10r) | 2,572.5 | 2.51 | 2.423 / 10.207 | **16,760.1** | 16.37 | **0.428 / 0.873** |
+| `concurrent put` (32w, 10r) | 3,311.5 | 3.23 | 3.935 / 133.375 | **44,184.8** | 43.15 | **0.686 / 1.129** |
+| `concurrent put` (64w, 10r) | 11,201.7 | 10.94 | 4.391 / 16.879 | **73,361.7** | 71.64 | **0.804 / 1.342** |
+| `concurrent put` (128w, 10r) | **22,514.1** | **21.99** | 4.887 / 11.999 | **125,763.8** | **122.82** | **0.935 / 1.619** |
+| `hot-range put en2` (32w) | 7,910.1 | 7.72 | 3.987 / 6.387 | **38,314.4** | 37.42 | **0.819 / 1.159** |
+| `hot-range put en2` (64w) | 15,309.5 | 14.95 | 4.103 / 4.979 | **56,816.6** | 55.48 | **1.112 / 1.335** |
+| `hot-range put en2` (128w) | **25,339.6** | **24.75** | 4.947 / 8.287 | **75,830.0** | **74.05** | **1.670 / 1.954** |
+| `concurrent 80/20 R/W` (32w) | 31,106.5 | 30.38 | 0.151 / 6.719 | **104,750.4** | 102.30 | **0.206 / 0.984** |
+| `concurrent 80/20 R/W` (64w) | 53,006.4 | 51.76 | 0.197 / 8.439 | **176,604.3** | 172.47 | **0.252 / 1.129** |
+| `concurrent 80/20 R/W` (128w) | **105,922.0** | **103.44** | **0.240 / 6.923** | **287,336.9** | **280.60** | **0.319 / 1.237** |
+| `profile_put` (64w, 10 s sustained) | 13,658.3 (136.7k ops) | 13.34 | 4.447 / 12.159 | **30,826.0** (370.1k ops)* | 30.10 | **0.828 / 1.462** |
+| `profile_rw` (64w, 10 s sustained) | 62,072.5 (621.2k ops) | 60.62 | **0.202 / 8.023** | **71,489.1** (750.6k ops) | 69.81 | **0.230 / 1.160** |
+
+*\*During the 10 s sustained `S3` `profile_put` run (~370 MB ingested into SlateDB MemTables), L0 SST flushes to remote Tencent COS introduced a transient tail spike (`max = 3,590 ms`) while `p99` stayed at `1.462 ms` with `0.00%` errors.*
+
+### Cloud Payload Size Sweep (Remote `en2` `put`, 1-Thread, RF=3)
+
+| Payload Size | `JournalS3` ops/s (MB/s) | `JournalS3` p50 / p99 ms | `S3` ops/s (MB/s) | `S3` p50 / p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 256 B | 521.7 (0.13 MB/s) | 1.892 / 2.783 | **2,903.5** (0.71 MB/s) | **0.339 / 0.399** |
+| 1 KiB | 468.2 (0.46 MB/s) | 2.022 / 4.049 | **2,777.8** (2.71 MB/s) | **0.354 / 0.406** |
+| 16 KiB | 426.9 (6.67 MB/s) | 2.191 / 3.817 | **1,955.6** (30.56 MB/s) | **0.509 / 0.598** |
+| 64 KiB | 348.0 (21.75 MB/s) | 2.827 / 4.407 | **1,233.5** (77.09 MB/s) | **0.791 / 1.086** |
+| 128 KiB | 294.3 (36.79 MB/s) | 3.255 / 4.431 | **853.9** (106.74 MB/s) | **1.145 / 1.506** |
+
+---
+
 ## 6. Reproduction
 
 ### Single-Host Loopback KV Benchmark
