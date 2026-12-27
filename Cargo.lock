@@ -2085,6 +2085,7 @@ dependencies = [
  "libc",
  "log",
  "quanta",
+ "serde_json",
  "smallvec",
  "snafu",
  "snafu-virtstack",

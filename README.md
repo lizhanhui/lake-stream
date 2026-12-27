@@ -385,6 +385,9 @@ cargo bench -p extent-node --bench store_append
 # Standalone io_uring ring-buffer journal multi-wrap benchmark (O_DIRECT + RWF_DSYNC)
 cargo bench -p journal --bench journal_uring
 
+# Journal durable IOPS vs fio baseline at matched io-depth and block-size
+cargo bench -p journal --bench journal_fio
+
 # Loopback RF=2 pipeline benchmark (configurable payload & duration)
 BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=30 cargo bench --bench pipeline_append
 
