@@ -28,6 +28,23 @@ kubectl exec -it deploy/lake-stream-stream-manager -- \
   /app/lsctl --sm-addr 127.0.0.1:9800 describe extent-node
 ```
 
+### Shell Completion
+
+Generate shell completion scripts for supported shells with `lsctl completions <SHELL>` (supported shells: `bash`, `zsh`, `fish`, `elvish`, `powershell`):
+
+```bash
+# Bash (add to ~/.bashrc)
+source <(lsctl completions bash)
+
+# Zsh (write to a directory in $fpath, e.g. ~/.zfunc)
+lsctl completions zsh > ~/.zfunc/_lsctl
+
+# Fish
+lsctl completions fish > ~/.config/fish/completions/lsctl.fish
+```
+
+Completion scripts cover all subcommands, aliases, and options, and stay in sync with the CLI definition automatically.
+
 ---
 
 ## Global Options

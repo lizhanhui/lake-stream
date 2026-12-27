@@ -4,7 +4,8 @@ mod partition;
 use std::time::{Duration, Instant};
 
 use broker_core::routing::MqttPartitionStrategy;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use client::StreamClient;
 use common::errors::StorageError;
 use common::types::{
@@ -202,6 +203,24 @@ EXAMPLES:
     Partition {
         #[command(subcommand)]
         action: partition::PartitionAction,
+    },
+    /// Generate shell completion scripts for lsctl.
+    #[command(
+        visible_alias = "completion",
+        after_help = "\
+EXAMPLES:
+  # Bash
+  source <(lsctl completions bash)
+
+  # Zsh (write to a directory in $fpath)
+  lsctl completions zsh > ~/.zfunc/_lsctl
+
+  # Fish
+  lsctl completions fish > ~/.config/fish/completions/lsctl.fish"
+    )]
+    Completions {
+        /// Shell to generate completions for (bash, zsh, fish, elvish, powershell).
+        shell: Shell,
     },
 }
 
@@ -929,6 +948,11 @@ async fn run_binding_command(
 
 async fn run(cli: Cli) -> Result<(), String> {
     let timeout = Duration::from_millis(cli.timeout_ms.max(100));
+    if let Commands::Completions { shell } = cli.command {
+        let mut command = Cli::command();
+        clap_complete::generate(shell, &mut command, "lsctl", &mut std::io::stdout());
+        return Ok(());
+    }
     if let Commands::Binding { action } = cli.command {
         return run_binding_command(&cli.broker_addr, timeout, cli.output, action).await;
     }
@@ -1247,7 +1271,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 }
             }
         },
-        Commands::Binding { .. } | Commands::Partition { .. } => {
+        Commands::Binding { .. } | Commands::Partition { .. } | Commands::Completions { .. } => {
             unreachable!("handled before connecting to StreamManager")
         }
     }
