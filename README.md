@@ -387,6 +387,8 @@ cargo bench -p journal --bench journal_uring
 
 # Journal durable IOPS vs fio baseline at matched io-depth and block-size
 cargo bench -p journal --bench journal_fio
+# Sweep io-depth (1..64) x block-size (8KiB..128KiB) comparison matrix
+BENCH_MATRIX=1 cargo bench -p journal --bench journal_fio
 
 # Loopback RF=2 pipeline benchmark (configurable payload & duration)
 BENCH_PAYLOAD_BYTES=1024 BENCH_DURATION_SECS=30 cargo bench --bench pipeline_append
