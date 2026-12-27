@@ -30,6 +30,31 @@ use tokio_util::codec::FramedRead;
 type ResponseTx = oneshot::Sender<Result<Frame, StorageError>>;
 type PendingMap = HashMap<u32, ResponseTx, IdentityBuildHasher>;
 
+/// Typed classification for an RPC attempt so `ClusterClient` can distinguish
+/// pre-dispatch transport failures (safe to rotate/retry even for non-idempotent
+/// mutations) from post-dispatch uncertain outcomes and server rejections,
+/// without matching error message strings.
+#[derive(Debug)]
+pub(crate) enum SmRpcError {
+    /// Failed strictly before the request frame entered the writer queue
+    /// (closed connection or writer-channel enqueue timeout).
+    BeforeDispatch(StorageError),
+    /// The request frame entered the writer queue and the connection closed or
+    /// timed out before a response arrived; server commit status is unknown.
+    Uncertain(StorageError),
+    /// Server returned a valid error frame or unexpected protocol response.
+    /// The underlying TCP session is healthy and must not be evicted.
+    ServerOrProtocol(StorageError),
+}
+
+impl SmRpcError {
+    pub(crate) fn into_storage_error(self) -> StorageError {
+        match self {
+            Self::BeforeDispatch(e) | Self::Uncertain(e) | Self::ServerOrProtocol(e) => e,
+        }
+    }
+}
+
 struct PendingState {
     map: PendingMap,
     closed: bool,
@@ -328,8 +353,45 @@ impl StreamClient {
     }
 
     /// Send a request frame and await its response under one shared `timeout`
+    /// deadline, preserving whether any failure occurred strictly before the
+    /// frame entered the writer queue (`BeforeDispatch`), after enqueue
+    /// (`Uncertain`), or as a server/protocol error (`ServerOrProtocol`).
+    pub(crate) async fn send_frame_classified(
+        &self,
+        frame: Frame,
+        timeout: Duration,
+    ) -> Result<Frame, SmRpcError> {
+        if timeout.is_zero() {
+            return Err(SmRpcError::BeforeDispatch(
+                NetworkSnafu {
+                    message: "RPC request timeout",
+                }
+                .build(),
+            ));
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let (request_id, rx) = self
+            .enqueue_request(frame, timeout)
+            .await
+            .map_err(SmRpcError::BeforeDispatch)?;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let resp = self
+            .await_enqueued_response(request_id, rx, remaining)
+            .await
+            .map_err(SmRpcError::Uncertain)?;
+        Self::check_error(&resp).map_err(SmRpcError::ServerOrProtocol)?;
+        Ok(resp)
+    }
+
+    /// Send a request frame and await its response under one shared `timeout`
     /// deadline covering both writer-channel enqueue and network RTT.
     pub async fn send_frame(&self, frame: Frame, timeout: Duration) -> Result<Frame, StorageError> {
+        if timeout.is_zero() {
+            return Err(NetworkSnafu {
+                message: "RPC request timeout",
+            }
+            .build());
+        }
         let deadline = std::time::Instant::now() + timeout;
         let (request_id, rx) = self.enqueue_request(frame, timeout).await?;
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());

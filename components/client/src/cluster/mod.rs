@@ -14,6 +14,7 @@ use common::types::{
 };
 use tokio::sync::Mutex;
 
+use crate::stream_client::SmRpcError;
 use crate::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 
 /// Cached routing entry for a stream's active Primary replica.
@@ -79,6 +80,19 @@ where
 
 type ExtentNodeSlot = Arc<Mutex<Option<Arc<StreamClient>>>>;
 
+/// Replay policy for StreamManager transport failures in [`ClusterClient::execute_sm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SmReplayPolicy {
+    /// Safe to replay across SM endpoints even if the failed attempt may have
+    /// been dispatched to the server (reads, fenced epoch/token writes, idempotent ops).
+    ReplayUncertain,
+    /// Only rotate/retry when the failure occurred strictly before the request
+    /// entered the connection writer queue (connect failure, closed session,
+    /// enqueue timeout). On uncertain post-dispatch failure, evict the failed
+    /// session and surface the error without resending the mutation.
+    BeforeDispatchOnly,
+}
+
 /// Pooled, routing client for a Lake Stream cluster (Finding 25).
 ///
 /// Manages:
@@ -91,9 +105,10 @@ type ExtentNodeSlot = Arc<Mutex<Option<Arc<StreamClient>>>>;
 pub struct ClusterClient {
     sm_addrs: Vec<String>,
     sm_next_idx: std::sync::atomic::AtomicUsize,
-    sm_client: Mutex<Option<(Arc<StreamClient>, usize)>>,
+    sm_client: parking_lot::Mutex<Option<(Arc<StreamClient>, usize)>>,
+    pub(crate) sm_connect_gate: Mutex<()>,
     en_pool: Mutex<HashMap<String, ExtentNodeSlot>>,
-    routes: Mutex<HashMap<StreamId, StreamRoute>>,
+    pub(crate) routes: Mutex<HashMap<StreamId, StreamRoute>>,
     connect_timeout: Duration,
     request_timeout: Duration,
     hedge_delay: Duration,
@@ -105,7 +120,8 @@ impl ClusterClient {
         Self {
             sm_addrs,
             sm_next_idx: std::sync::atomic::AtomicUsize::new(0),
-            sm_client: Mutex::new(None),
+            sm_client: parking_lot::Mutex::new(None),
+            sm_connect_gate: Mutex::new(()),
             en_pool: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -121,6 +137,10 @@ impl ClusterClient {
     }
 
     /// Configure the per-request RPC timeout.
+    ///
+    /// Effective for both lazy (`ClusterClient::new`) and already-connected
+    /// (`ClusterClient::connect`) clients because StreamManager RPCs receive
+    /// explicit remaining budgets derived from this setting.
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -138,35 +158,60 @@ impl ClusterClient {
         self.request_timeout
     }
 
-    pub(super) async fn get_sm_client(
+    pub(crate) async fn get_sm_client(
         &self,
         deadline: Option<Instant>,
     ) -> Result<Arc<StreamClient>, StorageError> {
-        // Hold the SM slot lock across connect so concurrent callers single-flight
-        // onto one shared multiplexed TCP session instead of stampeding SM with
-        // one socket per in-flight task.
-        let mut slot = match deadline {
-            Some(dl) => {
-                tokio::time::timeout_at(tokio::time::Instant::from_std(dl), self.sm_client.lock())
-                    .await
-                    .map_err(|_| {
-                        NetworkSnafu {
-                            message: "StreamManager connect timed out",
-                        }
-                        .build()
-                    })?
-            }
-            None => self.sm_client.lock().await,
-        };
-        if let Some((existing, idx)) = slot.as_ref() {
-            if !existing.is_closed() {
+        // Fast path: return a live cached session without contending on the
+        // connect gate.
+        {
+            let slot = self.sm_client.lock();
+            if let Some((existing, _)) = slot.as_ref()
+                && !existing.is_closed()
+            {
                 return Ok(Arc::clone(existing));
             }
-            let next = (*idx + 1) % self.sm_addrs.len().max(1);
-            self.sm_next_idx
-                .store(next, std::sync::atomic::Ordering::Relaxed);
-            *slot = None;
         }
+
+        // Serialize connects via `sm_connect_gate` so concurrent cache misses
+        // single-flight onto one TCP session, while keeping `sm_client`
+        // non-blocking for `invalidate_sm_client_if`.
+        let _gate = match deadline {
+            Some(dl) => {
+                if Instant::now() >= dl {
+                    return Err(NetworkSnafu {
+                        message: "StreamManager connect timed out",
+                    }
+                    .build());
+                }
+                tokio::time::timeout_at(
+                    tokio::time::Instant::from_std(dl),
+                    self.sm_connect_gate.lock(),
+                )
+                .await
+                .map_err(|_| {
+                    NetworkSnafu {
+                        message: "StreamManager connect timed out",
+                    }
+                    .build()
+                })?
+            }
+            None => self.sm_connect_gate.lock().await,
+        };
+
+        {
+            let mut slot = self.sm_client.lock();
+            if let Some((existing, idx)) = slot.as_ref() {
+                if !existing.is_closed() {
+                    return Ok(Arc::clone(existing));
+                }
+                let next = (*idx + 1) % self.sm_addrs.len().max(1);
+                self.sm_next_idx
+                    .store(next, std::sync::atomic::Ordering::Relaxed);
+                *slot = None;
+            }
+        }
+
         if self.sm_addrs.is_empty() {
             return Err(NetworkSnafu {
                 message: "no StreamManager addresses configured",
@@ -178,16 +223,26 @@ impl ClusterClient {
         let mut last_err = None;
         for offset in 0..n {
             let idx = (start + offset) % n;
+            let remaining_endpoints = (n - offset) as u32;
             let connect_timeout = match deadline {
                 Some(dl) => {
                     let rem = dl.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        return Err(NetworkSnafu {
-                            message: "StreamManager connect timed out",
-                        }
-                        .build());
+                        return Err(last_err.unwrap_or_else(|| {
+                            NetworkSnafu {
+                                message: "StreamManager connect timed out",
+                            }
+                            .build()
+                        }));
                     }
-                    self.connect_timeout.min(rem)
+                    let slice = if remaining_endpoints > 1 {
+                        (rem / remaining_endpoints)
+                            .max(Duration::from_millis(1))
+                            .min(rem)
+                    } else {
+                        rem
+                    };
+                    self.connect_timeout.min(slice)
                 }
                 None => self.connect_timeout,
             };
@@ -195,7 +250,7 @@ impl ClusterClient {
             match StreamClient::connect(addr, connect_timeout, self.request_timeout).await {
                 Ok(c) => {
                     let arc = Arc::new(c);
-                    *slot = Some((Arc::clone(&arc), idx));
+                    *self.sm_client.lock() = Some((Arc::clone(&arc), idx));
                     self.sm_next_idx
                         .store(idx, std::sync::atomic::Ordering::Relaxed);
                     return Ok(arc);
@@ -217,8 +272,11 @@ impl ClusterClient {
 
     /// Invalidate the cached SM client only if it is still `failed`, advancing
     /// `sm_next_idx` past the failed endpoint so the next attempt tries a peer.
-    pub(super) async fn invalidate_sm_client_if(&self, failed: &Arc<StreamClient>) {
-        let mut slot = self.sm_client.lock().await;
+    ///
+    /// Uses a non-blocking mutex so invalidation never stalls behind a concurrent
+    /// reconnect holding `sm_connect_gate`.
+    pub(crate) fn invalidate_sm_client_if(&self, failed: &Arc<StreamClient>) {
+        let mut slot = self.sm_client.lock();
         let n = self.sm_addrs.len().max(1);
         if let Some((cur, idx)) = slot.as_ref()
             && Arc::ptr_eq(cur, failed)
@@ -232,6 +290,114 @@ impl ClusterClient {
 
     pub(super) fn sm_retry_attempts(&self) -> usize {
         self.sm_addrs.len().max(2)
+    }
+
+    /// Execute one logical StreamManager RPC bounded by a single absolute
+    /// `deadline`, separating session eviction from operation replay.
+    ///
+    /// - `ReplayUncertain`: divides remaining time across remaining attempts so
+    ///   failover stays within the single logical deadline, evicting the failed
+    ///   session on every transport error (including the final attempt).
+    /// - `BeforeDispatchOnly`: gives the full remaining budget to the RPC;
+    ///   rotates on pre-dispatch failures (connect error/timeout, closed socket,
+    ///   enqueue timeout), but on uncertain post-dispatch failure evicts the
+    ///   failed session and propagates the error without replaying the mutation.
+    pub(super) async fn execute_sm<T, F, Fut>(
+        &self,
+        deadline: Instant,
+        max_attempts: usize,
+        policy: SmReplayPolicy,
+        mut op: F,
+    ) -> Result<T, StorageError>
+    where
+        F: FnMut(Arc<StreamClient>, Duration) -> Fut,
+        Fut: Future<Output = Result<T, SmRpcError>>,
+    {
+        let attempts = max_attempts.max(1);
+        let mut last_err: Option<StorageError> = None;
+
+        for attempt in 0..attempts {
+            let now = Instant::now();
+            let Some(total_remaining) = deadline.checked_duration_since(now) else {
+                break;
+            };
+            if total_remaining.is_zero() {
+                break;
+            }
+
+            let remaining_attempts = (attempts - attempt) as u32;
+            let attempt_budget =
+                if policy == SmReplayPolicy::ReplayUncertain && remaining_attempts > 1 {
+                    (total_remaining / remaining_attempts)
+                        .max(Duration::from_millis(1))
+                        .min(total_remaining)
+                } else {
+                    total_remaining
+                };
+            let attempt_deadline = now + attempt_budget;
+
+            let sm = match self.get_sm_client(Some(attempt_deadline)).await {
+                Ok(c) => c,
+                Err(e @ StorageError::Io { .. }) => {
+                    // `get_sm_client` already rotated through every configured
+                    // endpoint; do not spin on immediate connection refusals.
+                    return Err(e);
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt_deadline >= deadline {
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let Some(rpc_budget) = attempt_deadline.checked_duration_since(Instant::now()) else {
+                last_err = Some(
+                    NetworkSnafu {
+                        message: "RPC request timeout",
+                    }
+                    .build(),
+                );
+                continue;
+            };
+            if rpc_budget.is_zero() {
+                last_err = Some(
+                    NetworkSnafu {
+                        message: "RPC request timeout",
+                    }
+                    .build(),
+                );
+                continue;
+            }
+
+            match op(Arc::clone(&sm), rpc_budget).await {
+                Ok(val) => return Ok(val),
+                Err(SmRpcError::ServerOrProtocol(e)) => return Err(e),
+                Err(SmRpcError::BeforeDispatch(e)) => {
+                    self.invalidate_sm_client_if(&sm);
+                    last_err = Some(e);
+                }
+                Err(SmRpcError::Uncertain(e)) => {
+                    self.invalidate_sm_client_if(&sm);
+                    match policy {
+                        SmReplayPolicy::ReplayUncertain => {
+                            last_err = Some(e);
+                        }
+                        SmReplayPolicy::BeforeDispatchOnly => {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            NetworkSnafu {
+                message: "RPC request timeout",
+            }
+            .build()
+        }))
     }
 
     async fn extent_node_slot(&self, addr: &str) -> ExtentNodeSlot {
@@ -350,17 +516,21 @@ impl ClusterClient {
         }
     }
 
-    /// Perform a single non-blocking `DescribeStream(stream_id, 1)` lookup.
+    /// Perform a single non-blocking `DescribeStream(stream_id, 1)` lookup
+    /// bounded by `deadline`.
     ///
     /// Returns:
     /// - `Ok(Some(route))` when a ready Primary extent is published (updating the route cache).
     /// - `Ok(None)` when the stream exists in metadata but is still `Pending` (0 ready extents).
     /// - `Err(StorageError::UnknownStream { .. })` when `stream_id` does not exist.
-    pub(super) async fn try_refresh_route(
+    pub(super) async fn try_refresh_route_by_deadline(
         &self,
         stream_id: StreamId,
+        deadline: Instant,
     ) -> Result<Option<StreamRoute>, StorageError> {
-        let extents = self.describe_stream(stream_id, 1).await?;
+        let extents = self
+            .describe_stream_by_deadline(stream_id, 1, deadline)
+            .await?;
         let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable) else {
             return Ok(None);
         };
@@ -379,16 +549,19 @@ impl ClusterClient {
         Ok(Some(route))
     }
 
-    pub(super) async fn refresh_route(
+    pub(super) async fn refresh_route_by_deadline(
         &self,
         stream_id: StreamId,
+        deadline: Instant,
     ) -> Result<StreamRoute, StorageError> {
-        self.try_refresh_route(stream_id).await?.ok_or_else(|| {
-            InternalSnafu {
-                message: format!("stream {stream_id} has no ready extent yet"),
-            }
-            .build()
-        })
+        self.try_refresh_route_by_deadline(stream_id, deadline)
+            .await?
+            .ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("stream {stream_id} has no ready extent yet"),
+                }
+                .build()
+            })
     }
 
     /// Wait until `stream_id` has a ready writable primary route (`ExtentState::Mutable`
@@ -399,12 +572,21 @@ impl ClusterClient {
         stream_id: StreamId,
         timeout: Duration,
     ) -> Result<(ExtentId, Epoch, String), StorageError> {
-        let deadline = Instant::now() + timeout;
+        self.wait_stream_ready_by_deadline(stream_id, Instant::now() + timeout, timeout)
+            .await
+    }
+
+    pub(super) async fn wait_stream_ready_by_deadline(
+        &self,
+        stream_id: StreamId,
+        deadline: Instant,
+        reported_timeout: Duration,
+    ) -> Result<(ExtentId, Epoch, String), StorageError> {
         let mut delay = Duration::from_millis(2);
         let timeout_err = || {
             common::errors::StreamReadyTimeoutSnafu {
                 stream_id,
-                timeout_ms: timeout.as_millis(),
+                timeout_ms: reported_timeout.as_millis(),
             }
             .build()
         };
@@ -412,43 +594,26 @@ impl ClusterClient {
             if Instant::now() >= deadline {
                 return Err(timeout_err());
             }
-            let mut extents_opt = None;
-            let attempts = self.sm_retry_attempts();
-            for attempt in 0..attempts {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
+            let extents = match self
+                .execute_sm(
+                    deadline,
+                    self.sm_retry_attempts(),
+                    SmReplayPolicy::ReplayUncertain,
+                    |sm, budget| async move {
+                        sm.describe_stream_classified(stream_id, 1, budget).await
+                    },
+                )
+                .await
+            {
+                Ok(e) => e,
+                Err(StorageError::Network { .. } | StorageError::Io { .. })
+                    if Instant::now() >= deadline =>
+                {
                     return Err(timeout_err());
                 }
-                let sm = match self.get_sm_client(Some(deadline)).await {
-                    Ok(c) => c,
-                    Err(_) if Instant::now() >= deadline => return Err(timeout_err()),
-                    Err(e) if attempt + 1 < attempts => {
-                        let _ = e;
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
-                let rpc_rem = deadline.saturating_duration_since(Instant::now());
-                if rpc_rem.is_zero() {
-                    return Err(timeout_err());
-                }
-                match sm.describe_stream(stream_id, 1, rpc_rem).await {
-                    Ok(e) => {
-                        extents_opt = Some(e);
-                        break;
-                    }
-                    Err(StorageError::Network { .. }) if Instant::now() >= deadline => {
-                        self.invalidate_sm_client_if(&sm).await;
-                        return Err(timeout_err());
-                    }
-                    Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                        self.invalidate_sm_client_if(&sm).await;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-            if let Some(extents) = extents_opt
-                && let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
+                Err(e) => return Err(e),
+            };
+            if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
                 && let Some(primary) = target
                     .replicas
                     .iter()
@@ -475,12 +640,13 @@ impl ClusterClient {
         }
     }
 
-    pub(super) async fn refresh_route_wait_ready(
+    pub(super) async fn refresh_route_wait_ready_by_deadline(
         &self,
         stream_id: StreamId,
+        deadline: Instant,
     ) -> Result<StreamRoute, StorageError> {
         let (_, epoch, primary_addr) = self
-            .wait_stream_ready(stream_id, self.request_timeout)
+            .wait_stream_ready_by_deadline(stream_id, deadline, self.request_timeout)
             .await?;
         Ok(StreamRoute {
             epoch,
@@ -514,6 +680,10 @@ impl ClusterClient {
     }
 
     /// Create a stream, optionally bound to an initial managed-WAL `writer_token` (`>= 1`).
+    ///
+    /// Rotates past pre-dispatch connection failures, but does not replay an
+    /// ambiguous post-dispatch transport error (which evicts the failed session
+    /// and propagates the error so duplicate streams/errors are never masked).
     pub async fn create_managed_wal_stream(
         &self,
         name: &str,
@@ -523,36 +693,25 @@ impl ClusterClient {
         policy: ExtentPolicy,
         initial_writer_token: u64,
     ) -> Result<StreamId, StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm
-                .create_stream_with_writer_token(
+        let deadline = Instant::now() + self.request_timeout;
+        self.execute_sm(
+            deadline,
+            self.sm_retry_attempts(),
+            SmReplayPolicy::BeforeDispatchOnly,
+            |sm, budget| async move {
+                sm.create_stream_with_writer_token_classified(
                     name,
                     replication_factor,
                     storage_class,
                     timestamp_type,
                     policy,
                     initial_writer_token,
+                    budget,
                 )
                 .await
-            {
-                Ok(stream_id) => return Ok(stream_id),
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => {
-                    if matches!(e, StorageError::Network { .. }) {
-                        self.invalidate_sm_client_if(&sm).await;
-                    }
-                    return Err(e);
-                }
-            }
-        }
-        Err(InternalSnafu {
-            message: format!("create_stream failed for {name}"),
-        }
-        .build())
+            },
+        )
+        .await
     }
 
     /// Compare-and-advance a managed WAL stream's durable writer token on StreamManager,
@@ -563,39 +722,37 @@ impl ClusterClient {
         writer_token: u64,
         expected_min_committed_end: u64,
     ) -> Result<crate::WalFenceProof, StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm
-                .fence_wal_writer(stream_id, writer_token, expected_min_committed_end)
-                .await
-            {
-                Ok(proof) => {
-                    if !proof.primary_addr.is_empty() {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: proof.sealed_epoch,
-                                primary_addr: proof.primary_addr.clone(),
-                            },
-                        );
-                    }
-                    return Ok(proof);
-                }
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
-            }
+        let deadline = Instant::now() + self.request_timeout;
+        let proof = self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move {
+                    sm.fence_wal_writer_classified(
+                        stream_id,
+                        writer_token,
+                        expected_min_committed_end,
+                        budget,
+                    )
+                    .await
+                },
+            )
+            .await?;
+        if !proof.primary_addr.is_empty() {
+            self.routes.lock().await.insert(
+                stream_id,
+                StreamRoute {
+                    epoch: proof.sealed_epoch,
+                    primary_addr: proof.primary_addr.clone(),
+                },
+            );
         }
-        Err(InternalSnafu {
-            message: format!("fence_wal_writer failed for stream {stream_id}"),
-        }
-        .build())
+        Ok(proof)
     }
 
     /// Open a stream by name (describe or create), wait for initial readiness, and
-    /// cache its Primary route.
+    /// cache its Primary route, bounded by one shared logical `request_timeout` deadline.
     pub async fn open(
         &self,
         stream_name: &str,
@@ -603,36 +760,78 @@ impl ClusterClient {
         storage_class: StorageClass,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
-        let attempts = self.sm_retry_attempts();
-        let mut stream_id = None;
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm
-                .open(stream_name, replication_factor, storage_class, policy)
-                .await
-            {
-                Ok(sid) => {
-                    stream_id = Some(sid);
-                    break;
+        let deadline = Instant::now() + self.request_timeout;
+
+        // 1. Describe by name first (idempotent read).
+        match self
+            .describe_stream_by_name_with_extents_by_deadline(stream_name, 1, deadline)
+            .await
+        {
+            Ok((stream_id, ready)) => {
+                if !ready {
+                    let _ = self
+                        .wait_stream_ready_by_deadline(stream_id, deadline, self.request_timeout)
+                        .await?;
                 }
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => {
-                    if matches!(e, StorageError::Network { .. }) {
-                        self.invalidate_sm_client_if(&sm).await;
-                    }
-                    return Err(e);
-                }
+                return Ok(stream_id);
             }
+            Err(StorageError::UnknownStream { .. }) => {}
+            Err(e) => return Err(e),
         }
-        let stream_id = stream_id.ok_or_else(|| {
-            InternalSnafu {
-                message: format!("open failed for {stream_name}"),
+
+        // 2. Stream does not exist yet: attempt strict (pre-dispatch-only) create.
+        let (stream_id, already_ready) = match self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::BeforeDispatchOnly,
+                |sm, budget| async move {
+                    sm.create_stream_with_writer_token_classified(
+                        stream_name,
+                        replication_factor,
+                        storage_class,
+                        TimestampType::LogAppendTime,
+                        policy,
+                        0,
+                        budget,
+                    )
+                    .await
+                },
+            )
+            .await
+        {
+            Ok(sid) => (sid, false),
+            Err(StorageError::StreamAlreadyExists { .. }) => {
+                // Concurrent creator won the name: adopt by name within the same deadline.
+                self.describe_stream_by_name_with_extents_by_deadline(stream_name, 1, deadline)
+                    .await?
             }
-            .build()
-        })?;
-        let _ = self.refresh_route_wait_ready(stream_id).await?;
+            Err(uncertain_err @ (StorageError::Network { .. } | StorageError::Io { .. })) => {
+                // The failed session was already evicted. Re-describe within the
+                // remaining deadline to adopt if the create actually committed; if
+                // still absent, do NOT issue another unkeyed CreateStream.
+                if Instant::now() < deadline {
+                    if let Ok(resolved) = self
+                        .describe_stream_by_name_with_extents_by_deadline(stream_name, 1, deadline)
+                        .await
+                    {
+                        resolved
+                    } else {
+                        return Err(uncertain_err);
+                    }
+                } else {
+                    return Err(uncertain_err);
+                }
+            }
+            Err(e) => return Err(e),
+        };
+
+        // 3. Wait once for initial readiness within the same deadline.
+        if !already_ready {
+            let _ = self
+                .wait_stream_ready_by_deadline(stream_id, deadline, self.request_timeout)
+                .await?;
+        }
         Ok(stream_id)
     }
 
@@ -643,10 +842,24 @@ impl ClusterClient {
         stream_id: StreamId,
     ) -> Result<(Epoch, Epoch, Offset), StorageError> {
         let wait = Duration::from_secs(15);
-        let (_, previous, _) = self.wait_stream_ready(stream_id, wait).await?;
-        let sm = self.get_sm_client(None).await?;
-        let (sealed, _) = sm.seal(stream_id, previous).await?;
-        let (_, current, primary) = self.wait_stream_ready(stream_id, wait).await?;
+        let deadline = Instant::now() + wait;
+        let (_, previous, _) = self
+            .wait_stream_ready_by_deadline(stream_id, deadline, wait)
+            .await?;
+        // Retry ONLY the seal RPC with the original `previous` expected epoch,
+        // bounded by both the per-RPC request timeout and the overall recovery deadline.
+        let seal_deadline = (Instant::now() + self.request_timeout).min(deadline);
+        let (sealed, _) = self
+            .execute_sm(
+                seal_deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move { sm.seal_classified(stream_id, previous, budget).await },
+            )
+            .await?;
+        let (_, current, primary) = self
+            .wait_stream_ready_by_deadline(stream_id, deadline, wait)
+            .await?;
         if sealed.0 <= previous.0 || current != sealed {
             return Err(InternalSnafu {
                 message: format!("unresolved stream epoch for {stream_id}"),
@@ -658,19 +871,29 @@ impl ClusterClient {
         Ok((previous, current, tail))
     }
 
-    /// Request a seal on `stream_id` at `epoch` from StreamManager and update (or
-    /// invalidate) the cached route accordingly. Returns `Ok((route_advanced, err))`
-    /// where `route_advanced` is `true` iff SM returned a non-empty successor route
-    /// whose `(epoch, primary_addr)` changed from `prev_route`, and `err` carries any
-    /// SM rejection (e.g., under-quorum `SealedOnly` stream) so callers can surface
-    /// the underlying SM error if retries exhaust.
-    pub(super) async fn seal_and_update_route(
+    /// Request a seal on `stream_id` at `prev_route.epoch` from StreamManager and
+    /// update (or invalidate) the cached route accordingly. Returns
+    /// `Ok((route_advanced, err))` where `route_advanced` is `true` iff SM returned
+    /// a non-empty successor route whose `(epoch, primary_addr)` changed from
+    /// `prev_route`, and `err` carries any SM rejection (e.g., under-quorum
+    /// `SealedOnly` stream) so callers can surface the underlying SM error if
+    /// retries exhaust.
+    pub(super) async fn seal_and_update_route_by_deadline(
         &self,
         stream_id: StreamId,
         prev_route: &StreamRoute,
+        deadline: Instant,
     ) -> Result<(bool, Option<StorageError>), StorageError> {
-        let sm = self.get_sm_client(None).await?;
-        match sm.seal(stream_id, prev_route.epoch).await {
+        let prev_epoch = prev_route.epoch;
+        match self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move { sm.seal_classified(stream_id, prev_epoch, budget).await },
+            )
+            .await
+        {
             Ok((new_epoch, new_primary)) if !new_primary.is_empty() => {
                 let advanced =
                     new_epoch != prev_route.epoch || new_primary != prev_route.primary_addr;
@@ -695,23 +918,25 @@ impl ClusterClient {
     }
 
     /// Refresh the cached route, sealing only if it is still unchanged after
-    /// [`ROUTE_VISIBILITY_WAIT`].
+    /// [`ROUTE_VISIBILITY_WAIT`], bounded by `deadline`.
     ///
     /// `NotPrimary`, `EpochStale`, `EpochSealed`, and `SealRequired` all land
     /// here. A successor that `DescribeStream` publishes inside the wait is
     /// used directly, so a failover does not pay for a second `sm.seal()` /
     /// `RegisterExtent`. A route that never moves falls through to
-    /// [`Self::seal_and_update_route`].
-    pub(super) async fn refresh_route_or_seal(
+    /// [`Self::seal_and_update_route_by_deadline`].
+    pub(super) async fn refresh_route_or_seal_by_deadline(
         &self,
         stream_id: StreamId,
         route: &StreamRoute,
+        deadline: Instant,
     ) -> Result<(bool, Option<StorageError>), StorageError> {
+        let poll_deadline = (Instant::now() + ROUTE_VISIBILITY_WAIT).min(deadline);
         let outcome = poll_refreshed_route_or_seal(
             route,
-            Instant::now() + ROUTE_VISIBILITY_WAIT,
-            || self.try_refresh_route(stream_id),
-            || self.seal_and_update_route(stream_id, route),
+            poll_deadline,
+            || self.try_refresh_route_by_deadline(stream_id, deadline),
+            || self.seal_and_update_route_by_deadline(stream_id, route, deadline),
         )
         .await?;
         if matches!(outcome, (false, Some(_))) {

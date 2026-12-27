@@ -98,42 +98,42 @@ impl ClusterClient {
         max_bytes: u32,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
         let mut waited_for_ready = false;
-        let mut retried_io = false;
+        let mut retried_en_io = false;
         let mut rollover_delays = [1, 2, 4, 8, 16, 32, 64].into_iter();
         loop {
-            let sm = self.get_sm_client(None).await?;
-            let extent_info = match sm.seek(stream_id, offset).await {
+            let sm_deadline = std::time::Instant::now() + self.request_timeout;
+            let extent_info = match self
+                .seek_extent_by_deadline(stream_id, offset, sm_deadline)
+                .await
+            {
                 Ok(info) => info,
-                Err(StorageError::Network { .. }) if !retried_io => {
-                    retried_io = true;
-                    self.invalidate_sm_client_if(&sm).await;
-                    continue;
-                }
                 Err(e @ StorageError::InvalidOffset { .. })
                     if !waited_for_ready && self.routes.lock().await.get(&stream_id).is_none() =>
                 {
-                    match self.try_refresh_route(stream_id).await {
+                    match self
+                        .try_refresh_route_by_deadline(stream_id, sm_deadline)
+                        .await
+                    {
                         Ok(None) => {
                             waited_for_ready = true;
                             let _ = self
-                                .wait_stream_ready(stream_id, self.request_timeout)
+                                .wait_stream_ready_by_deadline(
+                                    stream_id,
+                                    sm_deadline,
+                                    self.request_timeout,
+                                )
                                 .await?;
-                            let sm = self.get_sm_client(None).await?;
-                            sm.seek(stream_id, offset).await?
+                            self.seek_extent_by_deadline(stream_id, offset, sm_deadline)
+                                .await?
                         }
                         Ok(Some(_)) => {
                             // Stream finished initial placement while `sm.seek` was in flight:
-                            // retry `seek` once against the newly ready extent.
+                            // retry `seek` once against the newly ready extent within the same deadline.
                             waited_for_ready = true;
-                            let sm = self.get_sm_client(None).await?;
-                            sm.seek(stream_id, offset).await?
+                            self.seek_extent_by_deadline(stream_id, offset, sm_deadline)
+                                .await?
                         }
                         Err(unknown @ StorageError::UnknownStream { .. }) => return Err(unknown),
-                        Err(StorageError::Network { .. }) if !retried_io => {
-                            retried_io = true;
-                            self.invalidate_sm_client_if(&sm).await;
-                            continue;
-                        }
                         Err(_) => return Err(e),
                     }
                 }
@@ -168,9 +168,9 @@ impl ClusterClient {
                 }
                 Ok((msgs, _, stop, _)) => return Ok((msgs, stop)),
                 Err(StorageError::Network { .. } | StorageError::Internal { .. })
-                    if !retried_io =>
+                    if !retried_en_io =>
                 {
-                    retried_io = true;
+                    retried_en_io = true;
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 Err(e) => return Err(e),
