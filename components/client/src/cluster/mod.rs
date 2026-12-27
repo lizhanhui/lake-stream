@@ -600,6 +600,33 @@ impl ClusterClient {
         }
     }
 
+    /// Publish `route` for `stream_id` only if no strictly newer epoch is
+    /// already cached, preventing delayed SM responses from regressing a
+    /// concurrently installed higher-epoch route.
+    pub(super) async fn cache_route_if_newer(&self, stream_id: StreamId, route: StreamRoute) {
+        let mut routes = self.routes.lock().await;
+        if routes
+            .get(&stream_id)
+            .is_some_and(|cur| cur.epoch.0 > route.epoch.0)
+        {
+            return;
+        }
+        routes.insert(stream_id, route);
+    }
+
+    /// Evict the cached route for `stream_id` only if it still matches the
+    /// failed `(epoch, primary_addr)`, so a concurrent refresh to a newer
+    /// route is never discarded.
+    pub(super) async fn evict_route_if_matches(&self, stream_id: StreamId, failed: &StreamRoute) {
+        let mut routes = self.routes.lock().await;
+        if routes
+            .get(&stream_id)
+            .is_some_and(|cur| cur.epoch == failed.epoch && cur.primary_addr == failed.primary_addr)
+        {
+            routes.remove(&stream_id);
+        }
+    }
+
     /// Perform a single non-blocking `DescribeStream(stream_id, 1)` lookup
     /// bounded by `deadline`.
     ///
@@ -629,7 +656,7 @@ impl ClusterClient {
             epoch: target.epoch,
             primary_addr: primary.node_addr.clone(),
         };
-        self.routes.lock().await.insert(stream_id, route.clone());
+        self.cache_route_if_newer(stream_id, route.clone()).await;
         Ok(Some(route))
     }
 
@@ -707,7 +734,7 @@ impl ClusterClient {
                     epoch: target.epoch,
                     primary_addr: primary.node_addr.clone(),
                 };
-                self.routes.lock().await.insert(stream_id, route);
+                self.cache_route_if_newer(stream_id, route).await;
                 return Ok((
                     ExtentId(target.extent_id),
                     target.epoch,
@@ -824,13 +851,14 @@ impl ClusterClient {
             )
             .await?;
         if !proof.primary_addr.is_empty() {
-            self.routes.lock().await.insert(
+            self.cache_route_if_newer(
                 stream_id,
                 StreamRoute {
                     epoch: proof.sealed_epoch,
                     primary_addr: proof.primary_addr.clone(),
                 },
-            );
+            )
+            .await;
         }
         Ok(proof)
     }
@@ -958,17 +986,19 @@ impl ClusterClient {
             }
             .build());
         }
-        // Bound EN acquisition and the direct primary tail query by the remaining
-        // recovery budget; fail on expiry and never substitute an SM estimate.
+        // Bound EN acquisition and the direct primary tail query by both the
+        // remaining recovery budget and the configured per-request timeout; fail
+        // on expiry and never substitute an SM estimate.
         let owner = self
             .get_extent_node_client_by_deadline(&primary, deadline)
             .await?;
-        let Some(tail_budget) = deadline.checked_duration_since(Instant::now()) else {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return Err(NetworkSnafu {
                 message: "seal_for_recovery primary offset query timed out",
             }
             .build());
         };
+        let tail_budget = remaining.min(self.request_timeout);
         if tail_budget.is_zero() {
             return Err(NetworkSnafu {
                 message: "seal_for_recovery primary offset query timed out",
@@ -1008,13 +1038,14 @@ impl ClusterClient {
             Ok((new_epoch, new_primary)) if !new_primary.is_empty() => {
                 let advanced =
                     new_epoch != prev_route.epoch || new_primary != prev_route.primary_addr;
-                self.routes.lock().await.insert(
+                self.cache_route_if_newer(
                     stream_id,
                     StreamRoute {
                         epoch: new_epoch,
                         primary_addr: new_primary,
                     },
-                );
+                )
+                .await;
                 Ok((advanced, None))
             }
             Ok(_) => {

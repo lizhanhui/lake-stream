@@ -2591,26 +2591,35 @@ async fn sm_session_publication_and_eviction_rotate_atomically() {
     s2.abort();
 }
 
-/// Finding #4 regression: `read_single_extent` bounds rollover re-seeks and EN
-/// retry under one cumulative deadline instead of resetting the clock per iteration.
+/// Finding #4, #7 & #10 regressions: `read_single_extent` bounds rollover
+/// re-seeks and EN retry under one cumulative deadline, reports the same
+/// timeout (`Network`) whether expiry occurs during EN read or rollover
+/// backoff, reserves `ExtentImmutable` for exhausting rollover retries with
+/// time remaining, and issues zero seeks after EN read timeout.
 #[tokio::test]
 async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() {
     use common::types::{ExtentInfo, ExtentState, Offset, ReplicaDetail};
     use futures_util::{SinkExt, StreamExt};
     use rpc::frame::VariableHeader;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
     use tokio_util::codec::{FramedRead, FramedWrite};
 
-    // Case A: delayed successful Seeks + EN returning empty Mutable below HWM.
-    let drop_en = Arc::new(AtomicBool::new(false));
+    // EN behavior modes:
+    //   0 = reply immediately with empty Mutable below HWM (rollover backoff expiry / retry exhaustion)
+    //   1 = delay 80ms then reply with empty Mutable below HWM (expiry during EN read)
+    //   2 = signal EN read receipt, then withhold reply (EN timeout -> no re-seek after expiry)
+    let en_mode = Arc::new(AtomicUsize::new(0));
+    let en_read_reached = Arc::new(AtomicBool::new(false));
     let en_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let en_addr = en_listener.local_addr().unwrap().to_string();
-    let drop_en_srv = Arc::clone(&drop_en);
+    let en_mode_srv = Arc::clone(&en_mode);
+    let en_reached_srv = Arc::clone(&en_read_reached);
     let en_srv = tokio::spawn(async move {
         while let Ok((sock, _)) = en_listener.accept().await {
-            let drop_flag = Arc::clone(&drop_en_srv);
+            let mode = Arc::clone(&en_mode_srv);
+            let reached = Arc::clone(&en_reached_srv);
             tokio::spawn(async move {
                 let (rh, wh) = sock.into_split();
                 let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
@@ -2622,9 +2631,16 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
                         ..
                     } = req.variable_header
                     {
-                        if drop_flag.load(Ordering::SeqCst) {
-                            tokio::time::sleep(Duration::from_millis(35)).await;
-                            break; // Trigger EN Network error after deadline expires.
+                        reached.store(true, Ordering::SeqCst);
+                        match mode.load(Ordering::SeqCst) {
+                            2 => {
+                                // Withhold reply so the EN read times out and exhausts the deadline.
+                                std::future::pending::<()>().await;
+                            }
+                            1 => {
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                            }
+                            _ => {}
                         }
                         let resp = Frame::new(
                             VariableHeader::ReadResp {
@@ -2647,14 +2663,22 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
         }
     });
 
+    let seek_delay_ms = Arc::new(AtomicU64::new(20));
     let seeks = Arc::new(AtomicUsize::new(0));
+    let seeks_after_en_read = Arc::new(AtomicUsize::new(0));
     let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sm_addr = sm_listener.local_addr().unwrap().to_string();
+    let seek_delay_srv = Arc::clone(&seek_delay_ms);
     let seeks_srv = Arc::clone(&seeks);
+    let seeks_after_srv = Arc::clone(&seeks_after_en_read);
+    let en_reached_sm = Arc::clone(&en_read_reached);
     let en_addr_sm = en_addr.clone();
     let sm_srv = tokio::spawn(async move {
         while let Ok((sock, _)) = sm_listener.accept().await {
+            let delay_ms = Arc::clone(&seek_delay_srv);
             let seeks = Arc::clone(&seeks_srv);
+            let seeks_after = Arc::clone(&seeks_after_srv);
+            let en_reached = Arc::clone(&en_reached_sm);
             let pri = en_addr_sm.clone();
             tokio::spawn(async move {
                 let (rh, wh) = sock.into_split();
@@ -2668,7 +2692,13 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
                     } = req.variable_header
                     {
                         seeks.fetch_add(1, Ordering::SeqCst);
-                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        if en_reached.load(Ordering::SeqCst) {
+                            seeks_after.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let d = delay_ms.load(Ordering::SeqCst);
+                        if d > 0 {
+                            tokio::time::sleep(Duration::from_millis(d)).await;
+                        }
                         let resp = Frame::new(
                             VariableHeader::SeekResp {
                                 request_id,
@@ -2701,43 +2731,87 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
         }
     });
 
-    let client = crate::ClusterClient::new(vec![sm_addr.clone()])
+    // Case A1: Expiry during rollover backoff with delayed Seeks reports Network timeout.
+    let client_a1 = crate::ClusterClient::new(vec![sm_addr.clone()])
         .with_request_timeout(Duration::from_millis(75));
     let t0 = std::time::Instant::now();
-    let err = client
+    let err_a1 = client_a1
         .read(StreamId(1), Offset(0), 1)
         .await
-        .expect_err("rollover retries must stop at cumulative deadline");
-    let elapsed = t0.elapsed();
+        .expect_err("rollover backoff expiry must return Network timeout");
+    let elapsed_a1 = t0.elapsed();
     assert!(
-        matches!(
-            err,
-            StorageError::ExtentImmutable { .. } | StorageError::Network { .. }
-        ),
-        "unexpected error: {err:?}"
+        matches!(err_a1, StorageError::Network { .. }),
+        "rollover backoff expiry must report Network timeout, got {err_a1:?}"
     );
     let rollover_seeks = seeks.load(Ordering::SeqCst);
     assert!(
-        rollover_seeks <= 3,
-        "cumulative 75ms deadline with 25ms seeks must not reset per rollover (saw {rollover_seeks} seeks in {elapsed:?})"
+        rollover_seeks <= 4,
+        "cumulative 75ms deadline with 20ms seeks must not reset per rollover (saw {rollover_seeks} seeks in {elapsed_a1:?})"
     );
-    assert!(elapsed < Duration::from_millis(400));
+    assert!(elapsed_a1 < Duration::from_millis(500));
 
-    // Case B: EN retry branch respects the same cumulative deadline and issues no
-    // second Seek once the deadline has expired.
-    drop_en.store(true, Ordering::SeqCst);
+    // Case A2: Expiry during EN read (before returning empty Mutable below HWM)
+    // reports the exact same Network timeout (never ExtentImmutable).
+    seek_delay_ms.store(0, Ordering::SeqCst);
+    en_mode.store(1, Ordering::SeqCst);
+    en_read_reached.store(false, Ordering::SeqCst);
+    seeks_after_en_read.store(0, Ordering::SeqCst);
+    let client_a2 = crate::ClusterClient::new(vec![sm_addr.clone()])
+        .with_request_timeout(Duration::from_millis(60));
+    let err_a2 = client_a2
+        .read(StreamId(1), Offset(0), 1)
+        .await
+        .expect_err("expiry during EN read must return Network timeout");
+    assert!(
+        matches!(err_a2, StorageError::Network { .. }),
+        "expiry during EN read must report Network timeout, got {err_a2:?}"
+    );
+    assert!(en_read_reached.load(Ordering::SeqCst));
+    assert_eq!(seeks_after_en_read.load(Ordering::SeqCst), 0);
+
+    // Case A3: Exhausting all 7 rollover retries with time remaining returns ExtentImmutable.
+    en_mode.store(0, Ordering::SeqCst);
+    seek_delay_ms.store(0, Ordering::SeqCst);
     seeks.store(0, Ordering::SeqCst);
+    let client_a3 = crate::ClusterClient::new(vec![sm_addr.clone()])
+        .with_request_timeout(Duration::from_secs(2));
+    let err_a3 = client_a3
+        .read(StreamId(1), Offset(0), 1)
+        .await
+        .expect_err("exhausted rollover retries must return ExtentImmutable");
+    assert!(
+        matches!(err_a3, StorageError::ExtentImmutable { extent_id, .. } if extent_id == ExtentId(1)),
+        "expected ExtentImmutable(1), got {err_a3:?}"
+    );
+    assert_eq!(
+        seeks.load(Ordering::SeqCst),
+        8,
+        "initial seek + 7 rollover retries expected"
+    );
+
+    // Case B (Finding #7): Reply to initial Seek immediately (`0ms` delay), have
+    // EN confirm receipt of `Read` and withhold its reply until EN read timeout;
+    // assert EN was reached, read timed out, and ZERO seeks occurred after EN read.
+    seek_delay_ms.store(0, Ordering::SeqCst);
+    en_mode.store(2, Ordering::SeqCst);
+    en_read_reached.store(false, Ordering::SeqCst);
+    seeks_after_en_read.store(0, Ordering::SeqCst);
     let client_b =
-        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(55));
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(60));
     let err_b = client_b
         .read(StreamId(1), Offset(0), 1)
         .await
-        .expect_err("EN failure after deadline must not trigger another seek");
+        .expect_err("EN timeout must not trigger a post-deadline re-seek");
     assert!(matches!(err_b, StorageError::Network { .. }));
+    assert!(
+        en_read_reached.load(Ordering::SeqCst),
+        "EN must have received the Read request"
+    );
     assert_eq!(
-        seeks.load(Ordering::SeqCst),
-        1,
-        "EN retry must not start a second seek after deadline expiry"
+        seeks_after_en_read.load(Ordering::SeqCst),
+        0,
+        "no Seek may be issued after EN Read timed out past the cumulative deadline"
     );
 
     sm_srv.abort();
@@ -2996,6 +3070,425 @@ async fn seal_for_recovery_bounds_en_acquisition_and_primary_tail_query() {
         );
 
         drop(held_slot);
+        en2_srv.abort();
+        sm_srv.abort();
+    }
+}
+
+/// Finding #8 regression: `seal_for_recovery` caps the final primary tail query
+/// at `remaining.min(self.request_timeout)` so a silent EN cannot stall for the
+/// entire 15s recovery budget when `request_timeout` is shorter.
+#[tokio::test]
+async fn seal_for_recovery_caps_tail_query_at_request_timeout() {
+    use common::types::{ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let (en_got_query_tx, mut en_got_query_rx) = tokio::sync::oneshot::channel();
+    let en_got_query_tx = Arc::new(parking_lot::Mutex::new(Some(en_got_query_tx)));
+    let en2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en2_addr = en2_listener.local_addr().unwrap().to_string();
+    let en_tx_srv = Arc::clone(&en_got_query_tx);
+    let en2_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = en2_listener.accept().await {
+            let tx = Arc::clone(&en_tx_srv);
+            tokio::spawn(async move {
+                let (rh, _wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                if let Some(Ok(req)) = reader.next().await
+                    && matches!(
+                        req.variable_header,
+                        VariableHeader::QueryOffset {
+                            require_active_primary: true,
+                            ..
+                        }
+                    )
+                    && let Some(sender) = tx.lock().take()
+                {
+                    let _ = sender.send(());
+                }
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+
+    let sealed = Arc::new(AtomicBool::new(false));
+    let sm_seals = Arc::new(AtomicUsize::new(0));
+    let sm_query_offsets = Arc::new(AtomicUsize::new(0));
+    let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = sm_listener.local_addr().unwrap().to_string();
+    let sealed_srv = Arc::clone(&sealed);
+    let seals_srv = Arc::clone(&sm_seals);
+    let qo_srv = Arc::clone(&sm_query_offsets);
+    let en2_sm = en2_addr.clone();
+    let sm_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm_listener.accept().await {
+            let sealed = Arc::clone(&sealed_srv);
+            let seals = Arc::clone(&seals_srv);
+            let qo = Arc::clone(&qo_srv);
+            let pri = en2_sm.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::DescribeStream {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => {
+                            let (ep, eid) = if sealed.load(Ordering::SeqCst) {
+                                (Epoch(2), 2)
+                            } else {
+                                (Epoch(1), 1)
+                            };
+                            Frame::new(
+                                VariableHeader::DescribeStreamResp {
+                                    request_id,
+                                    stream_id,
+                                    extents: vec![ExtentInfo {
+                                        extent_id: eid,
+                                        start_offset: 0,
+                                        end_offset: 10,
+                                        state: ExtentState::Mutable,
+                                        epoch: ep,
+                                        replicas: vec![ReplicaDetail {
+                                            node_addr: pri.clone(),
+                                            role: 0,
+                                            is_alive: true,
+                                        }],
+                                        s3_key: None,
+                                        first_timestamp_ms: 0,
+                                        max_timestamp_ms: 0,
+                                    }],
+                                },
+                                None,
+                            )
+                        }
+                        VariableHeader::SealStreamManagerRequest {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => {
+                            seals.fetch_add(1, Ordering::SeqCst);
+                            sealed.store(true, Ordering::SeqCst);
+                            Frame::new(
+                                VariableHeader::SealStreamManagerResp {
+                                    request_id,
+                                    stream_id,
+                                    new_epoch: Epoch(2),
+                                    offset: Offset(10),
+                                    primary_addr: Bytes::from(pri.clone()),
+                                },
+                                None,
+                            )
+                        }
+                        VariableHeader::QueryOffset { .. } => {
+                            qo.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Long recovery budget (10s) + short request_timeout (60ms): shorter timeout wins.
+    let client =
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(60));
+    let t0 = std::time::Instant::now();
+    let err = client
+        .seal_for_recovery_with_timeout(StreamId(7), Duration::from_secs(10))
+        .await
+        .expect_err("tail query must time out at request_timeout, not 10s recovery wait");
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(err, StorageError::Network { .. }),
+        "expected Network timeout, got {err:?}"
+    );
+    assert!(
+        en_got_query_rx.try_recv().is_ok(),
+        "EN must have received QueryOffset(require_active_primary=true)"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "short 60ms request_timeout must win over 10s recovery budget (took {elapsed:?})"
+    );
+    assert_eq!(sm_seals.load(Ordering::SeqCst), 1);
+    assert_eq!(sm_query_offsets.load(Ordering::SeqCst), 0);
+
+    en2_srv.abort();
+    sm_srv.abort();
+}
+
+/// Finding #9 regression: `lookup_timestamp` mutable-extent SM fallback must
+/// neither overwrite a concurrently installed newer epoch (Epoch 3) with a
+/// delayed older SM response (Epoch 2) nor evict Epoch 3 when an in-flight
+/// Epoch-2 EN lookup fails.
+#[tokio::test]
+async fn lookup_timestamp_fallback_preserves_concurrent_newer_route() {
+    use common::types::{ErrorCode, ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let epoch3_route = crate::cluster::StreamRoute {
+        epoch: Epoch(3),
+        primary_addr: "127.0.0.1:39999".to_string(),
+    };
+
+    // Case A: Epoch 3 is installed before a delayed Epoch-2 SM response arrives.
+    {
+        let en2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let en2_addr = en2_listener.local_addr().unwrap().to_string();
+        let en2_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = en2_listener.accept().await {
+                tokio::spawn(async move {
+                    let (rh, wh) = sock.into_split();
+                    let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                    let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                    while let Some(Ok(req)) = reader.next().await {
+                        if let VariableHeader::LookupTimestamp {
+                            request_id,
+                            stream_id,
+                            ..
+                        } = req.variable_header
+                        {
+                            let resp = Frame::new(
+                                VariableHeader::LookupTimestampResp {
+                                    request_id,
+                                    stream_id,
+                                    offset: Offset(20),
+                                    matched_timestamp_ms: Some(2000),
+                                    need_sm_fallback: false,
+                                },
+                                None,
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let (sm_entered_tx, sm_entered_rx) = tokio::sync::oneshot::channel();
+        let (sm_release_tx, sm_release_rx) = tokio::sync::oneshot::channel();
+        let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sm_addr = sm_listener.local_addr().unwrap().to_string();
+        let en2_sm = en2_addr.clone();
+        let sm_srv = tokio::spawn(async move {
+            let (sock, _) = sm_listener.accept().await.unwrap();
+            let (rh, wh) = sock.into_split();
+            let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+            let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+            if let Some(Ok(req)) = reader.next().await
+                && let VariableHeader::SeekTimestamp {
+                    request_id,
+                    stream_id,
+                    timestamp_ms,
+                } = req.variable_header
+            {
+                let _ = sm_entered_tx.send(());
+                let _ = sm_release_rx.await;
+                let resp = Frame::new(
+                    VariableHeader::SeekTimestampResp {
+                        request_id,
+                        stream_id,
+                        timestamp_ms,
+                        trim_offset: 0,
+                        exact_match: None,
+                        extents: vec![ExtentInfo {
+                            extent_id: 2,
+                            start_offset: 0,
+                            end_offset: 20,
+                            state: ExtentState::Mutable,
+                            epoch: Epoch(2),
+                            replicas: vec![ReplicaDetail {
+                                node_addr: en2_sm,
+                                role: 0,
+                                is_alive: true,
+                            }],
+                            s3_key: None,
+                            first_timestamp_ms: 1000,
+                            max_timestamp_ms: 2000,
+                        }],
+                    },
+                    None,
+                );
+                let _ = writer.send(resp).await;
+            }
+        });
+
+        let client = Arc::new(
+            crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_secs(1)),
+        );
+        let c_task = Arc::clone(&client);
+        let lookup = tokio::spawn(async move { c_task.lookup_timestamp(StreamId(12), 2000).await });
+
+        sm_entered_rx.await.unwrap();
+        client
+            .routes
+            .lock()
+            .await
+            .insert(StreamId(12), epoch3_route.clone());
+        let _ = sm_release_tx.send(());
+
+        let res = lookup.await.unwrap().unwrap();
+        assert_eq!(res.offset, Offset(20));
+        let cached = client
+            .routes
+            .lock()
+            .await
+            .get(&StreamId(12))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (cached.epoch, cached.primary_addr.as_str()),
+            (epoch3_route.epoch, epoch3_route.primary_addr.as_str()),
+            "delayed Epoch-2 SM SeekTimestamp reply must not overwrite Epoch-3 route"
+        );
+
+        en2_srv.abort();
+        sm_srv.abort();
+    }
+
+    // Case B: Epoch 3 is installed while the Epoch-2 EN lookup is in flight and
+    // fails with NotPrimary; Epoch 3 must survive eviction.
+    {
+        let (en_entered_tx, en_entered_rx) = tokio::sync::oneshot::channel();
+        let (en_release_tx, en_release_rx) = tokio::sync::oneshot::channel();
+        let en2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let en2_addr = en2_listener.local_addr().unwrap().to_string();
+        let en2_srv = tokio::spawn(async move {
+            let (sock, _) = en2_listener.accept().await.unwrap();
+            let (rh, wh) = sock.into_split();
+            let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+            let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+            if let Some(Ok(req)) = reader.next().await {
+                let _ = en_entered_tx.send(());
+                let _ = en_release_rx.await;
+                let resp = Frame::error_from_request(
+                    &req,
+                    ErrorCode::NotPrimary,
+                    "epoch 2 superseded",
+                    ExtentId(0),
+                );
+                let _ = writer.send(resp).await;
+            }
+        });
+
+        let sm_calls = Arc::new(AtomicUsize::new(0));
+        let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sm_addr = sm_listener.local_addr().unwrap().to_string();
+        let sm_calls_srv = Arc::clone(&sm_calls);
+        let en2_sm = en2_addr.clone();
+        let sm_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = sm_listener.accept().await {
+                let calls = Arc::clone(&sm_calls_srv);
+                let pri = en2_sm.clone();
+                tokio::spawn(async move {
+                    let (rh, wh) = sock.into_split();
+                    let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                    let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                    while let Some(Ok(req)) = reader.next().await {
+                        if let VariableHeader::SeekTimestamp {
+                            request_id,
+                            stream_id,
+                            timestamp_ms,
+                        } = req.variable_header
+                        {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            let resp = if n == 0 {
+                                Frame::new(
+                                    VariableHeader::SeekTimestampResp {
+                                        request_id,
+                                        stream_id,
+                                        timestamp_ms,
+                                        trim_offset: 0,
+                                        exact_match: None,
+                                        extents: vec![ExtentInfo {
+                                            extent_id: 2,
+                                            start_offset: 0,
+                                            end_offset: 20,
+                                            state: ExtentState::Mutable,
+                                            epoch: Epoch(2),
+                                            replicas: vec![ReplicaDetail {
+                                                node_addr: pri.clone(),
+                                                role: 0,
+                                                is_alive: true,
+                                            }],
+                                            s3_key: None,
+                                            first_timestamp_ms: 1000,
+                                            max_timestamp_ms: 2000,
+                                        }],
+                                    },
+                                    None,
+                                )
+                            } else {
+                                Frame::new(
+                                    VariableHeader::SeekTimestampResp {
+                                        request_id,
+                                        stream_id,
+                                        timestamp_ms,
+                                        trim_offset: 0,
+                                        exact_match: Some((Offset(30), Some(3000))),
+                                        extents: Vec::new(),
+                                    },
+                                    None,
+                                )
+                            };
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(
+            crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_secs(1)),
+        );
+        let c_task = Arc::clone(&client);
+        let lookup = tokio::spawn(async move { c_task.lookup_timestamp(StreamId(13), 2000).await });
+
+        en_entered_rx.await.unwrap();
+        client
+            .routes
+            .lock()
+            .await
+            .insert(StreamId(13), epoch3_route.clone());
+        let _ = en_release_tx.send(());
+
+        let res = lookup.await.unwrap().unwrap();
+        assert_eq!(res.offset, Offset(30));
+        let cached = client
+            .routes
+            .lock()
+            .await
+            .get(&StreamId(13))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (cached.epoch, cached.primary_addr.as_str()),
+            (epoch3_route.epoch, epoch3_route.primary_addr.as_str()),
+            "Epoch-2 EN failure must not evict concurrently installed Epoch-3 route"
+        );
+
         en2_srv.abort();
         sm_srv.abort();
     }
