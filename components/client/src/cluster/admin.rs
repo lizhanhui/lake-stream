@@ -66,13 +66,14 @@ impl ClusterClient {
                 .iter()
                 .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
         {
-            self.routes.lock().await.insert(
+            self.cache_route_if_newer(
                 stream_id,
                 StreamRoute {
                     epoch: target.epoch,
                     primary_addr: primary.node_addr.clone(),
                 },
-            );
+            )
+            .await;
             ready = true;
         }
         Ok((stream_id, ready))
@@ -117,13 +118,14 @@ impl ClusterClient {
                 .iter()
                 .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
         {
-            self.routes.lock().await.insert(
+            self.cache_route_if_newer(
                 stream_id,
                 StreamRoute {
                     epoch: latest.epoch,
                     primary_addr: primary.node_addr.clone(),
                 },
-            );
+            )
+            .await;
         }
         Ok(extents)
     }
@@ -353,12 +355,7 @@ impl ClusterClient {
                 | Err(StorageError::EpochStale { .. })
                 | Err(StorageError::UnknownStream { .. })
                 | Err(StorageError::Network { .. }) => {
-                    let mut routes = self.routes.lock().await;
-                    if routes.get(&stream_id).is_some_and(|cur| {
-                        cur.epoch == route.epoch && cur.primary_addr == route.primary_addr
-                    }) {
-                        routes.remove(&stream_id);
-                    }
+                    self.evict_route_if_matches(stream_id, &route).await;
                 }
                 Err(e) => return Err(e),
             }
@@ -415,13 +412,12 @@ impl ClusterClient {
                     }
                     .build());
                 };
-                self.routes.lock().await.insert(
-                    stream_id,
-                    StreamRoute {
-                        epoch: extent_info.epoch,
-                        primary_addr: addr.clone(),
-                    },
-                );
+                let fallback_route = StreamRoute {
+                    epoch: extent_info.epoch,
+                    primary_addr: addr.clone(),
+                };
+                self.cache_route_if_newer(stream_id, fallback_route.clone())
+                    .await;
                 // SM has authoritatively proved no retained Sealed/Flushed extent strictly
                 // before `extent_info.start_offset` matches `timestamp_ms`. Clamp `min_offset`
                 // to `max(trim_offset, extent_info.start_offset)` so stale `evicted_max_timestamp_ms`
@@ -455,7 +451,8 @@ impl ClusterClient {
                                 | StorageError::Network { .. }
                         ) =>
                     {
-                        self.routes.lock().await.remove(&stream_id);
+                        self.evict_route_if_matches(stream_id, &fallback_route)
+                            .await;
                         last_err = Some(e);
                         continue;
                     }

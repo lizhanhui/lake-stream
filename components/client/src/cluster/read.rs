@@ -177,14 +177,14 @@ impl ClusterClient {
                     };
                     let Some(rem) = sm_deadline.checked_duration_since(std::time::Instant::now())
                     else {
-                        return Err(ExtentImmutableSnafu {
-                            extent_id: ExtentId(extent_info.extent_id),
+                        return Err(common::errors::NetworkSnafu {
+                            message: "RPC request timeout",
                         }
                         .build());
                     };
                     if rem.is_zero() {
-                        return Err(ExtentImmutableSnafu {
-                            extent_id: ExtentId(extent_info.extent_id),
+                        return Err(common::errors::NetworkSnafu {
+                            message: "RPC request timeout",
                         }
                         .build());
                     }
