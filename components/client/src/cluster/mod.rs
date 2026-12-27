@@ -120,6 +120,12 @@ impl ClusterClient {
         self
     }
 
+    /// Configure the per-request RPC timeout.
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     /// Connect to a single Stream Manager address.
     pub async fn connect(sm_addr: &str) -> Result<Self, StorageError> {
         let client = Self::new(vec![sm_addr.to_string()]);
@@ -517,16 +523,36 @@ impl ClusterClient {
         policy: ExtentPolicy,
         initial_writer_token: u64,
     ) -> Result<StreamId, StorageError> {
-        let sm = self.get_sm_client(None).await?;
-        sm.create_stream_with_writer_token(
-            name,
-            replication_factor,
-            storage_class,
-            timestamp_type,
-            policy,
-            initial_writer_token,
-        )
-        .await
+        let attempts = self.sm_retry_attempts();
+        for attempt in 0..attempts {
+            let sm = self.get_sm_client(None).await?;
+            match sm
+                .create_stream_with_writer_token(
+                    name,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy,
+                    initial_writer_token,
+                )
+                .await
+            {
+                Ok(stream_id) => return Ok(stream_id),
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
+                }
+                Err(e) => {
+                    if matches!(e, StorageError::Network { .. }) {
+                        self.invalidate_sm_client_if(&sm).await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Err(InternalSnafu {
+            message: format!("create_stream failed for {name}"),
+        }
+        .build())
     }
 
     /// Compare-and-advance a managed WAL stream's durable writer token on StreamManager,
@@ -577,10 +603,35 @@ impl ClusterClient {
         storage_class: StorageClass,
         policy: ExtentPolicy,
     ) -> Result<StreamId, StorageError> {
-        let sm = self.get_sm_client(None).await?;
-        let stream_id = sm
-            .open(stream_name, replication_factor, storage_class, policy)
-            .await?;
+        let attempts = self.sm_retry_attempts();
+        let mut stream_id = None;
+        for attempt in 0..attempts {
+            let sm = self.get_sm_client(None).await?;
+            match sm
+                .open(stream_name, replication_factor, storage_class, policy)
+                .await
+            {
+                Ok(sid) => {
+                    stream_id = Some(sid);
+                    break;
+                }
+                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
+                    self.invalidate_sm_client_if(&sm).await;
+                }
+                Err(e) => {
+                    if matches!(e, StorageError::Network { .. }) {
+                        self.invalidate_sm_client_if(&sm).await;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let stream_id = stream_id.ok_or_else(|| {
+            InternalSnafu {
+                message: format!("open failed for {stream_name}"),
+            }
+            .build()
+        })?;
         let _ = self.refresh_route_wait_ready(stream_id).await?;
         Ok(stream_id)
     }
