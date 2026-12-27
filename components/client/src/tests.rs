@@ -745,11 +745,12 @@ async fn cluster_client_single_flights_concurrent_sm_and_en_connects() {
     en_srv.abort();
 }
 
-/// Regression: `ClusterClient::create_stream` must invalidate and rotate past a
-/// timed-out StreamManager connection instead of failing on the first attempt,
-/// while still propagating `StreamAlreadyExists` immediately without retrying.
+/// Phase 1: `create_stream` rotates past pre-dispatch connection failures
+/// (`Io` / refused) onto a healthy peer, evicts and propagates uncertain
+/// post-dispatch transport failures without replaying the mutation, and
+/// surfaces `StreamAlreadyExists` immediately without evicting a live session.
 #[tokio::test]
-async fn cluster_client_create_stream_rotates_past_timed_out_sm_peer() {
+async fn cluster_client_create_stream_rotates_on_connect_refusal_but_does_not_replay_uncertain() {
     use common::types::{ErrorCode, ExtentPolicy, StorageClass, TimestampType};
     use futures_util::{SinkExt, StreamExt};
     use rpc::frame::VariableHeader;
@@ -758,31 +759,27 @@ async fn cluster_client_create_stream_rotates_past_timed_out_sm_peer() {
     use tokio::net::TcpListener;
     use tokio_util::codec::{FramedRead, FramedWrite};
 
-    // SM1 accepts TCP and blackholes all frames (triggers RPC request timeout).
-    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let blackhole_addr = blackhole_listener.local_addr().unwrap().to_string();
-    let blackhole_srv = tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((sock, _)) = blackhole_listener.accept().await {
-            held.push(sock);
-        }
-    });
-
-    // SM2 responds with CreateStreamResp(7) on the first CreateStream and
-    // StreamAlreadyExists on subsequent CreateStream requests.
+    // 1. Pre-dispatch connect refusal on SM1 rotates cleanly to SM2.
+    let dead_addr = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().to_string()
+    };
     let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let healthy_addr = healthy_listener.local_addr().unwrap().to_string();
-    let healthy_hits = Arc::new(AtomicUsize::new(0));
-    let healthy_hits_srv = Arc::clone(&healthy_hits);
+    let healthy_accepts = Arc::new(AtomicUsize::new(0));
+    let healthy_creates = Arc::new(AtomicUsize::new(0));
+    let healthy_accepts_srv = Arc::clone(&healthy_accepts);
+    let healthy_creates_srv = Arc::clone(&healthy_creates);
     let healthy_srv = tokio::spawn(async move {
         while let Ok((sock, _)) = healthy_listener.accept().await {
-            let hits = Arc::clone(&healthy_hits_srv);
+            healthy_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let creates = Arc::clone(&healthy_creates_srv);
             tokio::spawn(async move {
                 let (rh, wh) = sock.into_split();
                 let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
                 let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
                 while let Some(Ok(req)) = reader.next().await {
-                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    let n = creates.fetch_add(1, Ordering::SeqCst);
                     let resp = if n == 0 {
                         Frame::new(
                             VariableHeader::CreateStreamResp {
@@ -807,25 +804,27 @@ async fn cluster_client_create_stream_rotates_past_timed_out_sm_peer() {
         }
     });
 
-    let client = crate::ClusterClient::new(vec![blackhole_addr, healthy_addr])
-        .with_request_timeout(Duration::from_millis(80));
+    let client = crate::ClusterClient::new(vec![dead_addr, healthy_addr.clone()])
+        .with_request_timeout(Duration::from_millis(120));
 
     let sid = client
         .create_stream(
-            "s-rot",
+            "s-pre-dispatch",
             2,
             StorageClass::Memory,
             TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
-        .expect("create_stream must fail over past timed-out SM1 to SM2");
+        .expect("pre-dispatch connect refusal must rotate to healthy SM2");
     assert_eq!(sid, StreamId(7));
-    assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(healthy_creates.load(Ordering::SeqCst), 1);
 
+    // Server error `StreamAlreadyExists` returns immediately without retrying or
+    // evicting the live SM2 connection.
     let dup_err = client
         .create_stream(
-            "s-rot",
+            "s-pre-dispatch",
             2,
             StorageClass::Memory,
             TimestampType::LogAppendTime,
@@ -837,13 +836,1174 @@ async fn cluster_client_create_stream_rotates_past_timed_out_sm_peer() {
         matches!(dup_err, StorageError::StreamAlreadyExists { .. }),
         "expected StreamAlreadyExists, got {dup_err:?}"
     );
+    assert_eq!(healthy_creates.load(Ordering::SeqCst), 2);
     assert_eq!(
-        healthy_hits.load(Ordering::SeqCst),
-        2,
-        "StreamAlreadyExists must not trigger extra retries"
+        healthy_accepts.load(Ordering::SeqCst),
+        1,
+        "server rejection must keep the live SM connection cached"
     );
 
-    blackhole_srv.abort();
+    // 2. Post-dispatch uncertain failure on SM1 (accepts frame, drops reply)
+    //    must evict SM1 and NOT replay CreateStream onto SM2.
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap().to_string();
+    let drop_creates = Arc::new(AtomicUsize::new(0));
+    let drop_creates_srv = Arc::clone(&drop_creates);
+    let drop_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = drop_listener.accept().await {
+            let creates = Arc::clone(&drop_creates_srv);
+            tokio::spawn(async move {
+                let (rh, _wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                if let Some(Ok(req)) = reader.next().await
+                    && matches!(req.variable_header, VariableHeader::CreateStream { .. })
+                {
+                    creates.fetch_add(1, Ordering::SeqCst);
+                    // Drop socket without replying (ambiguous commit).
+                }
+            });
+        }
+    });
+
+    let sm2_creates_before = healthy_creates.load(Ordering::SeqCst);
+    let client2 = crate::ClusterClient::new(vec![drop_addr, healthy_addr])
+        .with_request_timeout(Duration::from_millis(120));
+    let err = client2
+        .create_stream(
+            "s-uncertain",
+            2,
+            StorageClass::Memory,
+            TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect_err("ambiguous post-dispatch create failure must not replay");
+    assert!(
+        matches!(err, StorageError::Network { .. }),
+        "expected Network error, got {err:?}"
+    );
+    assert_eq!(drop_creates.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        healthy_creates.load(Ordering::SeqCst),
+        sm2_creates_before,
+        "uncertain CreateStream must NOT be replayed onto SM2"
+    );
+
+    // SM1 was evicted and rotated, so the *next* logical call lands on SM2.
+    let next_err = client2
+        .create_stream(
+            "s-next",
+            2,
+            StorageClass::Memory,
+            TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect_err("SM2 responds StreamAlreadyExists on subsequent call");
+    assert!(matches!(next_err, StorageError::StreamAlreadyExists { .. }));
+    assert_eq!(
+        healthy_creates.load(Ordering::SeqCst),
+        sm2_creates_before + 1
+    );
+
+    drop_srv.abort();
+    healthy_srv.abort();
+}
+
+/// Phase 1: `delete_stream` rotates on pre-dispatch refusal, preserves strict
+/// `UnknownStream` without evicting a live session, and on post-dispatch drop
+/// evicts the failed session, clears the uncertain route, and does not replay.
+#[tokio::test]
+async fn cluster_client_delete_stream_strict_and_no_uncertain_replay() {
+    use common::types::{ErrorCode, ExtentInfo, ExtentState, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let dead_addr = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        l.local_addr().unwrap().to_string()
+    };
+    let sm2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm2_addr = sm2_listener.local_addr().unwrap().to_string();
+    let sm2_accepts = Arc::new(AtomicUsize::new(0));
+    let sm2_deletes = Arc::new(AtomicUsize::new(0));
+    let sm2_accepts_srv = Arc::clone(&sm2_accepts);
+    let sm2_deletes_srv = Arc::clone(&sm2_deletes);
+    let sm2_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm2_listener.accept().await {
+            sm2_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let deletes = Arc::clone(&sm2_deletes_srv);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::DeleteStream {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => {
+                            let n = deletes.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                Frame::new(
+                                    VariableHeader::DeleteStreamResp {
+                                        request_id,
+                                        stream_id,
+                                    },
+                                    None,
+                                )
+                            } else {
+                                Frame::error_from_request(
+                                    &req,
+                                    ErrorCode::UnknownStream,
+                                    "unknown stream",
+                                    ExtentId(0),
+                                )
+                            }
+                        }
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. Pre-dispatch refusal rotates to SM2; strict UnknownStream keeps SM2 cached.
+    let client = crate::ClusterClient::new(vec![dead_addr, sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(120));
+    client
+        .delete_stream(StreamId(3))
+        .await
+        .expect("pre-dispatch refusal must rotate to SM2");
+    let missing_err = client
+        .delete_stream(StreamId(99))
+        .await
+        .expect_err("missing stream must return UnknownStream");
+    assert!(matches!(missing_err, StorageError::UnknownStream { .. }));
+    assert_eq!(sm2_deletes.load(Ordering::SeqCst), 2);
+    assert_eq!(sm2_accepts.load(Ordering::SeqCst), 1);
+
+    // 2. Post-dispatch drop on SM1 (after populating route cache via DescribeStream):
+    //    evicts SM1, does NOT replay DeleteStream to SM2, and clears the cached route.
+    let sm1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm1_addr = sm1_listener.local_addr().unwrap().to_string();
+    let sm1_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm1_listener.accept().await {
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    match req.variable_header {
+                        VariableHeader::DescribeStream {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => {
+                            let resp = Frame::new(
+                                VariableHeader::DescribeStreamResp {
+                                    request_id,
+                                    stream_id,
+                                    extents: vec![ExtentInfo {
+                                        extent_id: 1,
+                                        start_offset: 0,
+                                        end_offset: 0,
+                                        state: ExtentState::Mutable,
+                                        epoch: Epoch(1),
+                                        replicas: vec![ReplicaDetail {
+                                            node_addr: "127.0.0.1:19991".to_string(),
+                                            role: 0,
+                                            is_alive: true,
+                                        }],
+                                        s3_key: None,
+                                        first_timestamp_ms: 0,
+                                        max_timestamp_ms: 0,
+                                    }],
+                                },
+                                None,
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        VariableHeader::DeleteStream { .. } => {
+                            // Drop connection after receiving DeleteStream (ambiguous outcome).
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    let client2 = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
+        .with_request_timeout(Duration::from_millis(120));
+    let _ = client2.describe_stream(StreamId(3), 1).await.unwrap();
+    assert!(client2.routes.lock().await.contains_key(&StreamId(3)));
+
+    let deletes_before = sm2_deletes.load(Ordering::SeqCst);
+    let del_err = client2
+        .delete_stream(StreamId(3))
+        .await
+        .expect_err("ambiguous post-dispatch delete must surface transport error");
+    assert!(matches!(del_err, StorageError::Network { .. }));
+    assert_eq!(
+        sm2_deletes.load(Ordering::SeqCst),
+        deletes_before,
+        "uncertain DeleteStream must not replay onto SM2"
+    );
+    assert!(
+        !client2.routes.lock().await.contains_key(&StreamId(3)),
+        "uncertain delete must clear cached route"
+    );
+
+    sm1_srv.abort();
+    sm2_srv.abort();
+}
+
+/// Phase 1: `ClusterClient::open` splits describe/create/resolve/readiness under
+/// one deadline: adopts a committed stream after a lost create reply without
+/// issuing a second unkeyed create, surfaces the ambiguous error if still absent,
+/// and preserves `StreamReadyTimeout` when placement stays pending.
+#[tokio::test]
+async fn cluster_client_open_lost_create_reply_and_pending_timeout() {
+    use common::types::{
+        ErrorCode, ExtentInfo, ExtentPolicy, ExtentState, ReplicaDetail, StorageClass,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let ready_extent = ExtentInfo {
+        extent_id: 1,
+        start_offset: 0,
+        end_offset: 0,
+        state: ExtentState::Mutable,
+        epoch: Epoch(1),
+        replicas: vec![ReplicaDetail {
+            node_addr: "127.0.0.1:19992".to_string(),
+            role: 0,
+            is_alive: true,
+        }],
+        s3_key: None,
+        first_timestamp_ms: 0,
+        max_timestamp_ms: 0,
+    };
+
+    // SM1: answers UnknownStream to initial DescribeStreamByName, then accepts
+    // CreateStream and drops the socket without replying.
+    let sm1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm1_addr = sm1_listener.local_addr().unwrap().to_string();
+    let sm1_creates = Arc::new(AtomicUsize::new(0));
+    let sm1_creates_srv = Arc::clone(&sm1_creates);
+    let sm1_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm1_listener.accept().await {
+            let creates = Arc::clone(&sm1_creates_srv);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    match req.variable_header {
+                        VariableHeader::DescribeStream { .. } => {
+                            let resp = Frame::error_from_request(
+                                &req,
+                                ErrorCode::UnknownStream,
+                                "not found",
+                                ExtentId(0),
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        VariableHeader::CreateStream { .. } => {
+                            creates.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    // SM2: configurable whether the stream committed on SM1.
+    let sm2_has_stream = Arc::new(AtomicBool::new(true));
+    let sm2_creates = Arc::new(AtomicUsize::new(0));
+    let sm2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm2_addr = sm2_listener.local_addr().unwrap().to_string();
+    let sm2_has_srv = Arc::clone(&sm2_has_stream);
+    let sm2_creates_srv = Arc::clone(&sm2_creates);
+    let ready_ext_srv = ready_extent.clone();
+    let sm2_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm2_listener.accept().await {
+            let has = Arc::clone(&sm2_has_srv);
+            let creates = Arc::clone(&sm2_creates_srv);
+            let ext = ready_ext_srv.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::DescribeStream { request_id, .. } => {
+                            if has.load(Ordering::SeqCst) {
+                                Frame::new(
+                                    VariableHeader::DescribeStreamResp {
+                                        request_id,
+                                        stream_id: StreamId(19),
+                                        extents: vec![ext.clone()],
+                                    },
+                                    None,
+                                )
+                            } else {
+                                Frame::error_from_request(
+                                    &req,
+                                    ErrorCode::UnknownStream,
+                                    "still absent",
+                                    ExtentId(0),
+                                )
+                            }
+                        }
+                        VariableHeader::CreateStream { .. } => {
+                            creates.fetch_add(1, Ordering::SeqCst);
+                            break;
+                        }
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Case A: SM1 committed then dropped reply; SM2 exposes committed stream ->
+    // `open` adopts StreamId(19) without issuing a second CreateStream.
+    let client_a = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    let sid = client_a
+        .open(
+            "s-adopted",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("open must adopt committed stream via re-describe on SM2");
+    assert_eq!(sid, StreamId(19));
+    assert_eq!(sm1_creates.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sm2_creates.load(Ordering::SeqCst),
+        0,
+        "open must not send a second unkeyed CreateStream"
+    );
+
+    // Case B: SM1 dropped reply and SM2 still reports UnknownStream -> must NOT
+    // issue another unkeyed CreateStream; surfaces the ambiguous transport error.
+    sm2_has_stream.store(false, Ordering::SeqCst);
+    let client_b = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
+        .with_request_timeout(Duration::from_millis(200));
+    let err = client_b
+        .open("s-absent", 2, StorageClass::Memory, ExtentPolicy::default())
+        .await
+        .expect_err("open must propagate ambiguous create error when stream is absent");
+    assert!(matches!(err, StorageError::Network { .. }));
+    assert_eq!(
+        sm2_creates.load(Ordering::SeqCst),
+        0,
+        "absence after ambiguous create must not trigger another unkeyed create"
+    );
+
+    // Case C: placement remains Pending until deadline -> preserves StreamReadyTimeout
+    // and never replays CreateStream.
+    let pending_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pending_addr = pending_listener.local_addr().unwrap().to_string();
+    let pending_creates = Arc::new(AtomicUsize::new(0));
+    let pending_creates_srv = Arc::clone(&pending_creates);
+    let pending_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = pending_listener.accept().await {
+            let creates = Arc::clone(&pending_creates_srv);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::DescribeStream {
+                            request_id,
+                            stream_id,
+                            ref stream_name,
+                            ..
+                        } => {
+                            if stream_name.is_some() {
+                                Frame::error_from_request(
+                                    &req,
+                                    ErrorCode::UnknownStream,
+                                    "not found",
+                                    ExtentId(0),
+                                )
+                            } else {
+                                // Pending stream: empty extent list.
+                                Frame::new(
+                                    VariableHeader::DescribeStreamResp {
+                                        request_id,
+                                        stream_id,
+                                        extents: Vec::new(),
+                                    },
+                                    None,
+                                )
+                            }
+                        }
+                        VariableHeader::CreateStream { request_id, .. } => {
+                            creates.fetch_add(1, Ordering::SeqCst);
+                            Frame::new(
+                                VariableHeader::CreateStreamResp {
+                                    request_id,
+                                    stream_id: StreamId(21),
+                                },
+                                None,
+                            )
+                        }
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let client_c = crate::ClusterClient::new(vec![pending_addr])
+        .with_request_timeout(Duration::from_millis(60));
+    let ready_err = client_c
+        .open(
+            "s-pending",
+            2,
+            StorageClass::Memory,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect_err("pending placement past deadline must return StreamReadyTimeout");
+    assert!(
+        matches!(ready_err, StorageError::StreamReadyTimeout { stream_id, .. } if stream_id == StreamId(21)),
+        "expected StreamReadyTimeout(21), got {ready_err:?}"
+    );
+    assert_eq!(
+        pending_creates.load(Ordering::SeqCst),
+        1,
+        "StreamReadyTimeout must not replay CreateStream"
+    );
+
+    sm1_srv.abort();
+    sm2_srv.abort();
+    pending_srv.abort();
+}
+
+/// Phase 1: `seal_for_recovery` and `seal_and_update_route` (via `append`)
+/// fail over across SM peers while preserving the exact original expected epoch,
+/// including after a lost reply to a successful seal.
+#[tokio::test]
+async fn cluster_client_seal_paths_failover_preserving_original_epoch() {
+    use common::types::{ErrorCode, ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    // Mock EN2 (new primary for Epoch 2): answers QueryOffset(55) and AppendAck.
+    let en2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en2_addr = en2_listener.local_addr().unwrap().to_string();
+    let en2_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = en2_listener.accept().await {
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::QueryOffset {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => Frame::new(
+                            VariableHeader::QueryOffsetResp {
+                                request_id,
+                                stream_id,
+                                offset: Offset(55),
+                            },
+                            None,
+                        ),
+                        VariableHeader::Append {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            offset_span,
+                            ..
+                        } => Frame::new(
+                            VariableHeader::AppendAck {
+                                request_id,
+                                stream_id,
+                                epoch,
+                                extent_id: ExtentId(2),
+                                offset: Offset(55),
+                                offset_span,
+                                timestamp_ms: 1000,
+                                trim_offset: 0,
+                            },
+                            None,
+                        ),
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Mock EN1 (stale primary for Epoch 1): rejects Append with EpochSealed.
+    let en1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en1_addr = en1_listener.local_addr().unwrap().to_string();
+    let en1_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = en1_listener.accept().await {
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = Frame::error_from_request(
+                        &req,
+                        ErrorCode::EpochSealed,
+                        "epoch sealed",
+                        ExtentId(1),
+                    );
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // SM1: serves DescribeStream(Epoch 1, EN1), then drops the socket when
+    // SealStreamManagerRequest(Epoch 1) arrives (simulating lost reply after commit).
+    let sm1_seals = Arc::new(AtomicUsize::new(0));
+    let sm1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm1_addr = sm1_listener.local_addr().unwrap().to_string();
+    let sm1_seals_srv = Arc::clone(&sm1_seals);
+    let en1_addr_sm1 = en1_addr.clone();
+    let sm1_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm1_listener.accept().await {
+            let seals = Arc::clone(&sm1_seals_srv);
+            let pri = en1_addr_sm1.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    match req.variable_header {
+                        VariableHeader::DescribeStream {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => {
+                            let resp = Frame::new(
+                                VariableHeader::DescribeStreamResp {
+                                    request_id,
+                                    stream_id,
+                                    extents: vec![ExtentInfo {
+                                        extent_id: 1,
+                                        start_offset: 0,
+                                        end_offset: 55,
+                                        state: ExtentState::Mutable,
+                                        epoch: Epoch(1),
+                                        replicas: vec![ReplicaDetail {
+                                            node_addr: pri.clone(),
+                                            role: 0,
+                                            is_alive: true,
+                                        }],
+                                        s3_key: None,
+                                        first_timestamp_ms: 0,
+                                        max_timestamp_ms: 0,
+                                    }],
+                                },
+                                None,
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        VariableHeader::SealStreamManagerRequest { epoch, .. } => {
+                            assert_eq!(epoch, Epoch(1), "SM1 must receive original Epoch(1)");
+                            seals.fetch_add(1, Ordering::SeqCst);
+                            break; // Lost reply after commit.
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    // SM2: receives retried Seal(Epoch 1) — verifying original epoch is preserved —
+    // and returns Epoch(2) + EN2; DescribeStream also reports Epoch(2) + EN2.
+    let sm2_seals = Arc::new(AtomicUsize::new(0));
+    let sm2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm2_addr = sm2_listener.local_addr().unwrap().to_string();
+    let sm2_seals_srv = Arc::clone(&sm2_seals);
+    let en2_addr_sm2 = en2_addr.clone();
+    let sm2_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm2_listener.accept().await {
+            let seals = Arc::clone(&sm2_seals_srv);
+            let pri = en2_addr_sm2.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::SealStreamManagerRequest {
+                            request_id,
+                            stream_id,
+                            epoch,
+                        } => {
+                            assert_eq!(
+                                epoch,
+                                Epoch(1),
+                                "retried seal on SM2 must preserve original Epoch(1)"
+                            );
+                            seals.fetch_add(1, Ordering::SeqCst);
+                            Frame::new(
+                                VariableHeader::SealStreamManagerResp {
+                                    request_id,
+                                    stream_id,
+                                    new_epoch: Epoch(2),
+                                    offset: Offset(55),
+                                    primary_addr: Bytes::from(pri.clone()),
+                                },
+                                None,
+                            )
+                        }
+                        VariableHeader::DescribeStream {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => Frame::new(
+                            VariableHeader::DescribeStreamResp {
+                                request_id,
+                                stream_id,
+                                extents: vec![ExtentInfo {
+                                    extent_id: 2,
+                                    start_offset: 55,
+                                    end_offset: 55,
+                                    state: ExtentState::Mutable,
+                                    epoch: Epoch(2),
+                                    replicas: vec![ReplicaDetail {
+                                        node_addr: pri.clone(),
+                                        role: 0,
+                                        is_alive: true,
+                                    }],
+                                    s3_key: None,
+                                    first_timestamp_ms: 0,
+                                    max_timestamp_ms: 0,
+                                }],
+                            },
+                            None,
+                        ),
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. `seal_for_recovery` failover across lost seal reply.
+    let client_rec = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    let (prev, cur, tail) = client_rec
+        .seal_for_recovery(StreamId(5))
+        .await
+        .expect("seal_for_recovery must fail over and validate Epoch(2) + live primary tail");
+    assert_eq!((prev, cur, tail), (Epoch(1), Epoch(2), Offset(55)));
+    assert_eq!(sm1_seals.load(Ordering::SeqCst), 1);
+    assert_eq!(sm2_seals.load(Ordering::SeqCst), 1);
+
+    // 2. `seal_and_update_route` (triggered by `append` hitting EpochSealed on EN1).
+    let client_app = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
+        .with_request_timeout(Duration::from_millis(200));
+    let _ = client_app.describe_stream(StreamId(5), 1).await.unwrap();
+    let app_res = client_app
+        .append(StreamId(5), Bytes::from_static(b"ok"))
+        .await
+        .expect("append must fail over seal_and_update_route from SM1 to SM2");
+    assert_eq!(app_res.epoch, Epoch(2));
+    assert_eq!(app_res.offset, Offset(55));
+    assert_eq!(sm1_seals.load(Ordering::SeqCst), 2);
+    assert_eq!(sm2_seals.load(Ordering::SeqCst), 2);
+
+    sm1_srv.abort();
+    sm2_srv.abort();
+    en1_srv.abort();
+    en2_srv.abort();
+}
+
+/// Phase 1: `query_primary_offset` SM fallback, `read` initial + follow-up seeks,
+/// `lookup_timestamp`, and `fence_wal_writer` fail over across SM peers with
+/// unchanged arguments and bounded retries.
+#[tokio::test]
+async fn cluster_client_read_offset_timestamp_and_fence_wal_failover() {
+    use common::types::{ErrorCode, ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    // Mock EN returning 1 record for Read(stream=8, extent=1, offset=0).
+    let en_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en_addr = en_listener.local_addr().unwrap().to_string();
+    let en_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = en_listener.accept().await {
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    if let VariableHeader::Read {
+                        request_id,
+                        stream_id,
+                        ..
+                    } = req.variable_header
+                    {
+                        let mut body = bytes::BytesMut::new();
+                        body.extend_from_slice(&2u32.to_be_bytes());
+                        body.extend_from_slice(&1234u64.to_be_bytes());
+                        body.extend_from_slice(&1u32.to_be_bytes());
+                        body.extend_from_slice(b"hi");
+                        let resp = Frame::new(
+                            VariableHeader::ReadResp {
+                                request_id,
+                                stream_id,
+                                base_offset: Offset(0),
+                                entry_count: 1,
+                                extent_sealed: false,
+                                high_watermark: Offset(1),
+                                is_active_primary: true,
+                            },
+                            Some(body.freeze()),
+                        );
+                        if writer.send(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    // SM1: serves DescribeStream normally when requested, but drops QueryOffset,
+    // Seek (or returns InvalidOffset once before dropping follow-up Seek),
+    // SeekTimestamp, and FenceWalWriterRequest.
+    let sm1_mode = Arc::new(AtomicUsize::new(0)); // 0=drop Seek, 1=InvalidOffset then drop follow-up Seek
+    let sm1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm1_addr = sm1_listener.local_addr().unwrap().to_string();
+    let sm1_mode_srv = Arc::clone(&sm1_mode);
+    let en_addr_sm1 = en_addr.clone();
+    let sm1_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm1_listener.accept().await {
+            let mode = Arc::clone(&sm1_mode_srv);
+            let pri = en_addr_sm1.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                let mut saw_invalid = false;
+                while let Some(Ok(req)) = reader.next().await {
+                    match req.variable_header {
+                        VariableHeader::DescribeStream {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => {
+                            let extents = if mode.load(Ordering::SeqCst) == 1 {
+                                vec![ExtentInfo {
+                                    extent_id: 1,
+                                    start_offset: 0,
+                                    end_offset: 1,
+                                    state: ExtentState::Mutable,
+                                    epoch: Epoch(1),
+                                    replicas: vec![ReplicaDetail {
+                                        node_addr: pri.clone(),
+                                        role: 0,
+                                        is_alive: true,
+                                    }],
+                                    s3_key: None,
+                                    first_timestamp_ms: 0,
+                                    max_timestamp_ms: 0,
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                            let resp = Frame::new(
+                                VariableHeader::DescribeStreamResp {
+                                    request_id,
+                                    stream_id,
+                                    extents,
+                                },
+                                None,
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        VariableHeader::Seek { .. } => {
+                            if mode.load(Ordering::SeqCst) == 1 && !saw_invalid {
+                                saw_invalid = true;
+                                let resp = Frame::error_from_request(
+                                    &req,
+                                    ErrorCode::InvalidOffset,
+                                    "pending",
+                                    ExtentId(0),
+                                );
+                                if writer.send(resp).await.is_err() {
+                                    break;
+                                }
+                            } else {
+                                break; // Drop socket on Seek / follow-up Seek.
+                            }
+                        }
+                        VariableHeader::QueryOffset { .. }
+                        | VariableHeader::SeekTimestamp { .. }
+                        | VariableHeader::FenceWalWriterRequest { .. } => {
+                            break; // Drop socket without replying.
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    // SM2: healthy peer answering all opcodes and validating FenceWalWriter args.
+    let sm2_fences = Arc::new(AtomicUsize::new(0));
+    let sm2_seeks = Arc::new(AtomicUsize::new(0));
+    let sm2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm2_addr = sm2_listener.local_addr().unwrap().to_string();
+    let sm2_fences_srv = Arc::clone(&sm2_fences);
+    let sm2_seeks_srv = Arc::clone(&sm2_seeks);
+    let en_addr_sm2 = en_addr.clone();
+    let sm2_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm2_listener.accept().await {
+            let fences = Arc::clone(&sm2_fences_srv);
+            let seeks = Arc::clone(&sm2_seeks_srv);
+            let pri = en_addr_sm2.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::QueryOffset {
+                            request_id,
+                            stream_id,
+                            ..
+                        } => Frame::new(
+                            VariableHeader::QueryOffsetResp {
+                                request_id,
+                                stream_id,
+                                offset: Offset(42),
+                            },
+                            None,
+                        ),
+                        VariableHeader::Seek {
+                            request_id,
+                            stream_id,
+                            offset,
+                        } => {
+                            seeks.fetch_add(1, Ordering::SeqCst);
+                            Frame::new(
+                                VariableHeader::SeekResp {
+                                    request_id,
+                                    stream_id,
+                                    offset,
+                                    extents: vec![ExtentInfo {
+                                        extent_id: 1,
+                                        start_offset: 0,
+                                        end_offset: 1,
+                                        state: ExtentState::Mutable,
+                                        epoch: Epoch(1),
+                                        replicas: vec![ReplicaDetail {
+                                            node_addr: pri.clone(),
+                                            role: 0,
+                                            is_alive: true,
+                                        }],
+                                        s3_key: None,
+                                        first_timestamp_ms: 0,
+                                        max_timestamp_ms: 0,
+                                    }],
+                                },
+                                None,
+                            )
+                        }
+                        VariableHeader::SeekTimestamp {
+                            request_id,
+                            stream_id,
+                            timestamp_ms,
+                        } => Frame::new(
+                            VariableHeader::SeekTimestampResp {
+                                request_id,
+                                stream_id,
+                                timestamp_ms,
+                                trim_offset: 0,
+                                exact_match: Some((Offset(12), Some(9999))),
+                                extents: Vec::new(),
+                            },
+                            None,
+                        ),
+                        VariableHeader::FenceWalWriterRequest {
+                            request_id,
+                            stream_id,
+                            writer_token,
+                            expected_min_committed_end,
+                        } => {
+                            assert_eq!(writer_token, 7);
+                            assert_eq!(expected_min_committed_end, 100);
+                            fences.fetch_add(1, Ordering::SeqCst);
+                            Frame::new(
+                                VariableHeader::FenceWalWriterResp {
+                                    request_id,
+                                    stream_id,
+                                    previous_epoch: Epoch(1),
+                                    sealed_epoch: Epoch(2),
+                                    committed_end: 100,
+                                    writer_token,
+                                    primary_addr: pri.clone(),
+                                },
+                                None,
+                            )
+                        }
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // 1. query_primary_offset SM fallback failover.
+    let c1 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    assert_eq!(
+        c1.query_primary_offset(StreamId(8)).await.unwrap(),
+        Offset(42)
+    );
+
+    // 2. Initial seek failover in read.
+    let c2 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    let recs = c2.read(StreamId(8), Offset(0), 1).await.unwrap();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].payload.as_ref(), b"hi");
+
+    // 3. Follow-up seek failover after InvalidOffset -> DescribeStream(Ready).
+    sm1_mode.store(1, Ordering::SeqCst);
+    let c3 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    let recs2 = c3.read(StreamId(8), Offset(0), 1).await.unwrap();
+    assert_eq!(recs2.len(), 1);
+    assert_eq!(sm2_seeks.load(Ordering::SeqCst), 2);
+
+    // 4. lookup_timestamp failover.
+    let c4 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    let ts = c4.lookup_timestamp(StreamId(8), 5000).await.unwrap();
+    assert_eq!(ts.offset, Offset(12));
+    assert_eq!(ts.matched_timestamp_ms, Some(9999));
+
+    // 5. fence_wal_writer failover with exact original token & min_committed_end.
+    let c5 = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
+        .with_request_timeout(Duration::from_millis(200));
+    let proof = c5.fence_wal_writer(StreamId(8), 7, 100).await.unwrap();
+    assert_eq!(proof.sealed_epoch, Epoch(2));
+    assert_eq!(proof.writer_token, 7);
+    assert_eq!(sm2_fences.load(Ordering::SeqCst), 1);
+
+    sm1_srv.abort();
+    sm2_srv.abort();
+    en_srv.abort();
+}
+
+/// Phase 1: single logical deadline across multi-endpoint exhaustion, final-attempt
+/// eviction on single SM, non-blocking concurrent invalidation without evicting
+/// a newer connection, slot contention bounding, and `with_request_timeout` on
+/// already-connected `ClusterClient::connect`.
+#[tokio::test]
+async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    // 1. Multi-endpoint exhaustion respects ONE logical deadline (not N × timeout).
+    let bh1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh1_addr = bh1.local_addr().unwrap().to_string();
+    let bh1_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = bh1.accept().await {
+            held.push(sock);
+        }
+    });
+    let bh2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bh2_addr = bh2.local_addr().unwrap().to_string();
+    let bh2_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = bh2.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let multi = crate::ClusterClient::new(vec![bh1_addr.clone(), bh2_addr])
+        .with_request_timeout(Duration::from_millis(80));
+    let t0 = std::time::Instant::now();
+    let err = multi.ping_sm().await.expect_err("both SMs blackholed");
+    let elapsed = t0.elapsed();
+    assert!(matches!(err, StorageError::Network { .. }));
+    assert!(
+        elapsed < Duration::from_millis(220),
+        "2-endpoint exhaustion must stay within one 80ms logical budget (took {elapsed:?})"
+    );
+
+    // 2. Final-attempt eviction on a single SM: first 2 connections stall (exhausting
+    //    both attempts), third connection replies -> next call reconnects and succeeds.
+    let flaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let flaky_addr = flaky_listener.local_addr().unwrap().to_string();
+    let flaky_accepts = Arc::new(AtomicUsize::new(0));
+    let flaky_accepts_srv = Arc::clone(&flaky_accepts);
+    let flaky_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = flaky_listener.accept().await {
+            let n = flaky_accepts_srv.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                // Stall first two connections so the first ping_sm exhausts both attempts.
+                held.push(sock);
+            } else {
+                tokio::spawn(async move {
+                    let (rh, wh) = sock.into_split();
+                    let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                    let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                    while let Some(Ok(req)) = reader.next().await {
+                        let resp = Frame::new(
+                            VariableHeader::DescribeNodeResp {
+                                request_id: req.request_id(),
+                                nodes: Vec::new(),
+                            },
+                            None,
+                        );
+                        if writer.send(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+
+    let single =
+        crate::ClusterClient::new(vec![flaky_addr]).with_request_timeout(Duration::from_millis(60));
+    assert!(single.ping_sm().await.is_err());
+    single
+        .ping_sm()
+        .await
+        .expect("final-attempt eviction must allow next call to open a fresh connection");
+    assert_eq!(flaky_accepts.load(Ordering::SeqCst), 3);
+
+    // 3. `ClusterClient::connect(...).await?.with_request_timeout(short)` honors
+    //    the short timeout on an already-connected client.
+    let connected = crate::ClusterClient::connect(&bh1_addr)
+        .await
+        .expect("connect to blackhole listener")
+        .with_request_timeout(Duration::from_millis(50));
+    let t1 = std::time::Instant::now();
+    let conn_err = connected.ping_sm().await.expect_err("blackholed SM");
+    let conn_elapsed = t1.elapsed();
+    assert!(matches!(conn_err, StorageError::Network { .. }));
+    assert!(
+        conn_elapsed < Duration::from_millis(180),
+        "with_request_timeout(50ms) must govern already-connected clients (took {conn_elapsed:?})"
+    );
+
+    // 4. Concurrent replacement: invalidating an old session never evicts a newer
+    //    one and does not block while `sm_connect_gate` is held; slot contention
+    //    bounds callers to their deadline.
+    let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_addr = healthy_listener.local_addr().unwrap().to_string();
+    let healthy_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = healthy_listener.accept().await {
+            held.push(sock);
+        }
+    });
+    let gated = Arc::new(
+        crate::ClusterClient::new(vec![healthy_addr])
+            .with_request_timeout(Duration::from_millis(40)),
+    );
+    let old_sm = gated.get_sm_client(None).await.unwrap();
+    gated.invalidate_sm_client_if(&old_sm);
+    let new_sm = gated.get_sm_client(None).await.unwrap();
+    assert!(!Arc::ptr_eq(&old_sm, &new_sm));
+
+    // Hold `sm_connect_gate` to simulate an in-flight reconnect.
+    let gate_guard = gated.sm_connect_gate.lock().await;
+    // Invalidating `old_sm` must neither block on `sm_connect_gate` nor evict `new_sm`.
+    gated.invalidate_sm_client_if(&old_sm);
+    let still_new = gated.get_sm_client(None).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&new_sm, &still_new),
+        "stale invalidation must not evict a newer session"
+    );
+
+    // Evict `new_sm` so a concurrent caller hits `sm_connect_gate` contention and
+    // times out bounded by its 40ms deadline.
+    gated.invalidate_sm_client_if(&new_sm);
+    let t2 = std::time::Instant::now();
+    let gate_err = gated.ping_sm().await.expect_err("slot contention timeout");
+    let gate_elapsed = t2.elapsed();
+    assert!(matches!(gate_err, StorageError::Network { .. }));
+    assert!(
+        gate_elapsed < Duration::from_millis(160),
+        "slot contention must respect 40ms deadline (took {gate_elapsed:?})"
+    );
+    drop(gate_guard);
+
+    bh1_srv.abort();
+    bh2_srv.abort();
+    flaky_srv.abort();
     healthy_srv.abort();
 }
 

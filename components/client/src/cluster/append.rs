@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::errors::{
@@ -54,6 +54,7 @@ impl ClusterClient {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         let mut skip_next_backoff = false;
+        let mut sm_deadline: Option<Instant> = None;
 
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 && !skip_next_backoff {
@@ -63,14 +64,26 @@ impl ClusterClient {
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
-                None => self.refresh_route_wait_ready(stream_id).await?,
+                None => {
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    self.refresh_route_wait_ready_by_deadline(stream_id, dl)
+                        .await?
+                }
             };
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
-                    last_err = Some(e);
+                    last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -87,8 +100,11 @@ impl ClusterClient {
             {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    let (advanced, seal_err) =
-                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .refresh_route_or_seal_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or_else(|| {
                         EpochStaleSnafu {
@@ -97,6 +113,9 @@ impl ClusterClient {
                         }
                         .build()
                     }));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
                     // Either SM already moved the stream to a newer epoch/primary, or the
@@ -104,8 +123,10 @@ impl ClusterClient {
                     // from SM first; if SM confirms the stream doesn't exist, propagate
                     // UnknownStream immediately. If SM still points at the same
                     // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
                     let mut seal_err = None;
-                    match self.try_refresh_route(stream_id).await {
+                    match self.try_refresh_route_by_deadline(stream_id, dl).await {
                         Ok(Some(refreshed))
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr =>
@@ -113,31 +134,44 @@ impl ClusterClient {
                             skip_next_backoff = true;
                         }
                         Ok(Some(_)) | Ok(None) => {
-                            let (advanced, err) =
-                                self.seal_and_update_route(stream_id, &route).await?;
+                            let (advanced, err) = self
+                                .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                                .await?;
                             skip_next_backoff = advanced;
                             seal_err = err;
                         }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
-                        Err(_) => {
+                        Err(sm_err) => {
                             self.routes.lock().await.remove(&stream_id);
+                            seal_err = Some(sm_err);
                         }
                     }
                     last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
                     // Connection is healthy. Describe first: a successor published
                     // within a few milliseconds is used directly, and only a route
                     // that stays put pays for sm.seal() (#10).
-                    let (advanced, seal_err) =
-                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .refresh_route_or_seal_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(StorageError::Network { .. }) => {
                     // Refresh route first: if SM already moved the stream to a new epoch/primary,
                     // switch cleanly without triggering a false sm.seal() storm (#10).
-                    let refreshed = self.refresh_route(stream_id).await.ok();
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let refreshed = self.refresh_route_by_deadline(stream_id, dl).await.ok();
                     let route_changed = refreshed.as_ref().is_some_and(|r| {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
@@ -146,8 +180,10 @@ impl ClusterClient {
                     let mut seal_err = None;
                     if route_changed {
                         skip_next_backoff = true;
-                    } else {
-                        let (advanced, err) = self.seal_and_update_route(stream_id, &route).await?;
+                    } else if Instant::now() < dl {
+                        let (advanced, err) = self
+                            .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                            .await?;
                         skip_next_backoff = advanced;
                         seal_err = err;
                     }
@@ -157,6 +193,9 @@ impl ClusterClient {
                         }
                         .build()
                     }));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -185,6 +224,7 @@ impl ClusterClient {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         let mut skip_next_backoff = false;
+        let mut sm_deadline: Option<Instant> = None;
 
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 && !skip_next_backoff {
@@ -194,14 +234,26 @@ impl ClusterClient {
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
-                None => self.refresh_route_wait_ready(stream_id).await?,
+                None => {
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    self.refresh_route_wait_ready_by_deadline(stream_id, dl)
+                        .await?
+                }
             };
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
-                    last_err = Some(e);
+                    last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -209,8 +261,11 @@ impl ClusterClient {
             match en.append_batch(stream_id, route.epoch, payloads).await {
                 Ok(res) => return Ok(res),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    let (advanced, seal_err) =
-                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .refresh_route_or_seal_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or_else(|| {
                         EpochStaleSnafu {
@@ -219,6 +274,9 @@ impl ClusterClient {
                         }
                         .build()
                     }));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
                     // Either SM already moved the stream to a newer epoch/primary, or the
@@ -226,8 +284,10 @@ impl ClusterClient {
                     // from SM first; if SM confirms the stream doesn't exist, propagate
                     // UnknownStream immediately. If SM still points at the same
                     // (epoch, primary), trigger sm.seal() to recover from volatile state loss.
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
                     let mut seal_err = None;
-                    match self.try_refresh_route(stream_id).await {
+                    match self.try_refresh_route_by_deadline(stream_id, dl).await {
                         Ok(Some(refreshed))
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr =>
@@ -235,26 +295,39 @@ impl ClusterClient {
                             skip_next_backoff = true;
                         }
                         Ok(Some(_)) | Ok(None) => {
-                            let (advanced, err) =
-                                self.seal_and_update_route(stream_id, &route).await?;
+                            let (advanced, err) = self
+                                .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                                .await?;
                             skip_next_backoff = advanced;
                             seal_err = err;
                         }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
-                        Err(_) => {
+                        Err(sm_err) => {
                             self.routes.lock().await.remove(&stream_id);
+                            seal_err = Some(sm_err);
                         }
                     }
                     last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
-                    let (advanced, seal_err) =
-                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .refresh_route_or_seal_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(StorageError::Network { .. }) => {
-                    let refreshed = self.refresh_route(stream_id).await.ok();
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let refreshed = self.refresh_route_by_deadline(stream_id, dl).await.ok();
                     let route_changed = refreshed.as_ref().is_some_and(|r| {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
@@ -263,8 +336,10 @@ impl ClusterClient {
                     let mut seal_err = None;
                     if route_changed {
                         skip_next_backoff = true;
-                    } else {
-                        let (advanced, err) = self.seal_and_update_route(stream_id, &route).await?;
+                    } else if Instant::now() < dl {
+                        let (advanced, err) = self
+                            .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                            .await?;
                         skip_next_backoff = advanced;
                         seal_err = err;
                     }
@@ -277,6 +352,9 @@ impl ClusterClient {
                         }
                         .build()
                     }));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e) => return Err(e),
             }
@@ -317,6 +395,7 @@ impl ClusterClient {
         const MAX_ATTEMPTS: usize = 5;
         let mut last_err = None;
         let mut skip_next_backoff = false;
+        let mut sm_deadline: Option<Instant> = None;
 
         for attempt in 0..MAX_ATTEMPTS {
             if attempt > 0 && !skip_next_backoff {
@@ -326,14 +405,26 @@ impl ClusterClient {
             let cached_route = self.routes.lock().await.get(&stream_id).cloned();
             let route = match cached_route {
                 Some(r) => r,
-                None => self.refresh_route_wait_ready(stream_id).await?,
+                None => {
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    self.refresh_route_wait_ready_by_deadline(stream_id, dl)
+                        .await?
+                }
             };
             let en = match self.get_extent_node_client(&route.primary_addr).await {
                 Ok(c) => c,
                 Err(e) => {
-                    let (advanced, _) = self.seal_and_update_route(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
-                    last_err = Some(e);
+                    last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                     continue;
                 }
             };
@@ -351,8 +442,11 @@ impl ClusterClient {
                 Ok(res) => return Ok(res),
                 Err(e @ StorageError::WriterFenced { .. }) => return Err(e),
                 Err(StorageError::NotPrimary { .. }) | Err(StorageError::EpochStale { .. }) => {
-                    let (advanced, seal_err) =
-                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .refresh_route_or_seal_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or_else(|| {
                         EpochStaleSnafu {
@@ -361,10 +455,15 @@ impl ClusterClient {
                         }
                         .build()
                     }));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e @ StorageError::UnknownStream { .. }) => {
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
                     let mut seal_err = None;
-                    match self.try_refresh_route(stream_id).await {
+                    match self.try_refresh_route_by_deadline(stream_id, dl).await {
                         Ok(Some(refreshed))
                             if refreshed.epoch != route.epoch
                                 || refreshed.primary_addr != route.primary_addr =>
@@ -372,26 +471,39 @@ impl ClusterClient {
                             skip_next_backoff = true;
                         }
                         Ok(Some(_)) | Ok(None) => {
-                            let (advanced, err) =
-                                self.seal_and_update_route(stream_id, &route).await?;
+                            let (advanced, err) = self
+                                .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                                .await?;
                             skip_next_backoff = advanced;
                             seal_err = err;
                         }
                         Err(sm_err @ StorageError::UnknownStream { .. }) => return Err(sm_err),
-                        Err(_) => {
+                        Err(sm_err) => {
                             self.routes.lock().await.remove(&stream_id);
+                            seal_err = Some(sm_err);
                         }
                     }
                     last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
-                    let (advanced, seal_err) =
-                        self.refresh_route_or_seal(stream_id, &route).await?;
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let (advanced, seal_err) = self
+                        .refresh_route_or_seal_by_deadline(stream_id, &route, dl)
+                        .await?;
                     skip_next_backoff = advanced;
                     last_err = Some(seal_err.unwrap_or(e));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(StorageError::Network { .. }) => {
-                    let refreshed = self.refresh_route(stream_id).await.ok();
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    let refreshed = self.refresh_route_by_deadline(stream_id, dl).await.ok();
                     let route_changed = refreshed.as_ref().is_some_and(|r| {
                         r.epoch != route.epoch || r.primary_addr != route.primary_addr
                     });
@@ -400,8 +512,10 @@ impl ClusterClient {
                     let mut seal_err = None;
                     if route_changed {
                         skip_next_backoff = true;
-                    } else {
-                        let (advanced, err) = self.seal_and_update_route(stream_id, &route).await?;
+                    } else if Instant::now() < dl {
+                        let (advanced, err) = self
+                            .seal_and_update_route_by_deadline(stream_id, &route, dl)
+                            .await?;
                         skip_next_backoff = advanced;
                         seal_err = err;
                     }
@@ -414,6 +528,9 @@ impl ClusterClient {
                         }
                         .build()
                     }));
+                    if Instant::now() >= dl {
+                        break;
+                    }
                 }
                 Err(e) => return Err(e),
             }

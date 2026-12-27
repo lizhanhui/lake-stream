@@ -8,7 +8,7 @@ use common::types::{
 };
 use rpc::frame::{Frame, VariableHeader};
 
-use super::StreamClient;
+use super::{SmRpcError, StreamClient};
 use crate::SeekTimestampResolution;
 
 impl StreamClient {
@@ -108,6 +108,23 @@ impl StreamClient {
         writer_token: u64,
         expected_min_committed_end: u64,
     ) -> Result<crate::WalFenceProof, StorageError> {
+        self.fence_wal_writer_classified(
+            stream_id,
+            writer_token,
+            expected_min_committed_end,
+            self.request_timeout,
+        )
+        .await
+        .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn fence_wal_writer_classified(
+        &self,
+        stream_id: StreamId,
+        writer_token: u64,
+        expected_min_committed_end: u64,
+        timeout: Duration,
+    ) -> Result<crate::WalFenceProof, SmRpcError> {
         let req = Frame::new(
             VariableHeader::FenceWalWriterRequest {
                 request_id: self.alloc_request_id(),
@@ -117,8 +134,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         match &resp.variable_header {
             VariableHeader::FenceWalWriterResp {
                 stream_id,
@@ -136,10 +152,12 @@ impl StreamClient {
                 writer_token: *writer_token,
                 primary_addr: primary_addr.clone(),
             }),
-            other => Err(InvalidFrameSnafu {
-                message: format!("expected FenceWalWriterResp, got {:?}", other.opcode()),
-            }
-            .build()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected FenceWalWriterResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
         }
     }
 
@@ -148,6 +166,17 @@ impl StreamClient {
         stream_id: StreamId,
         epoch: Epoch,
     ) -> Result<(Epoch, String), StorageError> {
+        self.seal_classified(stream_id, epoch, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn seal_classified(
+        &self,
+        stream_id: StreamId,
+        epoch: Epoch,
+        timeout: Duration,
+    ) -> Result<(Epoch, String), SmRpcError> {
         let req = Frame::new(
             VariableHeader::SealStreamManagerRequest {
                 request_id: self.alloc_request_id(),
@@ -156,13 +185,14 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         if resp.opcode() != Opcode::SealStreamManager {
-            return Err(InternalSnafu {
-                message: format!("expected SealStreamManagerResp, got {:?}", resp.opcode()),
-            }
-            .build());
+            return Err(SmRpcError::ServerOrProtocol(
+                InternalSnafu {
+                    message: format!("expected SealStreamManagerResp, got {:?}", resp.opcode()),
+                }
+                .build(),
+            ));
         }
 
         if let VariableHeader::SealStreamManagerResp {
@@ -177,10 +207,12 @@ impl StreamClient {
             }
             Ok((*new_epoch, addr))
         } else {
-            Err(InternalSnafu {
-                message: "unexpected variable header in SealStreamManagerResp",
-            }
-            .build())
+            Err(SmRpcError::ServerOrProtocol(
+                InternalSnafu {
+                    message: "unexpected variable header in SealStreamManagerResp",
+                }
+                .build(),
+            ))
         }
     }
 
@@ -197,6 +229,17 @@ impl StreamClient {
         count: u32,
         timeout: Duration,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
+        self.describe_stream_classified(stream_id, count, timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn describe_stream_classified(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<Vec<ExtentInfo>, SmRpcError> {
         let req = Frame::new(
             VariableHeader::DescribeStream {
                 request_id: self.alloc_request_id(),
@@ -206,15 +249,16 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         let extents = match resp.variable_header {
             VariableHeader::DescribeStreamResp { extents, .. } => extents,
             other => {
-                return Err(InvalidFrameSnafu {
-                    message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
-                }
-                .build());
+                return Err(SmRpcError::ServerOrProtocol(
+                    InvalidFrameSnafu {
+                        message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
+                    }
+                    .build(),
+                ));
             }
         };
         self.cache_primary_from_extents(stream_id, &extents).await;
@@ -223,6 +267,16 @@ impl StreamClient {
 
     /// Delete a stream and its metadata from StreamManager.
     pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
+        self.delete_stream_classified(stream_id, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn delete_stream_classified(
+        &self,
+        stream_id: StreamId,
+        timeout: Duration,
+    ) -> Result<(), SmRpcError> {
         let req = Frame::new(
             VariableHeader::DeleteStream {
                 request_id: self.alloc_request_id(),
@@ -231,17 +285,18 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         match resp.variable_header {
             VariableHeader::DeleteStreamResp { .. } => {
                 self.primary_cache.lock().await.remove(&stream_id);
                 Ok(())
             }
-            other => Err(InvalidFrameSnafu {
-                message: format!("expected DeleteStreamResp, got {:?}", other.opcode()),
-            }
-            .build()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected DeleteStreamResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
         }
     }
 
@@ -287,6 +342,17 @@ impl StreamClient {
         stream_id: StreamId,
         offset: Offset,
     ) -> Result<ExtentInfo, StorageError> {
+        self.seek_classified(stream_id, offset, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn seek_classified(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        timeout: Duration,
+    ) -> Result<ExtentInfo, SmRpcError> {
         let req = Frame::new(
             VariableHeader::Seek {
                 request_id: self.alloc_request_id(),
@@ -295,22 +361,25 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         let extents = match resp.variable_header {
             VariableHeader::SeekResp { extents, .. } => extents,
             other => {
-                return Err(InvalidFrameSnafu {
-                    message: format!("expected SeekResp, got {:?}", other.opcode()),
-                }
-                .build());
+                return Err(SmRpcError::ServerOrProtocol(
+                    InvalidFrameSnafu {
+                        message: format!("expected SeekResp, got {:?}", other.opcode()),
+                    }
+                    .build(),
+                ));
             }
         };
         extents.into_iter().next().ok_or_else(|| {
-            InternalSnafu {
-                message: "Seek response returned empty result",
-            }
-            .build()
+            SmRpcError::ServerOrProtocol(
+                InternalSnafu {
+                    message: "Seek response returned empty result",
+                }
+                .build(),
+            )
         })
     }
 
@@ -320,6 +389,17 @@ impl StreamClient {
         stream_id: StreamId,
         timestamp_ms: u64,
     ) -> Result<SeekTimestampResolution, StorageError> {
+        self.seek_timestamp_classified(stream_id, timestamp_ms, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn seek_timestamp_classified(
+        &self,
+        stream_id: StreamId,
+        timestamp_ms: u64,
+        timeout: Duration,
+    ) -> Result<SeekTimestampResolution, SmRpcError> {
         let req = Frame::new(
             VariableHeader::SeekTimestamp {
                 request_id: self.alloc_request_id(),
@@ -328,8 +408,7 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         match resp.variable_header {
             VariableHeader::SeekTimestampResp {
                 trim_offset,
@@ -341,10 +420,12 @@ impl StreamClient {
                 exact_match,
                 extents,
             }),
-            other => Err(InvalidFrameSnafu {
-                message: format!("expected SeekTimestampResp, got {:?}", other.opcode()),
-            }
-            .build()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected SeekTimestampResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
         }
     }
 
@@ -353,6 +434,16 @@ impl StreamClient {
         &self,
         target: Option<&str>,
     ) -> Result<Vec<NodeDetail>, StorageError> {
+        self.describe_node_classified(target, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn describe_node_classified(
+        &self,
+        target: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<NodeDetail>, SmRpcError> {
         let req = Frame::new(
             VariableHeader::DescribeNode {
                 request_id: self.alloc_request_id(),
@@ -360,14 +451,15 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         match resp.variable_header {
             VariableHeader::DescribeNodeResp { nodes, .. } => Ok(nodes),
-            other => Err(InvalidFrameSnafu {
-                message: format!("expected DescribeNodeResp, got {:?}", other.opcode()),
-            }
-            .build()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected DescribeNodeResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
         }
     }
 
@@ -595,6 +687,17 @@ impl StreamClient {
         name: &str,
         count: u32,
     ) -> Result<(StreamId, Vec<ExtentInfo>), StorageError> {
+        self.describe_stream_by_name_classified(name, count, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
+    }
+
+    pub(crate) async fn describe_stream_by_name_classified(
+        &self,
+        name: &str,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<(StreamId, Vec<ExtentInfo>), SmRpcError> {
         let req = Frame::new(
             VariableHeader::DescribeStream {
                 request_id: self.alloc_request_id(),
@@ -604,17 +707,18 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         let (stream_id, extents) = match resp.variable_header {
             VariableHeader::DescribeStreamResp {
                 stream_id, extents, ..
             } => (stream_id, extents),
             other => {
-                return Err(InvalidFrameSnafu {
-                    message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
-                }
-                .build());
+                return Err(SmRpcError::ServerOrProtocol(
+                    InvalidFrameSnafu {
+                        message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
+                    }
+                    .build(),
+                ));
             }
         };
         self.cache_primary_from_extents(stream_id, &extents).await;

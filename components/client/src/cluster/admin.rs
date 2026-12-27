@@ -1,30 +1,81 @@
+use std::time::Instant;
+
 use common::errors::{InternalSnafu, StorageError};
 use common::types::{ExtentId, ExtentInfo, ExtentState, Offset, StreamId, TimestampLookupResult};
 
-use super::{ClusterClient, StreamRoute};
+use super::{ClusterClient, SmReplayPolicy, StreamRoute};
 use crate::LookupTimestampOutcome;
 
 impl ClusterClient {
     /// Delete a stream via StreamManager and remove its cached route.
+    ///
+    /// Rotates past pre-dispatch connection failures, preserves strict
+    /// `UnknownStream` for an initially missing stream, and on an ambiguous
+    /// post-dispatch transport error evicts the failed session, clears the
+    /// uncertain cached route, and surfaces the error without blind replay.
     pub async fn delete_stream(&self, stream_id: StreamId) -> Result<(), StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm.delete_stream(stream_id).await {
-                Ok(()) => {
+        let deadline = Instant::now() + self.request_timeout;
+        match self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::BeforeDispatchOnly,
+                |sm, budget| async move { sm.delete_stream_classified(stream_id, budget).await },
+            )
+            .await
+        {
+            Ok(()) => {
+                self.routes.lock().await.remove(&stream_id);
+                Ok(())
+            }
+            Err(e) => {
+                if matches!(
+                    e,
+                    StorageError::Network { .. }
+                        | StorageError::Io { .. }
+                        | StorageError::UnknownStream { .. }
+                ) {
                     self.routes.lock().await.remove(&stream_id);
-                    return Ok(());
                 }
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
+                Err(e)
             }
         }
-        Err(InternalSnafu {
-            message: format!("delete_stream failed for stream {stream_id}"),
+    }
+
+    pub(super) async fn describe_stream_by_name_with_extents_by_deadline(
+        &self,
+        name: &str,
+        count: u32,
+        deadline: Instant,
+    ) -> Result<(StreamId, bool), StorageError> {
+        let (stream_id, extents) = self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move {
+                    sm.describe_stream_by_name_classified(name, count, budget)
+                        .await
+                },
+            )
+            .await?;
+        let mut ready = false;
+        if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
+            && let Some(primary) = target
+                .replicas
+                .iter()
+                .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
+        {
+            self.routes.lock().await.insert(
+                stream_id,
+                StreamRoute {
+                    epoch: target.epoch,
+                    primary_addr: primary.node_addr.clone(),
+                },
+            );
+            ready = true;
         }
-        .build())
+        Ok((stream_id, ready))
     }
 
     /// Resolve `name` to its `StreamId` and opportunistically cache the Primary route
@@ -32,37 +83,49 @@ impl ClusterClient {
     ///
     /// Returns [`StorageError::UnknownStream`] only when `name` does not exist.
     pub async fn describe_stream_by_name(&self, name: &str) -> Result<StreamId, StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm.describe_stream_by_name(name, 1).await {
-                Ok((stream_id, extents)) => {
-                    if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
-                        && let Some(primary) = target
-                            .replicas
-                            .iter()
-                            .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
-                    {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: target.epoch,
-                                primary_addr: primary.node_addr.clone(),
-                            },
-                        );
-                    }
-                    return Ok(stream_id);
-                }
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
-            }
+        let (stream_id, _) = self
+            .describe_stream_by_name_with_extents_by_deadline(
+                name,
+                1,
+                Instant::now() + self.request_timeout,
+            )
+            .await?;
+        Ok(stream_id)
+    }
+
+    pub(super) async fn describe_stream_by_deadline(
+        &self,
+        stream_id: StreamId,
+        count: u32,
+        deadline: Instant,
+    ) -> Result<Vec<ExtentInfo>, StorageError> {
+        let extents = self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move {
+                    sm.describe_stream_classified(stream_id, count, budget)
+                        .await
+                },
+            )
+            .await?;
+        if let Some(latest) = extents.first()
+            && latest.state == ExtentState::Mutable
+            && let Some(primary) = latest
+                .replicas
+                .iter()
+                .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
+        {
+            self.routes.lock().await.insert(
+                stream_id,
+                StreamRoute {
+                    epoch: latest.epoch,
+                    primary_addr: primary.node_addr.clone(),
+                },
+            );
         }
-        Err(InternalSnafu {
-            message: format!("describe_stream_by_name failed for {name}"),
-        }
-        .build())
+        Ok(extents)
     }
 
     /// Describe stream extents via StreamManager (`count = 0` returns all ready extents; `count = 1` returns latest).
@@ -71,46 +134,23 @@ impl ClusterClient {
         stream_id: StreamId,
         count: u32,
     ) -> Result<Vec<ExtentInfo>, StorageError> {
-        let deadline = std::time::Instant::now() + self.request_timeout;
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(Some(deadline)).await?;
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(common::errors::NetworkSnafu {
-                    message: "RPC request timeout",
-                }
-                .build());
-            }
-            match sm.describe_stream(stream_id, count, remaining).await {
-                Ok(extents) => {
-                    if let Some(latest) = extents.first()
-                        && latest.state == ExtentState::Mutable
-                        && let Some(primary) = latest
-                            .replicas
-                            .iter()
-                            .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
-                    {
-                        self.routes.lock().await.insert(
-                            stream_id,
-                            StreamRoute {
-                                epoch: latest.epoch,
-                                primary_addr: primary.node_addr.clone(),
-                            },
-                        );
-                    }
-                    return Ok(extents);
-                }
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(InternalSnafu {
-            message: format!("describe_stream failed for stream {stream_id}"),
-        }
-        .build())
+        self.describe_stream_by_deadline(stream_id, count, Instant::now() + self.request_timeout)
+            .await
+    }
+
+    pub(super) async fn seek_extent_by_deadline(
+        &self,
+        stream_id: StreamId,
+        offset: Offset,
+        deadline: Instant,
+    ) -> Result<ExtentInfo, StorageError> {
+        self.execute_sm(
+            deadline,
+            self.sm_retry_attempts(),
+            SmReplayPolicy::ReplayUncertain,
+            |sm, budget| async move { sm.seek_classified(stream_id, offset, budget).await },
+        )
+        .await
     }
 
     /// Resolve a logical offset to its covering `ExtentInfo` via StreamManager.
@@ -119,57 +159,61 @@ impl ClusterClient {
         stream_id: StreamId,
         offset: Offset,
     ) -> Result<ExtentInfo, StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm.seek(stream_id, offset).await {
-                Ok(info) => return Ok(info),
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(InternalSnafu {
-            message: format!("seek_extent failed for stream {stream_id} offset {offset}"),
-        }
-        .build())
+        self.seek_extent_by_deadline(stream_id, offset, Instant::now() + self.request_timeout)
+            .await
     }
 
     /// Query the stream's earliest retained logical offset (`trim_offset`) via StreamManager.
     pub async fn stream_trim_offset(&self, stream_id: StreamId) -> Result<u64, StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm.seek_timestamp(stream_id, 0).await {
-                Ok(res) => return Ok(res.trim_offset),
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(InternalSnafu {
-            message: format!("stream_trim_offset failed for stream {stream_id}"),
-        }
-        .build())
+        let deadline = Instant::now() + self.request_timeout;
+        let res = self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move { sm.seek_timestamp_classified(stream_id, 0, budget).await },
+            )
+            .await?;
+        Ok(res.trim_offset)
+    }
+
+    async fn query_offset_sm_by_deadline(
+        &self,
+        stream_id: StreamId,
+        deadline: Instant,
+    ) -> Result<Offset, StorageError> {
+        self.execute_sm(
+            deadline,
+            self.sm_retry_attempts(),
+            SmReplayPolicy::ReplayUncertain,
+            |sm, budget| async move { sm.query_offset_classified(stream_id, false, budget).await },
+        )
+        .await
     }
 
     /// Query the stream's quorum-committed High Watermark (exclusive tail offset) directly
     /// from its cached Primary ExtentNode (0 MySQL queries on cache hit), refreshing the
     /// route on stale/network errors and falling back to StreamManager if no Active Primary exists.
     pub async fn query_primary_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
+        let mut sm_deadline: Option<Instant> = None;
         for attempt in 0..2 {
             let route = { self.routes.lock().await.get(&stream_id).cloned() };
             let primary_addr = match route {
                 Some(r) => r.primary_addr,
-                None => match self.try_refresh_route(stream_id).await {
-                    Ok(Some(r)) => r.primary_addr,
-                    Ok(None) | Err(_) => {
-                        let sm = self.get_sm_client(None).await?;
-                        return sm.query_offset(stream_id).await;
+                None => {
+                    let dl =
+                        *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+                    match self.try_refresh_route_by_deadline(stream_id, dl).await {
+                        Ok(Some(r)) => r.primary_addr,
+                        Ok(None) => return self.query_offset_sm_by_deadline(stream_id, dl).await,
+                        Err(e) => {
+                            if Instant::now() >= dl {
+                                return Err(e);
+                            }
+                            return self.query_offset_sm_by_deadline(stream_id, dl).await;
+                        }
                     }
-                },
+                }
             };
 
             let had_pooled = self.has_extent_node_client(&primary_addr).await;
@@ -197,27 +241,22 @@ impl ClusterClient {
                 self.routes.lock().await.remove(&stream_id);
             }
         }
-        let sm = self.get_sm_client(None).await?;
-        sm.query_offset(stream_id).await
+        let dl = *sm_deadline.get_or_insert_with(|| Instant::now() + self.request_timeout);
+        self.query_offset_sm_by_deadline(stream_id, dl).await
     }
 
     /// Probe StreamManager liveness (used by broker `/readyz` checks).
     pub async fn ping_sm(&self) -> Result<(), StorageError> {
-        let attempts = self.sm_retry_attempts();
-        for attempt in 0..attempts {
-            let sm = self.get_sm_client(None).await?;
-            match sm.describe_node(None).await {
-                Ok(_) => return Ok(()),
-                Err(StorageError::Network { .. }) if attempt + 1 < attempts => {
-                    self.invalidate_sm_client_if(&sm).await;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err(InternalSnafu {
-            message: "StreamManager ping failed",
-        }
-        .build())
+        let deadline = Instant::now() + self.request_timeout;
+        let _ = self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move { sm.describe_node_classified(None, budget).await },
+            )
+            .await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,20 +357,25 @@ impl ClusterClient {
         }
 
         // 2. Historical / cold / uncached path via StreamManager SeekTimestamp.
+        // Outer attempts re-query SM only for changed stream state (rollover +
+        // flush `NeedSmFallback` or stale EN route), not to repeat SM transport
+        // retries after `execute_sm` already exhausted endpoints/budget.
         const MAX_ATTEMPTS: usize = 3;
+        let sm_deadline = Instant::now() + self.request_timeout;
         let mut last_err: Option<StorageError> = None;
 
         for _ in 0..MAX_ATTEMPTS {
-            let sm = self.get_sm_client(None).await?;
-            let seek_res = match sm.seek_timestamp(stream_id, timestamp_ms).await {
-                Ok(r) => r,
-                Err(e) if matches!(e, StorageError::Network { .. }) => {
-                    self.invalidate_sm_client_if(&sm).await;
-                    last_err = Some(e);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let seek_res = self
+                .execute_sm(
+                    sm_deadline,
+                    self.sm_retry_attempts(),
+                    SmReplayPolicy::ReplayUncertain,
+                    |sm, budget| async move {
+                        sm.seek_timestamp_classified(stream_id, timestamp_ms, budget)
+                            .await
+                    },
+                )
+                .await?;
 
             // Exact resolution directly from SM metadata (0 EN/S3 RTT).
             if let Some((offset, matched_timestamp_ms)) = seek_res.exact_match {

@@ -7,7 +7,9 @@ use common::types::{
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::oneshot;
 
-use super::StreamClient;
+use std::time::Duration;
+
+use super::{SmRpcError, StreamClient};
 use crate::{AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOutcome};
 
 fn check_append_size(framed: usize, sequence_slots: usize) -> Result<(), StorageError> {
@@ -57,6 +59,30 @@ impl StreamClient {
         policy: ExtentPolicy,
         writer_token: u64,
     ) -> Result<StreamId, StorageError> {
+        self.create_stream_with_writer_token_classified(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            writer_token,
+            self.request_timeout,
+        )
+        .await
+        .map_err(SmRpcError::into_storage_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn create_stream_with_writer_token_classified(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        writer_token: u64,
+        timeout: Duration,
+    ) -> Result<StreamId, SmRpcError> {
         let req = Frame::new(
             VariableHeader::CreateStream {
                 request_id: self.alloc_request_id(),
@@ -69,15 +95,16 @@ impl StreamClient {
             None,
         )
         .with_writer_token(writer_token);
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
 
         match &resp.variable_header {
             VariableHeader::CreateStreamResp { stream_id, .. } => Ok(*stream_id),
-            other => Err(InvalidFrameSnafu {
-                message: format!("expected CreateStreamResp, got {:?}", other.opcode()),
-            }
-            .build()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected CreateStreamResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
         }
     }
 
@@ -635,20 +662,25 @@ impl StreamClient {
 
     /// Query the max offset (exclusive) for a stream.
     pub async fn query_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
-        self.query_offset_inner(stream_id, false).await
+        self.query_offset_classified(stream_id, false, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
     }
 
     /// Query the quorum-committed High Watermark from an ExtentNode, failing with
     /// `StorageError::NotPrimary` if the target node is not the current unsealed Primary (`KBC-002`).
     pub async fn query_primary_offset(&self, stream_id: StreamId) -> Result<Offset, StorageError> {
-        self.query_offset_inner(stream_id, true).await
+        self.query_offset_classified(stream_id, true, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
     }
 
-    async fn query_offset_inner(
+    pub(crate) async fn query_offset_classified(
         &self,
         stream_id: StreamId,
         require_active_primary: bool,
-    ) -> Result<Offset, StorageError> {
+        timeout: Duration,
+    ) -> Result<Offset, SmRpcError> {
         let req = Frame::new(
             VariableHeader::QueryOffset {
                 request_id: self.alloc_request_id(),
@@ -657,14 +689,15 @@ impl StreamClient {
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
-        Self::check_error(&resp)?;
+        let resp = self.send_frame_classified(req, timeout).await?;
         match &resp.variable_header {
             VariableHeader::QueryOffsetResp { offset, .. } => Ok(*offset),
-            other => Err(InvalidFrameSnafu {
-                message: format!("expected QueryOffsetResp, got {:?}", other.opcode()),
-            }
-            .build()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected QueryOffsetResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
         }
     }
 }
