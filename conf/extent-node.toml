@@ -36,8 +36,8 @@ heartbeat_interval_ms = 5000
 # RPC TCP connect timeout (ms). Default: 500
 # connect_timeout_ms = 500
 
-# RPC request-response timeout for SM-facing calls (ms). Default: 2000
-# request_timeout_ms = 2000
+# RPC request-response timeout for SM-facing calls (ms). Default: 5000
+# request_timeout_ms = 5000
 
 # Unified object store URL for flushed extent storage (overrides s3_bucket).
 # Supported schemes: s3://<bucket>, gs://<bucket>, az://<container>,

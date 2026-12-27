@@ -32,7 +32,7 @@ pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 500;
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 500;
 
 /// Default timeout for SM-facing RPC requests that may involve MySQL transactions.
-pub const DEFAULT_SM_REQUEST_TIMEOUT_MS: u64 = 2000;
+pub const DEFAULT_SM_REQUEST_TIMEOUT_MS: u64 = 5000;
 
 /// Default timeout for replication quorum ACK (Primary waiting for Secondary watermarks).
 pub const DEFAULT_REPLICATION_TIMEOUT_MS: u64 = 500;

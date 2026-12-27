@@ -744,3 +744,180 @@ async fn cluster_client_single_flights_concurrent_sm_and_en_connects() {
     sm_srv.abort();
     en_srv.abort();
 }
+
+/// Regression: `ClusterClient::create_stream` must invalidate and rotate past a
+/// timed-out StreamManager connection instead of failing on the first attempt,
+/// while still propagating `StreamAlreadyExists` immediately without retrying.
+#[tokio::test]
+async fn cluster_client_create_stream_rotates_past_timed_out_sm_peer() {
+    use common::types::{ErrorCode, ExtentPolicy, StorageClass, TimestampType};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    // SM1 accepts TCP and blackholes all frames (triggers RPC request timeout).
+    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap().to_string();
+    let blackhole_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = blackhole_listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    // SM2 responds with CreateStreamResp(7) on the first CreateStream and
+    // StreamAlreadyExists on subsequent CreateStream requests.
+    let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_addr = healthy_listener.local_addr().unwrap().to_string();
+    let healthy_hits = Arc::new(AtomicUsize::new(0));
+    let healthy_hits_srv = Arc::clone(&healthy_hits);
+    let healthy_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = healthy_listener.accept().await {
+            let hits = Arc::clone(&healthy_hits_srv);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    let n = hits.fetch_add(1, Ordering::SeqCst);
+                    let resp = if n == 0 {
+                        Frame::new(
+                            VariableHeader::CreateStreamResp {
+                                request_id: req.request_id(),
+                                stream_id: StreamId(7),
+                            },
+                            None,
+                        )
+                    } else {
+                        Frame::error_from_request(
+                            &req,
+                            ErrorCode::StreamAlreadyExists,
+                            "stream already exists",
+                            ExtentId(0),
+                        )
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = crate::ClusterClient::new(vec![blackhole_addr, healthy_addr])
+        .with_request_timeout(Duration::from_millis(80));
+
+    let sid = client
+        .create_stream(
+            "s-rot",
+            2,
+            StorageClass::Memory,
+            TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect("create_stream must fail over past timed-out SM1 to SM2");
+    assert_eq!(sid, StreamId(7));
+    assert_eq!(healthy_hits.load(Ordering::SeqCst), 1);
+
+    let dup_err = client
+        .create_stream(
+            "s-rot",
+            2,
+            StorageClass::Memory,
+            TimestampType::LogAppendTime,
+            ExtentPolicy::default(),
+        )
+        .await
+        .expect_err("duplicate create_stream must surface StreamAlreadyExists");
+    assert!(
+        matches!(dup_err, StorageError::StreamAlreadyExists { .. }),
+        "expected StreamAlreadyExists, got {dup_err:?}"
+    );
+    assert_eq!(
+        healthy_hits.load(Ordering::SeqCst),
+        2,
+        "StreamAlreadyExists must not trigger extra retries"
+    );
+
+    blackhole_srv.abort();
+    healthy_srv.abort();
+}
+
+/// Regression: `ClusterClient::open` must invalidate and rotate past a timed-out
+/// StreamManager peer onto a healthy peer.
+#[tokio::test]
+async fn cluster_client_open_rotates_past_timed_out_sm_peer() {
+    use common::types::{ExtentInfo, ExtentPolicy, ExtentState, ReplicaDetail, StorageClass};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let blackhole_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blackhole_addr = blackhole_listener.local_addr().unwrap().to_string();
+    let blackhole_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = blackhole_listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let healthy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let healthy_addr = healthy_listener.local_addr().unwrap().to_string();
+    let healthy_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = healthy_listener.accept().await {
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                let ready_extent = ExtentInfo {
+                    extent_id: 1,
+                    start_offset: 0,
+                    end_offset: 0,
+                    state: ExtentState::Mutable,
+                    epoch: Epoch(1),
+                    replicas: vec![ReplicaDetail {
+                        node_addr: "127.0.0.1:19999".to_string(),
+                        role: 0,
+                        is_alive: true,
+                    }],
+                    s3_key: None,
+                    first_timestamp_ms: 0,
+                    max_timestamp_ms: 0,
+                };
+                while let Some(Ok(req)) = reader.next().await {
+                    let resp = match req.variable_header {
+                        VariableHeader::DescribeStream { request_id, .. } => Frame::new(
+                            VariableHeader::DescribeStreamResp {
+                                request_id,
+                                stream_id: StreamId(9),
+                                extents: vec![ready_extent.clone()],
+                            },
+                            None,
+                        ),
+                        _ => break,
+                    };
+                    if writer.send(resp).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = crate::ClusterClient::new(vec![blackhole_addr, healthy_addr])
+        .with_request_timeout(Duration::from_millis(80));
+
+    let sid = client
+        .open("s-open", 2, StorageClass::Memory, ExtentPolicy::default())
+        .await
+        .expect("open must fail over past timed-out SM1 to SM2");
+    assert_eq!(sid, StreamId(9));
+
+    blackhole_srv.abort();
+    healthy_srv.abort();
+}
