@@ -21,8 +21,13 @@ snafu-virtstack = { workspace = true }
 io-uring = "0.7"
 
 [dev-dependencies]
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [[bench]]
 name = "journal_uring"
+harness = false
+
+[[bench]]
+name = "journal_fio"
 harness = false
