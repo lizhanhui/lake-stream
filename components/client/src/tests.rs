@@ -1870,33 +1870,107 @@ async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
     use tokio::net::TcpListener;
     use tokio_util::codec::{FramedRead, FramedWrite};
 
-    // 1. Multi-endpoint exhaustion respects ONE logical deadline (not N × timeout).
+    // 1. Multi-endpoint exhaustion respects ONE logical deadline (not N × timeout):
+    //    assert both peers actually received a request, and verify the exact
+    //    sliced per-attempt budgets via `execute_sm`.
     let bh1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bh1_addr = bh1.local_addr().unwrap().to_string();
+    let bh1_reqs = Arc::new(AtomicUsize::new(0));
+    let bh1_reqs_srv = Arc::clone(&bh1_reqs);
     let bh1_srv = tokio::spawn(async move {
-        let mut held = Vec::new();
         while let Ok((sock, _)) = bh1.accept().await {
-            held.push(sock);
+            let reqs = Arc::clone(&bh1_reqs_srv);
+            tokio::spawn(async move {
+                let (rh, _wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                if let Some(Ok(_)) = reader.next().await {
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                }
+                std::future::pending::<()>().await;
+            });
         }
     });
     let bh2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bh2_addr = bh2.local_addr().unwrap().to_string();
+    let bh2_reqs = Arc::new(AtomicUsize::new(0));
+    let bh2_reqs_srv = Arc::clone(&bh2_reqs);
     let bh2_srv = tokio::spawn(async move {
-        let mut held = Vec::new();
         while let Ok((sock, _)) = bh2.accept().await {
-            held.push(sock);
+            let reqs = Arc::clone(&bh2_reqs_srv);
+            tokio::spawn(async move {
+                let (rh, _wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                if let Some(Ok(_)) = reader.next().await {
+                    reqs.fetch_add(1, Ordering::SeqCst);
+                }
+                std::future::pending::<()>().await;
+            });
         }
     });
 
-    let multi = crate::ClusterClient::new(vec![bh1_addr.clone(), bh2_addr])
+    let multi = crate::ClusterClient::new(vec![bh1_addr.clone(), bh2_addr.clone()])
         .with_request_timeout(Duration::from_millis(80));
     let t0 = std::time::Instant::now();
     let err = multi.ping_sm().await.expect_err("both SMs blackholed");
     let elapsed = t0.elapsed();
     assert!(matches!(err, StorageError::Network { .. }));
+    assert_eq!(
+        bh1_reqs.load(Ordering::SeqCst),
+        1,
+        "peer 1 must be attempted"
+    );
+    assert_eq!(
+        bh2_reqs.load(Ordering::SeqCst),
+        1,
+        "peer 2 must be attempted"
+    );
     assert!(
-        elapsed < Duration::from_millis(220),
-        "2-endpoint exhaustion must stay within one 80ms logical budget (took {elapsed:?})"
+        elapsed < Duration::from_millis(500),
+        "2-endpoint exhaustion hang guard exceeded (took {elapsed:?})"
+    );
+
+    // Direct budget-slicing check: 2 attempts under one 80ms deadline must each
+    // receive <= ~40ms (not two full 80ms budgets).
+    let budgets = Arc::new(parking_lot::Mutex::new(Vec::<Duration>::new()));
+    let budgets_cb = Arc::clone(&budgets);
+    let logical_budget = Duration::from_millis(80);
+    let dl = std::time::Instant::now() + logical_budget;
+    let slice_err: Result<(), StorageError> = multi
+        .execute_sm(
+            dl,
+            2,
+            crate::cluster::SmReplayPolicy::ReplayUncertain,
+            move |_sm, budget| {
+                let budgets_cb = Arc::clone(&budgets_cb);
+                async move {
+                    budgets_cb.lock().push(budget);
+                    tokio::time::sleep(budget).await;
+                    Err(crate::stream_client::SmRpcError::Uncertain(
+                        common::errors::NetworkSnafu {
+                            message: "simulated timeout",
+                        }
+                        .build(),
+                    ))
+                }
+            },
+        )
+        .await;
+    assert!(matches!(slice_err, Err(StorageError::Network { .. })));
+    let recorded = budgets.lock().clone();
+    assert_eq!(recorded.len(), 2, "both attempts must run: {recorded:?}");
+    assert!(
+        recorded[0] <= Duration::from_millis(45),
+        "attempt 0 must reserve budget for peer 2, got {:?}",
+        recorded[0]
+    );
+    assert!(
+        recorded[1] <= Duration::from_millis(45),
+        "attempt 1 must receive only the remaining slice, got {:?}",
+        recorded[1]
+    );
+    assert!(
+        recorded[0] + recorded[1] <= logical_budget + Duration::from_millis(5),
+        "sum of attempt budgets must not exceed one logical deadline: {recorded:?}"
     );
 
     // 2. Final-attempt eviction on a single SM: first 2 connections stall (exhausting
@@ -2080,4 +2154,849 @@ async fn cluster_client_open_rotates_past_timed_out_sm_peer() {
 
     blackhole_srv.abort();
     healthy_srv.abort();
+}
+
+/// Finding #1 regression: cold-route and cached-route appends across all three
+/// append paths (`append_entry`, `append_batch`, `append_entries_with_writer_token`)
+/// must retain a full SM recovery budget after EN1 withholds its reply, switch to
+/// SM's published successor EN2 without a spurious seal, and preserve writer_token,
+/// EntrySequence, and `on_enqueued`.
+#[tokio::test]
+async fn cold_and_cached_append_paths_recover_after_en_timeout_without_spurious_seal() {
+    use common::types::{EntrySequence, ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    for cold_start in [true, false] {
+        for path_kind in 0..3u8 {
+            let switched = Arc::new(AtomicBool::new(false));
+            let sm_seals = Arc::new(AtomicUsize::new(0));
+            let en2_seen_token = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let en2_seen_seq = Arc::new(parking_lot::Mutex::new(EntrySequence::NONE));
+
+            // EN1: accepts append frame, flips SM to Epoch 2 + EN2, and withholds reply
+            // so the EN append burns a full `request_timeout` before failing.
+            let en1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let en1_addr = en1_listener.local_addr().unwrap().to_string();
+            let switched_en1 = Arc::clone(&switched);
+            let en1_srv = tokio::spawn(async move {
+                while let Ok((sock, _)) = en1_listener.accept().await {
+                    let sw = Arc::clone(&switched_en1);
+                    tokio::spawn(async move {
+                        let (rh, _wh) = sock.into_split();
+                        let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                        if let Some(Ok(_req)) = reader.next().await {
+                            sw.store(true, Ordering::SeqCst);
+                        }
+                        std::future::pending::<()>().await;
+                    });
+                }
+            });
+
+            // EN2: healthy successor for Epoch 2.
+            let en2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let en2_addr = en2_listener.local_addr().unwrap().to_string();
+            let tok_srv = Arc::clone(&en2_seen_token);
+            let seq_srv = Arc::clone(&en2_seen_seq);
+            let en2_srv = tokio::spawn(async move {
+                while let Ok((sock, _)) = en2_listener.accept().await {
+                    let tok_srv = Arc::clone(&tok_srv);
+                    let seq_srv = Arc::clone(&seq_srv);
+                    tokio::spawn(async move {
+                        let (rh, wh) = sock.into_split();
+                        let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                        let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                        while let Some(Ok(req)) = reader.next().await {
+                            tok_srv.store(req.writer_token(), Ordering::SeqCst);
+                            let resp = match req.variable_header {
+                                VariableHeader::Append {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    offset_span,
+                                    sequence,
+                                    ..
+                                } => {
+                                    *seq_srv.lock() = sequence;
+                                    Frame::new(
+                                        VariableHeader::AppendAck {
+                                            request_id,
+                                            stream_id,
+                                            epoch,
+                                            extent_id: ExtentId(2),
+                                            offset: Offset(10),
+                                            offset_span,
+                                            timestamp_ms: 500,
+                                            trim_offset: 0,
+                                        },
+                                        None,
+                                    )
+                                }
+                                VariableHeader::AppendBatch {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    entry_count,
+                                    sequences,
+                                    ..
+                                } => {
+                                    if let Some(first) = sequences.first().copied() {
+                                        *seq_srv.lock() = first;
+                                    }
+                                    Frame::new(
+                                        VariableHeader::AppendBatchAck {
+                                            request_id,
+                                            stream_id,
+                                            epoch,
+                                            extent_id: ExtentId(2),
+                                            base_offset: Offset(10),
+                                            entry_count,
+                                            offset_span: entry_count,
+                                            timestamp_ms: 500,
+                                            timestamp_type:
+                                                common::types::TimestampType::LogAppendTime,
+                                            trim_offset: 0,
+                                        },
+                                        None,
+                                    )
+                                }
+                                _ => break,
+                            };
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            // SM: publishes EN1 (Epoch 1) initially, then EN2 (Epoch 2) once EN1 stalls.
+            let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let sm_addr = sm_listener.local_addr().unwrap().to_string();
+            let sw_sm = Arc::clone(&switched);
+            let seals_sm = Arc::clone(&sm_seals);
+            let en1_sm = en1_addr.clone();
+            let en2_sm = en2_addr.clone();
+            let sm_srv = tokio::spawn(async move {
+                while let Ok((sock, _)) = sm_listener.accept().await {
+                    let sw = Arc::clone(&sw_sm);
+                    let seals = Arc::clone(&seals_sm);
+                    let a1 = en1_sm.clone();
+                    let a2 = en2_sm.clone();
+                    tokio::spawn(async move {
+                        let (rh, wh) = sock.into_split();
+                        let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                        let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                        while let Some(Ok(req)) = reader.next().await {
+                            let resp = match req.variable_header {
+                                VariableHeader::DescribeStream {
+                                    request_id,
+                                    stream_id,
+                                    ..
+                                } => {
+                                    let (ep, eid, addr) = if sw.load(Ordering::SeqCst) {
+                                        (Epoch(2), 2, a2.clone())
+                                    } else {
+                                        (Epoch(1), 1, a1.clone())
+                                    };
+                                    Frame::new(
+                                        VariableHeader::DescribeStreamResp {
+                                            request_id,
+                                            stream_id,
+                                            extents: vec![ExtentInfo {
+                                                extent_id: eid,
+                                                start_offset: 0,
+                                                end_offset: 10,
+                                                state: ExtentState::Mutable,
+                                                epoch: ep,
+                                                replicas: vec![ReplicaDetail {
+                                                    node_addr: addr,
+                                                    role: 0,
+                                                    is_alive: true,
+                                                }],
+                                                s3_key: None,
+                                                first_timestamp_ms: 0,
+                                                max_timestamp_ms: 0,
+                                            }],
+                                        },
+                                        None,
+                                    )
+                                }
+                                VariableHeader::SealStreamManagerRequest { .. } => {
+                                    seals.fetch_add(1, Ordering::SeqCst);
+                                    break;
+                                }
+                                _ => break,
+                            };
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+
+            let client = crate::ClusterClient::new(vec![sm_addr])
+                .with_request_timeout(Duration::from_millis(60));
+            if !cold_start {
+                let _ = client.describe_stream(StreamId(3), 1).await.unwrap();
+            }
+
+            match path_kind {
+                0 => {
+                    let res = client
+                        .append_entry(StreamId(3), Bytes::from_static(b"v"), 1, 100)
+                        .await
+                        .expect("append_entry must recover after EN1 timeout");
+                    assert_eq!(res.epoch, Epoch(2));
+                }
+                1 => {
+                    let res = client
+                        .append_batch(
+                            StreamId(3),
+                            &[Bytes::from_static(b"a"), Bytes::from_static(b"b")],
+                        )
+                        .await
+                        .expect("append_batch must recover after EN1 timeout");
+                    assert_eq!(res.epoch, Epoch(2));
+                }
+                _ => {
+                    let seq = EntrySequence {
+                        producer_id: 9,
+                        producer_epoch: 1,
+                        base_sequence: 4,
+                    };
+                    let entries = [crate::AppendEntryInput {
+                        payload: Bytes::from_static(b"wal"),
+                        offset_span: 1,
+                        timestamp_ms: 100,
+                        sequence: Some(seq),
+                    }];
+                    let (enq_tx, enq_rx) = tokio::sync::oneshot::channel();
+                    let res = client
+                        .append_entries_with_writer_token(StreamId(3), &entries, 42, Some(enq_tx))
+                        .await
+                        .expect("append_entries_with_writer_token must recover after EN1 timeout");
+                    assert_eq!(res.epoch, Epoch(2));
+                    assert!(
+                        enq_rx.await.is_ok(),
+                        "on_enqueued notification must fire on dispatch"
+                    );
+                    assert_eq!(en2_seen_token.load(Ordering::SeqCst), 42);
+                    assert_eq!(*en2_seen_seq.lock(), seq);
+                }
+            }
+
+            assert_eq!(
+                sm_seals.load(Ordering::SeqCst),
+                0,
+                "cold={cold_start} path={path_kind}: must use SM successor without spurious seal"
+            );
+
+            sm_srv.abort();
+            en1_srv.abort();
+            en2_srv.abort();
+        }
+    }
+}
+
+/// Finding #2 regression: cached `lookup_timestamp` must drop the `routes` lock
+/// before EN I/O so `NotPrimary`/`EpochStale` never deadlocks on its own guard,
+/// other streams can access `routes` concurrently, and a newer route installed
+/// concurrently is not evicted.
+#[tokio::test]
+async fn cached_lookup_timestamp_does_not_deadlock_and_preserves_newer_route() {
+    use common::types::{ErrorCode, Offset};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    for err_code in [ErrorCode::NotPrimary, ErrorCode::EpochStale] {
+        let (en_entered_tx, en_entered_rx) = tokio::sync::oneshot::channel();
+        let (en_release_tx, en_release_rx) = tokio::sync::oneshot::channel();
+        let en_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let en_addr = en_listener.local_addr().unwrap().to_string();
+        let en_srv = tokio::spawn(async move {
+            let (sock, _) = en_listener.accept().await.unwrap();
+            let (rh, wh) = sock.into_split();
+            let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+            let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+            if let Some(Ok(req)) = reader.next().await {
+                let _ = en_entered_tx.send(());
+                let _ = en_release_rx.await;
+                let resp = Frame::error_from_request(&req, err_code, "stale primary", ExtentId(0));
+                let _ = writer.send(resp).await;
+            }
+        });
+
+        let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sm_addr = sm_listener.local_addr().unwrap().to_string();
+        let sm_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = sm_listener.accept().await {
+                tokio::spawn(async move {
+                    let (rh, wh) = sock.into_split();
+                    let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                    let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                    while let Some(Ok(req)) = reader.next().await {
+                        if let VariableHeader::SeekTimestamp {
+                            request_id,
+                            stream_id,
+                            timestamp_ms,
+                        } = req.variable_header
+                        {
+                            let resp = Frame::new(
+                                VariableHeader::SeekTimestampResp {
+                                    request_id,
+                                    stream_id,
+                                    timestamp_ms,
+                                    trim_offset: 0,
+                                    exact_match: Some((Offset(77), Some(5000))),
+                                    extents: Vec::new(),
+                                },
+                                None,
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = Arc::new(
+            crate::ClusterClient::new(vec![sm_addr])
+                .with_request_timeout(Duration::from_millis(500)),
+        );
+        client.routes.lock().await.insert(
+            StreamId(10),
+            crate::cluster::StreamRoute {
+                epoch: Epoch(1),
+                primary_addr: en_addr,
+            },
+        );
+
+        let c_task = Arc::clone(&client);
+        let lookup = tokio::spawn(async move { c_task.lookup_timestamp(StreamId(10), 5000).await });
+
+        // Wait until EN RPC is actively in flight, then prove `routes` is NOT held:
+        // another stream can access it and a concurrent refresh of StreamId(10) to
+        // Epoch(2) succeeds and is preserved when EN1's stale error lands.
+        en_entered_rx.await.unwrap();
+        let refreshed_route = crate::cluster::StreamRoute {
+            epoch: Epoch(2),
+            primary_addr: "127.0.0.1:29999".to_string(),
+        };
+        {
+            let mut routes = tokio::time::timeout(Duration::from_millis(100), client.routes.lock())
+                .await
+                .expect("routes lock must not be held across EN RPC");
+            routes.insert(
+                StreamId(11),
+                crate::cluster::StreamRoute {
+                    epoch: Epoch(1),
+                    primary_addr: "127.0.0.1:29998".to_string(),
+                },
+            );
+            routes.insert(StreamId(10), refreshed_route.clone());
+        }
+
+        let _ = en_release_tx.send(());
+        let res = tokio::time::timeout(Duration::from_secs(1), lookup)
+            .await
+            .expect("cached lookup_timestamp must not deadlock")
+            .unwrap()
+            .expect("SM fallback must succeed");
+        assert_eq!(res.offset, Offset(77));
+        assert_eq!(res.matched_timestamp_ms, Some(5000));
+
+        let cached_after = client
+            .routes
+            .lock()
+            .await
+            .get(&StreamId(10))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            (cached_after.epoch, cached_after.primary_addr),
+            (refreshed_route.epoch, refreshed_route.primary_addr),
+            "stale eviction must not discard a newer concurrent route refresh"
+        );
+
+        en_srv.abort();
+        sm_srv.abort();
+    }
+}
+
+/// Finding #3 regression: SM session publication and eviction update `(client, next_idx)`
+/// atomically under one mutex so immediate eviction rotates to the next peer and a
+/// stale eviction cannot remove a newer session.
+#[tokio::test]
+async fn sm_session_publication_and_eviction_rotate_atomically() {
+    use tokio::net::TcpListener;
+
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap().to_string();
+    let s1 = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = l1.accept().await {
+            held.push(sock);
+        }
+    });
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap().to_string();
+    let (l2_accepted_tx, l2_accepted_rx) = tokio::sync::oneshot::channel();
+    let s2 = tokio::spawn(async move {
+        if let Ok((sock, _)) = l2.accept().await {
+            let _ = l2_accepted_tx.send(());
+            let _hold = sock;
+            std::future::pending::<()>().await;
+        }
+    });
+
+    let client = crate::ClusterClient::new(vec![a1.clone(), a2]);
+    let c0 = std::sync::Arc::new(
+        StreamClient::connect(&a1, Duration::from_secs(1), Duration::from_secs(1))
+            .await
+            .unwrap(),
+    );
+    client.publish_sm_client_for_test(std::sync::Arc::clone(&c0), 0);
+    assert_eq!(client.sm_next_idx_for_test(), 0);
+
+    // Immediate eviction rotates atomically to peer 1.
+    client.invalidate_sm_client_if(&c0);
+    assert_eq!(client.sm_next_idx_for_test(), 1);
+
+    // Next acquisition targets peer 1 (`a2`), not failed peer 0 (`a1`).
+    let c1 = client.get_sm_client(None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), l2_accepted_rx)
+        .await
+        .expect("peer 2 must accept the connection")
+        .unwrap();
+    assert_eq!(client.sm_next_idx_for_test(), 1);
+
+    // Stale eviction of `c0` must not remove `c1` or alter `next_idx`.
+    client.invalidate_sm_client_if(&c0);
+    let still_c1 = client.get_sm_client(None).await.unwrap();
+    assert!(std::sync::Arc::ptr_eq(&c1, &still_c1));
+    assert_eq!(client.sm_next_idx_for_test(), 1);
+
+    s1.abort();
+    s2.abort();
+}
+
+/// Finding #4 regression: `read_single_extent` bounds rollover re-seeks and EN
+/// retry under one cumulative deadline instead of resetting the clock per iteration.
+#[tokio::test]
+async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() {
+    use common::types::{ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    // Case A: delayed successful Seeks + EN returning empty Mutable below HWM.
+    let drop_en = Arc::new(AtomicBool::new(false));
+    let en_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let en_addr = en_listener.local_addr().unwrap().to_string();
+    let drop_en_srv = Arc::clone(&drop_en);
+    let en_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = en_listener.accept().await {
+            let drop_flag = Arc::clone(&drop_en_srv);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    if let VariableHeader::Read {
+                        request_id,
+                        stream_id,
+                        ..
+                    } = req.variable_header
+                    {
+                        if drop_flag.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(35)).await;
+                            break; // Trigger EN Network error after deadline expires.
+                        }
+                        let resp = Frame::new(
+                            VariableHeader::ReadResp {
+                                request_id,
+                                stream_id,
+                                base_offset: Offset(0),
+                                entry_count: 0,
+                                extent_sealed: false,
+                                high_watermark: Offset(5),
+                                is_active_primary: true,
+                            },
+                            None,
+                        );
+                        if writer.send(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let seeks = Arc::new(AtomicUsize::new(0));
+    let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = sm_listener.local_addr().unwrap().to_string();
+    let seeks_srv = Arc::clone(&seeks);
+    let en_addr_sm = en_addr.clone();
+    let sm_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm_listener.accept().await {
+            let seeks = Arc::clone(&seeks_srv);
+            let pri = en_addr_sm.clone();
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    if let VariableHeader::Seek {
+                        request_id,
+                        stream_id,
+                        offset,
+                    } = req.variable_header
+                    {
+                        seeks.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        let resp = Frame::new(
+                            VariableHeader::SeekResp {
+                                request_id,
+                                stream_id,
+                                offset,
+                                extents: vec![ExtentInfo {
+                                    extent_id: 1,
+                                    start_offset: 0,
+                                    end_offset: 5,
+                                    state: ExtentState::Mutable,
+                                    epoch: Epoch(1),
+                                    replicas: vec![ReplicaDetail {
+                                        node_addr: pri.clone(),
+                                        role: 0,
+                                        is_alive: true,
+                                    }],
+                                    s3_key: None,
+                                    first_timestamp_ms: 0,
+                                    max_timestamp_ms: 0,
+                                }],
+                            },
+                            None,
+                        );
+                        if writer.send(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let client = crate::ClusterClient::new(vec![sm_addr.clone()])
+        .with_request_timeout(Duration::from_millis(75));
+    let t0 = std::time::Instant::now();
+    let err = client
+        .read(StreamId(1), Offset(0), 1)
+        .await
+        .expect_err("rollover retries must stop at cumulative deadline");
+    let elapsed = t0.elapsed();
+    assert!(
+        matches!(
+            err,
+            StorageError::ExtentImmutable { .. } | StorageError::Network { .. }
+        ),
+        "unexpected error: {err:?}"
+    );
+    let rollover_seeks = seeks.load(Ordering::SeqCst);
+    assert!(
+        rollover_seeks <= 3,
+        "cumulative 75ms deadline with 25ms seeks must not reset per rollover (saw {rollover_seeks} seeks in {elapsed:?})"
+    );
+    assert!(elapsed < Duration::from_millis(400));
+
+    // Case B: EN retry branch respects the same cumulative deadline and issues no
+    // second Seek once the deadline has expired.
+    drop_en.store(true, Ordering::SeqCst);
+    seeks.store(0, Ordering::SeqCst);
+    let client_b =
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(55));
+    let err_b = client_b
+        .read(StreamId(1), Offset(0), 1)
+        .await
+        .expect_err("EN failure after deadline must not trigger another seek");
+    assert!(matches!(err_b, StorageError::Network { .. }));
+    assert_eq!(
+        seeks.load(Ordering::SeqCst),
+        1,
+        "EN retry must not start a second seek after deadline expiry"
+    );
+
+    sm_srv.abort();
+    en_srv.abort();
+}
+
+/// Finding #5 regression: when initial `Seek` returns `InvalidOffset` without a
+/// cached route and the `DescribeStream` refresh exhausts transport retries,
+/// propagate the transport error instead of masking it as `InvalidOffset`, and
+/// issue no extra `Seek`.
+#[tokio::test]
+async fn read_single_extent_propagates_refresh_transport_error_not_invalid_offset() {
+    use common::types::{ErrorCode, Offset};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    let seeks = Arc::new(AtomicUsize::new(0));
+    let describes = Arc::new(AtomicUsize::new(0));
+    let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sm_addr = sm_listener.local_addr().unwrap().to_string();
+    let seeks_srv = Arc::clone(&seeks);
+    let describes_srv = Arc::clone(&describes);
+    let sm_srv = tokio::spawn(async move {
+        while let Ok((sock, _)) = sm_listener.accept().await {
+            let seeks = Arc::clone(&seeks_srv);
+            let describes = Arc::clone(&describes_srv);
+            tokio::spawn(async move {
+                let (rh, wh) = sock.into_split();
+                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                while let Some(Ok(req)) = reader.next().await {
+                    match req.variable_header {
+                        VariableHeader::Seek { .. } => {
+                            seeks.fetch_add(1, Ordering::SeqCst);
+                            let resp = Frame::error_from_request(
+                                &req,
+                                ErrorCode::InvalidOffset,
+                                "offset out of range",
+                                ExtentId(0),
+                            );
+                            if writer.send(resp).await.is_err() {
+                                break;
+                            }
+                        }
+                        VariableHeader::DescribeStream { .. } => {
+                            describes.fetch_add(1, Ordering::SeqCst);
+                            // Drop socket without replying to force transport failure.
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    let client =
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(120));
+    let err = client
+        .read(StreamId(2), Offset(0), 1)
+        .await
+        .expect_err("failed refresh must propagate transport error");
+    assert!(
+        matches!(err, StorageError::Network { .. }),
+        "expected transport Network error, got {err:?}"
+    );
+    assert_eq!(
+        seeks.load(Ordering::SeqCst),
+        1,
+        "must not issue an extra Seek after refresh failure"
+    );
+    assert!(describes.load(Ordering::SeqCst) >= 1);
+
+    sm_srv.abort();
+}
+
+/// Finding #6 regression: `seal_for_recovery` bounds both EN acquisition (slot
+/// contention / connect) and the final live-primary tail query by the remaining
+/// recovery deadline, never falling back to an SM offset estimate or issuing a
+/// second epoch seal.
+#[tokio::test]
+async fn seal_for_recovery_bounds_en_acquisition_and_primary_tail_query() {
+    use common::types::{ExtentInfo, ExtentState, Offset, ReplicaDetail};
+    use futures_util::{SinkExt, StreamExt};
+    use rpc::frame::VariableHeader;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::net::TcpListener;
+    use tokio_util::codec::{FramedRead, FramedWrite};
+
+    for stall_en_slot in [false, true] {
+        // EN2 accepts TCP and withholds QueryOffset reply.
+        let en2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let en2_addr = en2_listener.local_addr().unwrap().to_string();
+        let en2_srv = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = en2_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        let sealed = Arc::new(AtomicBool::new(false));
+        let post_seal_polls = Arc::new(AtomicUsize::new(0));
+        let sm_seals = Arc::new(AtomicUsize::new(0));
+        let sm_query_offsets = Arc::new(AtomicUsize::new(0));
+        let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sm_addr = sm_listener.local_addr().unwrap().to_string();
+        let sealed_srv = Arc::clone(&sealed);
+        let polls_srv = Arc::clone(&post_seal_polls);
+        let seals_srv = Arc::clone(&sm_seals);
+        let qo_srv = Arc::clone(&sm_query_offsets);
+        let en2_sm = en2_addr.clone();
+        let sm_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = sm_listener.accept().await {
+                let sealed = Arc::clone(&sealed_srv);
+                let polls = Arc::clone(&polls_srv);
+                let seals = Arc::clone(&seals_srv);
+                let qo = Arc::clone(&qo_srv);
+                let pri = en2_sm.clone();
+                tokio::spawn(async move {
+                    let (rh, wh) = sock.into_split();
+                    let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
+                    let mut writer = FramedWrite::new(wh, rpc::codec::FrameCodec);
+                    while let Some(Ok(req)) = reader.next().await {
+                        let resp = match req.variable_header {
+                            VariableHeader::DescribeStream {
+                                request_id,
+                                stream_id,
+                                ..
+                            } => {
+                                // Consume most of the 120ms recovery budget across
+                                // Pending polls before publishing Epoch(2) so the
+                                // remaining budget reaches EN2 (~40-50ms left).
+                                let extents = if sealed.load(Ordering::SeqCst) {
+                                    let p = polls.fetch_add(1, Ordering::SeqCst);
+                                    if p < 3 {
+                                        Vec::new()
+                                    } else {
+                                        vec![ExtentInfo {
+                                            extent_id: 2,
+                                            start_offset: 0,
+                                            end_offset: 10,
+                                            state: ExtentState::Mutable,
+                                            epoch: Epoch(2),
+                                            replicas: vec![ReplicaDetail {
+                                                node_addr: pri.clone(),
+                                                role: 0,
+                                                is_alive: true,
+                                            }],
+                                            s3_key: None,
+                                            first_timestamp_ms: 0,
+                                            max_timestamp_ms: 0,
+                                        }]
+                                    }
+                                } else {
+                                    vec![ExtentInfo {
+                                        extent_id: 1,
+                                        start_offset: 0,
+                                        end_offset: 10,
+                                        state: ExtentState::Mutable,
+                                        epoch: Epoch(1),
+                                        replicas: vec![ReplicaDetail {
+                                            node_addr: pri.clone(),
+                                            role: 0,
+                                            is_alive: true,
+                                        }],
+                                        s3_key: None,
+                                        first_timestamp_ms: 0,
+                                        max_timestamp_ms: 0,
+                                    }]
+                                };
+                                Frame::new(
+                                    VariableHeader::DescribeStreamResp {
+                                        request_id,
+                                        stream_id,
+                                        extents,
+                                    },
+                                    None,
+                                )
+                            }
+                            VariableHeader::SealStreamManagerRequest {
+                                request_id,
+                                stream_id,
+                                ..
+                            } => {
+                                seals.fetch_add(1, Ordering::SeqCst);
+                                sealed.store(true, Ordering::SeqCst);
+                                Frame::new(
+                                    VariableHeader::SealStreamManagerResp {
+                                        request_id,
+                                        stream_id,
+                                        new_epoch: Epoch(2),
+                                        offset: Offset(10),
+                                        primary_addr: Bytes::from(pri.clone()),
+                                    },
+                                    None,
+                                )
+                            }
+                            VariableHeader::QueryOffset { .. } => {
+                                qo.fetch_add(1, Ordering::SeqCst);
+                                break;
+                            }
+                            _ => break,
+                        };
+                        if writer.send(resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let client =
+            crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_secs(5));
+
+        // In slot-stall subcase, hold the per-EN slot lock to stall EN acquisition.
+        let held_slot = if stall_en_slot {
+            let slot = Arc::new(tokio::sync::Mutex::new(None));
+            client
+                .en_pool
+                .lock()
+                .await
+                .insert(en2_addr.clone(), Arc::clone(&slot));
+            Some(slot.lock_owned().await)
+        } else {
+            None
+        };
+
+        let t0 = std::time::Instant::now();
+        let err = client
+            .seal_for_recovery_with_timeout(StreamId(7), Duration::from_millis(90))
+            .await
+            .expect_err("recovery must fail boundedly when EN stalls");
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(err, StorageError::Network { .. }),
+            "stall_en_slot={stall_en_slot}: expected Network timeout, got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "stall_en_slot={stall_en_slot}: recovery exceeded 90ms budget (took {elapsed:?})"
+        );
+        assert_eq!(
+            sm_seals.load(Ordering::SeqCst),
+            1,
+            "must not issue a second epoch seal"
+        );
+        assert_eq!(
+            sm_query_offsets.load(Ordering::SeqCst),
+            0,
+            "must never fall back to an SM offset estimate"
+        );
+
+        drop(held_slot);
+        en2_srv.abort();
+        sm_srv.abort();
+    }
 }
