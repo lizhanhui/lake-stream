@@ -97,11 +97,17 @@ impl ClusterClient {
         max_entries: u32,
         max_bytes: u32,
     ) -> Result<(Vec<StreamRecord>, bool), StorageError> {
+        let sm_deadline = std::time::Instant::now() + self.request_timeout;
         let mut waited_for_ready = false;
         let mut retried_en_io = false;
         let mut rollover_delays = [1, 2, 4, 8, 16, 32, 64].into_iter();
         loop {
-            let sm_deadline = std::time::Instant::now() + self.request_timeout;
+            if std::time::Instant::now() >= sm_deadline {
+                return Err(common::errors::NetworkSnafu {
+                    message: "RPC request timeout",
+                }
+                .build());
+            }
             let extent_info = match self
                 .seek_extent_by_deadline(stream_id, offset, sm_deadline)
                 .await
@@ -134,6 +140,11 @@ impl ClusterClient {
                                 .await?
                         }
                         Err(unknown @ StorageError::UnknownStream { .. }) => return Err(unknown),
+                        Err(
+                            transport @ (StorageError::Network { .. } | StorageError::Io { .. }),
+                        ) => {
+                            return Err(transport);
+                        }
                         Err(_) => return Err(e),
                     }
                 }
@@ -152,26 +163,46 @@ impl ClusterClient {
             {
                 // Autonomous rollover can commit a successor before SM applies the seal.
                 // An empty predecessor below the stream HWM is not EOF. Re-seek through
-                // SM rather than guessing a successor and bypassing epoch/trim checks.
+                // SM within the same cumulative deadline rather than resetting the clock.
                 Ok((msgs, hwm, _, _))
                     if msgs.is_empty()
                         && offset.0 < hwm.0
                         && extent_info.state == ExtentState::Mutable =>
                 {
-                    let Some(delay) = rollover_delays.next() else {
+                    let Some(delay_ms) = rollover_delays.next() else {
                         return Err(ExtentImmutableSnafu {
                             extent_id: ExtentId(extent_info.extent_id),
                         }
                         .build());
                     };
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    let Some(rem) = sm_deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(ExtentImmutableSnafu {
+                            extent_id: ExtentId(extent_info.extent_id),
+                        }
+                        .build());
+                    };
+                    if rem.is_zero() {
+                        return Err(ExtentImmutableSnafu {
+                            extent_id: ExtentId(extent_info.extent_id),
+                        }
+                        .build());
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay_ms).min(rem)).await;
                 }
                 Ok((msgs, _, stop, _)) => return Ok((msgs, stop)),
-                Err(StorageError::Network { .. } | StorageError::Internal { .. })
+                Err(e @ (StorageError::Network { .. } | StorageError::Internal { .. }))
                     if !retried_en_io =>
                 {
                     retried_en_io = true;
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let Some(rem) = sm_deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return Err(e);
+                    };
+                    if rem.is_zero() {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(Duration::from_millis(10).min(rem)).await;
                 }
                 Err(e) => return Err(e),
             }

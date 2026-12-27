@@ -82,7 +82,7 @@ type ExtentNodeSlot = Arc<Mutex<Option<Arc<StreamClient>>>>;
 
 /// Replay policy for StreamManager transport failures in [`ClusterClient::execute_sm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SmReplayPolicy {
+pub(crate) enum SmReplayPolicy {
     /// Safe to replay across SM endpoints even if the failed attempt may have
     /// been dispatched to the server (reads, fenced epoch/token writes, idempotent ops).
     ReplayUncertain,
@@ -91,6 +91,13 @@ pub(super) enum SmReplayPolicy {
     /// enqueue timeout). On uncertain post-dispatch failure, evict the failed
     /// session and surface the error without resending the mutation.
     BeforeDispatchOnly,
+}
+
+/// Mutex-protected StreamManager session state combining the cached session and
+/// round-robin index so publication and eviction always update both atomically.
+struct SmSessionState {
+    client: Option<(Arc<StreamClient>, usize)>,
+    next_idx: usize,
 }
 
 /// Pooled, routing client for a Lake Stream cluster (Finding 25).
@@ -104,10 +111,9 @@ pub(super) enum SmReplayPolicy {
 /// - Hedged reads across live replicas for tail-latency tolerance.
 pub struct ClusterClient {
     sm_addrs: Vec<String>,
-    sm_next_idx: std::sync::atomic::AtomicUsize,
-    sm_client: parking_lot::Mutex<Option<(Arc<StreamClient>, usize)>>,
+    sm_state: parking_lot::Mutex<SmSessionState>,
     pub(crate) sm_connect_gate: Mutex<()>,
-    en_pool: Mutex<HashMap<String, ExtentNodeSlot>>,
+    pub(crate) en_pool: Mutex<HashMap<String, ExtentNodeSlot>>,
     pub(crate) routes: Mutex<HashMap<StreamId, StreamRoute>>,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -119,8 +125,10 @@ impl ClusterClient {
     pub fn new(sm_addrs: Vec<String>) -> Self {
         Self {
             sm_addrs,
-            sm_next_idx: std::sync::atomic::AtomicUsize::new(0),
-            sm_client: parking_lot::Mutex::new(None),
+            sm_state: parking_lot::Mutex::new(SmSessionState {
+                client: None,
+                next_idx: 0,
+            }),
             sm_connect_gate: Mutex::new(()),
             en_pool: Mutex::new(HashMap::new()),
             routes: Mutex::new(HashMap::new()),
@@ -165,8 +173,8 @@ impl ClusterClient {
         // Fast path: return a live cached session without contending on the
         // connect gate.
         {
-            let slot = self.sm_client.lock();
-            if let Some((existing, _)) = slot.as_ref()
+            let state = self.sm_state.lock();
+            if let Some((existing, _)) = state.client.as_ref()
                 && !existing.is_closed()
             {
                 return Ok(Arc::clone(existing));
@@ -174,7 +182,7 @@ impl ClusterClient {
         }
 
         // Serialize connects via `sm_connect_gate` so concurrent cache misses
-        // single-flight onto one TCP session, while keeping `sm_client`
+        // single-flight onto one TCP session, while keeping `sm_state`
         // non-blocking for `invalidate_sm_client_if`.
         let _gate = match deadline {
             Some(dl) => {
@@ -199,27 +207,26 @@ impl ClusterClient {
             None => self.sm_connect_gate.lock().await,
         };
 
-        {
-            let mut slot = self.sm_client.lock();
-            if let Some((existing, idx)) = slot.as_ref() {
+        let start = {
+            let mut state = self.sm_state.lock();
+            if let Some((existing, idx)) = state.client.as_ref() {
                 if !existing.is_closed() {
                     return Ok(Arc::clone(existing));
                 }
                 let next = (*idx + 1) % self.sm_addrs.len().max(1);
-                self.sm_next_idx
-                    .store(next, std::sync::atomic::Ordering::Relaxed);
-                *slot = None;
+                state.client = None;
+                state.next_idx = next;
             }
-        }
+            if self.sm_addrs.is_empty() {
+                return Err(NetworkSnafu {
+                    message: "no StreamManager addresses configured",
+                }
+                .build());
+            }
+            state.next_idx % self.sm_addrs.len()
+        };
 
-        if self.sm_addrs.is_empty() {
-            return Err(NetworkSnafu {
-                message: "no StreamManager addresses configured",
-            }
-            .build());
-        }
         let n = self.sm_addrs.len();
-        let start = self.sm_next_idx.load(std::sync::atomic::Ordering::Relaxed) % n;
         let mut last_err = None;
         for offset in 0..n {
             let idx = (start + offset) % n;
@@ -250,14 +257,16 @@ impl ClusterClient {
             match StreamClient::connect(addr, connect_timeout, self.request_timeout).await {
                 Ok(c) => {
                     let arc = Arc::new(c);
-                    *self.sm_client.lock() = Some((Arc::clone(&arc), idx));
-                    self.sm_next_idx
-                        .store(idx, std::sync::atomic::Ordering::Relaxed);
+                    // Publish session and index atomically under `sm_state` so a
+                    // concurrent fast-path eviction can never have its rotation
+                    // overwritten by this publication.
+                    let mut state = self.sm_state.lock();
+                    state.client = Some((Arc::clone(&arc), idx));
+                    state.next_idx = idx;
                     return Ok(arc);
                 }
                 Err(e) => {
-                    self.sm_next_idx
-                        .store((idx + 1) % n, std::sync::atomic::Ordering::Relaxed);
+                    self.sm_state.lock().next_idx = (idx + 1) % n;
                     last_err = Some(e);
                 }
             }
@@ -271,21 +280,32 @@ impl ClusterClient {
     }
 
     /// Invalidate the cached SM client only if it is still `failed`, advancing
-    /// `sm_next_idx` past the failed endpoint so the next attempt tries a peer.
+    /// `next_idx` past the failed endpoint in the same critical section.
     ///
     /// Uses a non-blocking mutex so invalidation never stalls behind a concurrent
     /// reconnect holding `sm_connect_gate`.
     pub(crate) fn invalidate_sm_client_if(&self, failed: &Arc<StreamClient>) {
-        let mut slot = self.sm_client.lock();
+        let mut state = self.sm_state.lock();
         let n = self.sm_addrs.len().max(1);
-        if let Some((cur, idx)) = slot.as_ref()
+        if let Some((cur, idx)) = state.client.as_ref()
             && Arc::ptr_eq(cur, failed)
         {
             let next = (*idx + 1) % n;
-            *slot = None;
-            self.sm_next_idx
-                .store(next, std::sync::atomic::Ordering::Relaxed);
+            state.client = None;
+            state.next_idx = next;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sm_next_idx_for_test(&self) -> usize {
+        self.sm_state.lock().next_idx
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_sm_client_for_test(&self, client: Arc<StreamClient>, idx: usize) {
+        let mut state = self.sm_state.lock();
+        state.client = Some((client, idx));
+        state.next_idx = idx;
     }
 
     pub(super) fn sm_retry_attempts(&self) -> usize {
@@ -302,7 +322,7 @@ impl ClusterClient {
     ///   rotates on pre-dispatch failures (connect error/timeout, closed socket,
     ///   enqueue timeout), but on uncertain post-dispatch failure evicts the
     ///   failed session and propagates the error without replaying the mutation.
-    pub(super) async fn execute_sm<T, F, Fut>(
+    pub(crate) async fn execute_sm<T, F, Fut>(
         &self,
         deadline: Instant,
         max_attempts: usize,
@@ -419,6 +439,70 @@ impl ClusterClient {
             .await
             .as_ref()
             .is_some_and(|existing| !existing.is_closed())
+    }
+
+    /// Get or create a pooled `StreamClient` for the given ExtentNode address,
+    /// bounding pool lookup, per-address slot contention, and TCP connect by `deadline`.
+    pub(super) async fn get_extent_node_client_by_deadline(
+        &self,
+        addr: &str,
+        deadline: Instant,
+    ) -> Result<Arc<StreamClient>, StorageError> {
+        let dl_tokio = tokio::time::Instant::from_std(deadline);
+        if Instant::now() >= deadline {
+            return Err(NetworkSnafu {
+                message: format!("ExtentNode connect to {addr} timed out"),
+            }
+            .build());
+        }
+        let slot = {
+            let mut pool = tokio::time::timeout_at(dl_tokio, self.en_pool.lock())
+                .await
+                .map_err(|_| {
+                    NetworkSnafu {
+                        message: format!("ExtentNode connect to {addr} timed out"),
+                    }
+                    .build()
+                })?;
+            if let Some(slot) = pool.get(addr) {
+                Arc::clone(slot)
+            } else {
+                let slot = Arc::new(Mutex::new(None));
+                pool.insert(addr.to_string(), Arc::clone(&slot));
+                slot
+            }
+        };
+        let mut guard = tokio::time::timeout_at(dl_tokio, slot.lock())
+            .await
+            .map_err(|_| {
+                NetworkSnafu {
+                    message: format!("ExtentNode connect to {addr} timed out"),
+                }
+                .build()
+            })?;
+        if let Some(existing) = guard.as_ref() {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
+            }
+            *guard = None;
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(NetworkSnafu {
+                message: format!("ExtentNode connect to {addr} timed out"),
+            }
+            .build());
+        };
+        if rem.is_zero() {
+            return Err(NetworkSnafu {
+                message: format!("ExtentNode connect to {addr} timed out"),
+            }
+            .build());
+        }
+        let connect_timeout = self.connect_timeout.min(rem);
+        let client =
+            Arc::new(StreamClient::connect(addr, connect_timeout, self.request_timeout).await?);
+        *guard = Some(Arc::clone(&client));
+        Ok(client)
     }
 
     /// Get or create a pooled `StreamClient` for the given ExtentNode address.
@@ -841,7 +925,15 @@ impl ClusterClient {
         &self,
         stream_id: StreamId,
     ) -> Result<(Epoch, Epoch, Offset), StorageError> {
-        let wait = Duration::from_secs(15);
+        self.seal_for_recovery_with_timeout(stream_id, Duration::from_secs(15))
+            .await
+    }
+
+    pub(crate) async fn seal_for_recovery_with_timeout(
+        &self,
+        stream_id: StreamId,
+        wait: Duration,
+    ) -> Result<(Epoch, Epoch, Offset), StorageError> {
         let deadline = Instant::now() + wait;
         let (_, previous, _) = self
             .wait_stream_ready_by_deadline(stream_id, deadline, wait)
@@ -866,8 +958,27 @@ impl ClusterClient {
             }
             .build());
         }
-        let owner = self.get_extent_node_client(&primary).await?;
-        let tail = owner.query_primary_offset(stream_id).await?;
+        // Bound EN acquisition and the direct primary tail query by the remaining
+        // recovery budget; fail on expiry and never substitute an SM estimate.
+        let owner = self
+            .get_extent_node_client_by_deadline(&primary, deadline)
+            .await?;
+        let Some(tail_budget) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(NetworkSnafu {
+                message: "seal_for_recovery primary offset query timed out",
+            }
+            .build());
+        };
+        if tail_budget.is_zero() {
+            return Err(NetworkSnafu {
+                message: "seal_for_recovery primary offset query timed out",
+            }
+            .build());
+        }
+        let tail = owner
+            .query_offset_classified(stream_id, true, tail_budget)
+            .await
+            .map_err(SmRpcError::into_storage_error)?;
         Ok((previous, current, tail))
     }
 

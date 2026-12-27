@@ -331,7 +331,10 @@ impl ClusterClient {
         timestamp_ms: u64,
     ) -> Result<TimestampLookupResult, StorageError> {
         // 1. Hot 1-RTT Primary fast path when route is cached.
-        if let Some(route) = self.routes.lock().await.get(&stream_id).cloned() {
+        // Clone and drop the `routes` guard BEFORE awaiting any network I/O so
+        // stale-route eviction cannot deadlock on its own guard or block other streams.
+        let cached_route = { self.routes.lock().await.get(&stream_id).cloned() };
+        if let Some(route) = cached_route {
             match self
                 .lookup_timestamp_on_en_with_reconnect(
                     &route.primary_addr,
@@ -350,7 +353,12 @@ impl ClusterClient {
                 | Err(StorageError::EpochStale { .. })
                 | Err(StorageError::UnknownStream { .. })
                 | Err(StorageError::Network { .. }) => {
-                    self.routes.lock().await.remove(&stream_id);
+                    let mut routes = self.routes.lock().await;
+                    if routes.get(&stream_id).is_some_and(|cur| {
+                        cur.epoch == route.epoch && cur.primary_addr == route.primary_addr
+                    }) {
+                        routes.remove(&stream_id);
+                    }
                 }
                 Err(e) => return Err(e),
             }
