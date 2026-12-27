@@ -23,7 +23,7 @@ use log::{info, warn};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
 use openraft::raft::ReadPolicy;
-use openraft::{Config as OpenRaftConfig, Raft, SnapshotPolicy};
+use openraft::{Config as OpenRaftConfig, LinearizerOption, Raft, SnapshotPolicy};
 use parking_lot::RwLock;
 use rocksdb::statistics::Ticker;
 use rocksdb::{DB, Options};
@@ -625,15 +625,23 @@ impl RaftMetadataBackend {
             })
     }
 
-    /// Ensure linearizable read freshness via OpenRaft caller-side `ReadPolicy::LeaseRead`
+    /// Ensure linearizable read freshness via OpenRaft caller-side lease read
     /// (`enable_local_lease_read = true`), avoiding per-read quorum network RTTs
     /// and `RaftCore` queue round-trips while the leader lease is valid, and
-    /// falling back / failing closed automatically if the lease expires or
-    /// leadership is lost.
+    /// failing closed if the lease expires or leadership is lost.
+    ///
+    /// Unlike `ReadPolicy::LeaseRead` (which falls back to `RaftCore` with a zero
+    /// wait timeout), the fallback option broadcasts a heartbeat and waits up to
+    /// one leader lease for a quorum acknowledgement. Without this, a newly
+    /// elected leader whose first quorum heartbeat has not yet been recorded
+    /// rejects linearizable reads with `QuorumNotEnough`.
     async fn ensure_linearizable_lease(&self) -> Result<(), StorageError> {
+        // Same lease-validity bound as `LeaseRead` (`max_quorum_ack_age = None`),
+        // but with a bounded wait and heartbeat on stale quorum acknowledgement.
+        let option = LinearizerOption::new(None, true);
         let linearizer = self
             .raft
-            .get_local_read_linearizer(ReadPolicy::LeaseRead)
+            .get_local_read_linearizer(option)
             .await
             .map_err(|e| {
                 InternalSnafu {
@@ -651,7 +659,7 @@ impl RaftMetadataBackend {
     }
 
     /// Execute a linearizable read on the Raft Leader using OpenRaft
-    /// caller-side `ReadPolicy::LeaseRead`, failing closed if leadership or
+    /// caller-side lease read, failing closed if leadership or
     /// lease validity is lost.
     async fn read_linearizable<F, T>(&self, f: F) -> Result<T, StorageError>
     where
