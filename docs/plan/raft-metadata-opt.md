@@ -90,13 +90,13 @@ Measured 4 KiB `fdatasync` latency on `/data/sla-run` (inter-host ping RTT is `0
     - On Raft: **1** `read_linearizable` `SnapReader` snapshot fetching `alive_nodes`, `all_node_metrics`, and `primary_counts`.
     - On MySQL: runs all 3 queries concurrently via `tokio::try_join!`.
 
-### Item 4 — OpenRaft `ReadPolicy::LeaseRead` + Caller-Side Local Lease Reads
+### Item 4 — OpenRaft Caller-Side Local Lease Reads with Bounded Quorum Fallback
 - **Files:** `components/stream-manager/src/metadata/raft/mod.rs`
 - **Changes:**
   - Enable `enable_local_lease_read: Some(true)` in `OpenRaftConfig`.
-  - Add `ensure_linearizable_lease()` using `self.raft.get_local_read_linearizer(ReadPolicy::LeaseRead).await?.await_ready(&self.raft).await?` and use it in `RaftMetadataBackend::read_linearizable()`.
-  - Keep strict `ReadPolicy::ReadIndex` (`ensure_linearizable()`) on `ping_local()`, `try_acquire_leadership()` / `renew_leadership()`, `get_cluster_drain_safety_local()`, and `router.rs` self-hint leadership verification so `/readyz` and lease-loss fencing actively verify live quorum connectivity.
-- **Safety:** OpenRaft maintains a leader lease bounded by `election_timeout_min` (`450 ms`) and guarantees followers do not vote or campaign while the leader lease is active (including after restart). If the leader loses quorum, the lease expires and `get_local_read_linearizer` falls back to RaftCore and fails closed.
+  - Add `ensure_linearizable_lease()` using `self.raft.get_local_read_linearizer(LinearizerOption::new(None, true).with_wait_timeout(leader_lease.min(request_timeout))).await?` followed by bounded `linearizer.try_await_ready(&self.raft, Some(remaining)).await` and use it in `RaftMetadataBackend::read_linearizable()`. This keeps the zero-RTT caller-side cached lease path while letting `RaftCore` broadcast an on-demand heartbeat and wait up to `min(leader_lease, request_timeout)` when the cached lease is missing or stale (e.g., immediately after leader election).
+  - Keep strict `ReadPolicy::ReadIndex` (`ensure_linearizable()`, also bounded by `request_timeout` on both quorum wait and `try_await_ready`) on `ping_local()`, `try_acquire_leadership()` / `renew_leadership()`, `get_cluster_drain_safety_local()`, and `router.rs` self-hint leadership verification so `/readyz` and lease-loss fencing actively verify live quorum connectivity.
+- **Safety:** OpenRaft maintains a leader lease bounded by `election_timeout_max` and guarantees followers do not vote or campaign while the leader lease is active (including after restart). If the leader loses quorum, the lease expires and `get_local_read_linearizer` falls back to RaftCore and fails closed within `min(leader_lease, request_timeout)`.
 
 ### Item 5 — Compact Binary Encoding for `CF_RAFT_LOGS`
 - **Files:** `components/stream-manager/src/metadata/raft/log_store.rs`

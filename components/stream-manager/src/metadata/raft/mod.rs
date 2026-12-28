@@ -23,6 +23,7 @@ use log::{info, warn};
 use openraft::async_runtime::WatchReceiver;
 use openraft::errors::{ClientWriteError, RaftError};
 use openraft::raft::ReadPolicy;
+use openraft::raft::linearizable_read::Linearizer;
 use openraft::{Config as OpenRaftConfig, LinearizerOption, Raft, SnapshotPolicy};
 use parking_lot::RwLock;
 use rocksdb::statistics::Ticker;
@@ -68,6 +69,7 @@ pub struct RaftMetadataBackend {
     last_stamped_ms: Arc<AtomicU64>,
     peer_client: PeerClientPool,
     request_timeout: Duration,
+    leader_lease: Duration,
     snapshot_dir: PathBuf,
 }
 
@@ -187,6 +189,7 @@ impl RaftMetadataBackend {
             .build()
         })?);
 
+        let leader_lease = Duration::from_millis(raft_cfg.election_timeout_max);
         let network = SmRaftNetworkFactory::new(peer_client.clone());
         let raft_node = Raft::new(
             raft.raft_node_id,
@@ -214,6 +217,7 @@ impl RaftMetadataBackend {
             last_stamped_ms: Arc::new(AtomicU64::new(persisted_ms)),
             peer_client,
             request_timeout: Duration::from_millis(config.request_timeout_ms.max(500)),
+            leader_lease,
             snapshot_dir,
         }))
     }
@@ -608,21 +612,50 @@ impl RaftMetadataBackend {
         })?
     }
 
+    async fn await_linearizer_ready(
+        &self,
+        linearizer: Linearizer<types::SmRaftTypeConfig>,
+        deadline: std::time::Instant,
+        label: &str,
+    ) -> Result<(), StorageError> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match linearizer
+            .try_await_ready(&self.raft, Some(remaining))
+            .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(state)) => InternalSnafu {
+                message: format!(
+                    "{label} apply wait timed out after {:?} (applied={:?}, read_log_id={:?})",
+                    self.request_timeout,
+                    state.applied(),
+                    state.read_log_id()
+                ),
+            }
+            .fail(),
+            Err(e) => InternalSnafu {
+                message: format!("{label} apply wait failed: {e}"),
+            }
+            .fail(),
+        }
+    }
+
     /// Ensure linearizable read freshness via OpenRaft `ReadPolicy::ReadIndex`
     /// (fresh quorum heartbeat round-trip) when running on the Leader.
     /// Used by `/readyz`, leadership renewal, drain-safety, and router self-hint
     /// checks that explicitly verify live quorum reachability.
     pub async fn ensure_linearizable(&self) -> Result<(), StorageError> {
-        self.raft
-            .ensure_linearizable(ReadPolicy::ReadIndex)
+        let deadline = std::time::Instant::now() + self.request_timeout;
+        let option = LinearizerOption::from(ReadPolicy::ReadIndex)
+            .with_wait_timeout(self.leader_lease.min(self.request_timeout));
+        let linearizer = self.raft.get_read_linearizer(option).await.map_err(|e| {
+            InternalSnafu {
+                message: format!("Raft ensure_linearizable failed: {e}"),
+            }
+            .build()
+        })?;
+        self.await_linearizer_ready(linearizer, deadline, "Raft ensure_linearizable")
             .await
-            .map(|_| ())
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("Raft ensure_linearizable failed: {e}"),
-                }
-                .build()
-            })
     }
 
     /// Ensure linearizable read freshness via OpenRaft caller-side lease read
@@ -632,13 +665,18 @@ impl RaftMetadataBackend {
     ///
     /// Unlike `ReadPolicy::LeaseRead` (which falls back to `RaftCore` with a zero
     /// wait timeout), the fallback option broadcasts a heartbeat and waits up to
-    /// one leader lease for a quorum acknowledgement. Without this, a newly
-    /// elected leader whose first quorum heartbeat has not yet been recorded
-    /// rejects linearizable reads with `QuorumNotEnough`.
+    /// `min(leader_lease, request_timeout)` for a quorum acknowledgement, then
+    /// bounds state-machine apply wait to the remaining `request_timeout` budget.
+    /// Without this, a newly elected leader whose first quorum heartbeat has not
+    /// yet been recorded rejects linearizable reads with `QuorumNotEnough`, and a
+    /// post-heartbeat quorum loss before `noop_log_id` commits could block
+    /// `await_ready` indefinitely.
     async fn ensure_linearizable_lease(&self) -> Result<(), StorageError> {
+        let deadline = std::time::Instant::now() + self.request_timeout;
         // Same lease-validity bound as `LeaseRead` (`max_quorum_ack_age = None`),
-        // but with a bounded wait and heartbeat on stale quorum acknowledgement.
-        let option = LinearizerOption::new(None, true);
+        // with a bounded wait and heartbeat on stale quorum acknowledgement.
+        let option = LinearizerOption::new(None, true)
+            .with_wait_timeout(self.leader_lease.min(self.request_timeout));
         let linearizer = self
             .raft
             .get_local_read_linearizer(option)
@@ -649,13 +687,8 @@ impl RaftMetadataBackend {
                 }
                 .build()
             })?;
-        linearizer.await_ready(&self.raft).await.map_err(|e| {
-            InternalSnafu {
-                message: format!("Raft lease read apply wait failed: {e}"),
-            }
-            .build()
-        })?;
-        Ok(())
+        self.await_linearizer_ready(linearizer, deadline, "Raft lease read")
+            .await
     }
 
     /// Execute a linearizable read on the Raft Leader using OpenRaft
@@ -783,11 +816,7 @@ impl RaftMetadataBackend {
         if !self.is_local_leader() {
             return Ok(false);
         }
-        Ok(self
-            .raft
-            .ensure_linearizable(ReadPolicy::ReadIndex)
-            .await
-            .is_ok())
+        Ok(self.ensure_linearizable().await.is_ok())
     }
 
     pub async fn renew_leadership(&self) -> Result<bool, StorageError> {
@@ -1965,5 +1994,182 @@ mod tests {
 
         let _ = t1.await;
         let _ = t2.await;
+    }
+
+    /// Deterministic regression for `4c6386a8`: when a Raft Leader has live
+    /// quorum but no fresh quorum acknowledgement (e.g., immediately after
+    /// leader election before the first heartbeat ack, or after lease expiry
+    /// with periodic heartbeats suppressed), `ReadPolicy::LeaseRead` fails
+    /// immediately with `QuorumNotEnough`, whereas `ensure_linearizable_lease`
+    /// broadcasts an on-demand fallback heartbeat, recovers, and still fails
+    /// closed within `min(leader_lease, request_timeout)` once quorum is lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lease_read_fallback_recovers_stale_quorum_ack_and_fails_closed_boundedly() {
+        use common::config::{
+            MetadataBackendKind, RaftConfig, RaftPeerConfig, StreamManagerConfig,
+        };
+        use common::types::{ExtentPolicy, StorageClass, TimestampType};
+        use openraft::errors::{LinearizableReadError, RaftError};
+        use openraft::raft::ReadPolicy;
+        use tempfile::TempDir;
+
+        use crate::{StreamManager, StreamManagerListeners};
+
+        let dirs = [
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+            TempDir::new().unwrap(),
+        ];
+        let mut rpc_listeners = Vec::new();
+        let mut peer_listeners = Vec::new();
+        let mut peers = Vec::new();
+        for node_id in 1..=3u64 {
+            let rpc_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let peer_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rpc_port = rpc_l.local_addr().unwrap().port();
+            let peer_port = peer_l.local_addr().unwrap().port();
+            peers.push(RaftPeerConfig {
+                node_id,
+                raft_addr: format!("127.0.0.1:{peer_port}"),
+                rpc_addr: format!("127.0.0.1:{rpc_port}"),
+            });
+            rpc_listeners.push((rpc_port, rpc_l));
+            peer_listeners.push((peer_port, peer_l));
+        }
+
+        let election_max_ms = 200u64;
+        let request_timeout_ms = 500u64;
+        let mut sms = Vec::new();
+        for (i, dir) in dirs.iter().enumerate() {
+            let node_id = (i + 1) as u64;
+            let (rpc_port, rpc_l) = rpc_listeners.remove(0);
+            let (peer_port, peer_l) = peer_listeners.remove(0);
+            let cfg = StreamManagerConfig {
+                bind_ip: "127.0.0.1".into(),
+                port: rpc_port,
+                advertise_ip: "127.0.0.1".into(),
+                metadata_backend: MetadataBackendKind::Raft,
+                request_timeout_ms,
+                controller_interval_ms: 5_000,
+                raft: RaftConfig {
+                    raft_node_id: node_id,
+                    raft_port: peer_port,
+                    raft_data_dir: dir.path().to_string_lossy().to_string(),
+                    raft_peers: peers.clone(),
+                    raft_heartbeat_interval_ms: 50,
+                    raft_election_timeout_min_ms: 120,
+                    raft_election_timeout_max_ms: election_max_ms,
+                    raft_snapshot_logs_threshold: 100,
+                },
+                ..StreamManagerConfig::default()
+            };
+            let sm = StreamManager::start_with_listeners(
+                cfg,
+                StreamManagerListeners {
+                    rpc: Some(rpc_l),
+                    peer: Some(peer_l),
+                    health: None,
+                },
+            )
+            .await;
+            sms.push(sm);
+        }
+
+        // Wait for a Raft leader to be elected.
+        let elect_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let leader_idx = loop {
+            if let Some(idx) = sms.iter().position(|sm| {
+                sm.metadata_store()
+                    .raft_backend()
+                    .unwrap()
+                    .is_local_leader()
+            }) {
+                break idx;
+            }
+            assert!(
+                tokio::time::Instant::now() < elect_deadline,
+                "timed out waiting for 3-node Raft leader election"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let leader_sm = sms.remove(leader_idx);
+        let leader_raft = leader_sm.metadata_store().raft_backend().unwrap();
+
+        // Persist a stream so we can verify real linearizable reads.
+        let (sid, _) = leader_raft
+            .create_stream(
+                "lease-fallback-stream",
+                1,
+                StorageClass::Memory,
+                TimestampType::LogAppendTime,
+                ExtentPolicy::default(),
+                0,
+            )
+            .await
+            .expect("create_stream on Raft leader");
+
+        // Disable automatic elections on followers and periodic heartbeats on
+        // the leader, then let `leader_lease` (`election_timeout_max = 200ms`)
+        // expire while keeping both followers alive and reachable.
+        for follower in &sms {
+            follower
+                .metadata_store()
+                .raft_backend()
+                .unwrap()
+                .raft()
+                .runtime_config()
+                .elect(false);
+        }
+        leader_raft.raft().runtime_config().heartbeat(false);
+        tokio::time::sleep(Duration::from_millis(election_max_ms + 60)).await;
+
+        // 1. Confirm the stale-quorum-ack condition deterministically fails
+        //    under `ReadPolicy::LeaseRead` with `QuorumNotEnough`.
+        let legacy_err = leader_raft
+            .raft()
+            .get_local_read_linearizer(ReadPolicy::LeaseRead)
+            .await
+            .expect_err("ReadPolicy::LeaseRead must fail with QuorumNotEnough on stale lease");
+        assert!(
+            matches!(
+                legacy_err,
+                RaftError::APIError(LinearizableReadError::QuorumNotEnough(_))
+            ),
+            "expected QuorumNotEnough from ReadPolicy::LeaseRead, got: {legacy_err:?}"
+        );
+
+        // 2. Confirm `ensure_linearizable_lease` broadcasts an on-demand
+        //    fallback heartbeat, obtains a quorum ack, and serves the read.
+        let row = leader_raft
+            .get_stream(sid)
+            .await
+            .expect("ensure_linearizable_lease must recover via fallback heartbeat")
+            .expect("stream must exist");
+        assert_eq!(row.stream_name, "lease-fallback-stream");
+
+        // 3. Stop both followers (quorum lost), let the refreshed lease expire,
+        //    and verify linearizable lease read fails closed boundedly.
+        for follower in sms {
+            follower.stop().await;
+        }
+        tokio::time::sleep(Duration::from_millis(election_max_ms + 60)).await;
+
+        let t0 = std::time::Instant::now();
+        let err = leader_raft
+            .get_stream(sid)
+            .await
+            .expect_err("isolated leader without quorum must fail closed");
+        let elapsed = t0.elapsed();
+        assert!(
+            err.to_string().contains("Raft lease read failed"),
+            "unexpected error on quorum loss: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(request_timeout_ms + 500),
+            "quorum-loss lease read must fail boundedly, took {elapsed:?}"
+        );
+
+        leader_sm.stop().await;
     }
 }
