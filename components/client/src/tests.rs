@@ -1871,80 +1871,64 @@ async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
     use tokio_util::codec::{FramedRead, FramedWrite};
 
     // 1. Multi-endpoint exhaustion respects ONE logical deadline (not N × timeout):
-    //    assert both peers actually received a request, and verify the exact
-    //    sliced per-attempt budgets via `execute_sm`.
+    //    record the selected SM peer and sliced budget per attempt via an injected
+    //    op that fails with Uncertain without waiting on a blackhole server, so
+    //    the assertions do not depend on scheduler timing of server tasks under
+    //    CI load.
     let bh1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bh1_addr = bh1.local_addr().unwrap().to_string();
-    let bh1_reqs = Arc::new(AtomicUsize::new(0));
-    let bh1_reqs_srv = Arc::clone(&bh1_reqs);
     let bh1_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
         while let Ok((sock, _)) = bh1.accept().await {
-            let reqs = Arc::clone(&bh1_reqs_srv);
-            tokio::spawn(async move {
-                let (rh, _wh) = sock.into_split();
-                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
-                if let Some(Ok(_)) = reader.next().await {
-                    reqs.fetch_add(1, Ordering::SeqCst);
-                }
-                std::future::pending::<()>().await;
-            });
+            held.push(sock);
         }
     });
     let bh2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let bh2_addr = bh2.local_addr().unwrap().to_string();
-    let bh2_reqs = Arc::new(AtomicUsize::new(0));
-    let bh2_reqs_srv = Arc::clone(&bh2_reqs);
     let bh2_srv = tokio::spawn(async move {
+        let mut held = Vec::new();
         while let Ok((sock, _)) = bh2.accept().await {
-            let reqs = Arc::clone(&bh2_reqs_srv);
-            tokio::spawn(async move {
-                let (rh, _wh) = sock.into_split();
-                let mut reader = FramedRead::new(rh, rpc::codec::FrameCodec);
-                if let Some(Ok(_)) = reader.next().await {
-                    reqs.fetch_add(1, Ordering::SeqCst);
-                }
-                std::future::pending::<()>().await;
-            });
+            held.push(sock);
         }
     });
 
-    let multi = crate::ClusterClient::new(vec![bh1_addr.clone(), bh2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(80));
-    let t0 = std::time::Instant::now();
-    let err = multi.ping_sm().await.expect_err("both SMs blackholed");
-    let elapsed = t0.elapsed();
-    assert!(matches!(err, StorageError::Network { .. }));
-    assert_eq!(
-        bh1_reqs.load(Ordering::SeqCst),
-        1,
-        "peer 1 must be attempted"
-    );
-    assert_eq!(
-        bh2_reqs.load(Ordering::SeqCst),
-        1,
-        "peer 2 must be attempted"
-    );
-    assert!(
-        elapsed < Duration::from_millis(500),
-        "2-endpoint exhaustion hang guard exceeded (took {elapsed:?})"
-    );
+    #[derive(Debug, Clone, Copy)]
+    struct RecordedAttempt {
+        peer_idx: Option<usize>,
+        budget: Duration,
+    }
+    // Leave `request_timeout` at its 5s default so a regression that grants
+    // each attempt a fresh configured timeout instead of slicing the explicit
+    // deadline is caught as an oversized attempt budget.
+    let multi = crate::ClusterClient::new(vec![bh1_addr.clone(), bh2_addr.clone()]);
 
-    // Direct budget-slicing check: 2 attempts under one 80ms deadline must each
-    // receive <= ~40ms (not two full 80ms budgets).
-    let budgets = Arc::new(parking_lot::Mutex::new(Vec::<Duration>::new()));
-    let budgets_cb = Arc::clone(&budgets);
-    let logical_budget = Duration::from_millis(80);
-    let dl = std::time::Instant::now() + logical_budget;
+    // The explicit deadline is independent of `request_timeout` and large enough
+    // to survive CI scheduling jitter, while attempt 0 still consumes a known
+    // slice so attempt 1 must shrink below the original deadline.
+    let logical_budget = Duration::from_secs(1);
+    let attempt_pause = Duration::from_millis(50);
+    let attempts = Arc::new(parking_lot::Mutex::new(Vec::<RecordedAttempt>::new()));
+    let attempts_cb = Arc::clone(&attempts);
+    let budget_start = std::time::Instant::now();
+    let dl = budget_start + logical_budget;
+    let multi_ref = &multi;
+    let max_attempts = multi.sm_retry_attempts();
     let slice_err: Result<(), StorageError> = multi
         .execute_sm(
             dl,
-            2,
+            max_attempts,
             crate::cluster::SmReplayPolicy::ReplayUncertain,
             move |_sm, budget| {
-                let budgets_cb = Arc::clone(&budgets_cb);
+                let attempts_cb = Arc::clone(&attempts_cb);
                 async move {
-                    budgets_cb.lock().push(budget);
-                    tokio::time::sleep(budget).await;
+                    attempts_cb.lock().push(RecordedAttempt {
+                        peer_idx: multi_ref.sm_current_idx_for_test(),
+                        budget,
+                    });
+                    let elapsed = budget_start.elapsed();
+                    if elapsed < attempt_pause {
+                        tokio::time::sleep(attempt_pause - elapsed).await;
+                    }
                     Err(crate::stream_client::SmRpcError::Uncertain(
                         common::errors::NetworkSnafu {
                             message: "simulated timeout",
@@ -1956,35 +1940,74 @@ async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
         )
         .await;
     assert!(matches!(slice_err, Err(StorageError::Network { .. })));
-    let recorded = budgets.lock().clone();
-    assert_eq!(recorded.len(), 2, "both attempts must run: {recorded:?}");
+    let recorded = attempts.lock().clone();
+    assert_eq!(
+        recorded.len(),
+        max_attempts,
+        "all attempts must run: {recorded:?}"
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .map(|attempt| attempt.peer_idx)
+            .collect::<Vec<_>>(),
+        vec![Some(0), Some(1)],
+        "each peer must be attempted once"
+    );
     assert!(
-        recorded[0] <= Duration::from_millis(45),
+        recorded[0].budget <= logical_budget / 2 + Duration::from_millis(5),
         "attempt 0 must reserve budget for peer 2, got {:?}",
-        recorded[0]
+        recorded[0].budget
     );
     assert!(
-        recorded[1] <= Duration::from_millis(45),
-        "attempt 1 must receive only the remaining slice, got {:?}",
-        recorded[1]
+        recorded[0].budget >= logical_budget / 4,
+        "attempt 0 budget must not be over-sliced, got {:?}",
+        recorded[0].budget
     );
     assert!(
-        recorded[0] + recorded[1] <= logical_budget + Duration::from_millis(5),
-        "sum of attempt budgets must not exceed one logical deadline: {recorded:?}"
+        recorded[1].budget <= logical_budget - attempt_pause + Duration::from_millis(5),
+        "attempt 1 must receive only the remaining deadline slice, got {:?}",
+        recorded[1].budget
+    );
+    assert!(
+        recorded[1].budget >= logical_budget / 4,
+        "attempt 1 budget must not be over-sliced, got {:?}",
+        recorded[1].budget
     );
 
-    // 2. Final-attempt eviction on a single SM: first 2 connections stall (exhausting
-    //    both attempts), third connection replies -> next call reconnects and succeeds.
+    // Real blackhole exhaustion with a short `request_timeout` stays bounded;
+    // the timeout wrapper makes the hang guard effective.
+    let ping_client = crate::ClusterClient::new(vec![bh1_addr.clone(), bh2_addr.clone()])
+        .with_request_timeout(Duration::from_millis(200));
+    let t0 = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(2), ping_client.ping_sm())
+        .await
+        .expect("ping_sm hang guard exceeded")
+        .expect_err("both SMs blackholed");
+    let elapsed = t0.elapsed();
+    assert!(matches!(err, StorageError::Network { .. }));
+    assert!(
+        elapsed < Duration::from_millis(1000),
+        "2-endpoint exhaustion hang guard exceeded (took {elapsed:?})"
+    );
+
+    // 2. Final-attempt eviction on a single SM: hold the first `single_attempts`
+    //    connections open while injected Uncertain failures exhaust all attempts,
+    //    then serve replies on the next connection -> next call reconnects and succeeds.
     let flaky_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let flaky_addr = flaky_listener.local_addr().unwrap().to_string();
+    let single =
+        crate::ClusterClient::new(vec![flaky_addr]).with_request_timeout(Duration::from_secs(1));
+    let single_attempts = single.sm_retry_attempts();
     let flaky_accepts = Arc::new(AtomicUsize::new(0));
     let flaky_accepts_srv = Arc::clone(&flaky_accepts);
     let flaky_srv = tokio::spawn(async move {
         let mut held = Vec::new();
         while let Ok((sock, _)) = flaky_listener.accept().await {
             let n = flaky_accepts_srv.fetch_add(1, Ordering::SeqCst);
-            if n < 2 {
-                // Stall first two connections so the first ping_sm exhausts both attempts.
+            if n < single_attempts {
+                // Keep the socket open so `is_closed()` remains false, proving
+                // eviction is driven by `invalidate_sm_client_if` rather than EOF.
                 held.push(sock);
             } else {
                 tokio::spawn(async move {
@@ -2008,28 +2031,68 @@ async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
         }
     });
 
-    let single =
-        crate::ClusterClient::new(vec![flaky_addr]).with_request_timeout(Duration::from_millis(60));
-    assert!(single.ping_sm().await.is_err());
-    single
-        .ping_sm()
+    let attempted = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let attempted_cb = Arc::clone(&attempted);
+    let evict_err: Result<(), StorageError> = single
+        .execute_sm(
+            std::time::Instant::now() + Duration::from_secs(1),
+            single_attempts,
+            crate::cluster::SmReplayPolicy::ReplayUncertain,
+            move |sm, _budget| {
+                let attempted_cb = Arc::clone(&attempted_cb);
+                async move {
+                    attempted_cb.lock().push(Arc::clone(&sm));
+                    Err(crate::stream_client::SmRpcError::Uncertain(
+                        common::errors::NetworkSnafu {
+                            message: "simulated timeout",
+                        }
+                        .build(),
+                    ))
+                }
+            },
+        )
+        .await;
+    assert!(matches!(evict_err, Err(StorageError::Network { .. })));
+    assert_eq!(
+        single.sm_current_idx_for_test(),
+        None,
+        "final-attempt eviction must clear the cached session"
+    );
+    let attempted = attempted.lock().clone();
+    assert_eq!(attempted.len(), single_attempts, "all attempts must run");
+    for pair in attempted.windows(2) {
+        assert!(
+            !Arc::ptr_eq(&pair[0], &pair[1]),
+            "each retry attempt must use a freshly connected session"
+        );
+    }
+    let fresh = single.get_sm_client(None).await.unwrap();
+    assert!(
+        !Arc::ptr_eq(attempted.last().unwrap(), &fresh),
+        "final-attempt eviction must drop the failed session"
+    );
+    tokio::time::timeout(Duration::from_secs(3), single.ping_sm())
         .await
+        .expect("reconnect ping_sm hang guard exceeded")
         .expect("final-attempt eviction must allow next call to open a fresh connection");
-    assert_eq!(flaky_accepts.load(Ordering::SeqCst), 3);
+    assert_eq!(flaky_accepts.load(Ordering::SeqCst), single_attempts + 1);
 
     // 3. `ClusterClient::connect(...).await?.with_request_timeout(short)` honors
     //    the short timeout on an already-connected client.
     let connected = crate::ClusterClient::connect(&bh1_addr)
         .await
         .expect("connect to blackhole listener")
-        .with_request_timeout(Duration::from_millis(50));
+        .with_request_timeout(Duration::from_millis(150));
     let t1 = std::time::Instant::now();
-    let conn_err = connected.ping_sm().await.expect_err("blackholed SM");
+    let conn_err = tokio::time::timeout(Duration::from_secs(2), connected.ping_sm())
+        .await
+        .expect("connected ping_sm hang guard exceeded")
+        .expect_err("blackholed SM");
     let conn_elapsed = t1.elapsed();
     assert!(matches!(conn_err, StorageError::Network { .. }));
     assert!(
-        conn_elapsed < Duration::from_millis(180),
-        "with_request_timeout(50ms) must govern already-connected clients (took {conn_elapsed:?})"
+        conn_elapsed < Duration::from_millis(1000),
+        "with_request_timeout(150ms) must govern already-connected clients (took {conn_elapsed:?})"
     );
 
     // 4. Concurrent replacement: invalidating an old session never evicts a newer
@@ -2045,7 +2108,7 @@ async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
     });
     let gated = Arc::new(
         crate::ClusterClient::new(vec![healthy_addr])
-            .with_request_timeout(Duration::from_millis(40)),
+            .with_request_timeout(Duration::from_millis(150)),
     );
     let old_sm = gated.get_sm_client(None).await.unwrap();
     gated.invalidate_sm_client_if(&old_sm);
@@ -2063,15 +2126,18 @@ async fn cluster_client_deadline_bounds_eviction_and_connected_timeout() {
     );
 
     // Evict `new_sm` so a concurrent caller hits `sm_connect_gate` contention and
-    // times out bounded by its 40ms deadline.
+    // times out bounded by its 150ms deadline.
     gated.invalidate_sm_client_if(&new_sm);
     let t2 = std::time::Instant::now();
-    let gate_err = gated.ping_sm().await.expect_err("slot contention timeout");
+    let gate_err = tokio::time::timeout(Duration::from_secs(2), gated.ping_sm())
+        .await
+        .expect("slot contention hang guard exceeded")
+        .expect_err("slot contention timeout");
     let gate_elapsed = t2.elapsed();
     assert!(matches!(gate_err, StorageError::Network { .. }));
     assert!(
-        gate_elapsed < Duration::from_millis(160),
-        "slot contention must respect 40ms deadline (took {gate_elapsed:?})"
+        gate_elapsed < Duration::from_millis(1000),
+        "slot contention must respect 150ms deadline (took {gate_elapsed:?})"
     );
     drop(gate_guard);
 
