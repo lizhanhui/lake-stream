@@ -1,0 +1,255 @@
+//! Background discovery and maintenance for MQTT Wills. Neither a discovery scan nor an
+//! expiry event grants permission to publish or to delete a Will.
+//!
+//! The normal controller runs one page per work state and session GC every
+//! 250 ms, and checks connected owners every second. It may be Kafka-only
+//! or redirect-only. Other serving MQTT brokers therefore also scan, staggered
+//! by broker ID, every 1 s (work and GC) and 2 s (owners). These are discovery
+//! intervals, not guarantees about backend latency or a multi-page backlog.
+//! Overlap is safe: KV Will decisions fence lifecycle transitions and KV claims fence dispatch.
+
+mod audit;
+mod gc;
+mod owners;
+mod work;
+
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+use log::warn;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{self, MissedTickBehavior};
+use uuid::Uuid;
+
+use super::{WillCoordinator, WorkState};
+use crate::store::PendingClose;
+
+const PAGE: u32 = 256;
+const TICK: Duration = Duration::from_millis(250);
+const WORKERS_PER_STATE: usize = 4;
+const ORPHAN_GRACE: Duration = Duration::from_secs(1);
+
+type CloseRequest = (PendingClose, oneshot::Sender<bool>);
+
+#[derive(Default)]
+pub(super) struct Background {
+    closes: OnceLock<mpsc::Sender<CloseRequest>>,
+    ready: Notify,
+    purge: Notify,
+    #[cfg(feature = "fault-injection")]
+    pub(super) fail_after_cleanup: std::sync::atomic::AtomicUsize,
+}
+
+/// Freeze the upper bound during a pass. A rescheduled row must not keep
+/// appearing ahead of older failures or prevent wrapping to newly due work.
+#[derive(Default)]
+struct WakePage {
+    cutoff: u64,
+    after: Option<(u64, Uuid)>,
+}
+
+#[derive(Default)]
+struct OwnerPage {
+    after: Option<(i32, u64)>,
+    sessions: Option<String>,
+}
+
+/// Tick counts at 250 ms resolution. Promotion to controller always starts
+/// an immediate pass; busy loops skip missed ticks rather than burst.
+#[derive(Clone, Copy)]
+struct Cadence {
+    primary: u32,
+    fallback: u32,
+}
+
+impl Cadence {
+    const WORK: Self = Self {
+        primary: 1,
+        fallback: 4,
+    };
+    const OWNERS: Self = Self {
+        primary: 4,
+        fallback: 8,
+    };
+    const METRICS: Self = Self {
+        primary: 40,
+        fallback: 240,
+    };
+    const AUDIT: Self = Self {
+        primary: 120,
+        fallback: 480,
+    };
+    const SESSION_AUDIT: Self = Self {
+        primary: 240,
+        fallback: 960,
+    };
+
+    fn due(self, tick: u32, controller: bool, broker_id: i32) -> bool {
+        if controller {
+            tick.is_multiple_of(self.primary)
+        } else {
+            tick % self.fallback == broker_id.unsigned_abs() % self.fallback
+        }
+    }
+}
+
+struct Schedule {
+    ticker: time::Interval,
+    cadence: Cadence,
+    tick: u32,
+    controller: bool,
+}
+
+impl Schedule {
+    fn new(cadence: Cadence) -> Self {
+        let mut ticker = time::interval(TICK);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        Self {
+            ticker,
+            cadence,
+            tick: 0,
+            controller: false,
+        }
+    }
+
+    async fn wait(&mut self, coordinator: &WillCoordinator) {
+        let registry = &coordinator.ctx.registry;
+        loop {
+            self.ticker.tick().await;
+            let controller = registry.is_controller();
+            if controller && !self.controller {
+                self.tick = 0;
+            }
+            self.controller = controller;
+            let due = self
+                .cadence
+                .due(self.tick, controller, registry.local().broker_id);
+            self.tick = self.tick.wrapping_add(1);
+            if due && registry.is_registered_alive() {
+                return;
+            }
+        }
+    }
+}
+
+fn retry_delay_ms(retries: u32, id: Uuid) -> u64 {
+    // Stable per-job jitter; even a long string of failures must leave a
+    // finite wake hint. Never move the MQTT deadline itself.
+    let base = 250_u64 << retries.min(4);
+    base + (id.as_u128() as u64 % (base / 4))
+}
+
+impl WillCoordinator {
+    fn serves_wills(&self) -> bool {
+        self.ctx.kv.is_some()
+            && self
+                .ctx
+                .config
+                .mqtt_server_reference
+                .as_deref()
+                .is_none_or(str::is_empty)
+    }
+
+    pub fn notify_purge(&self) {
+        self.background.purge.notify_one();
+    }
+
+    pub fn spawn_background(
+        self: &Arc<Self>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Vec<JoinHandle<()>> {
+        if !self.serves_wills() {
+            return Vec::new();
+        }
+        let (tx, rx) = mpsc::channel(PAGE as usize);
+        assert!(
+            self.background.closes.set(tx).is_ok(),
+            "Will workers already started"
+        );
+        let mut tasks = vec![
+            supervised(shutdown.clone(), self.clone().retry_closes(rx)),
+            supervised(shutdown.clone(), self.clone().reconcile_owners()),
+            supervised(shutdown.clone(), self.clone().expire_sessions()),
+            supervised(shutdown.clone(), self.clone().purge_generations()),
+            supervised(shutdown.clone(), self.clone().audit_wills()),
+            supervised(shutdown.clone(), self.clone().audit_sessions()),
+            supervised(shutdown.clone(), self.clone().sample_backlog()),
+        ];
+        // Independent budgets: a stalled publish must not prevent timer
+        // promotion, session GC, staging expiry or cleanup.
+        for state in [
+            WorkState::Waiting,
+            WorkState::Ready,
+            WorkState::Staging,
+            WorkState::Cleanup,
+        ] {
+            tasks.push(supervised(shutdown.clone(), self.clone().sweep_loop(state)));
+        }
+        tasks
+    }
+}
+
+/// All discovery operations are restartable; dropping a page also drops its
+/// JoinSet. The KV decision and any incomplete KV claim survive shutdown.
+fn supervised(
+    mut shutdown: watch::Receiver<bool>,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|done| *done) => {}
+            _ = task => {}
+        }
+    })
+}
+
+async fn join_worker(workers: &mut JoinSet<()>) {
+    if let Some(Err(e)) = workers.join_next().await {
+        warn!("MQTT Will worker stopped; will rescan: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serving_brokers_make_progress_without_an_mqtt_controller() {
+        // Broker 1 is Kafka-only or redirect-only; neither 2 nor 3 receives
+        // controller status, but each still gets an independent bounded turn.
+        for (cadence, period) in [(Cadence::WORK, 4), (Cadence::OWNERS, 8)] {
+            for first in 0..16 {
+                let ticks = first..first + period;
+                for id in [2, 3] {
+                    assert_eq!(
+                        ticks.clone().filter(|&t| cadence.due(t, false, id)).count(),
+                        1
+                    );
+                }
+                assert!(
+                    ticks
+                        .clone()
+                        .all(|t| !cadence.due(t, false, 2) || !cadence.due(t, false, 3))
+                );
+            }
+        }
+        assert!((0..16).all(|t| Cadence::WORK.due(t, true, 2)));
+    }
+
+    #[test]
+    fn retry_jitter_is_bounded_even_after_counter_saturation() {
+        let mut previous = 0;
+        for count in [0, 1, 2, 3, 4, 5, u32::MAX] {
+            let delay = retry_delay_ms(count, Uuid::from_u128(99));
+            assert!((250..5000).contains(&delay));
+            assert!(delay >= previous);
+            previous = delay;
+        }
+        assert_ne!(
+            retry_delay_ms(1, Uuid::from_u128(1)),
+            retry_delay_ms(1, Uuid::from_u128(2))
+        );
+    }
+}

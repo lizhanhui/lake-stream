@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::retained::MAX_WAL_FRAME_BYTES;
 use crate::store::MAX_CLIENT_ID_BYTES;
-use crate::will_store::covers_mqtt_objects;
+use crate::will::covers_mqtt_objects;
 
 mod inflight;
 mod keys;

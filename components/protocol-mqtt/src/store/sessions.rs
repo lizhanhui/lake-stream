@@ -18,7 +18,7 @@ use crate::session_store::{
     AttachedWill, CursorRecord, MAX_CLOSE_INLINE_CURSORS, PurgeMarker, SessionRoot, WillDecision,
     cursor_key, purge_marker_key, root_key, will_decision_key,
 };
-use crate::will_work::{WillWork, WorkState};
+use crate::will::{WillWork, WorkState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SocketId {

@@ -19,8 +19,7 @@ use protocol_mqtt::codec::{
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
 use protocol_mqtt::store::Qos2Stage;
-use protocol_mqtt::will_store::WillStep;
-use protocol_mqtt::will_work::WorkState;
+use protocol_mqtt::will::{WillStep, WorkState};
 use serial_test::serial;
 use tokio::net::TcpListener;
 use uuid::Uuid;

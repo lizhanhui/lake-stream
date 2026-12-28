@@ -25,8 +25,7 @@ use crate::sub_trie::LocalSubTrie;
 use crate::sys_topics::spawn_sys_topic_publisher;
 use crate::tailer::StreamTailerManager;
 use crate::transport::{WsMqttStream, build_tls_acceptor, extract_tls_peer_cn};
-use crate::will::WillCoordinator;
-use crate::will_store::WillStore;
+use crate::will::{WillCoordinator, WillStore};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 

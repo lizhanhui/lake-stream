@@ -65,7 +65,7 @@ flowchart LR
 
 Edit `V1__broker_initial_schema.sql` directly in place (development phase, no backward-compatibility constraints):
 
-- **`broker_mqtt_will`**: add `message_expiry_secs INT UNSIGNED NULL` (computing Will `expiry_at_ms` at **Will publish time** in `components/protocol-mqtt/src/will.rs` instead of `CONNECT` time, MQTT 5.0 §3.1.3.2.4) and rename `meta_blob` -> `metadata_blob` in place across `broker_mqtt_will` and `broker_mqtt_retained`.
+- **`broker_mqtt_will`**: add `message_expiry_secs INT UNSIGNED NULL` (computing Will `expiry_at_ms` at **Will publish time** in `components/protocol-mqtt/src/will/coordinator.rs` instead of `CONNECT` time, MQTT 5.0 §3.1.3.2.4) and rename `meta_blob` -> `metadata_blob` in place across `broker_mqtt_will` and `broker_mqtt_retained`.
 - **`broker_mqtt_inflight`**: add `metadata_blob MEDIUMBLOB NOT NULL` and `sub_ids_blob BLOB NOT NULL` so reconnect retransmissions in `components/protocol-mqtt/src/session/lifecycle.rs` preserve all MQTT 5.0 `PublishProperties` (with decremented `Message Expiry Interval`) and `Subscription Identifiers` (`[MQTT-3.3.2-4..20]`, `[MQTT-3.3.4-3]`).
 - **`broker_shared_sub_route`**:
   ```sql
