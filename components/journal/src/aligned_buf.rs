@@ -64,3 +64,42 @@ impl Drop for AlignedBuf {
         unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_zeroed_and_deref() {
+        let mut buf = AlignedBuf::new_zeroed(2 * BLOCK_SIZE);
+        assert_eq!(buf.ptr.as_ptr() as usize % BLOCK_SIZE, 0);
+        assert_eq!(buf.len, 2 * BLOCK_SIZE);
+        assert!(buf.iter().all(|&b| b == 0));
+        buf[0] = 0x11;
+        buf[BLOCK_SIZE] = 0x22;
+        assert_eq!(buf[0], 0x11);
+        assert_eq!(buf[BLOCK_SIZE], 0x22);
+        #[cfg(target_os = "linux")]
+        {
+            let iov = buf.as_iovec();
+            assert_eq!(iov.iov_base, buf.ptr.as_ptr().cast());
+            assert_eq!(iov.iov_len, buf.len);
+        }
+    }
+
+    /// Shared `&[u8]` construction via `Deref` must remain race-free across threads.
+    #[test]
+    fn concurrent_shared_reads_and_drop() {
+        let buf = AlignedBuf::new_zeroed(BLOCK_SIZE);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let slice: &[u8] = &buf;
+                scope.spawn(move || {
+                    assert!(slice.iter().all(|&b| b == 0));
+                });
+            }
+        });
+        drop(buf);
+        let _reallocated = AlignedBuf::new_zeroed(BLOCK_SIZE);
+    }
+}

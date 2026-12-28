@@ -373,3 +373,38 @@ async fn pl002_owned_leader_guard_drop_with_queued_append_replies_explicitly() {
         assert_eq!(stream.max_offset(), Offset(1));
     }
 }
+
+/// The `in_flight` token must serialize `UnsafeCell<StreamWriterState>` borrows
+/// across threads; a non-atomic `epoch` mutation catches any data race under Miri.
+#[test]
+fn stream_writer_cell_serializes_concurrent_standalone_borrows() {
+    let cell = Arc::new(super::StreamWriterCell::new());
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let cell = Arc::clone(&cell);
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..100 {
+                cell.with_standalone_mut(|state| {
+                    let prev = state.epoch.0;
+                    state.epoch.0 = prev + 1;
+                    std::hint::spin_loop();
+                });
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer cell borrow panicked");
+    }
+    assert_eq!(cell.with_standalone_mut(|state| state.epoch.0), 400);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "re-entrant or concurrent mutable borrow detected")]
+fn stream_writer_cell_detects_reentrant_borrow() {
+    let cell = super::StreamWriterCell::new();
+    cell.with_standalone_mut(|_| {
+        // SAFETY: intentional re-entrant borrow to verify the debug guard triggers.
+        unsafe { cell.with_state_mut_unchecked(|_| {}) };
+    });
+}
