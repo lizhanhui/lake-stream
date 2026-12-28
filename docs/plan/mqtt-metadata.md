@@ -27,12 +27,12 @@ six ordered namespaces (`NS 1..=6`).
 |---|---|
 | Server startup & `NS 1..=6` validation | [`MqttServer::start_with_listeners`](../../components/protocol-mqtt/src/server.rs), `covers_mqtt_objects` |
 | Retained messages (`NS 1..=2`) | [`RetainedStore`](../../components/protocol-mqtt/src/retained/store.rs) |
-| Will bodies & progress (`NS 3`) | [`WillStore`](../../components/protocol-mqtt/src/will_store.rs) |
+| Will bodies & progress (`NS 3`) | [`WillStore`](../../components/protocol-mqtt/src/will/store/mod.rs), [`will/record.rs`](../../components/protocol-mqtt/src/will/record.rs) |
 | Per-`ClientID` session KV (`NS 4`) | [`SessionStore`](../../components/protocol-mqtt/src/session_store/mod.rs) |
 | `$share` cursors (`NS 5`) & discovery queues (`NS 6`) | [`IndexStore`](../../components/protocol-mqtt/src/index_store.rs) |
-| State coordinator & pure transitions | [`MqttStateStore`](../../components/protocol-mqtt/src/store.rs), [`store/sessions.rs`](../../components/protocol-mqtt/src/store/sessions.rs), [`store/decisions.rs`](../../components/protocol-mqtt/src/store/decisions.rs), [`will_work.rs`](../../components/protocol-mqtt/src/will_work.rs) |
+| State coordinator & pure transitions | [`MqttStateStore`](../../components/protocol-mqtt/src/store.rs), [`store/sessions.rs`](../../components/protocol-mqtt/src/store/sessions.rs), [`store/decisions.rs`](../../components/protocol-mqtt/src/store/decisions.rs), [`will/work.rs`](../../components/protocol-mqtt/src/will/work.rs) |
 | Socket lifecycle & packet handlers | [`session.rs`](../../components/protocol-mqtt/src/session.rs), [`session/lifecycle.rs`](../../components/protocol-mqtt/src/session/lifecycle.rs), [`session/handlers.rs`](../../components/protocol-mqtt/src/session/handlers.rs) |
-| Will dispatch & background recovery | [`WillCoordinator`](../../components/protocol-mqtt/src/will.rs), [`will/recovery.rs`](../../components/protocol-mqtt/src/will/recovery.rs) |
+| Will dispatch & background recovery | [`WillCoordinator`](../../components/protocol-mqtt/src/will/mod.rs), [`will/coordinator.rs`](../../components/protocol-mqtt/src/will/coordinator.rs), [`will/background/`](../../components/protocol-mqtt/src/will/background/mod.rs) |
 | Broker liveness, clock & death facade | [`BrokerRegistry`](../../components/broker-core/src/cluster.rs) (`now_ms`, `owner_death_and_now_ms`, `is_incarnation_alive`, `gc_incarnation_deaths_except`) |
 
 ---
@@ -211,7 +211,7 @@ Every firing path claims `b"p" || will_id` with a fresh claim token + lease dead
 
 ## 6. Recovery Scheduling, Observability & Operations
 
-### 6.1 Recovery Cadences (`components/protocol-mqtt/src/will/recovery.rs`)
+### 6.1 Recovery Cadences (`components/protocol-mqtt/src/will/background/mod.rs`)
 
 - **Serving MQTT controller:** polls `NS_INDEX` Will/expiry/purge work every **250 ms** and connected owners every **1 s** (up to 256 rows/page).
 - **Non-controller serving MQTT brokers:** stagger work sweeps at **1 s** and owner sweeps at **2 s**, ensuring recovery continues unimpeded even when the cluster controller is a Kafka-only or redirect-only broker.

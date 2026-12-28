@@ -43,8 +43,7 @@ use crate::store::{
 };
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
 use crate::tailer::StreamOffsetWindow;
-use crate::will::WillCoordinator;
-use crate::will_store::WillStore;
+use crate::will::{WillCoordinator, WillStore};
 
 use self::handlers::{InboundAction, handle_inbound_packet, send_outbound_delivery};
 use self::lifecycle::{

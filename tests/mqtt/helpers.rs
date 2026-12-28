@@ -34,8 +34,7 @@ use protocol_mqtt::codec::{
     ConnectPacket, MqttFrameReader, Packet, ProtocolVersion, QoS, WillMessage, write_packet,
 };
 use protocol_mqtt::retained::NS_NORMAL;
-use protocol_mqtt::will_store::{NS_WILL, WillPair, WillStep};
-use protocol_mqtt::will_work::WorkState;
+use protocol_mqtt::will::{NS_WILL, WillPair, WillStep, WorkState};
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

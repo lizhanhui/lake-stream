@@ -1,60 +1,25 @@
-//! SQL decides whether a Will must fire. Once detached as Ready, only the immutable Will
-//! ID and its KV progress matter; the session may already be gone or belong to a new owner.
-//!
-//! Routing is at least once: losing the reply or the checkpoint after a successful append
-//! can duplicate delivery. After the Routed checkpoint, retries only reconcile retained
-//! state and cleanup. Neither a SQL wake-up nor a KV operation receipt is a claim.
-
-mod recovery;
-
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use broker_core::BrokerContext;
 use broker_core::errors::{BrokerError, InternalSnafu};
 use broker_core::publish::MqttPublishInput;
 use broker_core::record_batch::MqttRecordMetadata;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-use crate::retained::{ApplyIntentOutcome, RetainedStore};
-use crate::store::MqttStateStore;
-use crate::will_store::{WillBody, WillClaim, WillPair, WillProgress, WillStep, WillStore};
-use crate::will_work::{WillWork, WorkState};
+use crate::retained::ApplyIntentOutcome;
+
+#[cfg(any(test, feature = "fault-injection"))]
+use super::faults;
+use super::{
+    WillBody, WillClaim, WillCoordinator, WillPair, WillProgress, WillStep, WillWork, WorkState,
+};
 
 const CLAIM_MS: u64 = 5_000;
 const RENEW_BEFORE_MS: u64 = 3_000;
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub struct WillCoordinator {
-    ctx: Arc<BrokerContext>,
-    store: MqttStateStore,
-    retained: Arc<RetainedStore>,
-    wills: Arc<WillStore>,
-    recovery: recovery::Recovery,
-    #[cfg(any(test, feature = "fault-injection"))]
-    faults: faults::Interruptions,
-}
-
 impl WillCoordinator {
-    pub fn new(
-        ctx: Arc<BrokerContext>,
-        store: MqttStateStore,
-        retained: Arc<RetainedStore>,
-        wills: Arc<WillStore>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            ctx,
-            store,
-            retained,
-            wills,
-            recovery: recovery::Recovery::default(),
-            #[cfg(any(test, feature = "fault-injection"))]
-            faults: faults::Interruptions::default(),
-        })
-    }
-
     /// All fast paths and recovery scans submit the same hint. A stale hint is harmless.
     pub async fn dispatch(&self, client_id: &str, will_id: Uuid) -> Result<(), BrokerError> {
         timeout(DISPATCH_TIMEOUT, self.dispatch_ready(client_id, will_id))
@@ -402,56 +367,11 @@ impl Attempt<'_> {
     }
 }
 
-fn failure(reason: &str) -> BrokerError {
+pub(super) fn failure(reason: &str) -> BrokerError {
     InternalSnafu {
         message: format!("MQTT Will dispatch: {reason}"),
     }
     .build()
-}
-
-#[cfg(any(test, feature = "fault-injection"))]
-mod faults {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use super::{BrokerError, WillCoordinator, failure};
-
-    #[derive(Default)]
-    pub(super) struct Interruptions {
-        pub(super) before_checkpoint: AtomicUsize,
-        pub(super) after_route: AtomicUsize,
-        pub(super) after_retained: AtomicUsize,
-        pub(super) before_cleanup: AtomicUsize,
-    }
-
-    pub(super) fn check(counter: &AtomicUsize, reason: &str) -> Result<(), BrokerError> {
-        if counter
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Err(failure(reason));
-        }
-        Ok(())
-    }
-
-    impl WillCoordinator {
-        pub fn arm_fail_before_checkpoint(&self, count: usize) {
-            self.faults
-                .before_checkpoint
-                .store(count, Ordering::Relaxed);
-        }
-
-        pub fn arm_fail_after_route(&self, count: usize) {
-            self.faults.after_route.store(count, Ordering::Relaxed);
-        }
-
-        pub fn arm_fail_after_retained(&self, count: usize) {
-            self.faults.after_retained.store(count, Ordering::Relaxed);
-        }
-
-        pub fn arm_fail_before_cleanup(&self, count: usize) {
-            self.faults.before_cleanup.store(count, Ordering::Relaxed);
-        }
-    }
 }
 
 #[cfg(test)]

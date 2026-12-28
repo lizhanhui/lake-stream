@@ -176,7 +176,7 @@ async fn rejected_wills_do_not_displace_owner_or_leave_staged_data() {
                 table: partition_api::TableId(b1.ctx.config.mqtt_retained_table_id),
                 scan: partition_api::Scan::Rows {
                     partition: partition_api::PartitionKey::new(
-                        protocol_mqtt::will_store::NS_WILL,
+                        protocol_mqtt::will::NS_WILL,
                         client_id,
                     ),
                     prefix: Bytes::new(),

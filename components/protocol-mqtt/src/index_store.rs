@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::session_store::{CursorRecord, SessionRoot, WillDecision};
 use crate::store::{MAX_CLIENT_ID_BYTES, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES, SessionLease};
-use crate::will_work::{PurgeWork, STAGING_TIMEOUT_MS, WillWork, WillWorkPage, WorkState};
+use crate::will::{PurgeWork, STAGING_TIMEOUT_MS, WillWork, WillWorkPage, WorkState};
 
 /// Namespace for shared-subscription cursors (`$share/{group}/{filter}`, M6b).
 pub const NS_SHARE_CURSOR: u16 = 5;

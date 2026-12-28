@@ -29,7 +29,7 @@ use protocol_mqtt::codec::{
 use protocol_mqtt::index_store::{NS_INDEX, NS_SHARE_CURSOR};
 use protocol_mqtt::retained::NS_NORMAL;
 use protocol_mqtt::session_store::NS_SESSION;
-use protocol_mqtt::will_store::NS_WILL;
+use protocol_mqtt::will::NS_WILL;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;

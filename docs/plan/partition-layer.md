@@ -230,7 +230,7 @@ retention policy guarantees the required lifetime.
 **Publication and recovery**
 
 Audit [QoS 0](../../components/protocol-mqtt/src/session.rs), [QoS 1/2 and SUBSCRIBE](../../components/protocol-mqtt/src/session/handlers.rs),
-[retained Wills](../../components/protocol-mqtt/src/will.rs) and [`$SYS`](../../components/protocol-mqtt/src/sys_topics.rs).
+[retained Wills](../../components/protocol-mqtt/src/will/coordinator.rs) and [`$SYS`](../../components/protocol-mqtt/src/sys_topics.rs).
 These paths all touch retained state. Ordinary publication and retained mutation are separate
 operations. Today the QoS 2 path can commit its SQL duplicate marker before the retained write.
 Do not let a retry interpret an incomplete retained update as a completed exchange.
@@ -560,7 +560,7 @@ Large-value (> 1 MiB) external object offload is deferred (AWS IoT Core caps pay
 and LakeStream plans larger extent / `RecordBatch` capacity); oversized retained publishes return
 `PACKET_TOO_LARGE` without harming the shard.
 
-**Will storage before M6:** [`WillStore`](../../components/protocol-mqtt/src/will_store.rs)
+**Will storage before M6:** [`WillStore`](../../components/protocol-mqtt/src/will/store/mod.rs)
 uses the same object table with namespace 3. One atomic group is the exact ClientID bytes.
 Rows `b"b" || UUID` and `b"p" || UUID` store the immutable body and mutable progress; both
 use binary UUIDs and no TTL. A new generation cannot collide with work from a deleted session,
