@@ -870,7 +870,7 @@ mod stream_gate_regressions {
     /// activation_version, or succeeding to Ready), the creator re-reads under
     /// the permit and succeeds without rolling back or re-registering.
     #[tokio::test]
-    async fn p1_2_create_reconciles_transition_after_sweep_wins_gate() {
+    async fn create_reconciles_transition_after_sweep_wins_gate() {
         let (_dir, meta, backend) = start_single_node_raft_store().await;
 
         // Subcase A: sweep fails 1st RegisterExtent (bumping version 0 -> 1);

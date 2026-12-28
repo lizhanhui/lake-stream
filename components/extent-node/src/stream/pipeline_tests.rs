@@ -77,7 +77,7 @@ async fn wait_in_flight_zero(stream: &crate::stream::Stream) {
 /// `StreamJob::Append` must hand off leadership to the real drainer so the
 /// queued append commits and subsequent appends succeed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pl001_leader_guard_panic_recovers_via_real_drainer() {
+async fn leader_guard_panic_recovers_via_real_drainer() {
     let store = Arc::new(ExtentNodeStore::new());
     store.bind_self_arc();
     let sid = StreamId(9101);
@@ -138,7 +138,7 @@ async fn pl001_leader_guard_panic_recovers_via_real_drainer() {
 /// `LeaderGuard::with_state_mut` with a queued follower must still drain
 /// `in_flight` to 0, send an explicit error frame, and leave the stream usable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pl001_leader_guard_panic_fallback_fails_queued_explicitly_and_unwedges() {
+async fn leader_guard_panic_fallback_fails_queued_explicitly_and_unwedges() {
     let store = ExtentNodeStore::new(); // deliberately unbound (no `bind_self_arc`)
     let sid = StreamId(9102);
     register_standalone_primary(&store, sid).await;
@@ -191,7 +191,7 @@ async fn pl001_leader_guard_panic_fallback_fails_queued_explicitly_and_unwedges(
 /// (executing it via real recovery when store is bound, or returning `None` /
 /// error frame cleanly when unbound) and subsequent appends must commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pl002_owned_leader_guard_drop_with_queued_admin_op_never_panics() {
+async fn owned_leader_guard_drop_with_queued_admin_op_never_panics() {
     // Part A: unbound store (fallback path) — `submit_stream_op_inline` returns `None`,
     // never panicking on a closed oneshot.
     {
@@ -291,7 +291,7 @@ async fn pl002_owned_leader_guard_drop_with_queued_admin_op_never_panics() {
 /// `job_tx` holds a queued `AppendJob` must deliver an explicit error frame
 /// (unbound fallback) or commit and ACK it (bound recovery store), never silence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pl002_owned_leader_guard_drop_with_queued_append_replies_explicitly() {
+async fn owned_leader_guard_drop_with_queued_append_replies_explicitly() {
     // Fallback path: explicit InternalError AppendAck frame.
     {
         let store = ExtentNodeStore::new();
