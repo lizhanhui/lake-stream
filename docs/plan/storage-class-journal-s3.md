@@ -44,7 +44,7 @@ flowchart LR
   - Update [components/stream-manager/src/store/seal_advance.rs](../../components/stream-manager/src/store/seal_advance.rs), [components/stream-manager/src/store/seal_phase2.rs](../../components/stream-manager/src/store/seal_phase2.rs), [components/stream-manager/src/metadata/raft/queries.rs](../../components/stream-manager/src/metadata/raft/queries.rs), and the MySQL queries filtering `s.storage_class = 0` (`s.storage_class IN (0, 2)`) in [components/stream-manager/src/metadata/mysql/mod.rs](../../components/stream-manager/src/metadata/mysql/mod.rs), [components/stream-manager/src/metadata/mysql/streams.rs](../../components/stream-manager/src/metadata/mysql/streams.rs), [components/stream-manager/src/metadata/mysql/nodes.rs](../../components/stream-manager/src/metadata/mysql/nodes.rs), [components/stream-manager/src/metadata/mysql/discovery.rs](../../components/stream-manager/src/metadata/mysql/discovery.rs), and [components/stream-manager/src/metadata/mysql/node_metrics_and_lease.rs](../../components/stream-manager/src/metadata/mysql/node_metrics_and_lease.rs).
 - **Kafka Broker & CLI**:
   - [components/protocol-kafka/src/handlers/admin.rs](../../components/protocol-kafka/src/handlers/admin.rs) & [components/broker-core/src/config.rs](../../components/broker-core/src/config.rs): Support per-topic Kafka `CreateTopics` config `storage.class` (`"s3"` | `"memory"` | `"journal_s3"`) alongside `default_storage_class = 0 | 1 | 2`.
-  - [src/bin/lsctl.rs](../../src/bin/lsctl.rs): Render `JournalS3` in stream descriptions.
+  - [src/bin/lsctl/output.rs](../../src/bin/lsctl/output.rs): Render `JournalS3` in stream descriptions.
 
 ## 2. Standalone Journal Crate (`components/journal`)
 

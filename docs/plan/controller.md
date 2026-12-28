@@ -108,7 +108,7 @@ flowchart LR
 - **`StreamClient`** ([components/client/src/stream_client/admin.rs](../../components/client/src/stream_client/admin.rs)):
   - Change `isolate_node(&self, target, mode)` to return `Result<NodeDetail, StorageError>`.
   - Add `wait_node_drained(&self, node_id: &str, timeout: Duration, poll_interval: Duration) -> Result<NodeDetail, StorageError>` watching `describe_node(Some(node_id))` until `node.is_drain_complete()` (or aborting immediately if `Dead`/`Alive`).
-- **`lsctl`** ([src/bin/lsctl.rs](../../src/bin/lsctl.rs)):
+- **`lsctl`** ([src/bin/lsctl/commands.rs](../../src/bin/lsctl/commands.rs)):
   - Remove `print_isolate_result` and `IsolateWaitJson`'s `IsolateNodeResult` dependency; render `NodeDetail` (including `Drain Mode: Planned | Panic | -`) consistently across `lsctl describe node`, `lsctl isolate`, and `lsctl unisolate`.
   - In `Commands::Isolate --wait`: remove the imperative re-issue loop (`active_client.isolate_node(...)`) so `--wait` is strictly a read-only `DescribeNode` status watcher checking `NodeDetail::is_drain_complete()`.
 - **`ExtentNode::stop()` & `StreamManagerClient`** ([components/extent-node/src/stream_manager_client.rs](../../components/extent-node/src/stream_manager_client.rs), [components/extent-node/src/lib.rs](../../components/extent-node/src/lib.rs)):

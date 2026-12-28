@@ -14,7 +14,7 @@ Local dev and CI already run `rustc 1.101.0`, while `Cargo.toml` and `deploy/Doc
 - Annotate explicitly cold and large text-formatting/CLI functions with `#[optimize(size)]` to reduce release binary footprint and L1i cache pressure around hot data paths:
   - Cold helpers already marked `#[cold]`: `recalibrate_wall_clock` in [`components/extent-node/src/stream/metadata_and_producer.rs`](../../components/extent-node/src/stream/metadata_and_producer.rs) and `SlowEventTracker::{record_cold, format_text}` in [`components/common/src/stats.rs`](../../components/common/src/stats.rs).
   - Large cold Prometheus text renderers in [`components/extent-node/src/metrics/prometheus.rs`](../../components/extent-node/src/metrics/prometheus.rs), [`components/stream-manager/src/metrics.rs`](../../components/stream-manager/src/metrics.rs), and [`components/broker-core/src/metrics.rs`](../../components/broker-core/src/metrics.rs).
-  - CLI table renderers in [`src/bin/lsctl.rs`](../../src/bin/lsctl.rs) and [`src/lsctl_partition.rs`](../../src/lsctl_partition.rs).
+  - CLI table renderers in [`src/bin/lsctl/output.rs`](../../src/bin/lsctl/output.rs) and [`src/bin/lsctl/partition.rs`](../../src/bin/lsctl/partition.rs).
 - Leverage Rust 1.101's compiler change (where `#[inline]` now applies to generated `Future::poll` state machines of `async fn`s) on thin hot-path async wrappers:
   - `PartitionStore::get` / `PartitionServer::dispatch` in [`components/partition-server/src/store.rs`](../../components/partition-server/src/store.rs) and [`components/partition-server/src/host.rs`](../../components/partition-server/src/host.rs).
   - `PartitionClient::get` / `PartitionClient::write_batch` in [`components/broker-kv/src/router.rs`](../../components/broker-kv/src/router.rs).

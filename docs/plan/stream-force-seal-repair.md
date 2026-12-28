@@ -65,7 +65,7 @@ flowchart TD
   - For bulk `all_stuck`, bound concurrency (e.g., chunks of `MAX_CONCURRENT_FAILOVERS`) and give `Opcode::RepairStream` a 30s minimum forwarding timeout in [components/stream-manager/src/router.rs](../../components/stream-manager/src/router.rs).
 
 ### 4. Client, `lsctl` Subcommand & Metrics
-- Files: [components/client/src/stream_client/admin.rs](../../components/client/src/stream_client/admin.rs), [src/bin/lsctl.rs](../../src/bin/lsctl.rs), [components/stream-manager/src/metrics.rs](../../components/stream-manager/src/metrics.rs)
+- Files: [components/client/src/stream_client/admin.rs](../../components/client/src/stream_client/admin.rs), [src/bin/lsctl/commands.rs](../../src/bin/lsctl/commands.rs), [components/stream-manager/src/metrics.rs](../../components/stream-manager/src/metrics.rs)
 - Add `StreamClient::repair_stream(...)` returning `Vec<RepairStreamItem>`.
 - Add `lsctl repair stream`:
   - `lsctl repair stream <stream_id_or_name> [--dry-run] [--accept-data-loss]`

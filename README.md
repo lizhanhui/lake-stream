@@ -257,7 +257,12 @@ lake-stream/
 │   ├── extent-node.rs              # Extent Node binary
 │   ├── stream-manager.rs           # Stream Manager binary
 │   ├── lake-broker.rs              # Unified Broker (Kafka :9092 + MQTT :1883 + Mesh :9093 + embedded PS) binary
-│   └── lsctl.rs                    # Cluster admin, decommissioning & MQTT-to-Kafka binding CLI binary
+│   └── lsctl/                      # Cluster admin, decommissioning & MQTT-to-Kafka binding CLI binary
+│       ├── main.rs                 # CLI entrypoint and module wiring
+│       ├── cli.rs                  # clap command/argument definitions
+│       ├── commands.rs             # Command orchestration and StreamManager/Kafka operations
+│       ├── output.rs               # JSON views and human-readable table renderers
+│       └── partition.rs            # lsctl partition admin subcommands
 ├── components/
 │   ├── common/                     # Shared types, config, errors, ProducerStateTable & snapshot codec
 │   ├── rpc/                        # Custom TCP wire protocol (FlatBuffers metadata, frame, codec, writev)

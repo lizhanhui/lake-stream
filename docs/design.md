@@ -216,7 +216,12 @@ lake-stream/                           (Workspace root)
 │       ├── extent-node.rs             -- Binary: Extent Node process (depends on extent-node crate)
 │       ├── stream-manager.rs          -- Binary: Stream Manager process (depends on stream-manager crate)
 │       ├── lake-broker.rs             -- Binary: Stateless Unified Broker (Kafka TCP 9092 + MQTT TCP 1883 + BrokerMesh 9093)
-│       └── lsctl.rs                   -- Binary: Admin CLI (describe/isolate/unisolate ExtentNodes + binding list/add/remove/set)
+│       └── lsctl/                     -- Binary: Admin CLI (describe/isolate/unisolate ExtentNodes + binding list/add/remove/set)
+│           ├── main.rs                -- Entrypoint / module wiring
+│           ├── cli.rs                 -- clap command and argument definitions
+│           ├── commands.rs            -- Command orchestration and StreamManager/Kafka operations
+│           ├── output.rs              -- JSON views and human-readable table renderers
+│           └── partition.rs           -- lsctl partition subcommands
 │
 └── components/                        (All library crates, shared across the workspace)
     │
@@ -910,7 +915,7 @@ See [docs/plan/partition-layer.md](plan/partition-layer.md), [docs/plan/automati
 ### Phase 6: Ordered Distributed KV & WAS Partition Layer (`M1–M5`)
 - `components/slatedb-wal`: Custom SlateDB WAL adapter backed by dedicated LakeStream streams (`JournalS3` / `S3`), writer fencing, producer keepalive, and recovery/replay from `manifest.replay_after_wal_id + 1` compatible with StreamManager age-based retention.
 - `components/partition-api`, `components/partition-manager`, `components/partition-server`, `components/broker-kv`: Ordered tuple keys, pluggable MySQL / OpenRaft+RocksDB Partition Manager with transparent leader forwarding, controlled range handoff & `ConfirmIsolation`, `RangeBalancer`, zero-linger group-committing `PartitionStore` with lock-free durable reads and dirty-only periodic L0 flushes, and full-duplex multiplexed zero-copy FlatBuffers + `aws-lc-rs` HMAC-SHA256 RPCs.
-- MQTT retained migration (`components/protocol-mqtt/src/retained.rs`): Replaced `broker_mqtt_retained` SQL storage with multi-range Partition KV, streaming wildcard delivery with `Receive Maximum` backpressure, conditional expired cleanup, durable QoS 2 / retained-Will intents, Prometheus observability, and 3-host cluster qualification/profiling ([docs/testing/profiling-kv.md](testing/profiling-kv.md)).
+- MQTT retained migration (`components/protocol-mqtt/src/retained/mod.rs`): Replaced `broker_mqtt_retained` SQL storage with multi-range Partition KV, streaming wildcard delivery with `Receive Maximum` backpressure, conditional expired cleanup, durable QoS 2 / retained-Will intents, Prometheus observability, and 3-host cluster qualification/profiling ([docs/testing/profiling-kv.md](testing/profiling-kv.md)).
 
 ## Key Design Decisions
 

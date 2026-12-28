@@ -197,7 +197,7 @@ budgets and loop bounds. Keep existing ownership and recovery regressions green.
 
 Replace the retained operations in [`MqttStateStore`](../../components/protocol-mqtt/src/store.rs):
 put, delete, get, count, list topics, prefix scan and batch get. Keep MQTT behavior in
-[`RetainedStore`](../../components/protocol-mqtt/src/retained.rs). Remove `broker_mqtt_retained`
+[`RetainedStore`](../../components/protocol-mqtt/src/retained/store.rs). Remove `broker_mqtt_retained`
 from the initial schema and update [test cleanup](../../tests/support/mod.rs). Do not remove
 session, QoS, cursor or Will tables. Remove stale retained-index hydration, broadcasts and handlers
 if authoritative scans make them unnecessary, including startup and tailer dependencies.
@@ -543,7 +543,7 @@ OpenRaft's internal peer RPCs remain separate). MySQL publishes the leader's pee
 lease. OpenRaft reuses the voter port. Both [failover tests](../../components/partition-manager/tests/backends.rs)
 verify that a surviving follower continues serving the same client endpoint after leadership changes.
 
-**M4 implementation:** [`RetainedStore`](../../components/protocol-mqtt/src/retained.rs) stores
+**M4 implementation:** [`RetainedStore`](../../components/protocol-mqtt/src/retained/store.rs) stores
 retained records directly in the partition KV layer (`TableId(1)` default; `NS_NORMAL = 1`,
 `NS_SYSTEM = 2` for `$` isolation; `PartitionKey = exact topic bytes`; `RowKey = b"r"`) with
 versioned value encoding, full WAL batch preflight against the 1 MiB frame limit, exact single-range

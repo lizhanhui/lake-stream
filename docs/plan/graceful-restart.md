@@ -21,7 +21,7 @@ Lake Stream's **seal-and-new** (`seal_and_advance_epoch`) mechanism and asynchro
 | **Failover execution & redundancy policy** | Bounded `IsolateNode` pass (`ISOLATE_CONCURRENT_FAILOVERS = 16`, 5s pass budget) + `SealMode::PlannedEvacuation` + `heartbeat_checker` sweep & auto-re-expansion | `SealMode::PlannedEvacuation` pre-checks configured `RF/2 + 1` Alive peers **before** Phase 1 `SealExtentNodePrepare` so live streams are never fenced without a viable successor. For `RF = 1/2`, `quorum == RF` preserves full redundancy over availability; for `N >= 3` (`RF >= 3`), planned drains allow degraded quorum (`streams_degraded`), and `heartbeat_checker` gently auto-re-expands degraded epochs (`MAX_REEXPANSIONS_PER_TICK = 4`) once `alive_nodes >= RF` and no node is draining. |
 | **`SIGTERM` integration** | `ExtentNode::stop()` loops `IsolateNode` while TCP ingress is open + 3-layer RF=1 Phase 2 safety net | Kubernetes rolling updates and Spot termination `SIGTERM`s automatically get fast 1-RTT seal-and-new failover for both `RF = 1` and `RF >= 2` streams. Before closing ingress, the EN rejects late `SealExtentNodePrepare`s, unconditionally awaits pending Phase 2 commits, and promotes any remaining standalone `RF = 1` `FLAG_SEAL_FLUSH_PENDING` extents directly to `FLAG_FLUSH_AUTHORIZED` so ACKed S3 data is never lost even if Phase 2 misses the window or SM is unreachable (`CARBON-004`). |
 | **Wire protocol** | Native FlatBuffers RPCs (`DescribeNode`, `IsolateNode`, `UnisolateNode`) on SM's TCP port | Reuses `StreamClient`, `protocol.fbs`, and `FrameCodec` with zero extra server ports or HTTP dependencies, works even when `health_port == 0`, and allows both `lsctl` and `ExtentNode` to invoke `IsolateNode` over the same protocol. |
-| **Admin CLI (`lsctl`)** | New binary `src/bin/lsctl.rs` using `clap` + `serde_json` | Supports `describe extent-node/stream/extent`, `isolate [--wait]`, and `unisolate` with both human-readable `table` and script-friendly `json` output; bundled into `/app/lsctl` in `deploy/Dockerfile`. |
+| **Admin CLI (`lsctl`)** | New binary `src/bin/lsctl/` using `clap` + `serde_json` | Supports `describe extent-node/stream/extent`, `isolate [--wait]`, and `unisolate` with both human-readable `table` and script-friendly `json` output; bundled into `/app/lsctl` in `deploy/Dockerfile`. |
 
 ---
 
@@ -171,7 +171,7 @@ Add `shutdown_isolate_timeout_secs: u64` (default `10`; plumbed in Helm as `exte
 
 ## `lsctl` Admin CLI Binary
 
-- **Dependencies & build**: Add `clap` (`derive`, `env`) and `serde_json` to root [Cargo.toml](Cargo.toml). Implement [src/bin/lsctl.rs](src/bin/lsctl.rs) and add `--bin lsctl` to [deploy/Dockerfile](deploy/Dockerfile) (installed at `/app/lsctl`).
+- **Dependencies & build**: Add `clap` (`derive`, `env`) and `serde_json` to root [Cargo.toml](../../Cargo.toml). Implement [src/bin/lsctl/main.rs](../../src/bin/lsctl/main.rs) and add `--bin lsctl` to [deploy/Dockerfile](../../deploy/Dockerfile) (installed at `/app/lsctl`).
 - **Global flags**:
   - `--sm-addr <HOST:PORT[,...]>` / `-s` (env `LS_SM_ADDR`, default `127.0.0.1:9800`; supports comma-separated multi-SM failover addresses).
   - `--timeout-ms <MS>` (default `10000`).
@@ -191,7 +191,7 @@ Add `shutdown_isolate_timeout_secs: u64` (default `10`; plumbed in Helm as `exte
   - Document `NodeState::Draining`, the node lifecycle state machine (`Alive <-> Draining -> Dead`, auto-rejoin on new `incarnation_id`), and scheduled decommissioning via `IsolateNode` / `SIGTERM` self-isolation under **Seal-and-New**, **Failure Handling**, and **Stream Manager Metadata**.
   - Document the new Management RPC opcodes (`DescribeNode`, `IsolateNode`, `UnisolateNode`) under **Custom TCP Wire Protocol** and `lsctl` under **Rust Crate Structure**.
 - **[README.md](README.md)**:
-  - Add `src/bin/lsctl.rs` to **Project Structure**.
+  - Add `src/bin/lsctl/` to **Project Structure**.
   - Add a concise **Cluster Operations (`lsctl`) & Graceful Decommissioning** usage section under **Getting Started** covering `describe extent-node/stream/extent`, `isolate --wait`, and `unisolate` (including Spot reclaim / rolling upgrade workflow).
 
 ---
