@@ -645,7 +645,7 @@ For failure windows and deployment prerequisites see [Will cutover](mqtt-testing
 - Added partition-engine primitives `Mutation::check` (`MutationAction::Check`, zero WAL data bytes),
   `Scan::RowRange`, and bounded 48-byte idempotency receipt retention (`receipt_ttl_ms`, default 1 h,
   via SlateDB `Ttl::ExpireAfterMillis` + read-time expiry).
-- Relocated all per-`ClientID` MQTT session state into `NS_SESSION = 4` ([`session_store.rs`](../../components/protocol-mqtt/src/session_store.rs),
+- Relocated all per-`ClientID` MQTT session state into `NS_SESSION = 4` ([`session_store/mod.rs`](../../components/protocol-mqtt/src/session_store/mod.rs),
   O(1) generation-scoped Clean Start with bounded purge and 512 KiB chunked outbound QoS 1/2 inflight),
   shared-subscription cursors into `NS_SHARE_CURSOR = 5`, and all Will/owner/expiry/purge secondary
   discovery queues into `NS_INDEX = 6` ([`index_store.rs`](../../components/protocol-mqtt/src/index_store.rs)).
