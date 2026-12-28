@@ -1,0 +1,8 @@
+[package]
+name = "fastant"
+version = "0.1.11"
+edition = "2021"
+license = "MIT"
+
+# Standalone: patched into crates.io only for Miri runs via --config.
+[workspace]

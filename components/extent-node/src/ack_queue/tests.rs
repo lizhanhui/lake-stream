@@ -161,11 +161,13 @@ fn detect_stalled_secondaries_distinguishes_progress_idle_rf2_and_quarantine() {
 fn concurrent_drainers_do_not_double_borrow_the_consumer() {
     let aq = std::sync::Arc::new(AckQueue::new(2));
     aq.activate(Epoch(1), 2);
+    // Miri interprets every atomic operation, so keep the contention loop short.
+    let iterations = if cfg!(miri) { 100u64 } else { 20_000u64 };
     let mut handles = Vec::new();
     for _ in 0..4 {
         let q = std::sync::Arc::clone(&aq);
         handles.push(std::thread::spawn(move || {
-            for i in 0..20_000u64 {
+            for i in 0..iterations {
                 q.update_watermark(Epoch(1), ExtentId(1), (i % 2) as u8, i);
                 q.try_drain_quorum();
             }
@@ -174,7 +176,7 @@ fn concurrent_drainers_do_not_double_borrow_the_consumer() {
     for handle in handles {
         handle.join().expect("drainer thread panicked");
     }
-    assert_eq!(aq.quorum_offset(), Some(19_998));
+    assert_eq!(aq.quorum_offset(), Some(iterations - 2));
 }
 
 #[test]

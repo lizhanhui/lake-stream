@@ -448,3 +448,115 @@ impl AsRef<[u8]> for OwnedArenaSlice {
         self.deref()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_read_and_owned_slice_recycle() {
+        let (mut shared, mut writer) = ArenaShared::allocate(128);
+        assert_eq!(shared.committed_bytes(Ordering::Acquire), 0);
+        assert!(shared.committed_slice().is_empty());
+
+        let header = [0x5Au8; ENTRY_HEADER_SIZE];
+        writer.write_entry(&shared, 0, &header, b"hello");
+        writer.write_at(&shared, ENTRY_HEADER_SIZE + 5, b"world");
+        // Uncommitted bytes must remain invisible to lock-free readers.
+        assert!(shared.committed_slice().is_empty());
+        writer.commit_bytes(&shared, (ENTRY_HEADER_SIZE + 5) as u64);
+        assert_eq!(shared.committed_slice().len(), ENTRY_HEADER_SIZE + 5);
+        writer.update_hasher_from_written(&shared, 0, ENTRY_HEADER_SIZE + 5);
+        writer.commit_bytes(&shared, (ENTRY_HEADER_SIZE + 10) as u64);
+
+        let owned = shared.committed_owned_slice(ENTRY_HEADER_SIZE, 5);
+        assert_eq!(&owned[..], b"hello");
+        let owned2 = shared.committed_owned_slice(ENTRY_HEADER_SIZE + 5, 5);
+        assert_eq!(&owned2[..], b"world");
+        assert!(!shared.can_recycle());
+        drop(owned2);
+        assert!(!shared.can_recycle());
+        drop(owned);
+        assert!(shared.can_recycle());
+
+        shared.reset();
+        writer.reset();
+        assert_eq!(writer.committed_bytes(), 0);
+        assert!(shared.committed_slice().is_empty());
+    }
+
+    /// Cross-thread Release/Acquire publication: readers must only ever see
+    /// fully initialized bytes and never alias the writer's uncommitted tail.
+    #[test]
+    fn concurrent_writer_and_readers_publish_only_initialized_bytes() {
+        let (shared, mut writer) = ArenaShared::allocate(16 * 1024);
+        let shared = Arc::new(shared);
+        let payload = [0xABu8; 64];
+
+        let mut handles = Vec::new();
+        for _ in 0..3 {
+            let shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                let mut last = 0usize;
+                for _ in 0..100 {
+                    let committed = shared.committed_bytes(Ordering::Acquire) as usize;
+                    assert!(committed >= last);
+                    assert!(committed <= shared.capacity);
+                    last = committed;
+                    let slice = shared.committed_slice();
+                    assert!(slice.len() >= committed);
+                    if committed >= ENTRY_HEADER_SIZE + payload.len() {
+                        let owned = shared.committed_owned_slice(0, committed);
+                        assert_eq!(&owned[..], &slice[..committed]);
+                    }
+                    std::hint::spin_loop();
+                }
+            }));
+        }
+        let writer_shared = Arc::clone(&shared);
+        handles.push(std::thread::spawn(move || {
+            let mut offset = 0usize;
+            for i in 0..100u32 {
+                let mut header = [0u8; ENTRY_HEADER_SIZE];
+                header[..4].copy_from_slice(&i.to_be_bytes());
+                writer.write_entry_and_hash(&writer_shared, offset, &header, &payload);
+                offset += ENTRY_HEADER_SIZE + payload.len();
+                writer.commit_bytes(&writer_shared, offset as u64);
+            }
+        }));
+        for handle in handles {
+            handle.join().expect("arena concurrency test panicked");
+        }
+    }
+
+    #[test]
+    fn write_stamped_entry_stamps_timestamp_in_place() {
+        let (shared, mut writer) = ArenaShared::allocate(64);
+        let mut raw = [0u8; ENTRY_HEADER_SIZE + 4];
+        raw[4..12].copy_from_slice(&0u64.to_be_bytes());
+        raw[ENTRY_HEADER_SIZE..].copy_from_slice(b"data");
+        writer.write_stamped_entry(&shared, 0, &raw, &0x1122_3344_5566_7788u64.to_be_bytes());
+        writer.commit_bytes(&shared, raw.len() as u64);
+        assert_eq!(
+            &shared.committed_slice()[4..12],
+            &0x1122_3344_5566_7788u64.to_be_bytes()
+        );
+        assert_eq!(&shared.committed_slice()[ENTRY_HEADER_SIZE..], b"data");
+    }
+
+    #[test]
+    #[should_panic(expected = "exceeds committed_bytes")]
+    fn owned_slice_rejects_uncommitted_bytes() {
+        let (shared, mut writer) = ArenaShared::allocate(64);
+        writer.write_at(&shared, 0, b"abc");
+        writer.commit_bytes(&shared, 1);
+        let _ = shared.committed_owned_slice(0, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid commit_bytes")]
+    fn commit_rejects_unwritten_bytes() {
+        let (shared, mut writer) = ArenaShared::allocate(64);
+        writer.commit_bytes(&shared, 1);
+    }
+}

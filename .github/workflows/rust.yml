@@ -205,3 +205,14 @@ jobs:
       run: |
         python3 --version
         cargo test --locked --test mqtt_interop -- --ignored --nocapture
+
+  miri:
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install nightly Rust with Miri
+      run: rustup toolchain install nightly-2026-11-17 --component miri
+    - name: Verify unsafe primitives with Miri
+      run: ./scripts/miri.sh
