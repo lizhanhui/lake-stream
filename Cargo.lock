@@ -344,7 +344,7 @@ dependencies = [
  "refinery",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "snafu",
  "snafu-virtstack",
  "sqlx",
@@ -627,7 +627,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rocksdb",
  "serde",
- "smallvec",
+ "smallvec 2.0.0",
  "snafu",
  "snafu-virtstack",
  "sqlx",
@@ -1172,7 +1172,7 @@ dependencies = [
  "quanta",
  "rpc",
  "server",
- "smallvec",
+ "smallvec 2.0.0",
  "snafu",
  "snafu-virtstack",
  "socket2",
@@ -1728,7 +1728,7 @@ dependencies = [
  "httparse",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -1834,7 +1834,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec",
 ]
 
@@ -1893,7 +1893,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -2093,7 +2093,7 @@ dependencies = [
  "log",
  "quanta",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "snafu",
  "snafu-virtstack",
  "tempfile",
@@ -2530,7 +2530,7 @@ dependencies = [
  "futures-util",
  "parking_lot 0.12.5",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.7",
  "tagptr",
  "uuid",
 ]
@@ -2840,7 +2840,7 @@ dependencies = [
  "quorum-set",
  "rand 0.10.5",
  "serde",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror 2.0.27",
  "tracing",
  "validit",
@@ -3038,7 +3038,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall 0.5.18",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -3050,7 +3050,7 @@ checksum = "9cfff060068cc18aa7815010fcaf80c68c7fb9e85fc7f5c0f9bf142c21d19826"
 dependencies = [
  "libc",
  "redox_syscall 0.9.5",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -3266,7 +3266,7 @@ checksum = "eeaf08a13de400bc215877b5bdc088f241b12eb42f0a548d3390dc1c56bb7071"
 dependencies = [
  "proc-macro2",
  "quote",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -3356,7 +3356,7 @@ dependencies = [
  "rustls-pki-types",
  "sha1 0.11.0",
  "slatedb-wal",
- "smallvec",
+ "smallvec 2.0.0",
  "snafu",
  "snafu-virtstack",
  "tokio",
@@ -3760,7 +3760,7 @@ dependencies = [
  "bytes",
  "common",
  "flatbuffers 26.12.11",
- "smallvec",
+ "smallvec 2.0.0",
  "snafu",
  "tokio",
  "tokio-util",
@@ -4254,7 +4254,7 @@ dependencies = [
  "slatedb-common",
  "slatedb-mirror",
  "slatedb-txn-obj",
- "smallvec",
+ "smallvec 1.16.7",
  "sysinfo 0.35.2",
  "thiserror 1.0.69",
  "tokio",
@@ -4354,6 +4354,12 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
+
+[[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
 
 [[package]]
 name = "snafu"
@@ -4462,7 +4468,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror 2.0.27",
  "tokio",
  "tokio-stream",
@@ -4562,7 +4568,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "smallvec",
+ "smallvec 1.16.7",
  "sqlx-core",
  "stringprep",
  "thiserror 2.0.27",
