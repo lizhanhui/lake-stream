@@ -302,6 +302,11 @@ impl ClusterClient {
     }
 
     #[cfg(test)]
+    pub(crate) fn sm_current_idx_for_test(&self) -> Option<usize> {
+        self.sm_state.lock().client.as_ref().map(|(_, idx)| *idx)
+    }
+
+    #[cfg(test)]
     pub(crate) fn publish_sm_client_for_test(&self, client: Arc<StreamClient>, idx: usize) {
         let mut state = self.sm_state.lock();
         state.client = Some((client, idx));
