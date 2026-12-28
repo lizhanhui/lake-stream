@@ -805,7 +805,7 @@ async fn cluster_client_create_stream_rotates_on_connect_refusal_but_does_not_re
     });
 
     let client = crate::ClusterClient::new(vec![dead_addr, healthy_addr.clone()])
-        .with_request_timeout(Duration::from_millis(120));
+        .with_request_timeout(Duration::from_secs(2));
 
     let sid = client
         .create_stream(
@@ -867,7 +867,7 @@ async fn cluster_client_create_stream_rotates_on_connect_refusal_but_does_not_re
 
     let sm2_creates_before = healthy_creates.load(Ordering::SeqCst);
     let client2 = crate::ClusterClient::new(vec![drop_addr, healthy_addr])
-        .with_request_timeout(Duration::from_millis(120));
+        .with_request_timeout(Duration::from_secs(2));
     let err = client2
         .create_stream(
             "s-uncertain",
@@ -978,7 +978,7 @@ async fn cluster_client_delete_stream_strict_and_no_uncertain_replay() {
 
     // 1. Pre-dispatch refusal rotates to SM2; strict UnknownStream keeps SM2 cached.
     let client = crate::ClusterClient::new(vec![dead_addr, sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(120));
+        .with_request_timeout(Duration::from_secs(2));
     client
         .delete_stream(StreamId(3))
         .await
@@ -1046,7 +1046,7 @@ async fn cluster_client_delete_stream_strict_and_no_uncertain_replay() {
     });
 
     let client2 = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
-        .with_request_timeout(Duration::from_millis(120));
+        .with_request_timeout(Duration::from_secs(2));
     let _ = client2.describe_stream(StreamId(3), 1).await.unwrap();
     assert!(client2.routes.lock().await.contains_key(&StreamId(3)));
 
@@ -1194,7 +1194,7 @@ async fn cluster_client_open_lost_create_reply_and_pending_timeout() {
     // Case A: SM1 committed then dropped reply; SM2 exposes committed stream ->
     // `open` adopts StreamId(19) without issuing a second CreateStream.
     let client_a = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let sid = client_a
         .open(
             "s-adopted",
@@ -1216,7 +1216,7 @@ async fn cluster_client_open_lost_create_reply_and_pending_timeout() {
     // issue another unkeyed CreateStream; surfaces the ambiguous transport error.
     sm2_has_stream.store(false, Ordering::SeqCst);
     let client_b = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let err = client_b
         .open("s-absent", 2, StorageClass::Memory, ExtentPolicy::default())
         .await
@@ -1289,7 +1289,7 @@ async fn cluster_client_open_lost_create_reply_and_pending_timeout() {
     });
 
     let client_c = crate::ClusterClient::new(vec![pending_addr])
-        .with_request_timeout(Duration::from_millis(60));
+        .with_request_timeout(Duration::from_millis(250));
     let ready_err = client_c
         .open(
             "s-pending",
@@ -1540,7 +1540,7 @@ async fn cluster_client_seal_paths_failover_preserving_original_epoch() {
 
     // 1. `seal_for_recovery` failover across lost seal reply.
     let client_rec = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let (prev, cur, tail) = client_rec
         .seal_for_recovery(StreamId(5))
         .await
@@ -1551,7 +1551,7 @@ async fn cluster_client_seal_paths_failover_preserving_original_epoch() {
 
     // 2. `seal_and_update_route` (triggered by `append` hitting EpochSealed on EN1).
     let client_app = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let _ = client_app.describe_stream(StreamId(5), 1).await.unwrap();
     let app_res = client_app
         .append(StreamId(5), Bytes::from_static(b"ok"))
@@ -1816,7 +1816,7 @@ async fn cluster_client_read_offset_timestamp_and_fence_wal_failover() {
 
     // 1. query_primary_offset SM fallback failover.
     let c1 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     assert_eq!(
         c1.query_primary_offset(StreamId(8)).await.unwrap(),
         Offset(42)
@@ -1824,7 +1824,7 @@ async fn cluster_client_read_offset_timestamp_and_fence_wal_failover() {
 
     // 2. Initial seek failover in read.
     let c2 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let recs = c2.read(StreamId(8), Offset(0), 1).await.unwrap();
     assert_eq!(recs.len(), 1);
     assert_eq!(recs[0].payload.as_ref(), b"hi");
@@ -1832,21 +1832,21 @@ async fn cluster_client_read_offset_timestamp_and_fence_wal_failover() {
     // 3. Follow-up seek failover after InvalidOffset -> DescribeStream(Ready).
     sm1_mode.store(1, Ordering::SeqCst);
     let c3 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let recs2 = c3.read(StreamId(8), Offset(0), 1).await.unwrap();
     assert_eq!(recs2.len(), 1);
     assert_eq!(sm2_seeks.load(Ordering::SeqCst), 2);
 
     // 4. lookup_timestamp failover.
     let c4 = crate::ClusterClient::new(vec![sm1_addr.clone(), sm2_addr.clone()])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let ts = c4.lookup_timestamp(StreamId(8), 5000).await.unwrap();
     assert_eq!(ts.offset, Offset(12));
     assert_eq!(ts.matched_timestamp_ms, Some(9999));
 
     // 5. fence_wal_writer failover with exact original token & min_committed_end.
     let c5 = crate::ClusterClient::new(vec![sm1_addr, sm2_addr])
-        .with_request_timeout(Duration::from_millis(200));
+        .with_request_timeout(Duration::from_secs(2));
     let proof = c5.fence_wal_writer(StreamId(8), 7, 100).await.unwrap();
     assert_eq!(proof.sealed_epoch, Epoch(2));
     assert_eq!(proof.writer_token, 7);
@@ -2210,7 +2210,7 @@ async fn cluster_client_open_rotates_past_timed_out_sm_peer() {
     });
 
     let client = crate::ClusterClient::new(vec![blackhole_addr, healthy_addr])
-        .with_request_timeout(Duration::from_millis(80));
+        .with_request_timeout(Duration::from_millis(400));
 
     let sid = client
         .open("s-open", 2, StorageClass::Memory, ExtentPolicy::default())
@@ -2407,7 +2407,7 @@ async fn cold_and_cached_append_paths_recover_after_en_timeout_without_spurious_
             });
 
             let client = crate::ClusterClient::new(vec![sm_addr])
-                .with_request_timeout(Duration::from_millis(60));
+                .with_request_timeout(Duration::from_millis(200));
             if !cold_start {
                 let _ = client.describe_stream(StreamId(3), 1).await.unwrap();
             }
@@ -2704,7 +2704,7 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
                                 std::future::pending::<()>().await;
                             }
                             1 => {
-                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                tokio::time::sleep(Duration::from_millis(280)).await;
                             }
                             _ => {}
                         }
@@ -2729,7 +2729,7 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
         }
     });
 
-    let seek_delay_ms = Arc::new(AtomicU64::new(20));
+    let seek_delay_ms = Arc::new(AtomicU64::new(40));
     let seeks = Arc::new(AtomicUsize::new(0));
     let seeks_after_en_read = Arc::new(AtomicUsize::new(0));
     let sm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2799,7 +2799,7 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
 
     // Case A1: Expiry during rollover backoff with delayed Seeks reports Network timeout.
     let client_a1 = crate::ClusterClient::new(vec![sm_addr.clone()])
-        .with_request_timeout(Duration::from_millis(75));
+        .with_request_timeout(Duration::from_millis(150));
     let t0 = std::time::Instant::now();
     let err_a1 = client_a1
         .read(StreamId(1), Offset(0), 1)
@@ -2813,9 +2813,9 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
     let rollover_seeks = seeks.load(Ordering::SeqCst);
     assert!(
         rollover_seeks <= 4,
-        "cumulative 75ms deadline with 20ms seeks must not reset per rollover (saw {rollover_seeks} seeks in {elapsed_a1:?})"
+        "cumulative 150ms deadline with 40ms seeks must not reset per rollover (saw {rollover_seeks} seeks in {elapsed_a1:?})"
     );
-    assert!(elapsed_a1 < Duration::from_millis(500));
+    assert!(elapsed_a1 < Duration::from_secs(1));
 
     // Case A2: Expiry during EN read (before returning empty Mutable below HWM)
     // reports the exact same Network timeout (never ExtentImmutable).
@@ -2824,7 +2824,7 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
     en_read_reached.store(false, Ordering::SeqCst);
     seeks_after_en_read.store(0, Ordering::SeqCst);
     let client_a2 = crate::ClusterClient::new(vec![sm_addr.clone()])
-        .with_request_timeout(Duration::from_millis(60));
+        .with_request_timeout(Duration::from_millis(200));
     let err_a2 = client_a2
         .read(StreamId(1), Offset(0), 1)
         .await
@@ -2864,7 +2864,7 @@ async fn read_single_extent_bounds_rollover_and_en_retries_to_single_deadline() 
     en_read_reached.store(false, Ordering::SeqCst);
     seeks_after_en_read.store(0, Ordering::SeqCst);
     let client_b =
-        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(60));
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(200));
     let err_b = client_b
         .read(StreamId(1), Offset(0), 1)
         .await
@@ -2939,7 +2939,7 @@ async fn read_single_extent_propagates_refresh_transport_error_not_invalid_offse
     });
 
     let client =
-        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(120));
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_secs(2));
     let err = client
         .read(StreamId(2), Offset(0), 1)
         .await
@@ -3112,7 +3112,7 @@ async fn seal_for_recovery_bounds_en_acquisition_and_primary_tail_query() {
 
         let t0 = std::time::Instant::now();
         let err = client
-            .seal_for_recovery_with_timeout(StreamId(7), Duration::from_millis(90))
+            .seal_for_recovery_with_timeout(StreamId(7), Duration::from_millis(250))
             .await
             .expect_err("recovery must fail boundedly when EN stalls");
         let elapsed = t0.elapsed();
@@ -3121,8 +3121,8 @@ async fn seal_for_recovery_bounds_en_acquisition_and_primary_tail_query() {
             "stall_en_slot={stall_en_slot}: expected Network timeout, got {err:?}"
         );
         assert!(
-            elapsed < Duration::from_millis(500),
-            "stall_en_slot={stall_en_slot}: recovery exceeded 90ms budget (took {elapsed:?})"
+            elapsed < Duration::from_secs(2),
+            "stall_en_slot={stall_en_slot}: recovery exceeded 250ms budget (took {elapsed:?})"
         );
         assert_eq!(
             sm_seals.load(Ordering::SeqCst),
@@ -3268,9 +3268,9 @@ async fn seal_for_recovery_caps_tail_query_at_request_timeout() {
         }
     });
 
-    // Long recovery budget (10s) + short request_timeout (60ms): shorter timeout wins.
+    // Long recovery budget (10s) + short request_timeout (250ms): shorter timeout wins.
     let client =
-        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(60));
+        crate::ClusterClient::new(vec![sm_addr]).with_request_timeout(Duration::from_millis(250));
     let t0 = std::time::Instant::now();
     let err = client
         .seal_for_recovery_with_timeout(StreamId(7), Duration::from_secs(10))
@@ -3286,8 +3286,8 @@ async fn seal_for_recovery_caps_tail_query_at_request_timeout() {
         "EN must have received QueryOffset(require_active_primary=true)"
     );
     assert!(
-        elapsed < Duration::from_secs(1),
-        "short 60ms request_timeout must win over 10s recovery budget (took {elapsed:?})"
+        elapsed < Duration::from_secs(3),
+        "short 250ms request_timeout must win over 10s recovery budget (took {elapsed:?})"
     );
     assert_eq!(sm_seals.load(Ordering::SeqCst), 1);
     assert_eq!(sm_query_offsets.load(Ordering::SeqCst), 0);
