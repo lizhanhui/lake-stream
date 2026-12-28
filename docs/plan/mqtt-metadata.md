@@ -26,7 +26,7 @@ six ordered namespaces (`NS 1..=6`).
 | Responsibility | Implementation |
 |---|---|
 | Server startup & `NS 1..=6` validation | [`MqttServer::start_with_listeners`](../../components/protocol-mqtt/src/server.rs), `covers_mqtt_objects` |
-| Retained messages (`NS 1..=2`) | [`RetainedStore`](../../components/protocol-mqtt/src/retained.rs) |
+| Retained messages (`NS 1..=2`) | [`RetainedStore`](../../components/protocol-mqtt/src/retained/store.rs) |
 | Will bodies & progress (`NS 3`) | [`WillStore`](../../components/protocol-mqtt/src/will_store.rs) |
 | Per-`ClientID` session KV (`NS 4`) | [`SessionStore`](../../components/protocol-mqtt/src/session_store.rs) |
 | `$share` cursors (`NS 5`) & discovery queues (`NS 6`) | [`IndexStore`](../../components/protocol-mqtt/src/index_store.rs) |

@@ -111,7 +111,7 @@ Extend [`Cargo.toml`](../../Cargo.toml) with two library crates, one binary, con
 
 - **Binary, Config & Deployment**:
   - `src/bin/lake-broker.rs`: Bootstrap CLI (`--config`), jemalloc allocator, `telemetry::init_telemetry`, symmetric `BrokerContext::start` shared by `KafkaServer` (`:9092`) and `MqttServer` (`:1883`), plus graceful `SIGINT`/`SIGTERM` drain (deregister `broker_node`, flush coordinator state, drain in-flight requests).
-  - `src/bin/lsctl.rs`: Includes `lsctl binding {list,add,remove,set}` using `KafkaAdminClient` over Kafka TCP (`--broker-addr`).
+  - `src/bin/lsctl/commands.rs`: Includes `lsctl binding {list,add,remove,set}` using `KafkaAdminClient` over Kafka TCP (`--broker-addr`).
   - `conf/lake-broker.toml`, [`deploy/Dockerfile`](../../deploy/Dockerfile), and [`deploy/helm/lake-stream/`](../../deploy/helm/lake-stream/values.yaml) (optional `broker` Deployment + Service on ports `9092`/`1883`/`9093`/`9812`, injecting secrets exclusively via env/Secret references per [`AGENTS.md`](../../AGENTS.md)).
 
 ```mermaid

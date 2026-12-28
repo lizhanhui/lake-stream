@@ -207,9 +207,9 @@ kafka-configs.sh --bootstrap-server 127.0.0.1:9092 \
   --alter --add-config mqtt.bindings="[garage/#]"
 ```
 
-### 4.2 `lsctl binding` Admin CLI (`src/bin/lsctl.rs` & `KafkaAdminClient`)
+### 4.2 `lsctl binding` Admin CLI (`src/bin/lsctl/commands.rs` & `KafkaAdminClient`)
 
-[`src/bin/lsctl.rs`](../../src/bin/lsctl.rs) exposes `--broker-addr` (`env = "LS_BROKER_ADDR"`, default `"127.0.0.1:9092"`, comma-separated failover) and `lsctl binding` (visible alias `bind`), powered by the reusable `KafkaAdminClient` in [`components/protocol-kafka/src/admin_client.rs`](../../components/protocol-kafka/src/admin_client.rs) speaking standard Kafka `DescribeConfigs` + `IncrementalAlterConfigs` frames over TCP directly to `lake-broker` (zero MySQL credentials required on operator machines):
+[`src/bin/lsctl/commands.rs`](../../src/bin/lsctl/commands.rs) exposes `--broker-addr` (`env = "LS_BROKER_ADDR"`, default `"127.0.0.1:9092"`, comma-separated failover) and `lsctl binding` (visible alias `bind`), powered by the reusable `KafkaAdminClient` in [`components/protocol-kafka/src/admin_client.rs`](../../components/protocol-kafka/src/admin_client.rs) speaking standard Kafka `DescribeConfigs` + `IncrementalAlterConfigs` frames over TCP directly to `lake-broker` (zero MySQL credentials required on operator machines):
 
 ```bash
 # Inspect default 1:1 binding, exchange bindings, and mqtt.partition.key (table or -o json)
@@ -239,7 +239,7 @@ lsctl binding set iot.home --clear
 3. **Milestone 3 — Pipelined QoS 0 Forwarding (`protocol-mqtt`)**:
    - Add bounded per-session FIFO QoS 0 publish queue + broker-wide semaphore in `components/protocol-mqtt/src/session.rs` and `session/handlers.rs`.
 4. **Milestone 4 — Kafka Admin Configs & `lsctl binding` CLI**:
-   - Wire `mqtt.bindings` and `mqtt.partition.key` into `CreateTopics`, `DescribeConfigs`, `AlterConfigs` (`v0..v2`), and `IncrementalAlterConfigs` (`v0..v1`) in `components/protocol-kafka`, and add `lsctl binding {list,add,remove,set}` in `src/bin/lsctl.rs`.
+   - Wire `mqtt.bindings` and `mqtt.partition.key` into `CreateTopics`, `DescribeConfigs`, `AlterConfigs` (`v0..v2`), and `IncrementalAlterConfigs` (`v0..v1`) in `components/protocol-kafka`, and add `lsctl binding {list,add,remove,set}` in `src/bin/lsctl/commands.rs`.
 5. **Milestone 5 — Multi-Broker Verification Suite**:
    - Add unit tests and end-to-end multi-broker integration tests (`tests/mqtt/exchange_forwarding.rs`).
 

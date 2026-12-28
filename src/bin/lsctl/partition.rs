@@ -16,7 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
 
-use crate::OutputFormat;
+use super::cli::OutputFormat;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum CliFailoverMode {

@@ -57,7 +57,7 @@ measurement. The hardest correctness problem is ownership across two independent
 
 Today [BrokerContext](../../components/broker-core/src/lib.rs#L61) combines a partition log manager,
 SQL metadata, routing, membership and coordination. [MqttStateStore](../../components/protocol-mqtt/src/store.rs#L172)
-uses the MySQL/OceanBase pool. [RetainedStore](../../components/protocol-mqtt/src/retained.rs)
+uses the MySQL/OceanBase pool. [RetainedStore](../../components/protocol-mqtt/src/retained/store.rs)
 also maintains a topic index. The [earlier metadata design](mqtt-metadata.md) deliberately removed
 TiKV and a generic KV layer. Reintroducing a database is justified only if it improves the broker's
 state workload enough to pay for ownership, recovery, compaction and the additional network hop.

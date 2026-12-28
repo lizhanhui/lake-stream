@@ -445,7 +445,7 @@ lake-stream/
             ├── session/                   -- `lifecycle.rs` (CONNECT takeover, disconnect, offline replay) & `handlers.rs` (PUBLISH/SUB/UNSUB/ACK)
             ├── sub_trie.rs                -- LocalSubTrie + 0->1 / 1->0 refcount bridge + backpressure-aware fanout_local_reliable
             ├── tailer.rs                  -- Per-StreamId StreamTailerManager workers + offline catch-up cursor transition
-            ├── retained.rs                -- RetainedStore (KvStore + paginated scan_all_prefix + RetainedTopicIndex)
+            ├── retained/                  -- RetainedStore module (mod.rs, store.rs, codec.rs, scan.rs, tests.rs)
             ├── will.rs                    -- WillCoordinator (publish-before-delete, due-timer, session-expiry & dead-broker recovery)
             └── shared_sub.rs              -- $share/{group}/{filter} QoS 0 & rendezvous QoS 1/2 coordinator
 ```
