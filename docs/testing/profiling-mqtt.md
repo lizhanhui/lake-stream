@@ -168,6 +168,40 @@ Five targeted bottlenecks identified from the initial cloud profile were impleme
 
 ---
 
+## 2C. QoS 2 Optimization Pass Results (Phase 1 + Phase 2, 3-Host Cluster, 2026-12-29)
+
+Re-measured on the identical 3-host cluster (`tx.dev`, `tx2.dev`, `tx3.dev`, RF=3, 6 ranges, `v0.32.0` branch `opt/mqtt` with P1.1–P1.6 + P2.1–P2.2 + MQTT 5.0 `[MQTT-4.3.3-7]` / §4.9 fixes), **0 errors (`0.00%`)** across all workloads.
+
+### 3-Host `B1–B7` Before vs. After (`S3`, RF=3 — Isolates Protocol/KV Gains Without Disk Variance)
+
+| Workload | Baseline `S3` (`v0.30.0`) | After Opt (`opt/mqtt`) | Improvement |
+| --- | ---: | ---: | --- |
+| **B1:** 288-client Will burst | `3,596.3 ops/s` (p50 `66.81 ms`, p99 `78.97 ms`) | **`4,138.1 ops/s`** (p50 **`57.60 ms`**, p99 **`68.61 ms`**) | **`+15.1%` ops/s**, `-13.8%` p50 (P1.6 hash-sharding) |
+| **B3c:** Persistent QoS 2 (16w, 1 KiB) | `3,834.3 ops/s` (p50 `4.26 ms`, p99 `5.33 ms`) | **`5,027.2 ops/s`** (p50 **`2.98 ms`**, p99 **`4.47 ms`**) | **`+31.1%` ops/s**, **`-30.0%` p50** (P1.3 + P1.6) |
+| **B3d:** Persistent QoS 2 (32w, 1 KiB) | `6,091.1 ops/s` (p50 `5.13 ms`, p99 `6.98 ms`) | **`8,422.4 ops/s`** (p50 **`3.59 ms`**, p99 **`6.39 ms`**) | **`+38.3%` ops/s**, **`-30.0%` p50** (P1.3 + P1.6) |
+| **B5:** `$share` 6-consumer QoS 1 | `825.9 ops/s` (p50 `0.51 ms`) | **`884.7 ops/s`** (p50 `0.52 ms`, `[100×6]`) | **`+7.1%` ops/s** (P1.2 zero-GET `delete_inflight_out`) |
+| **B6b:** Persistent `SUB`+`UNSUB` churn | `442.8 ops/s` (p50 `2.17 ms`, p99 `4.49 ms`) | **`487.8 ops/s`** (p50 **`1.96 ms`**, p99 **`3.33 ms`**) | **`+10.2%` ops/s**, `-25.8%` p99 |
+| **B6c:** Hot `ClientID` 3-broker takeover | `199.9 ops/s` (p50 `4.36 ms`, p99 `7.84 ms`) | **`227.8 ops/s`** (p50 **`3.88 ms`**, p99 **`6.68 ms`**) | **`+14.0%` ops/s**, `-14.8%` p99 |
+| **B7:** 768 KiB inflight (`tx3->tx1->tx2`) | pub `37.13 ms` / restore `31.31 ms` | pub **`33.61 ms`** / restore `35.40 ms` | **`-9.5%` pub** (17 B `StreamRef` vs 768 KiB KV copy; +4 ms stream read on restore) |
+| **Prometheus `session_cas_conflicts_total`** (`tx1/tx2/tx3`) | `14 / 12 / 10` (`36` total) | **`3 / 1 / 7` (`11` total)** | **`3.3×` fewer CAS conflicts** |
+
+### Focused QoS 2 Optimization Matrix (`examples/mqtt_qos2_bench.rs`, 3 Hosts, RF=3)
+
+Measures workloads specifically targeting P1.1–P1.6 and P2.1–P2.2 (`0` errors across both storage classes):
+
+| Workload | `S3` ops/s (MiB/s) | `S3` p50 / p95 / p99 (ms) | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p95 / p99 (ms) | Target Optimization |
+| --- | ---: | --- | ---: | --- | --- |
+| **Q1:** Persistent QoS 2 sequential (`32w`, `w=1`, 1 KiB) | `7,410.2` (`7.24`) | `4.21 / 5.33 / 5.73` | `1,304.1` (`1.27`) | `20.57 / 46.24 / 71.30` | P1.3 + P1.6 baseline |
+| **Q2:** Persistent QoS 2 pipelined (`32w`, `w=8`, 1 KiB) | **`23,859.2`** (`23.30`) | `10.03 / 14.65 / 16.46` | **`4,387.8`** (`4.29`) | `48.64 / 114.05 / 177.66` | **P2.2 batching (`3.22×–3.36×` vs Q1)** |
+| **Q3:** Transient QoS 2 inbound (`32w`, `exp=0`, 1 KiB) | **`33,733.6`** (`32.94`) | **`0.93 / 1.42 / 1.92`** | **`6,854.4`** (`6.69`) | **`3.85 / 9.54 / 18.27`** | **P1.4 zero-KV (`4.55×–5.26×` vs Q1, 83–95% of QoS 1)** |
+| **Q4:** Persistent QoS 2 E2E (`tx1 -> tx2+tx3`, 1 KiB) | `220.9` (`0.22`) | `4.40 / 4.74 / 5.08` | `45.1` (`0.04`) | `19.77 / 36.41 / 44.80` | P1.2 + P1.3 + P2.1 (`StreamRef`) |
+| **Q5:** Transient QoS 2 E2E (`tx1 -> tx2+tx3`, 1 KiB) | **`998.5`** (`0.98`) | **`0.92 / 1.01 / 1.14`** | **`350.1`** (`0.34`) | **`2.63 / 3.79 / 4.50`** | **P1.1 + P1.4 (`4.52×–7.76×` vs Q4)** |
+| **Q6:** Persistent Retained QoS 2 (`16w`, `exp=3600`, 1 KiB) | `2,665.9` (`2.60`) | `5.79 / 7.04 / 8.21` | `451.1` (`0.44`) | `30.50 / 67.26 / 93.57` | P1.3 + P1.5 overlapped `prepare_intent` (`0` conflicts) |
+
+> **`JournalS3` host-disk diagnostic (`2026-12-29`):** During this run, `tx3.dev` exhibited elevated local disk `dsync` latency (`5.03 ms/fsync` on a 200 × 4 KiB `dd oflag=dsync` probe vs. `1.78 ms/fsync` on `tx1` and `2.14 ms/fsync` on `tx2`), reducing raw `JournalS3` QoS 1 (`B3a`: `8,205 -> 7,224 ops/s`, `B3b`: `17,346 -> 14,679 ops/s`) and adding `p95` tail spikes (`42–64 ms`) on `JournalS3` `B3d` (`2,373.3 ops/s`, p50 improved `9.21 -> 9.01 ms`). Within the same `JournalS3` run, P2.2 pipelining still delivered **`3.36×`** (`Q2/Q1`), P1.4 transient inbound **`5.26×`** (`Q3/Q1`), and P1.1+P1.4 transient E2E **`7.76×`** (`Q5/Q4`).
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
 2 brokers, 4 KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, `0.00%` errors:
