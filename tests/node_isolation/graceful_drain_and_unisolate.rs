@@ -14,6 +14,7 @@ use extent_node::ExtentNode;
 use rpc::frame::{Frame, VariableHeader};
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{InitialActivation, SealedEpochData};
 use tokio::time::sleep;
 
 use crate::helpers::{
@@ -591,14 +592,16 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
         .bump_epoch_and_seal_allocate(
             sid,
             cur_ext.epoch,
-            ExtentId(cur_ext.extent_id),
-            1,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(cur_ext.extent_id),
+                end_offset: 1,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[(primary_addr.clone(), 0), (alive_peer_addr, 1)],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -713,14 +716,16 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
     meta.bump_epoch_and_seal_allocate(
         sid,
         Epoch(1),
-        eid,
-        1,
-        0,
-        0,
+        &SealedEpochData {
+            extent_id: eid,
+            end_offset: 1,
+            first_timestamp_ms: 0,
+            max_timestamp_ms: 0,
+            reconciled_extents: &[],
+            producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+        },
         &[(new_primary_addr.clone(), 0)],
-        &[],
-        &common::producer_state::ProducerStateUpdate::Preserve,
-        stream_manager::metadata::InitialActivation::Pending,
+        InitialActivation::Pending,
     )
     .await
     .unwrap();

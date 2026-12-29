@@ -4,6 +4,8 @@ use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
 use super::MySqlMetadataBackend;
+use crate::metadata::types::TransitionSpec;
+use crate::metadata::{ExtentBounds, SealedEpochData};
 
 impl MySqlMetadataBackend {
     /// The active extent occupies one cache slot. Count actual rows (IDs may
@@ -63,19 +65,21 @@ impl MySqlMetadataBackend {
     ///
     /// Returns `Ok(true)` if `epoch` matches the stream's current active epoch,
     /// or `Ok(false)` if the stream has already moved to a newer epoch (stale).
-    #[allow(clippy::too_many_arguments)]
     pub async fn record_extent_sealed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         sealed_extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        bounds: ExtentBounds,
         new_extent_id: ExtentId,
         producer_state: Option<&[u8]>,
     ) -> Result<bool, StorageError> {
+        let ExtentBounds {
+            start_offset,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+        } = bounds;
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "acquire connection",
         })?;
@@ -199,18 +203,13 @@ impl MySqlMetadataBackend {
     /// (Phase 2 recorded as a `Pending` SealOnly transition, clamping against any already-`Flushed` S3
     /// extent or `trim_offset`), and marks 0-record sealed extents `Flushed`.
     /// Returns `Ok(None)` if `stream.epoch` already advanced past `expected_epoch`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn seal_epoch_only(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        sealed_extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &common::producer_state::ProducerStateUpdate,
+        sealed: &SealedEpochData<'_>,
     ) -> Result<Option<(ExtentId, u64)>, StorageError> {
+        let producer_state = sealed.producer_state;
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "seal_epoch_only acquire connection",
         })?;
@@ -239,18 +238,8 @@ impl MySqlMetadataBackend {
         let trim_offset = stream_row.get::<u64, _>("trim_offset");
 
         let (effective_sealed_eid, effective_end_offset, _max_reconciled_eid) =
-            Self::seal_epoch_extents_tx(
-                &mut tx,
-                stream_id,
-                expected_epoch,
-                trim_offset,
-                sealed_extent_id,
-                end_offset,
-                first_timestamp_ms,
-                max_timestamp_ms,
-                reconciled_extents,
-            )
-            .await?;
+            Self::seal_epoch_extents_tx(&mut tx, stream_id, expected_epoch, trim_offset, sealed)
+                .await?;
 
         Self::advance_memory_trim_tx(&mut tx, stream_id, &stream_row).await?;
         if let common::producer_state::ProducerStateUpdate::Replace(opt_blob) = producer_state {
@@ -298,18 +287,20 @@ impl MySqlMetadataBackend {
                 .min(effective_end_offset);
         Self::insert_transition_tx(
             &mut tx,
-            stream_id,
-            expected_epoch,
-            super::TransitionKind::SealOnly,
-            Some((
-                effective_sealed_eid,
-                prev_start_offset,
-                effective_end_offset,
-            )),
-            None,
-            super::ActivationState::NotApplicable,
-            super::Phase2State::Pending,
-            "seal_epoch_only",
+            &TransitionSpec {
+                stream_id,
+                epoch: expected_epoch,
+                kind: super::TransitionKind::SealOnly,
+                prev: Some((
+                    effective_sealed_eid,
+                    prev_start_offset,
+                    effective_end_offset,
+                )),
+                new_extent_id: None,
+                activation: super::ActivationState::NotApplicable,
+                phase2: super::Phase2State::Pending,
+                actor: "seal_epoch_only",
+            },
         )
         .await?;
 
@@ -330,18 +321,21 @@ impl MySqlMetadataBackend {
     /// - Seals target & remaining extents (Phase 2 pending is persisted by the
     ///   caller's transition row), and marks
     ///   0-record sealed extents `Flushed` (Steps 3b–3d).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn seal_epoch_extents_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
         stream_id: StreamId,
         expected_epoch: Epoch,
         trim_offset: u64,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
+        sealed: &SealedEpochData<'_>,
     ) -> Result<(ExtentId, u64, u32), StorageError> {
+        let SealedEpochData {
+            extent_id,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            reconciled_extents,
+            ..
+        } = *sealed;
         // Step 2a: Ensure the sealed end_offset never regresses below any prior
         // epoch's recorded `end_offset` OR any already-Flushed durable S3 extent
         // in `expected_epoch` (`CARBON-001`).
@@ -482,10 +476,12 @@ impl MySqlMetadataBackend {
                 stream_id,
                 expected_epoch,
                 *rec_eid,
-                *rec_start,
-                clamped_rec_end,
-                *rec_min_ts,
-                *rec_max_ts,
+                ExtentBounds {
+                    start_offset: *rec_start,
+                    end_offset: clamped_rec_end,
+                    first_timestamp_ms: *rec_min_ts,
+                    max_timestamp_ms: *rec_max_ts,
+                },
                 "reconcile extent inside epoch seal tx",
             )
             .await?;

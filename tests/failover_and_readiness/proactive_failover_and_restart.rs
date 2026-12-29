@@ -15,6 +15,7 @@ use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{InitialActivation, StreamSpec};
 use tokio::time::sleep;
 
 use crate::support;
@@ -475,15 +476,17 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
     let live_en_addr = en_slots[0].2.as_ref().unwrap().addr().to_string();
     let (s_bh, e_bh, _) = meta
         .create_stream_with_initial_extent(
-            "issue3-004-blackhole",
-            2,
-            StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "issue3-004-blackhole",
+                replication_factor: 2,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(blackhole_addr.clone(), 0), (live_en_addr.clone(), 1)],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();

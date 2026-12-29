@@ -14,13 +14,15 @@ use common::types::{
 
 pub use mysql::MySqlMetadataBackend;
 pub use raft::RaftMetadataBackend;
+pub(crate) use types::EpochSealOptions;
 pub use types::{
     ActivationState, AllocatedTransition, AllocationSnapshot, ClusterInventorySnapshot,
     DrainSafetyStatus, EpochBootstrap, EpochDurableFloor, EpochSealResult, EpochTransitionEventRow,
-    EpochTransitionRow, ExtentRow, InitialActivation, InitialExtentAllocation, LeaderEndpoint,
-    MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats, NodeRow, Phase2State, SealContext,
+    EpochTransitionRow, ExtentBounds, ExtentRow, ExtentTarget, InitialActivation,
+    InitialExtentAllocation, LeaderEndpoint, MYSQL_STATEMENT_CACHE_CAPACITY, MetadataGcStats,
+    NodeRegistration, NodeRow, Phase2State, SealContext, SealedEpochData, SealedExtentSpan,
     SealedOnlyStreamInfo, SeekTimestampDbResult, StaleExtentRow, StreamCleanupTargets,
-    StreamReplicaRow, StreamRow, TransitionAxis, TransitionKind, can_transition,
+    StreamReplicaRow, StreamRow, StreamSpec, TransitionAxis, TransitionKind, can_transition,
     can_transition_activation, can_transition_phase2,
 };
 
@@ -108,14 +110,9 @@ impl MetadataStore {
 
     // ── Stream operations ──
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_stream_with_initial_extent(
         &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        timestamp_type: TimestampType,
-        policy: ExtentPolicy,
+        spec: &StreamSpec<'_>,
         start_offset: u64,
         nodes: &[(String, u8)],
         epoch: Epoch,
@@ -124,11 +121,7 @@ impl MetadataStore {
         match &self.backend {
             MetadataBackend::MySql(m) => {
                 m.create_stream_with_initial_extent(
-                    name,
-                    replication_factor,
-                    storage_class,
-                    timestamp_type,
-                    policy,
+                    spec,
                     start_offset,
                     nodes,
                     epoch,
@@ -138,11 +131,7 @@ impl MetadataStore {
             }
             MetadataBackend::Raft(r) => {
                 r.create_stream_with_initial_extent(
-                    name,
-                    replication_factor,
-                    storage_class,
-                    timestamp_type,
-                    policy,
+                    spec,
                     start_offset,
                     nodes,
                     epoch,
@@ -394,54 +383,25 @@ impl MetadataStore {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
-        self.register_node_with_capabilities(
+        self.register_node_with_capabilities(&NodeRegistration {
             node_id,
             addr,
             heartbeat_interval_ms,
             availability_zone,
             placement_group,
             incarnation_id,
-            false,
-        )
+            journal_enabled: false,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn register_node_with_capabilities(
         &self,
-        node_id: &str,
-        addr: &str,
-        heartbeat_interval_ms: u32,
-        availability_zone: &str,
-        placement_group: &str,
-        incarnation_id: u64,
-        journal_enabled: bool,
+        reg: &NodeRegistration<'_>,
     ) -> Result<(), StorageError> {
         match &self.backend {
-            MetadataBackend::MySql(m) => {
-                m.register_node_with_capabilities(
-                    node_id,
-                    addr,
-                    heartbeat_interval_ms,
-                    availability_zone,
-                    placement_group,
-                    incarnation_id,
-                    journal_enabled,
-                )
-                .await
-            }
-            MetadataBackend::Raft(r) => {
-                r.register_node_with_capabilities(
-                    node_id,
-                    addr,
-                    heartbeat_interval_ms,
-                    availability_zone,
-                    placement_group,
-                    incarnation_id,
-                    journal_enabled,
-                )
-                .await
-            }
+            MetadataBackend::MySql(m) => m.register_node_with_capabilities(reg).await,
+            MetadataBackend::Raft(r) => r.register_node_with_capabilities(reg).await,
         }
     }
 
@@ -680,69 +640,45 @@ impl MetadataStore {
 
     // ── Epoch seal & extents ──
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn bump_epoch_and_seal_allocate(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        sealed: &SealedEpochData<'_>,
         nodes: &[(String, u8)],
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &common::producer_state::ProducerStateUpdate,
         initial_activation: InitialActivation,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         self.commit_seal(
             stream_id,
             expected_epoch,
-            extent_id,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            sealed,
             nodes,
-            reconciled_extents,
-            producer_state,
-            initial_activation,
-            None,
-            types::WalFenceCommit::default(),
+            EpochSealOptions {
+                require_unready: false,
+                initial_activation,
+                schedule: None,
+                wal_fence: types::WalFenceCommit::default(),
+            },
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn commit_seal(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        sealed: &SealedEpochData<'_>,
         nodes: &[(String, u8)],
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &common::producer_state::ProducerStateUpdate,
-        initial_activation: InitialActivation,
-        schedule: Option<&schedule::CommitGuard>,
-        wal_fence: types::WalFenceCommit,
+        options: EpochSealOptions<'_>,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
                 m.bump_epoch_and_seal_allocate_inner(
                     stream_id,
                     expected_epoch,
-                    extent_id,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
+                    sealed,
                     nodes,
-                    reconciled_extents,
-                    producer_state,
-                    false,
-                    initial_activation,
-                    schedule,
-                    wal_fence,
+                    options,
                 )
                 .await
             }
@@ -750,17 +686,9 @@ impl MetadataStore {
                 r.bump_epoch_and_seal_allocate_inner(
                     stream_id,
                     expected_epoch,
-                    extent_id,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
+                    sealed,
                     nodes,
-                    reconciled_extents,
-                    producer_state,
-                    false,
-                    initial_activation,
-                    schedule,
-                    wal_fence,
+                    options,
                 )
                 .await
             }
@@ -816,16 +744,12 @@ impl MetadataStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn record_extent_sealed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         sealed_extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        bounds: ExtentBounds,
         new_extent_id: ExtentId,
         producer_state: Option<&[u8]>,
     ) -> Result<bool, StorageError> {
@@ -835,10 +759,7 @@ impl MetadataStore {
                     stream_id,
                     epoch,
                     sealed_extent_id,
-                    start_offset,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
+                    bounds,
                     new_extent_id,
                     producer_state,
                 )
@@ -849,10 +770,7 @@ impl MetadataStore {
                     stream_id,
                     epoch,
                     sealed_extent_id,
-                    start_offset,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
+                    bounds,
                     new_extent_id,
                     producer_state,
                 )
@@ -861,45 +779,15 @@ impl MetadataStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn seal_epoch_only(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        sealed_extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &common::producer_state::ProducerStateUpdate,
+        sealed: &SealedEpochData<'_>,
     ) -> Result<Option<(ExtentId, u64)>, StorageError> {
         match &self.backend {
-            MetadataBackend::MySql(m) => {
-                m.seal_epoch_only(
-                    stream_id,
-                    expected_epoch,
-                    sealed_extent_id,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
-                    reconciled_extents,
-                    producer_state,
-                )
-                .await
-            }
-            MetadataBackend::Raft(r) => {
-                r.seal_epoch_only(
-                    stream_id,
-                    expected_epoch,
-                    sealed_extent_id,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
-                    reconciled_extents,
-                    producer_state,
-                )
-                .await
-            }
+            MetadataBackend::MySql(m) => m.seal_epoch_only(stream_id, expected_epoch, sealed).await,
+            MetadataBackend::Raft(r) => r.seal_epoch_only(stream_id, expected_epoch, sealed).await,
         }
     }
 
@@ -1122,44 +1010,22 @@ impl MetadataStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn record_extent_flushed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
+        bounds: ExtentBounds,
         s3_key: Option<&str>,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
     ) -> Result<bool, StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
-                m.record_extent_flushed(
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    start_offset,
-                    end_offset,
-                    s3_key,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
-                )
-                .await
+                m.record_extent_flushed(stream_id, epoch, extent_id, bounds, s3_key)
+                    .await
             }
             MetadataBackend::Raft(r) => {
-                r.record_extent_flushed(
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    start_offset,
-                    end_offset,
-                    s3_key,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
-                )
-                .await
+                r.record_extent_flushed(stream_id, epoch, extent_id, bounds, s3_key)
+                    .await
             }
         }
     }

@@ -10,6 +10,7 @@ use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, Stora
 use extent_node::ExtentNode;
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{ExtentBounds, InitialActivation, SealedEpochData, StreamSpec};
 
 use crate::helpers::{make_en_cfg, wait_nodes_registered};
 use crate::support;
@@ -46,27 +47,41 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     let ep1 = Epoch(1);
     let (sid, eid1, _) = meta
         .create_stream_with_initial_extent(
-            "seal-prune-stream",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "seal-prune-stream",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 ("127.0.0.1:49001".to_string(), 0),
                 ("127.0.0.1:49002".to_string(), 1),
             ],
             ep1,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
 
     // Simulate autonomous rollover: Extent(1) [0, 100) Sealed (unflushed),
     // Extent(2) [100, 120) Active (progress-updated).
-    meta.record_extent_sealed(sid, ep1, eid1, 0, 100, 1000, 2000, ExtentId(2), None)
-        .await
-        .unwrap();
+    meta.record_extent_sealed(
+        sid,
+        ep1,
+        eid1,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 100,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 2000,
+        },
+        ExtentId(2),
+        None,
+    )
+    .await
+    .unwrap();
     meta.record_extent_progress(sid, ep1, ExtentId(2), 120)
         .await
         .unwrap();
@@ -98,12 +113,14 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
         .seal_epoch_only(
             sid,
             ep1,
-            eid1,
-            80,
-            1000,
-            1800,
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
+            &SealedEpochData {
+                extent_id: eid1,
+                end_offset: 80,
+                first_timestamp_ms: 1000,
+                max_timestamp_ms: 1800,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
         )
         .await
         .unwrap()
@@ -125,17 +142,30 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
     );
 
     // Flushed floor advances effective_sealed_eid without corrupting Extent(1).
-    meta.record_extent_flushed(sid, ep1, eid1, 0, 80, Some("ns/1/0_80.dat"), 1000, 1800)
-        .await
-        .unwrap();
+    meta.record_extent_flushed(
+        sid,
+        ep1,
+        eid1,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 80,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 1800,
+        },
+        Some("ns/1/0_80.dat"),
+    )
+    .await
+    .unwrap();
     meta.record_extent_sealed(
         sid,
         ep1,
         ExtentId(2),
-        80,
-        200,
-        1801,
-        3000,
+        ExtentBounds {
+            start_offset: 80,
+            end_offset: 200,
+            first_timestamp_ms: 1801,
+            max_timestamp_ms: 3000,
+        },
         ExtentId(0),
         None,
     )
@@ -145,11 +175,13 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
         sid,
         ep1,
         ExtentId(2),
-        80,
-        200,
+        ExtentBounds {
+            start_offset: 80,
+            end_offset: 200,
+            first_timestamp_ms: 1801,
+            max_timestamp_ms: 3000,
+        },
         Some("ns/1/80_200.dat"),
-        1801,
-        3000,
     )
     .await
     .unwrap();
@@ -158,12 +190,14 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
         .seal_epoch_only(
             sid,
             ep1,
-            eid1,
-            80,
-            0,
-            0,
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
+            &SealedEpochData {
+                extent_id: eid1,
+                end_offset: 80,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
         )
         .await
         .unwrap()
@@ -219,45 +253,72 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
     let ep1 = Epoch(1);
     let (sid1, eid1, _) = meta
         .create_stream_with_initial_extent(
-            "iso4-nonempty-flushed",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "iso4-nonempty-flushed",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 ("127.0.0.1:41001".to_string(), 0),
                 ("127.0.0.1:41002".to_string(), 1),
             ],
             ep1,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.record_extent_sealed(sid1, ep1, eid1, 0, 80, 1000, 1800, ExtentId(0), None)
-        .await
-        .unwrap();
+    meta.record_extent_sealed(
+        sid1,
+        ep1,
+        eid1,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 80,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 1800,
+        },
+        ExtentId(0),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
-        meta.record_extent_flushed(sid1, ep1, eid1, 0, 80, Some("ns/1/0_80.dat"), 1000, 1800)
-            .await
-            .unwrap()
+        meta.record_extent_flushed(
+            sid1,
+            ep1,
+            eid1,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 80,
+                first_timestamp_ms: 1000,
+                max_timestamp_ms: 1800,
+            },
+            Some("ns/1/0_80.dat"),
+        )
+        .await
+        .unwrap()
     );
 
     let (seal_res, _) = meta
         .bump_epoch_and_seal_allocate(
             sid1,
             ep1,
-            eid1,
-            120,
-            1000,
-            2400,
+            &SealedEpochData {
+                extent_id: eid1,
+                end_offset: 120,
+                first_timestamp_ms: 1000,
+                max_timestamp_ms: 2400,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[
                 ("127.0.0.1:41002".to_string(), 0),
                 ("127.0.0.1:41001".to_string(), 1),
             ],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -291,38 +352,65 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
     // against Secondary reporting unacked `Y = 95`.
     let (sid2, e2_1, _) = meta
         .create_stream_with_initial_extent(
-            "iso4-empty-flushed-tail",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "iso4-empty-flushed-tail",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 ("127.0.0.1:41001".to_string(), 0),
                 ("127.0.0.1:41002".to_string(), 1),
             ],
             ep1,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
-    meta.record_extent_sealed(sid2, ep1, e2_1, 0, 80, 1000, 1800, ExtentId(2), None)
-        .await
-        .unwrap();
+    meta.record_extent_sealed(
+        sid2,
+        ep1,
+        e2_1,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 80,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 1800,
+        },
+        ExtentId(2),
+        None,
+    )
+    .await
+    .unwrap();
     assert!(
-        meta.record_extent_flushed(sid2, ep1, e2_1, 0, 80, Some("ns/2/0_80.dat"), 1000, 1800)
-            .await
-            .unwrap()
+        meta.record_extent_flushed(
+            sid2,
+            ep1,
+            e2_1,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 80,
+                first_timestamp_ms: 1000,
+                max_timestamp_ms: 1800,
+            },
+            Some("ns/2/0_80.dat"),
+        )
+        .await
+        .unwrap()
     );
     meta.seal_epoch_only(
         sid2,
         ep1,
-        ExtentId(2),
-        80,
-        0,
-        0,
-        &[],
-        &common::producer_state::ProducerStateUpdate::Preserve,
+        &SealedEpochData {
+            extent_id: ExtentId(2),
+            end_offset: 80,
+            first_timestamp_ms: 0,
+            max_timestamp_ms: 0,
+            reconciled_extents: &[],
+            producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+        },
     )
     .await
     .unwrap()
@@ -331,17 +419,19 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
         .bump_epoch_and_seal_allocate(
             sid2,
             ep1,
-            ExtentId(2),
-            95,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(2),
+                end_offset: 95,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[
                 ("127.0.0.1:41002".to_string(), 0),
                 ("127.0.0.1:41001".to_string(), 1),
             ],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -420,10 +510,12 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
         sid_s3,
         Epoch(1),
         ExtentId(1),
-        0,
-        1,
-        1000,
-        1000,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 1,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 1000,
+        },
         ExtentId(2),
         None,
     )
@@ -496,11 +588,13 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
         sid_s3,
         Epoch(1),
         ExtentId(1),
-        0,
-        1,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 1,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 1000,
+        },
         Some("ns/1/0_1.dat"),
-        1000,
-        1000,
     )
     .await
     .unwrap();

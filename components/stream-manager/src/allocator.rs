@@ -64,6 +64,22 @@ impl SuspectRegistry {
     }
 }
 
+/// Pre-fetched node metrics and primary counts used for scoring candidates.
+#[derive(Clone, Copy)]
+struct NodeLoadStats<'a> {
+    all_metrics: &'a HashMap<String, NodeMetrics>,
+    primary_counts: &'a HashMap<String, u32>,
+}
+
+/// Cardinality, exclusion, and storage-class constraints for replica selection.
+#[derive(Clone, Copy)]
+struct PlacementConstraints<'a> {
+    desired: usize,
+    min_count: usize,
+    exclude_addrs: &'a [String],
+    require_journal_primary: bool,
+}
+
 /// Stateless load-aware allocator that picks the least-loaded ExtentNode(s) for extent placement.
 ///
 /// All metrics are read from the database on each allocation decision. Node metrics are
@@ -360,12 +376,16 @@ impl Allocator {
         let picked = Self::select_from_candidates_with_stats_and_suspects(
             suspects,
             snapshot.alive_nodes.clone(),
-            &snapshot.node_metrics,
-            &snapshot.primary_counts,
-            desired,
-            min_count,
-            exclude_addrs,
-            storage_class.uses_journal(),
+            &NodeLoadStats {
+                all_metrics: &snapshot.node_metrics,
+                primary_counts: &snapshot.primary_counts,
+            },
+            &PlacementConstraints {
+                desired,
+                min_count,
+                exclude_addrs,
+                require_journal_primary: storage_class.uses_journal(),
+            },
         )?;
         if let Some(primary) = picked.first() {
             *snapshot
@@ -400,12 +420,16 @@ impl Allocator {
         Self::select_from_candidates_with_stats_and_suspects(
             &self.suspects,
             alive,
-            &all_metrics,
-            &primary_counts,
-            desired,
-            min_count,
-            exclude_addrs,
-            storage_class.uses_journal(),
+            &NodeLoadStats {
+                all_metrics: &all_metrics,
+                primary_counts: &primary_counts,
+            },
+            &PlacementConstraints {
+                desired,
+                min_count,
+                exclude_addrs,
+                require_journal_primary: storage_class.uses_journal(),
+            },
         )
     }
 
@@ -430,17 +454,22 @@ impl Allocator {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn select_from_candidates_with_stats_and_suspects(
         suspects: &SuspectRegistry,
         alive: Vec<NodeRow>,
-        all_metrics: &std::collections::HashMap<String, NodeMetrics>,
-        primary_counts: &std::collections::HashMap<String, u32>,
-        desired: usize,
-        min_count: usize,
-        exclude_addrs: &[String],
-        require_journal_primary: bool,
+        stats: &NodeLoadStats<'_>,
+        constraints: &PlacementConstraints<'_>,
     ) -> Result<Vec<NodeRow>, StorageError> {
+        let NodeLoadStats {
+            all_metrics,
+            primary_counts,
+        } = *stats;
+        let PlacementConstraints {
+            desired,
+            min_count,
+            exclude_addrs,
+            require_journal_primary,
+        } = *constraints;
         let non_excluded_non_suspect: Vec<NodeRow> = alive
             .iter()
             .filter(|n| {
@@ -859,15 +888,21 @@ mod tests {
         let mut ram2 = make_node("ram-2", "az-b", "pg-1", "10.0.1.2:9801");
         ram1.journal_enabled = false;
         ram2.journal_enabled = false;
+        let empty_metrics = HashMap::new();
+        let empty_primaries = HashMap::new();
         let err = Allocator::select_from_candidates_with_stats_and_suspects(
             &suspects,
             vec![ram1, ram2],
-            &HashMap::new(),
-            &HashMap::new(),
-            3,
-            2,
-            &[],
-            true,
+            &NodeLoadStats {
+                all_metrics: &empty_metrics,
+                primary_counts: &empty_primaries,
+            },
+            &PlacementConstraints {
+                desired: 3,
+                min_count: 2,
+                exclude_addrs: &[],
+                require_journal_primary: true,
+            },
         );
         assert!(
             err.is_err(),

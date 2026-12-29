@@ -12,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 use super::codec::{
-    encode_drain_safety_req, encode_forward_frame_req, encode_ping_req, encode_propose_cmd_req,
-    encode_raft_rpc_req, encode_snapshot_chunk_req,
+    SnapshotChunk, encode_drain_safety_req, encode_forward_frame_req, encode_ping_req,
+    encode_propose_cmd_req, encode_raft_rpc_req, encode_snapshot_chunk_req,
 };
 use crate::metadata::DrainSafetyStatus;
 use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
@@ -463,35 +463,17 @@ impl PeerClientPool {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn send_snapshot_chunk(
         &self,
         peer_addr: &str,
-        transfer_id: u64,
-        vote_json: &[u8],
-        meta_json: &[u8],
-        offset: u64,
-        data: &[u8],
-        done: bool,
-        total_bytes: u64,
+        chunk: &SnapshotChunk<'_>,
         timeout: Duration,
     ) -> Result<Vec<u8>, String> {
         let resp_bytes = self
             .call_lane(
                 "snapshot",
                 peer_addr,
-                |id| {
-                    encode_snapshot_chunk_req(
-                        id,
-                        transfer_id,
-                        vote_json,
-                        meta_json,
-                        offset,
-                        data,
-                        done,
-                        total_bytes,
-                    )
-                },
+                |id| encode_snapshot_chunk_req(id, chunk),
                 timeout,
             )
             .await

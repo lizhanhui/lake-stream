@@ -44,7 +44,10 @@ mod stream_gate_regressions {
     use super::*;
     use crate::metadata::raft::RaftMetadataBackend;
     use crate::metadata::raft::types::SmPeerNode;
-    use crate::metadata::{ActivationState, InitialActivation};
+    use crate::metadata::{
+        ActivationState, EpochSealOptions, ExtentBounds, ExtentTarget, InitialActivation,
+        NodeRegistration, SealedEpochData, StreamSpec,
+    };
     use crate::peer::client::PeerClientPool;
 
     async fn start_single_node_raft_store() -> (TempDir, MetadataStore, Arc<RaftMetadataBackend>) {
@@ -229,11 +232,13 @@ mod stream_gate_regressions {
         let desired = vec![members[2].clone(), members[1].clone()];
         let (sid, extent, _) = meta
             .create_stream_with_initial_extent(
-                "schedule",
-                2,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "schedule",
+                    replication_factor: 2,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
                 Epoch(1),
@@ -276,16 +281,21 @@ mod stream_gate_regressions {
             meta.commit_seal(
                 sid,
                 Epoch(1),
-                extent,
-                42,
-                10,
-                20,
+                &SealedEpochData {
+                    extent_id: extent,
+                    end_offset: 42,
+                    first_timestamp_ms: 10,
+                    max_timestamp_ms: 20,
+                    reconciled_extents: &[],
+                    producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                },
                 &[(desired[0].addr.clone(), 0), (desired[1].addr.clone(), 1)],
-                &[],
-                &common::producer_state::ProducerStateUpdate::Preserve,
-                InitialActivation::Pending,
-                Some(&guard),
-                crate::metadata::types::WalFenceCommit::default(),
+                EpochSealOptions {
+                    require_unready: false,
+                    initial_activation: InitialActivation::Pending,
+                    schedule: Some(&guard),
+                    wal_fence: crate::metadata::types::WalFenceCommit::default(),
+                },
             )
             .await
             .is_err()
@@ -347,11 +357,13 @@ mod stream_gate_regressions {
         let desired = vec![members[2].clone(), members[1].clone()];
         let (sid, _, _) = meta
             .create_stream_with_initial_extent(
-                "schedule-fallback",
-                2,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "schedule-fallback",
+                    replication_factor: 2,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
                 Epoch(1),
@@ -420,11 +432,13 @@ mod stream_gate_regressions {
         let desired = vec![members[2].clone(), members[1].clone()];
         let (sid, _, _) = meta
             .create_stream_with_initial_extent(
-                "schedule-race",
-                2,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "schedule-race",
+                    replication_factor: 2,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
                 Epoch(1),
@@ -492,11 +506,13 @@ mod stream_gate_regressions {
         // intent cleanly and resets inflight gauge to 0.
         let (sid_del, _, _) = meta
             .create_stream_with_initial_extent(
-                "schedule-deleted",
-                2,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "schedule-deleted",
+                    replication_factor: 2,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
                 Epoch(1),
@@ -557,11 +573,13 @@ mod stream_gate_regressions {
         let desired = vec![members[2].clone(), members[1].clone()];
         let (sid, _, _) = meta
             .create_stream_with_initial_extent(
-                "schedule-takeover",
-                2,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "schedule-takeover",
+                    replication_factor: 2,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(old[0].addr.clone(), 0), (old[1].addr.clone(), 1)],
                 Epoch(1),
@@ -845,11 +863,13 @@ mod stream_gate_regressions {
 
         let (pend_sid, _, _) = meta
             .create_stream_with_initial_extent(
-                "delete-pending-ep1",
-                1,
-                StorageClass::Memory,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "delete-pending-ep1",
+                    replication_factor: 1,
+                    storage_class: StorageClass::Memory,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(good_addr.clone(), 0)],
                 Epoch(1),
@@ -883,11 +903,13 @@ mod stream_gate_regressions {
 
         let (s1, e1, _stale_tr0) = meta
             .create_stream_with_initial_extent(
-                "race-sweep-failed-first",
-                1,
-                StorageClass::Memory,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "race-sweep-failed-first",
+                    replication_factor: 1,
+                    storage_class: StorageClass::Memory,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(en1_addr.clone(), 0)],
                 Epoch(1),
@@ -948,11 +970,13 @@ mod stream_gate_regressions {
         let hits_before_b = en1_hits.load(Ordering::SeqCst);
         let (s2, _e2, _stale_tr2) = meta
             .create_stream_with_initial_extent(
-                "race-sweep-succeeded-first",
-                1,
-                StorageClass::Memory,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "race-sweep-succeeded-first",
+                    replication_factor: 1,
+                    storage_class: StorageClass::Memory,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(en1_addr.clone(), 0)],
                 Epoch(1),
@@ -1003,11 +1027,13 @@ mod stream_gate_regressions {
             .unwrap();
         let (sid, _eid, _) = meta
             .create_stream_with_initial_extent(
-                "draining-only-stream",
-                1,
-                StorageClass::Memory,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "draining-only-stream",
+                    replication_factor: 1,
+                    storage_class: StorageClass::Memory,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(draining_addr.clone(), 0)],
                 Epoch(1),
@@ -1574,11 +1600,13 @@ mod stream_gate_regressions {
 
         let (sid, eid1, _) = meta
             .create_stream_with_initial_extent(
-                "superseded-phase2-dedup",
-                1,
-                StorageClass::Memory,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "superseded-phase2-dedup",
+                    replication_factor: 1,
+                    storage_class: StorageClass::Memory,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(addr1.clone(), 0)],
                 Epoch(1),
@@ -1592,13 +1620,15 @@ mod stream_gate_regressions {
             .bump_epoch_and_seal_allocate(
                 sid,
                 Epoch(1),
-                eid1,
-                10,
-                0,
-                0,
+                &SealedEpochData {
+                    extent_id: eid1,
+                    end_offset: 10,
+                    first_timestamp_ms: 0,
+                    max_timestamp_ms: 0,
+                    reconciled_extents: &[],
+                    producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                },
                 &[(addr1.clone(), 0)],
-                &[],
-                &common::producer_state::ProducerStateUpdate::Preserve,
                 InitialActivation::Pending,
             )
             .await
@@ -1637,27 +1667,49 @@ mod stream_gate_regressions {
         let (ram1_addr, ram1_hits, ram1_task) = spawn_mock_en(0).await;
         let (ram2_addr, ram2_hits, ram2_task) = spawn_mock_en(0).await;
 
-        meta.register_node_with_capabilities("en-j", &j_addr, 5000, "az-1", "pg-1", 1, true)
-            .await
-            .unwrap();
-        meta.register_node_with_capabilities(
-            "en-ram-1", &ram1_addr, 5000, "az-2", "pg-1", 1, false,
-        )
+        meta.register_node_with_capabilities(&NodeRegistration {
+            node_id: "en-j",
+            addr: &j_addr,
+            heartbeat_interval_ms: 5000,
+            availability_zone: "az-1",
+            placement_group: "pg-1",
+            incarnation_id: 1,
+            journal_enabled: true,
+        })
         .await
         .unwrap();
-        meta.register_node_with_capabilities(
-            "en-ram-2", &ram2_addr, 5000, "az-3", "pg-1", 1, false,
-        )
+        meta.register_node_with_capabilities(&NodeRegistration {
+            node_id: "en-ram-1",
+            addr: &ram1_addr,
+            heartbeat_interval_ms: 5000,
+            availability_zone: "az-2",
+            placement_group: "pg-1",
+            incarnation_id: 1,
+            journal_enabled: false,
+        })
+        .await
+        .unwrap();
+        meta.register_node_with_capabilities(&NodeRegistration {
+            node_id: "en-ram-2",
+            addr: &ram2_addr,
+            heartbeat_interval_ms: 5000,
+            availability_zone: "az-3",
+            placement_group: "pg-1",
+            incarnation_id: 1,
+            journal_enabled: false,
+        })
         .await
         .unwrap();
 
         let (sid, eid1, _) = meta
             .create_stream_with_initial_extent(
-                "journal-s3-unready-replace",
-                2,
-                StorageClass::JournalS3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "journal-s3-unready-replace",
+                    replication_factor: 2,
+                    storage_class: StorageClass::JournalS3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(j_addr.clone(), 0), (ram1_addr.clone(), 1)],
                 Epoch(1),
@@ -1764,11 +1816,13 @@ mod stream_gate_regressions {
 
         let (sid, eid1, _) = meta
             .create_stream_with_initial_extent(
-                "rf3-blackhole-primary",
-                3,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "rf3-blackhole-primary",
+                    replication_factor: 3,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[
                     (pri_addr.clone(), 0),
@@ -1790,10 +1844,12 @@ mod stream_gate_regressions {
 
         let res = store
             .resolve_committed_offset_with_replicas(
-                sid,
-                eid1,
-                0,
-                Epoch(1),
+                ExtentTarget {
+                    stream_id: sid,
+                    extent_id: eid1,
+                    start_offset: 0,
+                    epoch: Epoch(1),
+                },
                 StorageClass::S3,
                 &replicas,
                 true,
@@ -1835,11 +1891,13 @@ mod stream_gate_regressions {
 
         let (sid, eid1, _) = meta
             .create_stream_with_initial_extent(
-                "floor-flag-check",
-                1,
-                StorageClass::S3,
-                TimestampType::LogAppendTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: "floor-flag-check",
+                    replication_factor: 1,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::LogAppendTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &[(dead_addr.clone(), 0)],
                 Epoch(1),
@@ -1856,12 +1914,15 @@ mod stream_gate_regressions {
         );
 
         // 1) Extent 1 is Mutable -> 1 unflushed extent -> data_loss = true.
+        let target = ExtentTarget {
+            stream_id: sid,
+            extent_id: eid1,
+            start_offset: 0,
+            epoch: Epoch(1),
+        };
         let res_mutable = store
             .resolve_committed_offset_with_replicas(
-                sid,
-                eid1,
-                0,
-                Epoch(1),
+                target,
                 StorageClass::S3,
                 &replicas,
                 true,
@@ -1873,19 +1934,33 @@ mod stream_gate_regressions {
         assert!(res_mutable.data_loss);
 
         // 2) Mark Extent 1 Sealed + Flushed (0 unflushed extents remain in Epoch 1).
-        meta.record_extent_sealed(sid, Epoch(1), eid1, 0, 25, 1000, 2000, ExtentId(0), None)
-            .await
-            .unwrap();
+        meta.record_extent_sealed(
+            sid,
+            Epoch(1),
+            eid1,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 25,
+                first_timestamp_ms: 1000,
+                max_timestamp_ms: 2000,
+            },
+            ExtentId(0),
+            None,
+        )
+        .await
+        .unwrap();
         let flushed = meta
             .record_extent_flushed(
                 sid,
                 Epoch(1),
                 eid1,
-                0,
-                25,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 25,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
                 Some("s3://bucket/k1"),
-                1000,
-                2000,
             )
             .await
             .unwrap();
@@ -1893,10 +1968,7 @@ mod stream_gate_regressions {
 
         let res_flushed = store
             .resolve_committed_offset_with_replicas(
-                sid,
-                eid1,
-                0,
-                Epoch(1),
+                target,
                 StorageClass::S3,
                 &replicas,
                 true,
@@ -1915,10 +1987,7 @@ mod stream_gate_regressions {
         // silent AutoAllUnknownStream truncation (fail closed instead of losing WAL tail!).
         let err = store
             .resolve_committed_offset_with_replicas(
-                sid,
-                eid1,
-                0,
-                Epoch(1),
+                target,
                 StorageClass::S3,
                 &replicas,
                 false,

@@ -17,6 +17,7 @@ use extent_node::ExtentNode;
 use serial_test::serial;
 use sqlx::Row;
 use stream_manager::StreamManager;
+use stream_manager::metadata::ExtentBounds;
 use tokio::time::sleep;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -169,10 +170,12 @@ async fn cluster_client_and_sm_atomicity() {
             stream_id,
             Epoch(2),
             ExtentId(10),
-            500,
-            600,
-            1_000,
-            2_000,
+            ExtentBounds {
+                start_offset: 500,
+                end_offset: 600,
+                first_timestamp_ms: 1_000,
+                max_timestamp_ms: 2_000,
+            },
             ExtentId(11),
             None,
         )
@@ -202,11 +205,12 @@ async fn cluster_client_and_sm_atomicity() {
         stream_id,
         Epoch(1),
         extent_id,
-        0,
-        5,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 5,
+            ..Default::default()
+        },
         Some(&expected_key),
-        0,
-        0,
     )
     .await
     .unwrap();

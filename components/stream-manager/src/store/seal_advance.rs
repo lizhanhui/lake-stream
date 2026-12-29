@@ -21,7 +21,18 @@ use super::{
 use crate::controller::schedule_controller;
 use crate::metadata::schedule::{self, CommitGuard, Fence, Member};
 use crate::metadata::types::WalFenceCommit;
-use crate::metadata::{EpochSealResult, InitialActivation};
+use crate::metadata::{
+    EpochSealOptions, EpochSealResult, ExtentTarget, InitialActivation, SealedEpochData,
+    SealedExtentSpan,
+};
+
+#[derive(Default, Clone, Copy)]
+struct SealAdvanceOptions<'a> {
+    extra_exclude_addrs: &'a [String],
+    preserve_replicas: Option<&'a [(String, u8)]>,
+    schedule: Option<&'a Fence>,
+    wal_fence_token: Option<u64>,
+}
 
 impl StreamManagerStore {
     /// Atomically seal a stream at `expected_epoch`, bump the epoch, allocate a
@@ -174,10 +185,12 @@ impl StreamManagerStore {
             stream_id,
             expected_epoch,
             mode,
-            extra_exclude_addrs,
-            preserve_replicas,
-            None,
-            None,
+            SealAdvanceOptions {
+                extra_exclude_addrs,
+                preserve_replicas,
+                schedule: None,
+                wal_fence_token: None,
+            },
         )
         .await
     }
@@ -192,10 +205,10 @@ impl StreamManagerStore {
             StreamId(fence.intent.stream),
             Epoch(fence.intent.epoch),
             SealMode::PlannedRebalance,
-            &[],
-            None,
-            Some(fence),
-            None,
+            SealAdvanceOptions {
+                schedule: Some(fence),
+                ..SealAdvanceOptions::default()
+            },
         )
         .await
     }
@@ -300,10 +313,10 @@ impl StreamManagerStore {
                 stream_id,
                 current_epoch,
                 SealMode::FailureRecovery,
-                &[],
-                None,
-                None,
-                Some(writer_token),
+                SealAdvanceOptions {
+                    wal_fence_token: Some(writer_token),
+                    ..SealAdvanceOptions::default()
+                },
             )
             .await?
         else {
@@ -435,18 +448,20 @@ impl StreamManagerStore {
         Ok((members, replicas, degraded))
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn advance_locked(
         &self,
         permit: &StreamPermit,
         stream_id: StreamId,
         expected_epoch: Epoch,
         mode: SealMode,
-        extra_exclude_addrs: &[String],
-        preserve_replicas: Option<&[(String, u8)]>,
-        schedule: Option<&Fence>,
-        wal_fence_token: Option<u64>,
+        opts: SealAdvanceOptions<'_>,
     ) -> Result<PlannedSealOutcome, StorageError> {
+        let SealAdvanceOptions {
+            extra_exclude_addrs,
+            preserve_replicas,
+            schedule,
+            wal_fence_token,
+        } = opts;
         debug_assert_eq!(permit.stream_id(), stream_id);
         let seal_t0 = Instant::now();
 
@@ -740,10 +755,12 @@ impl StreamManagerStore {
                 }
             }
             self.resolve_committed_offset_with_replicas(
-                stream_id,
-                active.extent_id,
-                active.start_offset,
-                expected_epoch,
+                ExtentTarget {
+                    stream_id,
+                    extent_id: active.extent_id,
+                    start_offset: active.start_offset,
+                    epoch: expected_epoch,
+                },
                 storage_class,
                 &old_replicas,
                 mode == SealMode::ForceRepair,
@@ -891,21 +908,27 @@ impl StreamManagerStore {
             new_writer_token: wal_fence_token.unwrap_or(0),
             mark_data_loss: data_loss && stream_row.writer_token > 0,
         };
+        let sealed = SealedEpochData {
+            extent_id: sealed_extent_id,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            reconciled_extents: &reconciled_extents,
+            producer_state: &producer_state,
+        };
         let (tx_result, allocated) = match self
             .store
             .commit_seal(
                 stream_id,
                 expected_epoch,
-                sealed_extent_id,
-                end_offset,
-                first_timestamp_ms,
-                max_timestamp_ms,
+                &sealed,
                 &new_replicas,
-                &reconciled_extents,
-                &producer_state,
-                InitialActivation::Pending,
-                guard.as_ref(),
-                wal_fence,
+                EpochSealOptions {
+                    require_unready: false,
+                    initial_activation: InitialActivation::Pending,
+                    schedule: guard.as_ref(),
+                    wal_fence,
+                },
             )
             .await
         {
@@ -947,16 +970,14 @@ impl StreamManagerStore {
                     .commit_seal(
                         stream_id,
                         expected_epoch,
-                        sealed_extent_id,
-                        end_offset,
-                        first_timestamp_ms,
-                        max_timestamp_ms,
+                        &sealed,
                         &new_replicas,
-                        &reconciled_extents,
-                        &producer_state,
-                        InitialActivation::Pending,
-                        Some(&retry_guard),
-                        wal_fence,
+                        EpochSealOptions {
+                            require_unready: false,
+                            initial_activation: InitialActivation::Pending,
+                            schedule: Some(&retry_guard),
+                            wal_fence,
+                        },
                     )
                     .await?
             }
@@ -989,11 +1010,13 @@ impl StreamManagerStore {
                 if primary_lost_state && storage_class.uses_s3() {
                     self.flush_sealed_epoch_on_primary_loss(
                         &old_replicas,
-                        stream_id,
-                        expected_epoch,
-                        effective_sealed_extent_id,
-                        sealed_start_offset,
-                        effective_end_offset,
+                        SealedExtentSpan {
+                            stream_id,
+                            extent_id: effective_sealed_extent_id,
+                            epoch: expected_epoch,
+                            start_offset: sealed_start_offset,
+                            end_offset: effective_end_offset,
+                        },
                         "seal_and_advance_epoch",
                     )
                     .await;

@@ -3,6 +3,8 @@ use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
+use crate::metadata::NodeRegistration;
+
 use super::{MySqlMetadataBackend, NodeRow, StaleExtentRow};
 
 impl MySqlMetadataBackend {
@@ -43,29 +45,31 @@ impl MySqlMetadataBackend {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
-        self.register_node_with_capabilities(
+        self.register_node_with_capabilities(&NodeRegistration {
             node_id,
             addr,
             heartbeat_interval_ms,
             availability_zone,
             placement_group,
             incarnation_id,
-            false,
-        )
+            journal_enabled: false,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn register_node_with_capabilities(
         &self,
-        node_id: &str,
-        addr: &str,
-        heartbeat_interval_ms: u32,
-        availability_zone: &str,
-        placement_group: &str,
-        incarnation_id: u64,
-        journal_enabled: bool,
+        reg: &NodeRegistration<'_>,
     ) -> Result<(), StorageError> {
+        let NodeRegistration {
+            node_id,
+            addr,
+            heartbeat_interval_ms,
+            availability_zone,
+            placement_group,
+            incarnation_id,
+            journal_enabled,
+        } = *reg;
         // If another node_id previously owned this exact addr, mark that stale
         // registration Dead so addr -> Alive/Draining node mapping remains unique.
         sqlx::query(

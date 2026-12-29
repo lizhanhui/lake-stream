@@ -13,6 +13,7 @@ use extent_node::s3_codec::{S3ExtentFooter, s3_key};
 use log::info;
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::ExtentBounds;
 use tokio::time::sleep;
 
 use crate::helpers::{
@@ -393,10 +394,11 @@ async fn rf1_staleness_scan_rescues_stranded_sealed_extent() {
             stream_id,
             Epoch(1),
             e1,
-            0,
-            12,
-            0,
-            0,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 12,
+                ..Default::default()
+            },
             common::types::ExtentId(0),
             None,
         )
@@ -503,10 +505,11 @@ async fn unrecoverable_sealed_extent_partial_dedup_and_escalation() {
             stream_id,
             epoch,
             extent_id,
-            0,
-            10,
-            0,
-            0,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 10,
+                ..Default::default()
+            },
             common::types::ExtentId(0),
             None,
         )

@@ -348,10 +348,7 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
             let vote_json = req.vote_json().map(|v| v.bytes()).unwrap_or_default();
             let meta_json = req.meta_json().map(|v| v.bytes()).unwrap_or_default();
 
-            let result = handle_snapshot_chunk(
-                raft_backend.raft(),
-                staging,
-                staging_dir,
+            let chunk = crate::peer::codec::SnapshotChunk {
                 transfer_id,
                 vote_json,
                 meta_json,
@@ -359,8 +356,10 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
                 data,
                 done,
                 total_bytes,
-            )
-            .await;
+            };
+
+            let result =
+                handle_snapshot_chunk(raft_backend.raft(), staging, staging_dir, &chunk).await;
             let resp = match result {
                 Ok(out_json) => encode_snapshot_chunk_resp(req_id, true, Some(&out_json), None),
                 Err(msg) => encode_snapshot_chunk_resp(req_id, false, None, Some(&msg)),
@@ -428,19 +427,21 @@ async fn dispatch_raft_rpc(raft: &SmRaft, kind: u8, payload: &[u8]) -> Result<Ve
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_snapshot_chunk(
     raft: &SmRaft,
     staging: &Arc<ConnectionStaging>,
     staging_dir: &PathBuf,
-    transfer_id: u64,
-    vote_json: &[u8],
-    meta_json: &[u8],
-    offset: u64,
-    data: &[u8],
-    done: bool,
-    total_bytes: u64,
+    chunk: &crate::peer::codec::SnapshotChunk<'_>,
 ) -> Result<Vec<u8>, String> {
+    let crate::peer::codec::SnapshotChunk {
+        transfer_id,
+        vote_json,
+        meta_json,
+        offset,
+        data,
+        done,
+        total_bytes,
+    } = *chunk;
     let finished_path = {
         let mut map = staging.files.lock().await;
         if offset == 0 {

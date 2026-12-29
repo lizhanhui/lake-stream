@@ -14,6 +14,7 @@ use extent_node::s3::S3Client;
 use rpc::frame::{Frame, VariableHeader};
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{InitialActivation, SealedEpochData};
 use tokio::time::sleep;
 
 use crate::helpers::{
@@ -406,14 +407,16 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
         .bump_epoch_and_seal_allocate(
             sid,
             Epoch(1),
-            ExtentId(1),
-            6,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(1),
+                end_offset: 6,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[(en1_addr.clone(), 0)],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();

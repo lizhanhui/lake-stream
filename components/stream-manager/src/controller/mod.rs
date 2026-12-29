@@ -89,6 +89,17 @@ impl<'a> ReconcileContext<'a> {
     }
 }
 
+/// Configuration parameters for [`run_controller`].
+#[derive(Debug, Clone)]
+pub struct ControllerConfig {
+    pub node_id: String,
+    pub peer_addr: String,
+    pub check_interval: Duration,
+    pub lease_duration_secs: u32,
+    pub flush_staleness_threshold_ms: u32,
+    pub gc_config: MetadataGcConfig,
+}
+
 /// Main Leader controller loop managing SM leadership and invoking
 /// [`NodeController`], [`StreamController`], and [`GcController`].
 ///
@@ -96,18 +107,20 @@ impl<'a> ReconcileContext<'a> {
 /// `CreateStream`, `Connect`, `Disconnect`, `IsolateNode`, `UnisolateNode`, and
 /// follower forwarding leader hints), Raft leadership changes, periodic
 /// `check_interval` ticks, or graceful shutdown.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_controller(
     sm_store: Arc<StreamManagerStore>,
-    node_id: String,
-    peer_addr: String,
+    config: ControllerConfig,
     leader_lease: Arc<LeaderLeaseState>,
-    check_interval: Duration,
-    lease_duration_secs: u32,
-    flush_staleness_threshold_ms: u32,
-    gc_config: MetadataGcConfig,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
+    let ControllerConfig {
+        node_id,
+        peer_addr,
+        check_interval,
+        lease_duration_secs,
+        flush_staleness_threshold_ms,
+        gc_config,
+    } = config;
     use openraft::async_runtime::WatchReceiver;
 
     info!("SM controller started, interval={check_interval:?}");

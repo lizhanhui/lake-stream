@@ -16,6 +16,7 @@ use common::types::{
 };
 use extent_node::ExtentNode;
 use stream_manager::StreamManager;
+use stream_manager::metadata::ExtentBounds;
 use tempfile::TempDir;
 use tokio::time::sleep;
 
@@ -880,10 +881,12 @@ async fn auto_all_unknown_stream_prunes_unflushed_immutable_and_truncates_produc
             sid,
             ep2,
             ExtentId(2),
-            5,
-            10,
-            now,
-            now,
+            ExtentBounds {
+                start_offset: 5,
+                end_offset: 10,
+                first_timestamp_ms: now,
+                max_timestamp_ms: now,
+            },
             ExtentId(3),
             Some(ps_blob.as_ref()),
         )

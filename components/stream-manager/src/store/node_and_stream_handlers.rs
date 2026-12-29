@@ -11,6 +11,7 @@ use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use super::StreamManagerStore;
+use crate::metadata::NodeRegistration;
 
 impl StreamManagerStore {
     /// ExtentNode Connect: register node identity, process incarnation, and AZ / placement-group topology.
@@ -56,15 +57,15 @@ impl StreamManagerStore {
 
         match self
             .store
-            .register_node_with_capabilities(
+            .register_node_with_capabilities(&NodeRegistration {
                 node_id,
                 addr,
-                interval_ms,
+                heartbeat_interval_ms: interval_ms,
                 availability_zone,
                 placement_group,
                 incarnation_id,
                 journal_enabled,
-            )
+            })
             .await
         {
             Ok(()) => {

@@ -17,7 +17,7 @@ use common::types::{
 use log::{error, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
-use crate::metadata::{NodeRow, StreamReplicaRow};
+use crate::metadata::{NodeRow, SealedEpochData, SealedExtentSpan, StreamReplicaRow};
 use crate::store::{SealResolution, StreamManagerStore};
 
 impl StreamManagerStore {
@@ -175,20 +175,15 @@ impl StreamManagerStore {
     /// Dispatch immediate DR `FlushExtent` to all `old_replicas` for every non-empty
     /// sealed S3 extent in `epoch` when the old Primary is unreachable or restarted
     /// in-place without state (`primary_lost_state`, ISSUE3-001/002).
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn flush_sealed_epoch_on_primary_loss(
         &self,
         old_replicas: &[StreamReplicaRow],
-        stream_id: StreamId,
-        expected_epoch: Epoch,
-        effective_sealed_eid: ExtentId,
-        sealed_start_offset: u64,
-        effective_end_offset: u64,
+        fallback: SealedExtentSpan,
         caller: &str,
     ) {
         let extents_to_flush: Vec<(ExtentId, u64, u64)> = match self
             .store
-            .get_immutable_extents_for_epoch(stream_id, expected_epoch)
+            .get_immutable_extents_for_epoch(fallback.stream_id, fallback.epoch)
             .await
         {
             Ok(rows) => rows
@@ -196,20 +191,22 @@ impl StreamManagerStore {
                 .map(|r| (r.extent_id, r.start_offset, r.end_offset))
                 .collect(),
             Err(_) => vec![(
-                effective_sealed_eid,
-                sealed_start_offset,
-                effective_end_offset,
+                fallback.extent_id,
+                fallback.start_offset,
+                fallback.end_offset,
             )],
         };
         for (eid, so, eo) in extents_to_flush {
             if eo > so {
                 self.send_flush_extent_to_all_replicas(
                     old_replicas,
-                    stream_id,
-                    eid,
-                    expected_epoch,
-                    so,
-                    eo,
+                    SealedExtentSpan {
+                        stream_id: fallback.stream_id,
+                        extent_id: eid,
+                        epoch: fallback.epoch,
+                        start_offset: so,
+                        end_offset: eo,
+                    },
                     caller,
                 )
                 .await;
@@ -280,12 +277,14 @@ impl StreamManagerStore {
             .seal_epoch_only(
                 stream_id,
                 expected_epoch,
-                sealed_extent_id,
-                end_offset,
-                first_timestamp_ms,
-                max_timestamp_ms,
-                &reconciled_extents,
-                &producer_state,
+                &SealedEpochData {
+                    extent_id: sealed_extent_id,
+                    end_offset,
+                    first_timestamp_ms,
+                    max_timestamp_ms,
+                    reconciled_extents: &reconciled_extents,
+                    producer_state: &producer_state,
+                },
             )
             .await?
         else {
@@ -308,11 +307,13 @@ impl StreamManagerStore {
         if primary_lost_state {
             self.flush_sealed_epoch_on_primary_loss(
                 &old_replicas,
-                stream_id,
-                expected_epoch,
-                effective_sealed_eid,
-                sealed_start_offset,
-                effective_end_offset,
+                SealedExtentSpan {
+                    stream_id,
+                    extent_id: effective_sealed_eid,
+                    epoch: expected_epoch,
+                    start_offset: sealed_start_offset,
+                    end_offset: effective_end_offset,
+                },
                 "seal_only_for_panic",
             )
             .await;
@@ -379,11 +380,13 @@ impl StreamManagerStore {
                 if !alive_replicas.is_empty() {
                     self.send_flush_extent_to_all_replicas(
                         &alive_replicas,
-                        ext.stream_id,
-                        ext.extent_id,
-                        ext.epoch,
-                        ext.start_offset,
-                        ext.end_offset,
+                        SealedExtentSpan {
+                            stream_id: ext.stream_id,
+                            extent_id: ext.extent_id,
+                            epoch: ext.epoch,
+                            start_offset: ext.start_offset,
+                            end_offset: ext.end_offset,
+                        },
                         "node_controller",
                     )
                     .await;
@@ -407,11 +410,13 @@ impl StreamManagerStore {
                 if !target_peers.is_empty() {
                     self.send_flush_extent_to_all_replicas(
                         &target_peers,
-                        ext.stream_id,
-                        ext.extent_id,
-                        ext.epoch,
-                        ext.start_offset,
-                        ext.end_offset,
+                        SealedExtentSpan {
+                            stream_id: ext.stream_id,
+                            extent_id: ext.extent_id,
+                            epoch: ext.epoch,
+                            start_offset: ext.start_offset,
+                            end_offset: ext.end_offset,
+                        },
                         "node_controller(panic-offload)",
                     )
                     .await;

@@ -18,7 +18,9 @@ mod support;
 use common::config::StreamManagerConfig;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, StorageClass, StreamId};
 use serial_test::serial;
-use stream_manager::metadata::MetadataStore;
+use stream_manager::metadata::{
+    ExtentBounds, InitialActivation, MetadataStore, SealedEpochData, StreamSpec,
+};
 
 async fn fresh_store() -> MetadataStore {
     let url = StreamManagerConfig::default().mysql_url();
@@ -63,15 +65,17 @@ async fn setup_stream_with_active_extent(
     let epoch = Epoch(0);
     let (stream_id, extent_id, _) = store
         .create_stream_with_initial_extent(
-            name,
-            1,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name,
+                replication_factor: 1,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[("127.0.0.1:1".to_string(), 0)],
             epoch,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .expect("create_stream_with_initial_extent");
@@ -90,7 +94,19 @@ async fn record_extent_flushed_ordering_variants() {
     let new_ext1 = ExtentId(e1.0 + 1);
     assert!(
         store
-            .record_extent_sealed(s1, ep1, e1, 0, 1000, 1000, 2000, new_ext1, None)
+            .record_extent_sealed(
+                s1,
+                ep1,
+                e1,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 1000,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
+                new_ext1,
+                None,
+            )
             .await
             .expect("sealed s1")
     );
@@ -100,11 +116,13 @@ async fn record_extent_flushed_ordering_variants() {
                 s1,
                 ep1,
                 e1,
-                0,
-                1000,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 1000,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
                 Some("ns/data/1/0_1000.dat"),
-                1000,
-                2000
             )
             .await
             .expect("flushed s1")
@@ -121,7 +139,18 @@ async fn record_extent_flushed_ordering_variants() {
     let (s1b, e1b, ep1b) = setup_stream_with_active_extent(&store, "scenario1b").await;
     assert!(
         store
-            .record_extent_sealed(s1b, ep1b, e1b, 0, 500, 0, 0, ExtentId(0), None)
+            .record_extent_sealed(
+                s1b,
+                ep1b,
+                e1b,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 500,
+                    ..Default::default()
+                },
+                ExtentId(0),
+                None,
+            )
             .await
             .expect("SealedOnly s1b")
     );
@@ -132,7 +161,18 @@ async fn record_extent_flushed_ordering_variants() {
     // Stale epoch seal returns Ok(false).
     assert!(
         !store
-            .record_extent_sealed(s1b, Epoch(99), e1b, 0, 500, 0, 0, ExtentId(0), None)
+            .record_extent_sealed(
+                s1b,
+                Epoch(99),
+                e1b,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 500,
+                    ..Default::default()
+                },
+                ExtentId(0),
+                None,
+            )
             .await
             .expect("stale seal returns Ok(false)")
     );
@@ -147,7 +187,17 @@ async fn record_extent_flushed_ordering_variants() {
     assert_eq!(get_extent(&store, s2, e2).await.state, ExtentState::Mutable);
 
     let active_accepted = store
-        .record_extent_flushed(s2, ep2, e2, 0, 2048, None, 0, 0)
+        .record_extent_flushed(
+            s2,
+            ep2,
+            e2,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 2048,
+                ..Default::default()
+            },
+            None,
+        )
         .await
         .expect("flushed on Active must not error");
     assert!(
@@ -158,13 +208,34 @@ async fn record_extent_flushed_ordering_variants() {
 
     assert!(
         store
-            .record_extent_sealed(s2, ep2, e2, 0, 2048, 0, 0, new_ext2, None)
+            .record_extent_sealed(
+                s2,
+                ep2,
+                e2,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 2048,
+                    ..Default::default()
+                },
+                new_ext2,
+                None,
+            )
             .await
             .expect("sealed s2")
     );
     assert!(
         store
-            .record_extent_flushed(s2, ep2, e2, 0, 2048, Some("ns/data/2/0_2048.dat"), 0, 0)
+            .record_extent_flushed(
+                s2,
+                ep2,
+                e2,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 2048,
+                    ..Default::default()
+                },
+                Some("ns/data/2/0_2048.dat"),
+            )
             .await
             .expect("flushed s2 after sealed")
     );
@@ -175,7 +246,18 @@ async fn record_extent_flushed_ordering_variants() {
     // Late duplicate record_extent_sealed must NOT regress Flushed back to Sealed.
     assert!(
         store
-            .record_extent_sealed(s2, ep2, e2, 0, 2048, 0, 0, new_ext2, None)
+            .record_extent_sealed(
+                s2,
+                ep2,
+                e2,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 2048,
+                    ..Default::default()
+                },
+                new_ext2,
+                None,
+            )
             .await
             .expect("idempotent duplicate seal")
     );
@@ -185,19 +267,50 @@ async fn record_extent_flushed_ordering_variants() {
     let (s3, e3, ep3) = setup_stream_with_active_extent(&store, "scenario3").await;
     assert!(
         store
-            .record_extent_sealed(s3, ep3, e3, 0, 512, 0, 0, ExtentId(e3.0 + 1), None)
+            .record_extent_sealed(
+                s3,
+                ep3,
+                e3,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 512,
+                    ..Default::default()
+                },
+                ExtentId(e3.0 + 1),
+                None,
+            )
             .await
             .expect("seal s3")
     );
     assert!(
         store
-            .record_extent_flushed(s3, ep3, e3, 0, 512, Some("ns/data/3/0_512.dat"), 0, 0)
+            .record_extent_flushed(
+                s3,
+                ep3,
+                e3,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 512,
+                    ..Default::default()
+                },
+                Some("ns/data/3/0_512.dat"),
+            )
             .await
             .expect("flushed s3 first")
     );
     assert!(
         store
-            .record_extent_flushed(s3, ep3, e3, 0, 512, Some("ns/data/3/0_512.dat"), 0, 0)
+            .record_extent_flushed(
+                s3,
+                ep3,
+                e3,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 512,
+                    ..Default::default()
+                },
+                Some("ns/data/3/0_512.dat"),
+            )
             .await
             .expect("flushed s3 second (idempotent)")
     );
@@ -213,13 +326,34 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 4: flushed_with_wrong_epoch — stale notification skipped ───
     let (s4, e4, ep4) = setup_stream_with_active_extent(&store, "scenario4").await;
     store
-        .record_extent_sealed(s4, ep4, e4, 0, 777, 0, 0, ExtentId(e4.0 + 1), None)
+        .record_extent_sealed(
+            s4,
+            ep4,
+            e4,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 777,
+                ..Default::default()
+            },
+            ExtentId(e4.0 + 1),
+            None,
+        )
         .await
         .expect("seal s4");
     let wrong_epoch = Epoch(99);
     assert!(
         !store
-            .record_extent_flushed(s4, wrong_epoch, e4, 0, 777, None, 0, 0)
+            .record_extent_flushed(
+                s4,
+                wrong_epoch,
+                e4,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 777,
+                    ..Default::default()
+                },
+                None,
+            )
             .await
             .expect("flushed s4 wrong-epoch must not error")
     );
@@ -235,13 +369,34 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 5: truncated / wider / mismatched-start flush rejected ─────
     let (s5, e5, ep5) = setup_stream_with_active_extent(&store, "scenario5").await;
     store
-        .record_extent_sealed(s5, ep5, e5, 0, 1000, 0, 0, ExtentId(e5.0 + 1), None)
+        .record_extent_sealed(
+            s5,
+            ep5,
+            e5,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 1000,
+                ..Default::default()
+            },
+            ExtentId(e5.0 + 1),
+            None,
+        )
         .await
         .expect("seal s5 at 1000");
 
     // Truncated flush (992 < 1000) must be rejected.
     let truncated_accepted = store
-        .record_extent_flushed(s5, ep5, e5, 0, 992, Some("chaos/data/5/0_992.dat"), 0, 0)
+        .record_extent_flushed(
+            s5,
+            ep5,
+            e5,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 992,
+                ..Default::default()
+            },
+            Some("chaos/data/5/0_992.dat"),
+        )
         .await
         .expect("truncated flush should be ignored without error");
     assert!(
@@ -251,14 +406,34 @@ async fn record_extent_flushed_ordering_variants() {
     // Wider flush (1005 > 1000) must also be rejected.
     assert!(
         !store
-            .record_extent_flushed(s5, ep5, e5, 0, 1005, Some("chaos/data/5/0_1005.dat"), 0, 0)
+            .record_extent_flushed(
+                s5,
+                ep5,
+                e5,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 1005,
+                    ..Default::default()
+                },
+                Some("chaos/data/5/0_1005.dat"),
+            )
             .await
             .unwrap()
     );
     // Mismatched start_offset (1 != 0) must also be rejected.
     assert!(
         !store
-            .record_extent_flushed(s5, ep5, e5, 1, 1000, Some("chaos/data/5/1_1000.dat"), 0, 0)
+            .record_extent_flushed(
+                s5,
+                ep5,
+                e5,
+                ExtentBounds {
+                    start_offset: 1,
+                    end_offset: 1000,
+                    ..Default::default()
+                },
+                Some("chaos/data/5/1_1000.dat"),
+            )
             .await
             .unwrap()
     );
@@ -280,11 +455,12 @@ async fn record_extent_flushed_ordering_variants() {
             s5,
             Epoch(ep5.0 + 1),
             e5,
-            0,
-            1000,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 1000,
+                ..Default::default()
+            },
             Some("chaos/data/5/0_1000.dat"),
-            0,
-            0,
         )
         .await
         .expect("wrong-epoch flush should be skipped without error");
@@ -295,7 +471,17 @@ async fn record_extent_flushed_ordering_variants() {
 
     // Canonical flush (1000 == 1000) succeeds, returns Ok(true), and stores canonical s3_key.
     let canonical_accepted = store
-        .record_extent_flushed(s5, ep5, e5, 0, 1000, Some("chaos/data/5/0_1000.dat"), 0, 0)
+        .record_extent_flushed(
+            s5,
+            ep5,
+            e5,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 1000,
+                ..Default::default()
+            },
+            Some("chaos/data/5/0_1000.dat"),
+        )
         .await
         .expect("canonical flush should succeed");
     assert!(
@@ -317,18 +503,20 @@ async fn record_extent_flushed_ordering_variants() {
     // non-NULL `sealed_at` so `get_stale_immutable_extents` selects them for DR flush.
     let (s6, e6_active, _) = store
         .create_stream_with_initial_extent(
-            "scenario6-rf2",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "scenario6-rf2",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 ("127.0.0.1:1".to_string(), 0),
                 ("127.0.0.1:2".to_string(), 1),
             ],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .expect("create RF=2 stream s6");
@@ -373,11 +561,12 @@ async fn record_extent_flushed_ordering_variants() {
                 s7,
                 ep7,
                 missing_eid,
-                0,
-                100,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 100,
+                    ..Default::default()
+                },
                 Some("ns/data/7/0_100.dat"),
-                0,
-                0,
             )
             .await
             .expect("missing row flush must not error")
@@ -399,17 +588,19 @@ async fn record_extent_flushed_ordering_variants() {
         .bump_epoch_and_seal_allocate(
             s8,
             ep8,
-            e8_2,
-            1500,
-            2000,
-            2500,
+            &SealedEpochData {
+                extent_id: e8_2,
+                end_offset: 1500,
+                first_timestamp_ms: 2000,
+                max_timestamp_ms: 2500,
+                reconciled_extents: &[
+                    (e8_1, 0, 1000, ExtentState::Immutable, 1000, 1999),
+                    (e8_2, 1000, 1500, ExtentState::Immutable, 2000, 2500),
+                ],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[("127.0.0.1:2".to_string(), 0)],
-            &[
-                (e8_1, 0, 1000, ExtentState::Immutable, 1000, 1999),
-                (e8_2, 1000, 1500, ExtentState::Immutable, 2000, 2500),
-            ],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .expect("reconciled epoch seal");
@@ -436,18 +627,20 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 9: blocking.md #13 — empty 0-record sealed extent marked Flushed ──
     let (s9, e9_1, _) = store
         .create_stream_with_initial_extent(
-            "scenario9-empty-sealed",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "scenario9-empty-sealed",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 ("127.0.0.1:1".to_string(), 0),
                 ("127.0.0.1:2".to_string(), 1),
             ],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .expect("create RF=2 stream s9");
@@ -455,17 +648,19 @@ async fn record_extent_flushed_ordering_variants() {
         .bump_epoch_and_seal_allocate(
             s9,
             Epoch(0),
-            e9_1,
-            0,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: e9_1,
+                end_offset: 0,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[
                 ("127.0.0.1:2".to_string(), 0),
                 ("127.0.0.1:3".to_string(), 1),
             ],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .expect("seal 0-record extent");
@@ -491,13 +686,35 @@ async fn record_extent_flushed_ordering_variants() {
     let e10_3 = ExtentId(e10_1.0 + 2);
     assert!(
         store
-            .record_extent_sealed(s10, ep10, e10_1, 0, 1000, 0, 0, e10_2, None)
+            .record_extent_sealed(
+                s10,
+                ep10,
+                e10_1,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 1000,
+                    ..Default::default()
+                },
+                e10_2,
+                None,
+            )
             .await
             .unwrap()
     );
     assert!(
         store
-            .record_extent_sealed(s10, ep10, e10_2, 1000, 2000, 0, 0, e10_3, None)
+            .record_extent_sealed(
+                s10,
+                ep10,
+                e10_2,
+                ExtentBounds {
+                    start_offset: 1000,
+                    end_offset: 2000,
+                    ..Default::default()
+                },
+                e10_3,
+                None,
+            )
             .await
             .unwrap()
     );
@@ -510,11 +727,12 @@ async fn record_extent_flushed_ordering_variants() {
                 s10,
                 ep10,
                 e10_2,
-                1000,
-                2000,
+                ExtentBounds {
+                    start_offset: 1000,
+                    end_offset: 2000,
+                    ..Default::default()
+                },
                 Some("ns/data/10/1000_2000.dat"),
-                0,
-                0,
             )
             .await
             .unwrap()
@@ -529,18 +747,20 @@ async fn record_extent_flushed_ordering_variants() {
     // ── Scenario 11: CARBON-001 / OPUS-001 — fallback seal prunes phantom successor with progress ──
     let (s11, e11_1, _) = store
         .create_stream_with_initial_extent(
-            "scenario11-carbon001-phantom-successor",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "scenario11-carbon001-phantom-successor",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 ("127.0.0.1:1".to_string(), 0),
                 ("127.0.0.1:2".to_string(), 1),
             ],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .expect("create RF=2 stream s11");
@@ -549,7 +769,18 @@ async fn record_extent_flushed_ordering_variants() {
     // Primary seals E1 at [0, 100) and opens E2 [100, 100); progress advances E2 to 150.
     assert!(
         store
-            .record_extent_sealed(s11, Epoch(0), e11_1, 0, 100, 0, 0, e11_2, None)
+            .record_extent_sealed(
+                s11,
+                Epoch(0),
+                e11_1,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 100,
+                    ..Default::default()
+                },
+                e11_2,
+                None,
+            )
             .await
             .unwrap()
     );
@@ -563,17 +794,19 @@ async fn record_extent_flushed_ordering_variants() {
         .bump_epoch_and_seal_allocate(
             s11,
             Epoch(0),
-            e11_1,
-            100,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: e11_1,
+                end_offset: 100,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[
                 ("127.0.0.1:2".to_string(), 0),
                 ("127.0.0.1:3".to_string(), 1),
             ],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .expect("fallback seal on s11");
@@ -649,7 +882,18 @@ async fn record_extent_flushed_ordering_variants() {
         setup_stream_with_active_extent(&store, "scenario12-rf1-stale").await;
     assert!(
         store
-            .record_extent_sealed(s12_rf1, ep12, e12_1, 0, 42, 0, 0, ExtentId(0), None)
+            .record_extent_sealed(
+                s12_rf1,
+                ep12,
+                e12_1,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 42,
+                    ..Default::default()
+                },
+                ExtentId(0),
+                None,
+            )
             .await
             .unwrap()
     );
@@ -684,12 +928,13 @@ async fn record_extent_flushed_ordering_variants() {
                 sealed_sid,
                 sealed_ep,
                 sealed_eid,
-                0,
-                10,
-                0,
-                0,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 10,
+                    ..Default::default()
+                },
                 ExtentId(0),
-                None
+                None,
             )
             .await
             .unwrap()
@@ -813,15 +1058,17 @@ async fn record_extent_flushed_ordering_variants() {
     // returns exactly 1 row (no duplicate JOIN fanout!).
     let (s14, _e14, _) = store
         .create_stream_with_initial_extent(
-            "scenario14-same-addr",
-            1,
-            StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "scenario14-same-addr",
+                replication_factor: 1,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(shared_addr.to_string(), 0)],
             Epoch(1),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();

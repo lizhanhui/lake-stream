@@ -6,19 +6,15 @@ use super::types::{
     RaftResponse, build_cmd_allocate_initial_extent, build_cmd_create_stream,
     build_cmd_declare_stream, build_cmd_delete_stream,
 };
+use crate::metadata::StreamSpec;
 use crate::metadata::types::{
     EpochTransitionRow, InitialActivation, InitialExtentAllocation, StreamCleanupTargets, StreamRow,
 };
 
 impl RaftMetadataBackend {
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_stream_with_initial_extent(
         &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        timestamp_type: TimestampType,
-        policy: ExtentPolicy,
+        spec: &StreamSpec<'_>,
         start_offset: u64,
         nodes: &[(String, u8)],
         epoch: Epoch,
@@ -26,11 +22,7 @@ impl RaftMetadataBackend {
     ) -> Result<(StreamId, ExtentId, Option<EpochTransitionRow>), StorageError> {
         let cmd = build_cmd_create_stream(
             self.stamp_now_ms(),
-            name,
-            replication_factor,
-            storage_class,
-            timestamp_type,
-            policy,
+            spec,
             start_offset,
             nodes,
             epoch,
@@ -62,11 +54,13 @@ impl RaftMetadataBackend {
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
         let cmd = build_cmd_declare_stream(
             self.stamp_now_ms(),
-            name,
-            replication_factor,
-            storage_class,
-            timestamp_type,
-            policy,
+            &StreamSpec {
+                name,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+            },
             writer_token,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {

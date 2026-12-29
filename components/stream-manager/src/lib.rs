@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use crate::controller::{MetadataGcConfig, run_controller};
+use crate::controller::{ControllerConfig, MetadataGcConfig, run_controller};
 use crate::metadata::MetadataStore;
 use crate::metadata::raft::RaftMetadataBackend;
 use crate::metadata::raft::types::SmPeerNode;
@@ -329,16 +329,19 @@ impl StreamManager {
         let controller_shutdown = shutdown_tx.subscribe();
         let ctrl_peer_addr = peer_advertise_addr;
         let ctrl_leader_lease = leader_lease;
+        let controller_config = ControllerConfig {
+            node_id,
+            peer_addr: ctrl_peer_addr,
+            check_interval: controller_interval,
+            lease_duration_secs,
+            flush_staleness_threshold_ms,
+            gc_config,
+        };
         task_handles.push(tokio::spawn(async move {
             run_controller(
                 controller_sm_store,
-                node_id,
-                ctrl_peer_addr,
+                controller_config,
                 ctrl_leader_lease,
-                controller_interval,
-                lease_duration_secs,
-                flush_staleness_threshold_ms,
-                gc_config,
                 controller_shutdown,
             )
             .await;

@@ -495,6 +495,116 @@ impl DrainSafetyStatus {
     }
 }
 
+/// Identifying coordinates and logical offset range of a sealed extent for
+/// Phase 2 commit delivery and DR `FlushExtent` broadcasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SealedExtentSpan {
+    pub stream_id: StreamId,
+    pub extent_id: ExtentId,
+    pub epoch: Epoch,
+    pub start_offset: u64,
+    pub end_offset: u64,
+}
+
+/// Identifying coordinates and start offset of an extent targeted for seal
+/// resolution or unready-epoch replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExtentTarget {
+    pub stream_id: StreamId,
+    pub extent_id: ExtentId,
+    pub start_offset: u64,
+    pub epoch: Epoch,
+}
+
+/// Offset and timestamp bounds of a sealed or flushed extent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExtentBounds {
+    pub start_offset: u64,
+    pub end_offset: u64,
+    pub first_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
+}
+
+/// Extent tail, reconciled autonomous predecessors, and producer state
+/// committed when sealing a stream epoch.
+#[derive(Debug, Clone, Copy)]
+pub struct SealedEpochData<'a> {
+    pub extent_id: ExtentId,
+    pub end_offset: u64,
+    pub first_timestamp_ms: u64,
+    pub max_timestamp_ms: u64,
+    pub reconciled_extents: &'a [(ExtentId, u64, u64, ExtentState, u64, u64)],
+    pub producer_state: &'a common::producer_state::ProducerStateUpdate,
+}
+
+/// Control flags and optional fencing guards for atomic epoch seal + allocation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EpochSealOptions<'a> {
+    pub require_unready: bool,
+    pub initial_activation: InitialActivation,
+    pub schedule: Option<&'a crate::metadata::schedule::CommitGuard>,
+    pub wal_fence: WalFenceCommit,
+}
+
+/// Desired stream specification passed when creating or declaring a stream.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamSpec<'a> {
+    pub name: &'a str,
+    pub replication_factor: u8,
+    pub storage_class: StorageClass,
+    pub timestamp_type: TimestampType,
+    pub policy: common::types::ExtentPolicy,
+}
+
+/// ExtentNode registration identity, topology, and storage capabilities.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeRegistration<'a> {
+    pub node_id: &'a str,
+    pub addr: &'a str,
+    pub heartbeat_interval_ms: u32,
+    pub availability_zone: &'a str,
+    pub placement_group: &'a str,
+    pub incarnation_id: u64,
+    pub journal_enabled: bool,
+}
+
+/// Parameters for inserting an audit event on an epoch transition.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TransitionEvent<'a> {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub kind: TransitionKind,
+    pub axis: TransitionAxis,
+    pub from_state: u8,
+    pub to_state: u8,
+    pub reason: &'a str,
+    pub actor: &'a str,
+}
+
+/// Parameters for inserting a new `epoch_transition` row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TransitionSpec<'a> {
+    pub stream_id: StreamId,
+    pub epoch: Epoch,
+    pub kind: TransitionKind,
+    pub prev: Option<(ExtentId, u64, u64)>,
+    pub new_extent_id: Option<ExtentId>,
+    pub activation: ActivationState,
+    pub phase2: Phase2State,
+    pub actor: &'a str,
+}
+
+/// Parameters for a conditional CAS update on an `epoch_transition` activation axis.
+#[derive(Debug, Clone)]
+pub(crate) struct ActivationCas<'a> {
+    pub to: ActivationState,
+    pub owner: Option<Option<String>>,
+    pub last_error: Option<Option<String>>,
+    pub register_attempt_inc: u32,
+    pub reason: &'a str,
+    pub actor: &'a str,
+}
+
 /// Per-connection prepared-statement LRU cap for `sqlx::MySqlPool`.
 ///
 /// OceanBase (MySQL-compatible mode) defaults to `open_cursors = 50` per session

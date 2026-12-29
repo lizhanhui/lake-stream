@@ -4,8 +4,7 @@ use base64::Engine as _;
 use common::errors::{InternalSnafu, StorageError, StreamAlreadyExistsSnafu, UnknownStreamSnafu};
 use common::producer_state::ProducerStateUpdate;
 use common::types::{
-    Epoch, ExtentId, ExtentPolicy, ExtentProgressEntry, ExtentState, NodeMetrics, NodeState,
-    StorageClass, StreamId, TimestampType,
+    Epoch, ExtentId, ExtentProgressEntry, ExtentState, NodeMetrics, NodeState, StreamId,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -14,6 +13,7 @@ use crate::metadata::types::{
     ActivationState, EpochSealResult, EpochTransitionRow, MetadataGcStats, NodeRow, Phase2State,
     TransitionKind,
 };
+use crate::metadata::{ExtentBounds, NodeRegistration, SealedEpochData, StreamSpec};
 
 /// Peer node descriptor stored inside OpenRaft cluster membership.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -482,14 +482,9 @@ fn encode_producer_state_update<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_cmd_create_stream(
     now_ms: u64,
-    name: &str,
-    replication_factor: u8,
-    storage_class: StorageClass,
-    timestamp_type: TimestampType,
-    policy: ExtentPolicy,
+    spec: &StreamSpec<'_>,
     start_offset: u64,
     nodes: &[(String, u8)],
     epoch: Epoch,
@@ -497,7 +492,7 @@ pub fn build_cmd_create_stream(
     writer_token: u64,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(256);
-    let name_off = b.create_string(name);
+    let name_off = b.create_string(spec.name);
     let mut node_offs = Vec::with_capacity(nodes.len());
     for (addr, role) in nodes {
         let addr_off = b.create_string(addr);
@@ -514,14 +509,14 @@ pub fn build_cmd_create_stream(
         &mut b,
         &fb::CmdCreateStreamArgs {
             name: Some(name_off),
-            replication_factor,
-            storage_class: storage_class.as_u8(),
-            timestamp_type: timestamp_type.as_u8(),
-            min_capacity: policy.min_capacity,
-            max_capacity: policy.max_capacity,
-            cache: policy.cache,
-            scale_factor: policy.scale_factor,
-            enable_extent_pool: policy.enable_extent_pool,
+            replication_factor: spec.replication_factor,
+            storage_class: spec.storage_class.as_u8(),
+            timestamp_type: spec.timestamp_type.as_u8(),
+            min_capacity: spec.policy.min_capacity,
+            max_capacity: spec.policy.max_capacity,
+            cache: spec.policy.cache,
+            scale_factor: spec.policy.scale_factor,
+            enable_extent_pool: spec.policy.enable_extent_pool,
             start_offset,
             nodes: Some(nodes_vec),
             epoch: epoch.0,
@@ -553,30 +548,25 @@ pub fn build_cmd_delete_stream(now_ms: u64, stream_id: StreamId) -> RaftCommandD
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_cmd_declare_stream(
     now_ms: u64,
-    name: &str,
-    replication_factor: u8,
-    storage_class: StorageClass,
-    timestamp_type: TimestampType,
-    policy: ExtentPolicy,
+    spec: &StreamSpec<'_>,
     writer_token: u64,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(192);
-    let name_off = b.create_string(name);
+    let name_off = b.create_string(spec.name);
     let cmd = fb::CmdDeclareStream::create(
         &mut b,
         &fb::CmdDeclareStreamArgs {
             name: Some(name_off),
-            replication_factor,
-            storage_class: storage_class.as_u8(),
-            timestamp_type: timestamp_type.as_u8(),
-            min_capacity: policy.min_capacity,
-            max_capacity: policy.max_capacity,
-            cache: policy.cache,
-            scale_factor: policy.scale_factor,
-            enable_extent_pool: policy.enable_extent_pool,
+            replication_factor: spec.replication_factor,
+            storage_class: spec.storage_class.as_u8(),
+            timestamp_type: spec.timestamp_type.as_u8(),
+            min_capacity: spec.policy.min_capacity,
+            max_capacity: spec.policy.max_capacity,
+            cache: spec.policy.cache,
+            scale_factor: spec.policy.scale_factor,
+            enable_extent_pool: spec.policy.enable_extent_pool,
             writer_token,
         },
     );
@@ -621,32 +611,22 @@ pub fn build_cmd_allocate_initial_extent(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_cmd_register_node(
-    now_ms: u64,
-    node_id: &str,
-    addr: &str,
-    heartbeat_interval_ms: u32,
-    availability_zone: &str,
-    placement_group: &str,
-    incarnation_id: u64,
-    journal_enabled: bool,
-) -> RaftCommandData {
+pub fn build_cmd_register_node(now_ms: u64, reg: &NodeRegistration<'_>) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(256);
-    let nid = b.create_string(node_id);
-    let addr_off = b.create_string(addr);
-    let az = b.create_string(availability_zone);
-    let pg = b.create_string(placement_group);
+    let nid = b.create_string(reg.node_id);
+    let addr_off = b.create_string(reg.addr);
+    let az = b.create_string(reg.availability_zone);
+    let pg = b.create_string(reg.placement_group);
     let cmd = fb::CmdRegisterNode::create(
         &mut b,
         &fb::CmdRegisterNodeArgs {
             node_id: Some(nid),
             addr: Some(addr_off),
-            heartbeat_interval_ms,
+            heartbeat_interval_ms: reg.heartbeat_interval_ms,
             availability_zone: Some(az),
             placement_group: Some(pg),
-            incarnation_id,
-            journal_enabled,
+            incarnation_id: reg.incarnation_id,
+            journal_enabled: reg.journal_enabled,
         },
     );
     finish_stamped(
@@ -772,22 +752,22 @@ pub fn build_cmd_mark_node_alive_from_draining(now_ms: u64, node_id: &str) -> Ra
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Control flags and fencing payloads encoded into `CmdBumpEpochAndSealAllocate`.
+#[derive(Debug, Clone, Copy)]
+pub struct RaftSealCmdOptions<'a> {
+    pub require_unready: bool,
+    pub initial_ready: bool,
+    pub schedule: Option<&'a [u8]>,
+    pub wal_fence: crate::metadata::types::WalFenceCommit,
+}
+
 pub fn build_cmd_bump_epoch_and_seal_allocate(
     now_ms: u64,
     stream_id: StreamId,
     expected_epoch: Epoch,
-    extent_id: ExtentId,
-    end_offset: u64,
-    first_timestamp_ms: u64,
-    max_timestamp_ms: u64,
+    sealed: &SealedEpochData<'_>,
     nodes: &[(String, u8)],
-    reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-    producer_state: &ProducerStateUpdate,
-    require_unready: bool,
-    initial_ready: bool,
-    schedule: Option<&[u8]>,
-    wal_fence: crate::metadata::types::WalFenceCommit,
+    options: RaftSealCmdOptions<'_>,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(512);
     let mut node_offs = Vec::with_capacity(nodes.len());
@@ -803,8 +783,8 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
     }
     let nodes_vec = b.create_vector(&node_offs);
 
-    let mut rec_offs = Vec::with_capacity(reconciled_extents.len());
-    for &(eid, so, eo, st, fts, mts) in reconciled_extents {
+    let mut rec_offs = Vec::with_capacity(sealed.reconciled_extents.len());
+    for &(eid, so, eo, st, fts, mts) in sealed.reconciled_extents {
         rec_offs.push(fb::ReconciledExtentInput::create(
             &mut b,
             &fb::ReconciledExtentInputArgs {
@@ -818,27 +798,27 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
         ));
     }
     let rec_vec = b.create_vector(&rec_offs);
-    let (ps_mode, ps_vec) = encode_producer_state_update(&mut b, producer_state);
+    let (ps_mode, ps_vec) = encode_producer_state_update(&mut b, sealed.producer_state);
 
-    let schedule_guard = schedule.map(|g| b.create_vector(g));
+    let schedule_guard = options.schedule.map(|g| b.create_vector(g));
     let cmd = fb::CmdBumpEpochAndSealAllocate::create(
         &mut b,
         &fb::CmdBumpEpochAndSealAllocateArgs {
             stream_id: stream_id.0,
             expected_epoch: expected_epoch.0,
-            extent_id: extent_id.0,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            extent_id: sealed.extent_id.0,
+            end_offset: sealed.end_offset,
+            first_timestamp_ms: sealed.first_timestamp_ms,
+            max_timestamp_ms: sealed.max_timestamp_ms,
             nodes: Some(nodes_vec),
             reconciled_extents: Some(rec_vec),
             producer_state_mode: ps_mode,
             producer_state: ps_vec,
-            require_unready,
-            initial_ready,
+            require_unready: options.require_unready,
+            initial_ready: options.initial_ready,
             schedule_guard,
-            wal_writer_token: wal_fence.new_writer_token,
-            wal_mark_data_loss: wal_fence.mark_data_loss,
+            wal_writer_token: options.wal_fence.new_writer_token,
+            wal_mark_data_loss: options.wal_fence.mark_data_loss,
         },
     );
     finish_stamped(
@@ -849,21 +829,15 @@ pub fn build_cmd_bump_epoch_and_seal_allocate(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_cmd_seal_epoch_only(
     now_ms: u64,
     stream_id: StreamId,
     expected_epoch: Epoch,
-    sealed_extent_id: ExtentId,
-    end_offset: u64,
-    first_timestamp_ms: u64,
-    max_timestamp_ms: u64,
-    reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-    producer_state: &ProducerStateUpdate,
+    sealed: &SealedEpochData<'_>,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(512);
-    let mut rec_offs = Vec::with_capacity(reconciled_extents.len());
-    for &(eid, so, eo, st, fts, mts) in reconciled_extents {
+    let mut rec_offs = Vec::with_capacity(sealed.reconciled_extents.len());
+    for &(eid, so, eo, st, fts, mts) in sealed.reconciled_extents {
         rec_offs.push(fb::ReconciledExtentInput::create(
             &mut b,
             &fb::ReconciledExtentInputArgs {
@@ -877,17 +851,17 @@ pub fn build_cmd_seal_epoch_only(
         ));
     }
     let rec_vec = b.create_vector(&rec_offs);
-    let (ps_mode, ps_vec) = encode_producer_state_update(&mut b, producer_state);
+    let (ps_mode, ps_vec) = encode_producer_state_update(&mut b, sealed.producer_state);
 
     let cmd = fb::CmdSealEpochOnly::create(
         &mut b,
         &fb::CmdSealEpochOnlyArgs {
             stream_id: stream_id.0,
             expected_epoch: expected_epoch.0,
-            sealed_extent_id: sealed_extent_id.0,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            sealed_extent_id: sealed.extent_id.0,
+            end_offset: sealed.end_offset,
+            first_timestamp_ms: sealed.first_timestamp_ms,
+            max_timestamp_ms: sealed.max_timestamp_ms,
             reconciled_extents: Some(rec_vec),
             producer_state_mode: ps_mode,
             producer_state: ps_vec,
@@ -901,16 +875,12 @@ pub fn build_cmd_seal_epoch_only(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_cmd_record_extent_sealed(
     now_ms: u64,
     stream_id: StreamId,
     epoch: Epoch,
     sealed_extent_id: ExtentId,
-    start_offset: u64,
-    end_offset: u64,
-    first_timestamp_ms: u64,
-    max_timestamp_ms: u64,
+    bounds: ExtentBounds,
     new_extent_id: ExtentId,
     producer_state: Option<&[u8]>,
 ) -> RaftCommandData {
@@ -925,10 +895,10 @@ pub fn build_cmd_record_extent_sealed(
             stream_id: stream_id.0,
             epoch: epoch.0,
             sealed_extent_id: sealed_extent_id.0,
-            start_offset,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            start_offset: bounds.start_offset,
+            end_offset: bounds.end_offset,
+            first_timestamp_ms: bounds.first_timestamp_ms,
+            max_timestamp_ms: bounds.max_timestamp_ms,
             new_extent_id: new_extent_id.0,
             has_producer_state: has_ps,
             producer_state: ps_vec,
@@ -972,17 +942,13 @@ pub fn build_cmd_record_extent_progress_batch(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn build_cmd_record_extent_flushed(
     now_ms: u64,
     stream_id: StreamId,
     epoch: Epoch,
     extent_id: ExtentId,
-    start_offset: u64,
-    end_offset: u64,
+    bounds: ExtentBounds,
     s3_key: &str,
-    first_timestamp_ms: u64,
-    max_timestamp_ms: u64,
 ) -> RaftCommandData {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(192);
     let key_off = b.create_string(s3_key);
@@ -992,11 +958,11 @@ pub fn build_cmd_record_extent_flushed(
             stream_id: stream_id.0,
             epoch: epoch.0,
             extent_id: extent_id.0,
-            start_offset,
-            end_offset,
+            start_offset: bounds.start_offset,
+            end_offset: bounds.end_offset,
             s3_key: Some(key_off),
-            first_timestamp_ms,
-            max_timestamp_ms,
+            first_timestamp_ms: bounds.first_timestamp_ms,
+            max_timestamp_ms: bounds.max_timestamp_ms,
         },
     );
     finish_stamped(

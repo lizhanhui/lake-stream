@@ -13,6 +13,7 @@ use common::types::{
 use extent_node::ExtentNode;
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::ExtentBounds;
 use tokio::time::sleep;
 
 use crate::support;
@@ -115,11 +116,13 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
         stream_id,
         ep1,
         common::types::ExtentId(1),
-        0,
-        20,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 20,
+            first_timestamp_ms: 5000,
+            max_timestamp_ms: 5000,
+        },
         Some("test/data/1/0_20.dat"),
-        5000,
-        5000,
     )
     .await
     .unwrap();
@@ -169,11 +172,13 @@ async fn create_time_first_match_and_retention_gc_no_livelock() {
         stream_id,
         ep2,
         common::types::ExtentId(2),
-        20,
-        40,
+        ExtentBounds {
+            start_offset: 20,
+            end_offset: 40,
+            first_timestamp_ms: 2500,
+            max_timestamp_ms: 2500,
+        },
         Some("test/data/1/20_40.dat"),
-        2500,
-        2500,
     )
     .await
     .unwrap();
@@ -322,10 +327,12 @@ async fn seek_timestamp_consistent_snapshot_across_concurrent_rollover() {
                     stream_id,
                     epoch,
                     common::types::ExtentId(1),
-                    0,
-                    100,
-                    3500,
-                    3500,
+                    ExtentBounds {
+                        start_offset: 0,
+                        end_offset: 100,
+                        first_timestamp_ms: 3500,
+                        max_timestamp_ms: 3500,
+                    },
                     common::types::ExtentId(2),
                     None,
                 )
@@ -419,10 +426,12 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
             stream_id,
             ep1,
             common::types::ExtentId(1),
-            0,
-            10,
-            5000,
-            5000,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 10,
+                first_timestamp_ms: 5000,
+                max_timestamp_ms: 5000,
+            },
             common::types::ExtentId(2),
             None,
         )
@@ -434,10 +443,11 @@ async fn memory_create_time_zero_reopen_preserves_zero_max_timestamp() {
             stream_id,
             ep1,
             common::types::ExtentId(2),
-            10,
-            20,
-            0,
-            0,
+            ExtentBounds {
+                start_offset: 10,
+                end_offset: 20,
+                ..Default::default()
+            },
             common::types::ExtentId(0),
             None,
         )
