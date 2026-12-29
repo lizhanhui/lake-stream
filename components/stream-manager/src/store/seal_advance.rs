@@ -1008,15 +1008,16 @@ impl StreamManagerStore {
                 effective_end_offset,
             } => {
                 if primary_lost_state && storage_class.uses_s3() {
+                    let fallback = SealedExtentSpan {
+                        stream_id,
+                        extent_id: effective_sealed_extent_id,
+                        epoch: expected_epoch,
+                        start_offset: sealed_start_offset,
+                        end_offset: effective_end_offset,
+                    };
                     self.flush_sealed_epoch_on_primary_loss(
                         &old_replicas,
-                        SealedExtentSpan {
-                            stream_id,
-                            extent_id: effective_sealed_extent_id,
-                            epoch: expected_epoch,
-                            start_offset: sealed_start_offset,
-                            end_offset: effective_end_offset,
-                        },
+                        fallback,
                         "seal_and_advance_epoch",
                     )
                     .await;

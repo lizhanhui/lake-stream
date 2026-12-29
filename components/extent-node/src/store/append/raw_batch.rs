@@ -496,20 +496,18 @@ impl ExtentNodeStore {
             } else {
                 &[]
             };
+            let slice = JournalAppendSlice {
+                stream_id,
+                epoch,
+                extent_id,
+                base_offset: base_offset.0,
+                base_byte_pos: batch_result.byte_pos,
+                raw_arena_slice: &raw_slice,
+                entry_count: batch_result.entry_count,
+                sequences: seqs_slice,
+            };
             let submit_res = self
-                .push_chunked_journal_append_records(
-                    &mut j_recs,
-                    JournalAppendSlice {
-                        stream_id,
-                        epoch,
-                        extent_id,
-                        base_offset: base_offset.0,
-                        base_byte_pos: batch_result.byte_pos,
-                        raw_arena_slice: &raw_slice,
-                        entry_count: batch_result.entry_count,
-                        sequences: seqs_slice,
-                    },
-                )
+                .push_chunked_journal_append_records(&mut j_recs, slice)
                 .and_then(|()| self.submit_journal_reserved(journal_res, j_recs));
             if let Err((code, msg)) = submit_res {
                 let err =
@@ -523,19 +521,17 @@ impl ExtentNodeStore {
         }
 
         if has_idempotent_seqs {
-            stream.record_producer_batch_committed_with_state(
-                state,
-                ProducerBatchCommit {
-                    sequences: eff_sequences,
-                    base_offset: batch_result.base_offset.0,
-                    raw_payload: &eff_payload,
-                    entry_count: eff_entry_count,
-                    ts_type,
-                    log_append_ts,
-                    now_ms,
-                    expiration_ms: self.producer_id_expiration_ms,
-                },
-            );
+            let commit = ProducerBatchCommit {
+                sequences: eff_sequences,
+                base_offset: batch_result.base_offset.0,
+                raw_payload: &eff_payload,
+                entry_count: eff_entry_count,
+                ts_type,
+                log_append_ts,
+                now_ms,
+                expiration_ms: self.producer_id_expiration_ms,
+            };
+            stream.record_producer_batch_committed_with_state(state, commit);
         }
 
         if prefix_override.is_some() {

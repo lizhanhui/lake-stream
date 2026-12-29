@@ -22,19 +22,14 @@ impl StreamManagerStore {
         start_offset: u64,
         end_offset: u64,
     ) -> bool {
-        Self::deliver_seal_phase2_commits_with_attempts(
-            store,
-            pool,
-            SealedExtentSpan {
-                stream_id,
-                extent_id,
-                epoch,
-                start_offset,
-                end_offset,
-            },
-            3,
-        )
-        .await
+        let span = SealedExtentSpan {
+            stream_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+        };
+        Self::deliver_seal_phase2_commits_with_attempts(store, pool, span, 3).await
     }
 
     pub(super) async fn deliver_seal_phase2_commits_with_attempts(

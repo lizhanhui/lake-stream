@@ -15,6 +15,7 @@ use client::{
 };
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, Offset, Opcode, StorageClass, StreamConfig, StreamId,
+    TimestampLookupResult,
 };
 use extent_node::downstream::DownstreamPool;
 use extent_node::store::ExtentNodeStore;
@@ -710,7 +711,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
         .unwrap();
     assert_eq!(
         hit_start,
-        LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
+        LookupTimestampOutcome::Resolved(TimestampLookupResult {
             offset: Offset(0),
             matched_timestamp_ms: Some(5000),
         })
@@ -730,7 +731,7 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
         .unwrap();
     assert_eq!(
         hit_after,
-        LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
+        LookupTimestampOutcome::Resolved(TimestampLookupResult {
             offset: Offset(510),
             matched_timestamp_ms: Some(3000),
         })

@@ -100,7 +100,7 @@ impl ExtentNodeStore {
                 let ps = stream
                     .cached_sealed_producer_state(eid, end_offset)
                     .flatten();
-                updates.push(sealed_only_update(SealedOnlyExtent {
+                let sealed = SealedOnlyExtent {
                     stream_id: *stream_id,
                     sealed_extent_id: eid,
                     start_offset,
@@ -109,7 +109,8 @@ impl ExtentNodeStore {
                     max_timestamp_ms: max_ts,
                     epoch: ext_epoch,
                     producer_state: ps,
-                }));
+                };
+                updates.push(sealed_only_update(sealed));
             }
         }
         updates
@@ -255,7 +256,7 @@ impl ExtentNodeStore {
                 ..
             } = outcome
             {
-                updates.push(sealed_only_update(SealedOnlyExtent {
+                let sealed = SealedOnlyExtent {
                     stream_id,
                     sealed_extent_id,
                     start_offset,
@@ -264,7 +265,8 @@ impl ExtentNodeStore {
                     max_timestamp_ms,
                     epoch,
                     producer_state: ps,
-                }));
+                };
+                updates.push(sealed_only_update(sealed));
             }
         }
         updates
@@ -411,7 +413,7 @@ impl ExtentNodeStore {
                     // Send finalized CRC32 to secondaries while downstream is still open.
                     self.send_forward_checksum(stream_id, sealed_extent_id);
                 }
-                updates.push(sealed_only_update(SealedOnlyExtent {
+                let sealed = SealedOnlyExtent {
                     stream_id,
                     sealed_extent_id,
                     start_offset,
@@ -420,7 +422,8 @@ impl ExtentNodeStore {
                     max_timestamp_ms,
                     epoch,
                     producer_state: ps,
-                }));
+                };
+                updates.push(sealed_only_update(sealed));
             }
         }
         updates

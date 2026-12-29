@@ -183,35 +183,29 @@ impl MySqlMetadataBackend {
         }
         let inserted_id = res.last_insert_id();
 
-        insert_event_tx(
-            tx,
-            &TransitionEvent {
+        let activation_ev = TransitionEvent {
+            stream_id,
+            epoch,
+            kind,
+            axis: TransitionAxis::Activation,
+            from_state: activation.as_u8(),
+            to_state: activation.as_u8(),
+            reason: "created",
+            actor,
+        };
+        insert_event_tx(tx, &activation_ev).await?;
+        if effective_phase2 != Phase2State::NotApplicable {
+            let phase2_ev = TransitionEvent {
                 stream_id,
                 epoch,
                 kind,
-                axis: TransitionAxis::Activation,
-                from_state: activation.as_u8(),
-                to_state: activation.as_u8(),
+                axis: TransitionAxis::Phase2,
+                from_state: effective_phase2.as_u8(),
+                to_state: effective_phase2.as_u8(),
                 reason: "created",
                 actor,
-            },
-        )
-        .await?;
-        if effective_phase2 != Phase2State::NotApplicable {
-            insert_event_tx(
-                tx,
-                &TransitionEvent {
-                    stream_id,
-                    epoch,
-                    kind,
-                    axis: TransitionAxis::Phase2,
-                    from_state: effective_phase2.as_u8(),
-                    to_state: effective_phase2.as_u8(),
-                    reason: "created",
-                    actor,
-                },
-            )
-            .await?;
+            };
+            insert_event_tx(tx, &phase2_ev).await?;
         }
         Ok(Some(EpochTransitionRow {
             id: inserted_id,
@@ -323,20 +317,17 @@ impl MySqlMetadataBackend {
         if res.rows_affected() == 0 {
             return Ok(false);
         }
-        insert_event_tx(
-            tx,
-            &TransitionEvent {
-                stream_id: locked.stream_id,
-                epoch: locked.epoch,
-                kind: locked.kind,
-                axis: TransitionAxis::Activation,
-                from_state: locked.activation.as_u8(),
-                to_state: to.as_u8(),
-                reason: cas.reason,
-                actor: cas.actor,
-            },
-        )
-        .await?;
+        let event = TransitionEvent {
+            stream_id: locked.stream_id,
+            epoch: locked.epoch,
+            kind: locked.kind,
+            axis: TransitionAxis::Activation,
+            from_state: locked.activation.as_u8(),
+            to_state: to.as_u8(),
+            reason: cas.reason,
+            actor: cas.actor,
+        };
+        insert_event_tx(tx, &event).await?;
         Ok(true)
     }
 
@@ -391,20 +382,17 @@ impl MySqlMetadataBackend {
         if res.rows_affected() == 0 {
             return Ok(false);
         }
-        insert_event_tx(
-            tx,
-            &TransitionEvent {
-                stream_id: locked.stream_id,
-                epoch: locked.epoch,
-                kind: locked.kind,
-                axis: TransitionAxis::Phase2,
-                from_state: locked.phase2.as_u8(),
-                to_state: to.as_u8(),
-                reason,
-                actor,
-            },
-        )
-        .await?;
+        let event = TransitionEvent {
+            stream_id: locked.stream_id,
+            epoch: locked.epoch,
+            kind: locked.kind,
+            axis: TransitionAxis::Phase2,
+            from_state: locked.phase2.as_u8(),
+            to_state: to.as_u8(),
+            reason,
+            actor,
+        };
+        insert_event_tx(tx, &event).await?;
         Ok(true)
     }
 
@@ -665,19 +653,15 @@ impl MySqlMetadataBackend {
             })?;
             return Ok(false);
         }
-        let ok = Self::apply_activation_cas_tx(
-            &mut tx,
-            &locked,
-            &ActivationCas {
-                to: ActivationState::Pending,
-                owner: Some(None),
-                last_error: Some(Some(error.to_string())),
-                register_attempt_inc: 1,
-                reason,
-                actor,
-            },
-        )
-        .await?;
+        let cas = ActivationCas {
+            to: ActivationState::Pending,
+            owner: Some(None),
+            last_error: Some(Some(error.to_string())),
+            register_attempt_inc: 1,
+            reason,
+            actor,
+        };
+        let ok = Self::apply_activation_cas_tx(&mut tx, &locked, &cas).await?;
         tx.commit().await.context(DatabaseSnafu {
             message: "record_activation_failure commit",
         })?;
@@ -712,19 +696,15 @@ impl MySqlMetadataBackend {
             })?;
             return Ok(false);
         }
-        let ok = Self::apply_activation_cas_tx(
-            &mut tx,
-            &locked,
-            &ActivationCas {
-                to: ActivationState::Superseded,
-                owner: Some(None),
-                last_error: None,
-                register_attempt_inc: 0,
-                reason,
-                actor,
-            },
-        )
-        .await?;
+        let cas = ActivationCas {
+            to: ActivationState::Superseded,
+            owner: Some(None),
+            last_error: None,
+            register_attempt_inc: 0,
+            reason,
+            actor,
+        };
+        let ok = Self::apply_activation_cas_tx(&mut tx, &locked, &cas).await?;
         tx.commit().await.context(DatabaseSnafu {
             message: "supersede_activation commit",
         })?;
@@ -774,19 +754,15 @@ impl MySqlMetadataBackend {
             if locked.activation == ActivationState::Pending
                 && locked.activation_version == row.activation_version
             {
-                let _ = Self::apply_activation_cas_tx(
-                    &mut tx,
-                    &locked,
-                    &ActivationCas {
-                        to: ActivationState::Superseded,
-                        owner: Some(None),
-                        last_error: None,
-                        register_attempt_inc: 0,
-                        reason: "epoch_advanced",
-                        actor: "mark_ready_if_current",
-                    },
-                )
-                .await?;
+                let cas = ActivationCas {
+                    to: ActivationState::Superseded,
+                    owner: Some(None),
+                    last_error: None,
+                    register_attempt_inc: 0,
+                    reason: "epoch_advanced",
+                    actor: "mark_ready_if_current",
+                };
+                let _ = Self::apply_activation_cas_tx(&mut tx, &locked, &cas).await?;
             }
             tx.commit().await.context(DatabaseSnafu {
                 message: "mark_ready_if_current commit",
@@ -808,19 +784,15 @@ impl MySqlMetadataBackend {
             })?;
             return Ok(false);
         }
-        let ok = Self::apply_activation_cas_tx(
-            &mut tx,
-            &locked,
-            &ActivationCas {
-                to: ActivationState::Ready,
-                owner: Some(None),
-                last_error: Some(None),
-                register_attempt_inc: 1,
-                reason: "register_acked",
-                actor: "mark_ready_if_current",
-            },
-        )
-        .await?;
+        let cas = ActivationCas {
+            to: ActivationState::Ready,
+            owner: Some(None),
+            last_error: Some(None),
+            register_attempt_inc: 1,
+            reason: "register_acked",
+            actor: "mark_ready_if_current",
+        };
+        let ok = Self::apply_activation_cas_tx(&mut tx, &locked, &cas).await?;
         tx.commit().await.context(DatabaseSnafu {
             message: "mark_ready_if_current commit",
         })?;

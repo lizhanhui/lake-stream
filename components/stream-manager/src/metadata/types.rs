@@ -1,7 +1,10 @@
+use common::producer_state::ProducerStateUpdate;
 use common::types::{
-    Epoch, ExtentId, ExtentInfo, ExtentState, NodeState, Offset, StorageClass, StreamId,
-    TimestampType,
+    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass,
+    StreamId, TimestampType,
 };
+
+use crate::metadata::schedule::CommitGuard;
 
 /// Leader identity and internal peer endpoint (`raft_port`) used for
 /// Follower-to-Leader RPC forwarding in both MySQL and Raft modes.
@@ -534,7 +537,7 @@ pub struct SealedEpochData<'a> {
     pub first_timestamp_ms: u64,
     pub max_timestamp_ms: u64,
     pub reconciled_extents: &'a [(ExtentId, u64, u64, ExtentState, u64, u64)],
-    pub producer_state: &'a common::producer_state::ProducerStateUpdate,
+    pub producer_state: &'a ProducerStateUpdate,
 }
 
 /// Control flags and optional fencing guards for atomic epoch seal + allocation.
@@ -542,7 +545,7 @@ pub struct SealedEpochData<'a> {
 pub(crate) struct EpochSealOptions<'a> {
     pub require_unready: bool,
     pub initial_activation: InitialActivation,
-    pub schedule: Option<&'a crate::metadata::schedule::CommitGuard>,
+    pub schedule: Option<&'a CommitGuard>,
     pub wal_fence: WalFenceCommit,
 }
 
@@ -553,7 +556,7 @@ pub struct StreamSpec<'a> {
     pub replication_factor: u8,
     pub storage_class: StorageClass,
     pub timestamp_type: TimestampType,
-    pub policy: common::types::ExtentPolicy,
+    pub policy: ExtentPolicy,
 }
 
 /// ExtentNode registration identity, topology, and storage capabilities.

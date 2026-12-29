@@ -739,21 +739,16 @@ impl ExtentNodeStore {
             );
         };
 
+        let cmd = SealCommitCmd {
+            request_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+        };
         self.submit_stream_op_inline(
             &stream,
-            |state| {
-                self.execute_seal_commit_on_stream(
-                    &stream,
-                    state,
-                    SealCommitCmd {
-                        request_id,
-                        extent_id,
-                        epoch,
-                        start_offset,
-                        end_offset,
-                    },
-                )
-            },
+            |state| self.execute_seal_commit_on_stream(&stream, state, cmd),
             |reply| StreamOps::SealCommit {
                 request_id,
                 extent_id,

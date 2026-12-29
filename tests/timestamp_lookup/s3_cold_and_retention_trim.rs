@@ -10,7 +10,7 @@ use client::{
 };
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{
-    Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampLookupResult,
+    Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampLookupResult,
 };
 use extent_node::ExtentNode;
 use extent_node::s3::S3Client;
@@ -231,7 +231,7 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
             stream_id,
             LookupTimestampRequest {
                 timestamp_ms: *ts_by_offset.last().unwrap() + 100_000,
-                extent_id: Some(common::types::ExtentId(s3_ext.extent_id)),
+                extent_id: Some(ExtentId(s3_ext.extent_id)),
                 min_offset: 0,
                 max_offset: 0,
                 s3_key: s3_ext.s3_key.as_deref(),

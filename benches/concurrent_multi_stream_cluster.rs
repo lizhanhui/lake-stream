@@ -334,20 +334,17 @@ async fn async_main() {
             let primary = primary.clone();
             let counters = Arc::clone(&counters);
             handles.push(tokio::spawn(async move {
-                writer_task(
-                    WriterTaskConfig {
-                        stream_id,
-                        writer_id: w,
-                        initial_epoch: epoch,
-                        initial_primary: primary,
-                        sm_addr,
-                        pipeline_depth: pipe_depth,
-                        payload_bytes: pay_size,
-                        deadline,
-                    },
-                    counters,
-                )
-                .await;
+                let cfg = WriterTaskConfig {
+                    stream_id,
+                    writer_id: w,
+                    initial_epoch: epoch,
+                    initial_primary: primary,
+                    sm_addr,
+                    pipeline_depth: pipe_depth,
+                    payload_bytes: pay_size,
+                    deadline,
+                };
+                writer_task(cfg, counters).await;
             }));
         }
     }

@@ -129,20 +129,17 @@ impl MySqlMetadataBackend {
         }
 
         // Initial Advance transition (prev NULL, Phase 2 NotApplicable).
-        let transition = Self::insert_transition_tx(
-            &mut tx,
-            &TransitionSpec {
-                stream_id,
-                epoch,
-                kind: super::TransitionKind::Advance,
-                prev: None,
-                new_extent_id: Some(initial_extent_id),
-                activation: initial_activation.as_activation_state(),
-                phase2: super::Phase2State::NotApplicable,
-                actor: "create_stream",
-            },
-        )
-        .await?;
+        let spec = TransitionSpec {
+            stream_id,
+            epoch,
+            kind: super::TransitionKind::Advance,
+            prev: None,
+            new_extent_id: Some(initial_extent_id),
+            activation: initial_activation.as_activation_state(),
+            phase2: super::Phase2State::NotApplicable,
+            actor: "create_stream",
+        };
+        let transition = Self::insert_transition_tx(&mut tx, &spec).await?;
 
         tx.commit()
             .await
@@ -270,26 +267,24 @@ impl MySqlMetadataBackend {
                 message: "init stream_sequence",
             })?;
 
-        let transition = Self::insert_transition_tx(
-            &mut tx,
-            &TransitionSpec {
-                stream_id,
-                epoch: Epoch(0),
-                kind: super::TransitionKind::Advance,
-                prev: None,
-                new_extent_id: None,
-                activation: super::ActivationState::Pending,
-                phase2: super::Phase2State::NotApplicable,
-                actor: "create_stream",
-            },
-        )
-        .await?
-        .ok_or_else(|| {
-            InternalSnafu {
-                message: format!("failed to insert Epoch(0) transition for stream {stream_id}"),
-            }
-            .build()
-        })?;
+        let spec = TransitionSpec {
+            stream_id,
+            epoch: Epoch(0),
+            kind: super::TransitionKind::Advance,
+            prev: None,
+            new_extent_id: None,
+            activation: super::ActivationState::Pending,
+            phase2: super::Phase2State::NotApplicable,
+            actor: "create_stream",
+        };
+        let transition = Self::insert_transition_tx(&mut tx, &spec)
+            .await?
+            .ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("failed to insert Epoch(0) transition for stream {stream_id}"),
+                }
+                .build()
+            })?;
 
         tx.commit()
             .await
@@ -353,19 +348,15 @@ impl MySqlMetadataBackend {
                 })?;
                 return Ok(InitialExtentAllocation::AlreadyAllocated { current_epoch });
             }
-            Self::apply_activation_cas_tx(
-                &mut tx,
-                &old,
-                &ActivationCas {
-                    to: super::ActivationState::Superseded,
-                    owner: Some(None),
-                    last_error: None,
-                    register_attempt_inc: 0,
-                    reason: "initial_extent_allocated",
-                    actor: "allocate_initial_extent",
-                },
-            )
-            .await?;
+            let cas = ActivationCas {
+                to: super::ActivationState::Superseded,
+                owner: Some(None),
+                last_error: None,
+                register_attempt_inc: 0,
+                reason: "initial_extent_allocated",
+                actor: "allocate_initial_extent",
+            };
+            Self::apply_activation_cas_tx(&mut tx, &old, &cas).await?;
         }
 
         let new_epoch = Epoch(1);
@@ -425,26 +416,24 @@ impl MySqlMetadataBackend {
             })?;
         }
 
-        let transition = Self::insert_transition_tx(
-            &mut tx,
-            &TransitionSpec {
-                stream_id,
-                epoch: new_epoch,
-                kind: super::TransitionKind::Advance,
-                prev: None,
-                new_extent_id: Some(initial_extent_id),
-                activation: super::ActivationState::Pending,
-                phase2: super::Phase2State::NotApplicable,
-                actor: "allocate_initial_extent",
-            },
-        )
-        .await?
-        .ok_or_else(|| {
-            InternalSnafu {
-                message: format!("failed to insert Epoch(1) transition for stream {stream_id}"),
-            }
-            .build()
-        })?;
+        let spec = TransitionSpec {
+            stream_id,
+            epoch: new_epoch,
+            kind: super::TransitionKind::Advance,
+            prev: None,
+            new_extent_id: Some(initial_extent_id),
+            activation: super::ActivationState::Pending,
+            phase2: super::Phase2State::NotApplicable,
+            actor: "allocate_initial_extent",
+        };
+        let transition = Self::insert_transition_tx(&mut tx, &spec)
+            .await?
+            .ok_or_else(|| {
+                InternalSnafu {
+                    message: format!("failed to insert Epoch(1) transition for stream {stream_id}"),
+                }
+                .build()
+            })?;
 
         let writer_token = stream_row.get::<u64, _>("writer_token");
         tx.commit().await.context(DatabaseSnafu {

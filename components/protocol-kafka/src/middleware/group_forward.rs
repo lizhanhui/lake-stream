@@ -219,22 +219,21 @@ where
                 // Single-group zero-reencode 1-hop raw forwarding (when body was not mutated by AuthzLayer).
                 if !req.raw_original.is_empty()
                     && let Some((group_id, io_timeout)) = single_group_forward_target(&req)
-                    && let ForwardResult::Forwarded { framed, error_code } =
-                        maybe_forward_group_request(
-                            &ctx,
-                            GroupForwardRequest {
-                                api_key: req.api_key,
-                                api_version: req.api_version,
-                                resp_hdr_ver: req.resp_hdr_ver,
-                                group_id,
-                                raw_request: &req.raw_original,
-                                io_timeout,
-                                allow_forward: req.allow_forward,
-                            },
-                        )
-                        .await
                 {
-                    return Ok(KafkaResponse::pre_framed(&req, framed, error_code));
+                    let forward_req = GroupForwardRequest {
+                        api_key: req.api_key,
+                        api_version: req.api_version,
+                        resp_hdr_ver: req.resp_hdr_ver,
+                        group_id,
+                        raw_request: &req.raw_original,
+                        io_timeout,
+                        allow_forward: req.allow_forward,
+                    };
+                    if let ForwardResult::Forwarded { framed, error_code } =
+                        maybe_forward_group_request(&ctx, forward_req).await
+                    {
+                        return Ok(KafkaResponse::pre_framed(&req, framed, error_code));
+                    }
                 }
 
                 inner.call(req).await
@@ -312,17 +311,17 @@ async fn fanout_batched_offset_fetch(
             let sub_req = OffsetFetchRequest::default()
                 .with_groups(items.into_iter().map(|(_, g)| g).collect())
                 .with_require_stable(require_stable);
+            let target = ForwardSubRequestTarget {
+                target_addr: &addr,
+                api_key: ApiKey::OffsetFetch,
+                api_version,
+                correlation_id,
+                client_id: &client_id,
+                max_frame_bytes: max_bytes,
+                io_timeout: Duration::from_secs(30),
+            };
             match forward_typed_sub_request::<OffsetFetchRequest, OffsetFetchResponse>(
-                ForwardSubRequestTarget {
-                    target_addr: &addr,
-                    api_key: ApiKey::OffsetFetch,
-                    api_version,
-                    correlation_id,
-                    client_id: &client_id,
-                    max_frame_bytes: max_bytes,
-                    io_timeout: Duration::from_secs(30),
-                },
-                &sub_req,
+                target, &sub_req,
             )
             .await
             {
@@ -418,17 +417,17 @@ async fn fanout_batched_describe_groups(
             let sub_req = DescribeGroupsRequest::default()
                 .with_groups(gids.clone())
                 .with_include_authorized_operations(include_auth);
+            let target = ForwardSubRequestTarget {
+                target_addr: &addr,
+                api_key: ApiKey::DescribeGroups,
+                api_version,
+                correlation_id,
+                client_id: &client_id,
+                max_frame_bytes: max_bytes,
+                io_timeout: Duration::from_secs(30),
+            };
             match forward_typed_sub_request::<DescribeGroupsRequest, DescribeGroupsResponse>(
-                ForwardSubRequestTarget {
-                    target_addr: &addr,
-                    api_key: ApiKey::DescribeGroups,
-                    api_version,
-                    correlation_id,
-                    client_id: &client_id,
-                    max_frame_bytes: max_bytes,
-                    io_timeout: Duration::from_secs(30),
-                },
-                &sub_req,
+                target, &sub_req,
             )
             .await
             {

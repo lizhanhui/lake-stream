@@ -101,21 +101,17 @@ impl KafkaServer {
                                 let conn_shutdown = shutdown_rx.clone();
                                 let conn_notify = accept_notify.clone();
                                 let byte_sem = in_flight_byte_semaphore.clone();
+                                let conn = ConnectionContext {
+                                    ctx: conn_ctx,
+                                    service: conn_svc,
+                                    shutdown_rx: conn_shutdown,
+                                    drain_notify: conn_notify,
+                                    in_flight_byte_sem: byte_sem,
+                                    max_in_flight_kib: max_in_flight_kib as u32,
+                                };
                                 tokio::spawn(async move {
                                     let _permit = conn_permit;
-                                    serve_connection(
-                                        stream,
-                                        peer_addr,
-                                        ConnectionContext {
-                                            ctx: conn_ctx,
-                                            service: conn_svc,
-                                            shutdown_rx: conn_shutdown,
-                                            drain_notify: conn_notify,
-                                            in_flight_byte_sem: byte_sem,
-                                            max_in_flight_kib: max_in_flight_kib as u32,
-                                        },
-                                    )
-                                    .await;
+                                    serve_connection(stream, peer_addr, conn).await;
                                 });
                             }
                             Err(e) => {

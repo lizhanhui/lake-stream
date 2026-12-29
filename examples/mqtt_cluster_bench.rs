@@ -1151,7 +1151,7 @@ async fn main() {
             reconnect_wave,
             qos1_duration_secs,
         } => {
-            run_scale_suite(ScaleSuiteConfig {
+            let suite_cfg = ScaleSuiteConfig {
                 brokers: &brokers,
                 health_addrs: &health_addrs,
                 clients,
@@ -1160,8 +1160,8 @@ async fn main() {
                 fanout_msgs,
                 reconnect_wave: reconnect_wave.min(clients),
                 qos1_duration_secs,
-            })
-            .await;
+            };
+            run_scale_suite(suite_cfg).await;
         }
     }
 }

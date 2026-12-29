@@ -312,18 +312,15 @@ impl ClusterClient {
         // stale-route eviction cannot deadlock on its own guard or block other streams.
         let cached_route = { self.routes.lock().await.get(&stream_id).cloned() };
         if let Some(route) = cached_route {
+            let lookup_req = LookupTimestampRequest {
+                timestamp_ms,
+                extent_id: None,
+                min_offset: 0,
+                max_offset: 0,
+                s3_key: None,
+            };
             match self
-                .lookup_timestamp_on_en_with_reconnect(
-                    &route.primary_addr,
-                    stream_id,
-                    LookupTimestampRequest {
-                        timestamp_ms,
-                        extent_id: None,
-                        min_offset: 0,
-                        max_offset: 0,
-                        s3_key: None,
-                    },
-                )
+                .lookup_timestamp_on_en_with_reconnect(&route.primary_addr, stream_id, lookup_req)
                 .await
             {
                 Ok(LookupTimestampOutcome::Resolved(res)) => return Ok(res),
@@ -402,18 +399,15 @@ impl ClusterClient {
                 // livelock, while any concurrent post-SM rollover/eviction of this active extent
                 // still triggers `NeedSmFallback` cleanly (`latest_evicted_end_offset > start_offset`).
                 let active_min_offset = seek_res.trim_offset.max(extent_info.start_offset);
+                let lookup_req = LookupTimestampRequest {
+                    timestamp_ms,
+                    extent_id: None,
+                    min_offset: active_min_offset,
+                    max_offset: 0,
+                    s3_key: None,
+                };
                 match self
-                    .lookup_timestamp_on_en_with_reconnect(
-                        &addr,
-                        stream_id,
-                        LookupTimestampRequest {
-                            timestamp_ms,
-                            extent_id: None,
-                            min_offset: active_min_offset,
-                            max_offset: 0,
-                            s3_key: None,
-                        },
-                    )
+                    .lookup_timestamp_on_en_with_reconnect(&addr, stream_id, lookup_req)
                     .await
                 {
                     Ok(LookupTimestampOutcome::Resolved(res)) => return Ok(res),
@@ -462,20 +456,17 @@ impl ClusterClient {
                 .build());
             }
 
+            let lookup_req = LookupTimestampRequest {
+                timestamp_ms,
+                extent_id: Some(ExtentId(extent_info.extent_id)),
+                min_offset: seek_res.trim_offset,
+                max_offset: extent_info.end_offset,
+                s3_key: cold_s3_key,
+            };
             let mut replica_err: Option<StorageError> = None;
             for addr in &live_replicas {
                 match self
-                    .lookup_timestamp_on_en_with_reconnect(
-                        addr,
-                        stream_id,
-                        LookupTimestampRequest {
-                            timestamp_ms,
-                            extent_id: Some(ExtentId(extent_info.extent_id)),
-                            min_offset: seek_res.trim_offset,
-                            max_offset: extent_info.end_offset,
-                            s3_key: cold_s3_key,
-                        },
-                    )
+                    .lookup_timestamp_on_en_with_reconnect(addr, stream_id, lookup_req)
                     .await
                 {
                     Ok(LookupTimestampOutcome::Resolved(res)) => return Ok(res),

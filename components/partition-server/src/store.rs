@@ -561,21 +561,19 @@ impl PartitionStore {
         let grant_cell = Arc::new(RwLock::new(None));
         let (write_tx, write_rx) = mpsc::channel(GROUP_COMMIT_QUEUE_CAP);
 
-        tokio::spawn(run_group_commit_loop(
-            write_rx,
-            GroupCommitContext {
-                db: Arc::clone(&db),
-                next_revision: revision,
-                receipt_ttl_ms,
-                closed: Arc::clone(&closed),
-                durable_revision: Arc::clone(&durable_revision),
-                durable_tx: Arc::clone(&durable_tx),
-                in_flight_writes: Arc::clone(&in_flight_writes),
-                drain_notify: Arc::clone(&drain_notify),
-                grant_cell: Arc::clone(&grant_cell),
-                metrics: Arc::clone(&metrics),
-            },
-        ));
+        let commit_ctx = GroupCommitContext {
+            db: Arc::clone(&db),
+            next_revision: revision,
+            receipt_ttl_ms,
+            closed: Arc::clone(&closed),
+            durable_revision: Arc::clone(&durable_revision),
+            durable_tx: Arc::clone(&durable_tx),
+            in_flight_writes: Arc::clone(&in_flight_writes),
+            drain_notify: Arc::clone(&drain_notify),
+            grant_cell: Arc::clone(&grant_cell),
+            metrics: Arc::clone(&metrics),
+        };
+        tokio::spawn(run_group_commit_loop(write_rx, commit_ctx));
 
         Ok(Self {
             db,

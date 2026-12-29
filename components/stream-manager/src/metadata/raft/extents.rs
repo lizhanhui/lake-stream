@@ -7,14 +7,15 @@ use common::types::{
 
 use super::RaftMetadataBackend;
 use super::types::{
-    RaftResponse, build_cmd_bump_epoch_and_seal_allocate, build_cmd_prune_expired_metadata,
-    build_cmd_reconcile_extents, build_cmd_record_extent_flushed,
+    RaftResponse, RaftSealCmdOptions, build_cmd_bump_epoch_and_seal_allocate,
+    build_cmd_prune_expired_metadata, build_cmd_reconcile_extents, build_cmd_record_extent_flushed,
     build_cmd_record_extent_progress_batch, build_cmd_record_extent_sealed,
     build_cmd_seal_epoch_only,
 };
+use crate::metadata::schedule;
 use crate::metadata::types::{
     AllocatedTransition, ClusterInventorySnapshot, EpochSealResult, ExtentRow, InitialActivation,
-    MetadataGcStats, SeekTimestampDbResult, StreamReplicaRow,
+    MetadataGcStats, SeekTimestampDbResult, StreamReplicaRow, WalFenceCommit,
 };
 use crate::metadata::{EpochSealOptions, ExtentBounds, SealedEpochData};
 
@@ -29,19 +30,14 @@ impl RaftMetadataBackend {
         nodes: &[(String, u8)],
         initial_activation: InitialActivation,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
-        self.bump_epoch_and_seal_allocate_inner(
-            stream_id,
-            expected_epoch,
-            sealed,
-            nodes,
-            EpochSealOptions {
-                require_unready: false,
-                initial_activation,
-                schedule: None,
-                wal_fence: crate::metadata::types::WalFenceCommit::default(),
-            },
-        )
-        .await
+        let options = EpochSealOptions {
+            require_unready: false,
+            initial_activation,
+            schedule: None,
+            wal_fence: WalFenceCommit::default(),
+        };
+        self.bump_epoch_and_seal_allocate_inner(stream_id, expected_epoch, sealed, nodes, options)
+            .await
     }
 
     pub async fn bump_epoch_if_unready(
@@ -52,26 +48,22 @@ impl RaftMetadataBackend {
         start_offset: u64,
         nodes: &[(String, u8)],
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
-        self.bump_epoch_and_seal_allocate_inner(
-            stream_id,
-            expected_epoch,
-            &SealedEpochData {
-                extent_id,
-                end_offset: start_offset,
-                first_timestamp_ms: 0,
-                max_timestamp_ms: 0,
-                reconciled_extents: &[],
-                producer_state: &ProducerStateUpdate::Preserve,
-            },
-            nodes,
-            EpochSealOptions {
-                require_unready: true,
-                initial_activation: InitialActivation::Pending,
-                schedule: None,
-                wal_fence: crate::metadata::types::WalFenceCommit::default(),
-            },
-        )
-        .await
+        let sealed = SealedEpochData {
+            extent_id,
+            end_offset: start_offset,
+            first_timestamp_ms: 0,
+            max_timestamp_ms: 0,
+            reconciled_extents: &[],
+            producer_state: &ProducerStateUpdate::Preserve,
+        };
+        let options = EpochSealOptions {
+            require_unready: true,
+            initial_activation: InitialActivation::Pending,
+            schedule: None,
+            wal_fence: WalFenceCommit::default(),
+        };
+        self.bump_epoch_and_seal_allocate_inner(stream_id, expected_epoch, &sealed, nodes, options)
+            .await
     }
 
     pub(crate) async fn bump_epoch_and_seal_allocate_inner(
@@ -86,19 +78,20 @@ impl RaftMetadataBackend {
             .schedule
             .map(serde_json::to_vec)
             .transpose()
-            .map_err(crate::metadata::schedule::invalid)?;
+            .map_err(schedule::invalid)?;
+        let cmd_opts = RaftSealCmdOptions {
+            require_unready: options.require_unready,
+            initial_ready: options.initial_activation.is_ready(),
+            schedule: schedule_bytes.as_deref(),
+            wal_fence: options.wal_fence,
+        };
         let cmd = build_cmd_bump_epoch_and_seal_allocate(
             self.stamp_now_ms(),
             stream_id,
             expected_epoch,
             sealed,
             nodes,
-            super::types::RaftSealCmdOptions {
-                require_unready: options.require_unready,
-                initial_ready: options.initial_activation.is_ready(),
-                schedule: schedule_bytes.as_deref(),
-                wal_fence: options.wal_fence,
-            },
+            cmd_opts,
         );
         let response = if options.schedule.is_some() {
             self.local_schedule_write(cmd).await?

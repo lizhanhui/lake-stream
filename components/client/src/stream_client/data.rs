@@ -83,19 +83,17 @@ impl StreamClient {
         policy: ExtentPolicy,
         writer_token: u64,
     ) -> Result<StreamId, StorageError> {
-        self.create_stream_with_writer_token_classified(
-            CreateStreamSpec {
-                name,
-                replication_factor,
-                storage_class,
-                timestamp_type,
-                policy,
-                writer_token,
-            },
-            self.request_timeout,
-        )
-        .await
-        .map_err(SmRpcError::into_storage_error)
+        let spec = CreateStreamSpec {
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            writer_token,
+        };
+        self.create_stream_with_writer_token_classified(spec, self.request_timeout)
+            .await
+            .map_err(SmRpcError::into_storage_error)
     }
 
     pub(crate) async fn create_stream_with_writer_token_classified(
@@ -263,7 +261,7 @@ impl StreamClient {
             packed.put_u32(1); // offset_span = 1
             packed.extend_from_slice(p);
         }
-        self.send_packed_append_batch(PackedAppendBatch {
+        let batch = PackedAppendBatch {
             stream_id,
             epoch,
             entry_count: payloads.len() as u32,
@@ -271,8 +269,8 @@ impl StreamClient {
             packed_payload: packed.freeze(),
             writer_token: 0,
             on_enqueued: None,
-        })
-        .await
+        };
+        self.send_packed_append_batch(batch).await
     }
 
     /// Append a batch of variable-stride entries (with optional `CreateTime` timestamps and
@@ -376,7 +374,7 @@ impl StreamClient {
             packed.put_u32(e.offset_span);
             packed.extend_from_slice(&e.payload);
         }
-        self.send_packed_append_batch(PackedAppendBatch {
+        let batch = PackedAppendBatch {
             stream_id,
             epoch,
             entry_count,
@@ -384,8 +382,8 @@ impl StreamClient {
             packed_payload: packed.freeze(),
             writer_token,
             on_enqueued,
-        })
-        .await
+        };
+        self.send_packed_append_batch(batch).await
     }
 
     /// Release the Produce ordering gate after FIFO enqueue, never after quorum.
@@ -458,18 +456,14 @@ impl StreamClient {
         offset: Offset,
         max_entries: u16,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        self.read_bounded(
-            stream_id,
-            extent_id,
-            ReadBounds {
-                offset,
-                max_entries: max_entries as u32,
-                max_offset: 0,
-                max_bytes: 0,
-                s3_key: None,
-            },
-        )
-        .await
+        let bounds = ReadBounds {
+            offset,
+            max_entries: max_entries as u32,
+            max_offset: 0,
+            max_bytes: 0,
+            s3_key: None,
+        };
+        self.read_bounded(stream_id, extent_id, bounds).await
     }
 
     /// Read up to `max_entries` entries from a stream extent, optionally supplying
@@ -482,18 +476,14 @@ impl StreamClient {
         max_entries: u16,
         s3_key: Option<&str>,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        self.read_bounded(
-            stream_id,
-            extent_id,
-            ReadBounds {
-                offset,
-                max_entries: max_entries as u32,
-                max_offset: 0,
-                max_bytes: 0,
-                s3_key,
-            },
-        )
-        .await
+        let bounds = ReadBounds {
+            offset,
+            max_entries: max_entries as u32,
+            max_offset: 0,
+            max_bytes: 0,
+            s3_key,
+        };
+        self.read_bounded(stream_id, extent_id, bounds).await
     }
 
     /// Read up to `bounds.max_entries` entries bounded by optional `max_offset`

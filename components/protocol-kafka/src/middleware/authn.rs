@@ -128,7 +128,7 @@ where
                     }
                     Err(_) => {
                         if audit.is_enabled() {
-                            audit.record(AuditEvent {
+                            let event = AuditEvent {
                                 timestamp_ms: AuditEvent::now_ms(),
                                 protocol: ProtocolKind::Kafka,
                                 principal: req.principal.clone(),
@@ -138,7 +138,8 @@ where
                                 resource: "cluster".into(),
                                 outcome: AuditOutcome::Denied,
                                 error_code: error_codes::SASL_AUTHENTICATION_FAILED,
-                            });
+                            };
+                            audit.record(event);
                         }
                         Ok(deny_entire_request(
                             &req,

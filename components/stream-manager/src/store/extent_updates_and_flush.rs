@@ -440,18 +440,15 @@ impl StreamManagerStore {
             self.metrics
                 .stale_flushes_delegated_total
                 .fetch_add(1, Ordering::Relaxed);
-            self.send_flush_extent_to_all_replicas(
-                &alive_replicas,
-                SealedExtentSpan {
-                    stream_id: extent.stream_id,
-                    extent_id: extent.extent_id,
-                    epoch: extent.epoch,
-                    start_offset: extent.start_offset,
-                    end_offset: extent.end_offset,
-                },
-                "flush_stale_extents",
-            )
-            .await;
+            let span = SealedExtentSpan {
+                stream_id: extent.stream_id,
+                extent_id: extent.extent_id,
+                epoch: extent.epoch,
+                start_offset: extent.start_offset,
+                end_offset: extent.end_offset,
+            };
+            self.send_flush_extent_to_all_replicas(&alive_replicas, span, "flush_stale_extents")
+                .await;
         }
     }
 

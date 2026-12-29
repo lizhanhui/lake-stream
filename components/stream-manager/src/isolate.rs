@@ -198,18 +198,15 @@ impl StreamManagerStore {
         };
         for (eid, so, eo) in extents_to_flush {
             if eo > so {
-                self.send_flush_extent_to_all_replicas(
-                    old_replicas,
-                    SealedExtentSpan {
-                        stream_id: fallback.stream_id,
-                        extent_id: eid,
-                        epoch: fallback.epoch,
-                        start_offset: so,
-                        end_offset: eo,
-                    },
-                    caller,
-                )
-                .await;
+                let span = SealedExtentSpan {
+                    stream_id: fallback.stream_id,
+                    extent_id: eid,
+                    epoch: fallback.epoch,
+                    start_offset: so,
+                    end_offset: eo,
+                };
+                self.send_flush_extent_to_all_replicas(old_replicas, span, caller)
+                    .await;
             }
         }
     }
@@ -272,20 +269,17 @@ impl StreamManagerStore {
 
         self.mark_addrs_suspect(&failed_addrs);
 
+        let sealed = SealedEpochData {
+            extent_id: sealed_extent_id,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+            reconciled_extents: &reconciled_extents,
+            producer_state: &producer_state,
+        };
         let Some((effective_sealed_eid, effective_end_offset)) = self
             .store
-            .seal_epoch_only(
-                stream_id,
-                expected_epoch,
-                &SealedEpochData {
-                    extent_id: sealed_extent_id,
-                    end_offset,
-                    first_timestamp_ms,
-                    max_timestamp_ms,
-                    reconciled_extents: &reconciled_extents,
-                    producer_state: &producer_state,
-                },
-            )
+            .seal_epoch_only(stream_id, expected_epoch, &sealed)
             .await?
         else {
             return Ok(false);
@@ -305,18 +299,15 @@ impl StreamManagerStore {
         .await;
 
         if primary_lost_state {
-            self.flush_sealed_epoch_on_primary_loss(
-                &old_replicas,
-                SealedExtentSpan {
-                    stream_id,
-                    extent_id: effective_sealed_eid,
-                    epoch: expected_epoch,
-                    start_offset: sealed_start_offset,
-                    end_offset: effective_end_offset,
-                },
-                "seal_only_for_panic",
-            )
-            .await;
+            let fallback = SealedExtentSpan {
+                stream_id,
+                extent_id: effective_sealed_eid,
+                epoch: expected_epoch,
+                start_offset: sealed_start_offset,
+                end_offset: effective_end_offset,
+            };
+            self.flush_sealed_epoch_on_primary_loss(&old_replicas, fallback, "seal_only_for_panic")
+                .await;
         }
 
         info!(
@@ -378,15 +369,16 @@ impl StreamManagerStore {
                     })
                     .collect();
                 if !alive_replicas.is_empty() {
+                    let span = SealedExtentSpan {
+                        stream_id: ext.stream_id,
+                        extent_id: ext.extent_id,
+                        epoch: ext.epoch,
+                        start_offset: ext.start_offset,
+                        end_offset: ext.end_offset,
+                    };
                     self.send_flush_extent_to_all_replicas(
                         &alive_replicas,
-                        SealedExtentSpan {
-                            stream_id: ext.stream_id,
-                            extent_id: ext.extent_id,
-                            epoch: ext.epoch,
-                            start_offset: ext.start_offset,
-                            end_offset: ext.end_offset,
-                        },
+                        span,
                         "node_controller",
                     )
                     .await;
@@ -408,15 +400,16 @@ impl StreamManagerStore {
                     })
                     .collect();
                 if !target_peers.is_empty() {
+                    let span = SealedExtentSpan {
+                        stream_id: ext.stream_id,
+                        extent_id: ext.extent_id,
+                        epoch: ext.epoch,
+                        start_offset: ext.start_offset,
+                        end_offset: ext.end_offset,
+                    };
                     self.send_flush_extent_to_all_replicas(
                         &target_peers,
-                        SealedExtentSpan {
-                            stream_id: ext.stream_id,
-                            extent_id: ext.extent_id,
-                            epoch: ext.epoch,
-                            start_offset: ext.start_offset,
-                            end_offset: ext.end_offset,
-                        },
+                        span,
                         "node_controller(panic-offload)",
                     )
                     .await;

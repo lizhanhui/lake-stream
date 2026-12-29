@@ -559,16 +559,17 @@ impl StreamManagerStore {
             );
             return false;
         };
+        let span = SealedExtentSpan {
+            stream_id: row.stream_id,
+            extent_id: prev_eid,
+            epoch: prev_epoch,
+            start_offset: start,
+            end_offset: end,
+        };
         let completed = Self::deliver_seal_phase2_commits_with_attempts(
             self.store.clone(),
             self.en_pool.clone(),
-            SealedExtentSpan {
-                stream_id: row.stream_id,
-                extent_id: prev_eid,
-                epoch: prev_epoch,
-                start_offset: start,
-                end_offset: end,
-            },
+            span,
             1,
         )
         .await;

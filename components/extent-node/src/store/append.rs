@@ -319,43 +319,37 @@ impl ExtentNodeStore {
                     let request_id = frame.request_id();
                     let (own_result, own_outcome, retry_payload) = if batch_entry_count > 0 {
                         let payload = frame.payload.unwrap_or_default();
+                        let req = RawBatchAppendReq {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            entry_count: batch_entry_count,
+                            sequences: &batch_sequences,
+                            raw_payload: payload.clone(),
+                            response_tx: response_tx.cloned(),
+                            received_at,
+                        };
                         let (res, outcome) = leader.with_state_mut(|state| {
                             self.do_append_raw_batch_and_respond_with_replica(
-                                stream,
-                                state,
-                                replica,
-                                RawBatchAppendReq {
-                                    request_id,
-                                    stream_id,
-                                    epoch,
-                                    entry_count: batch_entry_count,
-                                    sequences: &batch_sequences,
-                                    raw_payload: payload.clone(),
-                                    response_tx: response_tx.cloned(),
-                                    received_at,
-                                },
+                                stream, state, replica, req,
                             )
                         });
                         let full = outcome == AppendOutcome::ExtentFull;
                         (res, outcome, if full { payload } else { Bytes::new() })
                     } else {
+                        let req = SingleAppendReq {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            offset_span: single_offset_span,
+                            req_timestamp_ms: single_timestamp_ms,
+                            sequence: single_sequence,
+                            payload: frame.payload.as_ref(),
+                            response_tx,
+                            received_at,
+                        };
                         let (res, outcome) = leader.with_state_mut(|state| {
-                            self.do_append_and_respond_with_replica(
-                                stream,
-                                state,
-                                replica,
-                                SingleAppendReq {
-                                    request_id,
-                                    stream_id,
-                                    epoch,
-                                    offset_span: single_offset_span,
-                                    req_timestamp_ms: single_timestamp_ms,
-                                    sequence: single_sequence,
-                                    payload: frame.payload.as_ref(),
-                                    response_tx,
-                                    received_at,
-                                },
-                            )
+                            self.do_append_and_respond_with_replica(stream, state, replica, req)
                         });
                         let full = outcome == AppendOutcome::ExtentFull;
                         (
@@ -525,36 +519,30 @@ impl ExtentNodeStore {
 
             let (retry_result, retry_outcome) = leader.with_state_mut(|state| {
                 let (mut res, retry_outcome) = if batch_entry_count > 0 {
-                    self.do_append_raw_batch_and_respond(
-                        &stream,
-                        state,
-                        RawBatchAppendReq {
-                            request_id,
-                            stream_id,
-                            epoch,
-                            entry_count: batch_entry_count,
-                            sequences: &batch_sequences,
-                            raw_payload: payload.clone(),
-                            response_tx: response_tx.cloned(),
-                            received_at,
-                        },
-                    )
+                    let req = RawBatchAppendReq {
+                        request_id,
+                        stream_id,
+                        epoch,
+                        entry_count: batch_entry_count,
+                        sequences: &batch_sequences,
+                        raw_payload: payload.clone(),
+                        response_tx: response_tx.cloned(),
+                        received_at,
+                    };
+                    self.do_append_raw_batch_and_respond(&stream, state, req)
                 } else {
-                    self.do_append_and_respond(
-                        &stream,
-                        state,
-                        SingleAppendReq {
-                            request_id,
-                            stream_id,
-                            epoch,
-                            offset_span: single_offset_span,
-                            req_timestamp_ms: single_timestamp_ms,
-                            sequence: single_sequence,
-                            payload: Some(&payload),
-                            response_tx,
-                            received_at,
-                        },
-                    )
+                    let req = SingleAppendReq {
+                        request_id,
+                        stream_id,
+                        epoch,
+                        offset_span: single_offset_span,
+                        req_timestamp_ms: single_timestamp_ms,
+                        sequence: single_sequence,
+                        payload: Some(&payload),
+                        response_tx,
+                        received_at,
+                    };
+                    self.do_append_and_respond(&stream, state, req)
                 };
                 if retry_outcome == AppendOutcome::ExtentFull {
                     state.require_framed_append(0);
@@ -999,17 +987,15 @@ impl ExtentNodeStore {
         }
 
         if sequence.is_enabled() {
-            stream.record_producer_committed_with_state(
-                state,
-                ProducerRecordWrite {
-                    seq: sequence,
-                    base_offset: offset.0,
-                    offset_span: append_result.offset_span,
-                    timestamp_ms: append_result.timestamp_ms,
-                    now_ms,
-                    expiration_ms: self.producer_id_expiration_ms,
-                },
-            );
+            let write = ProducerRecordWrite {
+                seq: sequence,
+                base_offset: offset.0,
+                offset_span: append_result.offset_span,
+                timestamp_ms: append_result.timestamp_ms,
+                now_ms,
+                expiration_ms: self.producer_id_expiration_ms,
+            };
+            stream.record_producer_committed_with_state(state, write);
         }
 
         self.metrics.record_primary_append(1, payload_len as u64);

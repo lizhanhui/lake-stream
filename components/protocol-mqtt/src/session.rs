@@ -580,7 +580,7 @@ pub async fn serve_mqtt_stream<S>(
             {
                 Ok((p, final_data)) => (p, Some(method.clone()), final_data),
                 Err((rc, msg)) => {
-                    rt.ctx.security.audit.record(AuditEvent {
+                    let event = AuditEvent {
                         timestamp_ms: AuditEvent::now_ms(),
                         protocol: ProtocolKind::Mqtt,
                         principal: Principal::anonymous(),
@@ -590,7 +590,8 @@ pub async fn serve_mqtt_stream<S>(
                         resource: "cluster".into(),
                         outcome: AuditOutcome::Denied,
                         error_code: rc as i16,
-                    });
+                    };
+                    rt.ctx.security.audit.record(event);
                     let _ = write_packet_with_policy(
                         &mut writer,
                         version,
@@ -644,7 +645,7 @@ pub async fn serve_mqtt_stream<S>(
                     } else {
                         0x05 // MQTT 3.1.1: Connection Refused, not authorized
                     };
-                    rt.ctx.security.audit.record(AuditEvent {
+                    let event = AuditEvent {
                         timestamp_ms: AuditEvent::now_ms(),
                         protocol: ProtocolKind::Mqtt,
                         principal: Principal::anonymous(),
@@ -654,7 +655,8 @@ pub async fn serve_mqtt_stream<S>(
                         resource: "cluster".into(),
                         outcome: AuditOutcome::Denied,
                         error_code: rc as i16,
-                    });
+                    };
+                    rt.ctx.security.audit.record(event);
                     let _ = write_packet_with_policy(
                         &mut writer,
                         version,
@@ -852,7 +854,7 @@ pub async fn serve_mqtt_stream<S>(
             } else {
                 0x05
             };
-            rt.ctx.security.audit.record(AuditEvent {
+            let event = AuditEvent {
                 timestamp_ms: AuditEvent::now_ms(),
                 protocol: ProtocolKind::Mqtt,
                 principal,
@@ -862,7 +864,8 @@ pub async fn serve_mqtt_stream<S>(
                 resource: format!("topic:{}", w.topic),
                 outcome: AuditOutcome::Denied,
                 error_code: rc as i16,
-            });
+            };
+            rt.ctx.security.audit.record(event);
             let _ = write_packet_with_policy(
                 &mut writer,
                 version,

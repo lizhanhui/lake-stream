@@ -6,7 +6,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
-use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass};
+use common::producer_state::ProducerStateUpdate;
+use common::types::{
+    Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass, TimestampType,
+};
 use extent_node::ExtentNode;
 use serial_test::serial;
 use stream_manager::StreamManager;
@@ -51,7 +54,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
                 name: "seal-prune-stream",
                 replication_factor: 2,
                 storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -119,7 +122,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
                 first_timestamp_ms: 1000,
                 max_timestamp_ms: 1800,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
         )
         .await
@@ -196,7 +199,7 @@ async fn seal_epoch_only_pruning_and_at_risk_excludes_draining() {
                 first_timestamp_ms: 0,
                 max_timestamp_ms: 0,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
         )
         .await
@@ -257,7 +260,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 name: "iso4-nonempty-flushed",
                 replication_factor: 2,
                 storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -312,7 +315,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 first_timestamp_ms: 1000,
                 max_timestamp_ms: 2400,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
             &[
                 ("127.0.0.1:41002".to_string(), 0),
@@ -356,7 +359,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 name: "iso4-empty-flushed-tail",
                 replication_factor: 2,
                 storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -409,7 +412,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
             first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             reconciled_extents: &[],
-            producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            producer_state: &ProducerStateUpdate::Preserve,
         },
     )
     .await
@@ -425,7 +428,7 @@ async fn seal_epoch_never_creates_offset_hole_above_flushed_tail() {
                 first_timestamp_ms: 0,
                 max_timestamp_ms: 0,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
             &[
                 ("127.0.0.1:41002".to_string(), 0),
@@ -492,7 +495,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
             "m1-rf3-s3",
             3,
             StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -605,7 +608,7 @@ async fn model1_planned_secondary_zero_bump_under_sealed_s3_and_memory_rf2_block
             "m1-rf2-mem",
             2,
             StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
