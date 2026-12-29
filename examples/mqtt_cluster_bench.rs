@@ -332,16 +332,16 @@ async fn main() {
                     spec(
                         3,
                         Some(PartitionKey::new(NS_SESSION, "")),
-                        Some(PartitionKey::new(NS_SESSION, "h")),
+                        Some(PartitionKey::new(NS_SESSION, "55")),
                     ),
                     spec(
                         4,
-                        Some(PartitionKey::new(NS_SESSION, "h")),
-                        Some(PartitionKey::new(NS_SESSION, "q")),
+                        Some(PartitionKey::new(NS_SESSION, "55")),
+                        Some(PartitionKey::new(NS_SESSION, "aa")),
                     ),
                     spec(
                         5,
-                        Some(PartitionKey::new(NS_SESSION, "q")),
+                        Some(PartitionKey::new(NS_SESSION, "aa")),
                         Some(PartitionKey::new(NS_INDEX, "")),
                     ),
                     spec(6, Some(PartitionKey::new(NS_INDEX, "")), None),

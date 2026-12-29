@@ -15,15 +15,53 @@ use super::{
     NS_SESSION, ROW_ROOT, TAG_GEN, TAG_PURGE, TAG_WILL, check_size, corrupt,
 };
 
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+/// Deterministic 2-byte lowercase hex shard prefix (`00`..`ff`) derived from `client_id`
+/// so common-prefix fleets (`device-*`, `b3-q2-w*`) distribute uniformly across `NS_SESSION`
+/// KV ranges instead of hot-spotting a single PartitionServer WAL.
+#[inline]
+fn session_hash_prefix(client_id: &str) -> [u8; 2] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in client_id.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let folded =
+        ((h >> 56) ^ (h >> 48) ^ (h >> 40) ^ (h >> 32) ^ (h >> 24) ^ (h >> 16) ^ (h >> 8) ^ h)
+            as u8;
+    [
+        HEX_LOWER[(folded >> 4) as usize],
+        HEX_LOWER[(folded & 0x0f) as usize],
+    ]
+}
+
+fn session_partition_key_bytes(client_id: &str) -> Bytes {
+    let prefix = session_hash_prefix(client_id);
+    let mut buf = BytesMut::with_capacity(2 + client_id.len());
+    buf.put_slice(&prefix);
+    buf.put_slice(client_id.as_bytes());
+    buf.freeze()
+}
+
+/// Extract the original MQTT `client_id` from a hash-prefixed `NS_SESSION` partition key.
+pub fn parse_session_partition_client_id(raw: &[u8]) -> Option<&str> {
+    if raw.len() < 3 {
+        return None;
+    }
+    let cid = std::str::from_utf8(&raw[2..]).ok()?;
+    (session_hash_prefix(cid) == raw[..2]).then_some(cid)
+}
+
 pub fn session_partition(client_id: &str) -> PartitionKey {
-    PartitionKey::new(NS_SESSION, Bytes::copy_from_slice(client_id.as_bytes()))
+    PartitionKey::new(NS_SESSION, session_partition_key_bytes(client_id))
 }
 
 pub fn root_key(table: TableId, client_id: &str) -> Key {
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         Bytes::from_static(ROW_ROOT),
     )
 }
@@ -35,7 +73,7 @@ pub fn will_decision_key(table: TableId, client_id: &str, will_id: Uuid) -> Key 
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -47,7 +85,7 @@ pub fn purge_marker_key(table: TableId, client_id: &str, generation: Uuid) -> Ke
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -66,7 +104,7 @@ pub fn subscription_key(
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -80,7 +118,7 @@ pub fn cursor_key(table: TableId, client_id: &str, generation: Uuid, stream_id: 
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -105,7 +143,7 @@ pub fn filter_floor_key(
     Ok(Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     ))
 }
@@ -119,7 +157,7 @@ pub fn inflight_out_key(table: TableId, client_id: &str, generation: Uuid, packe
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -140,7 +178,7 @@ pub fn inflight_chunk_key(
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -154,7 +192,7 @@ pub fn qos2_in_key(table: TableId, client_id: &str, generation: Uuid, packet_id:
     Key::new(
         table,
         NS_SESSION,
-        client_id.as_bytes().to_vec(),
+        session_partition_key_bytes(client_id),
         row.freeze(),
     )
 }
@@ -266,6 +304,16 @@ pub(super) fn parse_inflight_packet_id(row: &[u8], expected_gen: Uuid) -> Result
     }
     if &row[1..17] != expected_gen.as_bytes() {
         return Err(corrupt("inflight row key generation mismatch"));
+    }
+    Ok(u16::from_be_bytes([row[18], row[19]]))
+}
+
+pub(super) fn parse_qos2_in_packet_id(row: &[u8], expected_gen: Uuid) -> Result<u16, BrokerError> {
+    if row.len() != 20 || row[0] != TAG_GEN || row[17] != KIND_QOS2_IN {
+        return Err(corrupt("invalid qos2_in row key"));
+    }
+    if &row[1..17] != expected_gen.as_bytes() {
+        return Err(corrupt("qos2_in row key generation mismatch"));
     }
     Ok(u16::from_be_bytes([row[18], row[19]]))
 }

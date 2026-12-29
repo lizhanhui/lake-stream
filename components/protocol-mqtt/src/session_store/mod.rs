@@ -31,8 +31,8 @@ mod subscriptions;
 
 pub use keys::{
     SessionRowKey, cursor_key, filter_floor_key, gen_row_range, inflight_chunk_key,
-    inflight_out_key, parse_session_row_key, purge_marker_key, qos2_in_key, root_key,
-    session_partition, subscription_key, will_decision_key,
+    inflight_out_key, parse_session_partition_client_id, parse_session_row_key, purge_marker_key,
+    qos2_in_key, root_key, session_partition, subscription_key, will_decision_key,
 };
 pub use records::{
     AttachedWill, CursorRecord, FilterFloorRecord, InflightChunkRecord, InflightOutManifest,

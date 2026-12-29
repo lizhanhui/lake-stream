@@ -11,7 +11,7 @@ use std::time::Duration;
 use crate::retained::RetainedIntent;
 use crate::store::{
     DurableSub, InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2InCommit,
-    Qos2ReserveOutcome, Qos2Stage, SubscribeBatch,
+    Qos2ReserveOutcome, Qos2Stage, Qos2UpdateOutcome, SubscribeBatch,
 };
 
 const TABLE: TableId = TableId(1);
@@ -382,7 +382,7 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
         payload: big_payload.clone(),
     };
     let (ok, chunks) = store
-        .upsert_inflight_out(client_id, gen1, rev1, 11, &inflight)
+        .upsert_inflight_out(client_id, gen1, rev1, 11, &inflight, None)
         .await
         .unwrap();
     assert!(ok);
@@ -391,15 +391,17 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].0, 11);
     assert_eq!(listed[0].1.payload, big_payload);
+    assert_eq!(listed[0].2, 5);
 
-    // PubrelSent compacts I and deletes all 5 K chunks.
+    // PubrelSent compacts I and deletes all 5 K chunks without a KV GET probe.
     let mut pubrel = inflight.clone();
     pubrel.step = InflightStep::PubrelSent;
-    let (ok, _) = store
-        .upsert_inflight_out(client_id, gen1, rev1, 11, &pubrel)
+    let (ok, new_chunks) = store
+        .upsert_inflight_out(client_id, gen1, rev1, 11, &pubrel, Some(listed[0].2))
         .await
         .unwrap();
     assert!(ok);
+    assert_eq!(new_chunks, 0);
     let (k_start, k_end) = inflight_chunk_row_range(gen1, 11);
     assert!(
         store
@@ -408,50 +410,78 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
             .unwrap()
             .is_empty()
     );
-
-    // 3. Inbound QoS 2 3-stage lifecycle & stale-lease rejection.
-    assert_eq!(
+    // Inline inflight delete using cached chunk count `Some(0)`.
+    let inline_inf = InflightOut {
+        step: InflightStep::PublishSent,
+        qos: 1,
+        retain: false,
+        stream_id: Some(StreamId(7)),
+        offset: 91,
+        topic: "inline/topic".into(),
+        metadata: MqttRecordMetadata::default(),
+        sub_ids: vec![],
+        payload: Bytes::from_static(b"hello"),
+    };
+    let (ok, inline_chunks) = store
+        .upsert_inflight_out(client_id, gen1, rev1, 12, &inline_inf, None)
+        .await
+        .unwrap();
+    assert!(ok);
+    assert_eq!(inline_chunks, 0);
+    assert!(
         store
-            .reserve_qos2_in(client_id, gen1, rev1, 1, 77)
+            .delete_inflight_out(client_id, gen1, rev1, 12, Some(inline_chunks))
             .await
-            .unwrap(),
-        Qos2ReserveOutcome::Reserved
+            .unwrap()
     );
+
+    // 3. Inbound QoS 2 3-stage lifecycle, revision-cached fast path, & stale-lease rejection.
+    let Qos2ReserveOutcome::Reserved(reserve_rev) = store
+        .reserve_qos2_in(client_id, gen1, rev1, 1, 77)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reserved");
+    };
     assert!(matches!(
         store
             .reserve_qos2_in(client_id, gen1, rev1, 1, 77)
             .await
             .unwrap(),
-        Qos2ReserveOutcome::AlreadyExists(m) if m.stage == Qos2Stage::Reserved
+        Qos2ReserveOutcome::AlreadyExists(m, r) if m.stage == Qos2Stage::Reserved && r == reserve_rev
     ));
-    assert!(
-        store
-            .commit_qos2_in(
-                client_id,
-                gen1,
-                rev1,
-                Qos2InCommit {
-                    session_epoch: 1,
-                    packet_id: 77,
-                    stream_id: StreamId(7),
-                    offset: 90,
-                    stage: Qos2Stage::Completed,
-                    retain_intent: None,
-                },
-            )
-            .await
-            .unwrap()
-    );
+    let commit_rev = store
+        .commit_qos2_in(
+            client_id,
+            gen1,
+            rev1,
+            Qos2InCommit {
+                session_epoch: 1,
+                packet_id: 77,
+                stream_id: StreamId(7),
+                offset: 90,
+                stage: Qos2Stage::Completed,
+                retain_intent: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("commit_qos2_in should succeed");
+    assert!(commit_rev > reserve_rev);
+    let qos2_list = store.list_qos2_in(client_id, gen1).await.unwrap();
+    assert_eq!(qos2_list.len(), 1);
+    assert_eq!(qos2_list[0].0, 77);
+    assert_eq!(qos2_list[0].2, commit_rev);
     assert_eq!(
         store
-            .delete_qos2_in(client_id, gen1, rev1, 77)
+            .delete_qos2_in(client_id, gen1, rev1, 77, Some(commit_rev))
             .await
             .unwrap(),
         Qos2DeleteOutcome::Deleted
     );
     assert_eq!(
         store
-            .delete_qos2_in(client_id, gen1, rev1, 77)
+            .delete_qos2_in(client_id, gen1, rev1, 77, Some(commit_rev))
             .await
             .unwrap(),
         Qos2DeleteOutcome::NotFound
@@ -494,7 +524,7 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
     );
     assert_eq!(
         store
-            .delete_qos2_in(client_id, gen1, rev1, 77)
+            .delete_qos2_in(client_id, gen1, rev1, 77, None)
             .await
             .unwrap(),
         Qos2DeleteOutcome::EpochMismatch
@@ -525,5 +555,159 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn session_partition_hash_prefix_roundtrips_and_shards_common_prefixes() {
+    let mut quarters = [0usize; 4];
+    for w in 0..64 {
+        let cid = format!("b3-q2-w{w:03}");
+        let pk = session_partition(&cid);
+        assert_eq!(
+            parse_session_partition_client_id(&pk.key),
+            Some(cid.as_str())
+        );
+        let first = pk.key[0];
+        let q = match first {
+            b'0'..=b'3' => 0,
+            b'4'..=b'7' => 1,
+            b'8'..=b'b' => 2,
+            b'c'..=b'f' => 3,
+            other => panic!("unexpected hex prefix byte {other:#x}"),
+        };
+        quarters[q] += 1;
+    }
+    assert!(
+        quarters.iter().all(|&c| c > 0),
+        "common-prefix client IDs must hit all 4 NS_SESSION quarters: {quarters:?}"
+    );
+    // Reject truncated or mismatched prefix.
+    assert_eq!(parse_session_partition_client_id(b""), None);
+    assert_eq!(parse_session_partition_client_id(b"00"), None);
+    let pk = session_partition("device-1");
+    let mut tampered = pk.key.to_vec();
+    tampered[0] = if tampered[0] == b'0' { b'1' } else { b'0' };
+    assert_eq!(parse_session_partition_client_id(&tampered), None);
+}
+
+#[tokio::test]
+async fn qos2_revision_cached_updates_and_stale_rev_fallback_preserve_invariants() {
+    let store = mem_store().await;
+    let client_id = "qos2-rev-cache-cli";
+    let gen1 = Uuid::new_v4();
+    let root = SessionRoot {
+        generation: gen1,
+        session_epoch: 1,
+        broker_id: 1,
+        incarnation_id: 1,
+        conn_id: 1,
+        connected: true,
+        expiry_secs: 3600,
+        disconnected_at_ms: 0,
+        expires_at_ms: None,
+        active_will: None,
+    };
+    let lease_rev = store
+        .write_once(
+            Uuid::new_v4(),
+            &[
+                Mutation::put(root_key(TABLE, client_id), root.encode().unwrap())
+                    .when(Condition::Absent),
+            ],
+        )
+        .await
+        .unwrap();
+
+    let Qos2ReserveOutcome::Reserved(rev_res) = store
+        .reserve_qos2_in(client_id, gen1, lease_rev, 1, 55)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Reserved");
+    };
+    let intent1 = RetainedIntent {
+        op_id: Uuid::new_v4(),
+        timestamp_ms: 1000,
+        observed_rev: 0,
+    };
+    let commit = Qos2InCommit {
+        session_epoch: 1,
+        packet_id: 55,
+        stream_id: StreamId(3),
+        offset: 12,
+        stage: Qos2Stage::Published,
+        retain_intent: Some(intent1),
+    };
+    let rev_pub = store
+        .commit_qos2_in(client_id, gen1, lease_rev, commit)
+        .await
+        .unwrap()
+        .expect("commit Published");
+    let mut marker = InflightIn {
+        stream_id: StreamId(3),
+        offset: 12,
+        session_epoch: 1,
+        stage: Qos2Stage::Published,
+        retain_intent: Some(intent1),
+    };
+
+    // Fast-path update_qos2_retain_intent with exact cached revision.
+    let intent2 = RetainedIntent {
+        op_id: Uuid::new_v4(),
+        timestamp_ms: 1000,
+        observed_rev: 9,
+    };
+    let Qos2UpdateOutcome::Updated(rev_upd) = store
+        .update_qos2_retain_intent(
+            client_id,
+            gen1,
+            lease_rev,
+            55,
+            intent2,
+            Some((marker, rev_pub)),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Updated");
+    };
+    assert!(rev_upd > rev_pub);
+    marker.retain_intent = Some(intent2);
+
+    // Stale cached revision on complete_qos2_in falls back cleanly to GET+CAS and preserves (stream, offset).
+    let Qos2UpdateOutcome::Updated(rev_done) = store
+        .complete_qos2_in(client_id, gen1, lease_rev, 55, Some((marker, rev_res)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected fallback Updated");
+    };
+    assert!(rev_done > rev_upd);
+    let (stored, stored_rev) = store
+        .get_qos2_in(client_id, gen1, 55)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_rev, rev_done);
+    assert_eq!(stored.stage, Qos2Stage::Completed);
+    assert_eq!(stored.stream_id, StreamId(3));
+    assert_eq!(stored.offset, 12);
+    assert!(stored.retain_intent.is_none());
+
+    // Stale cached revision on delete_qos2_in also falls back cleanly instead of returning false NotFound.
+    assert_eq!(
+        store
+            .delete_qos2_in(client_id, gen1, lease_rev, 55, Some(rev_res))
+            .await
+            .unwrap(),
+        Qos2DeleteOutcome::Deleted
+    );
+    assert!(
+        store
+            .get_qos2_in(client_id, gen1, 55)
+            .await
+            .unwrap()
+            .is_none()
     );
 }

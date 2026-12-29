@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::super::{ABORTED_TOMBSTONE_GRACE_MS, NS_WILL, WillCoordinator, parse_row_key};
 use super::{Cadence, ORPHAN_GRACE, Schedule};
 use crate::session_store::{
-    NS_SESSION, PurgeMarker, SessionRoot, SessionRowKey, WillDecision, parse_session_row_key,
+    NS_SESSION, PurgeMarker, SessionRoot, SessionRowKey, WillDecision,
+    parse_session_partition_client_id, parse_session_row_key,
 };
 
 impl WillCoordinator {
@@ -98,7 +99,8 @@ impl WillCoordinator {
                             continue;
                         }
                         stalls = 0;
-                        let Ok(client_id) = std::str::from_utf8(&key.partition.key) else {
+                        let Some(client_id) = parse_session_partition_client_id(&key.partition.key)
+                        else {
                             continue;
                         };
                         match parse_session_row_key(&key.row) {

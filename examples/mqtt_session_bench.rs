@@ -289,8 +289,8 @@ async fn main() {
     };
     // 4 ranges spanning NS 1..=6 split across 2 brokers:
     //   R1 (B1): -inf .. (NS_SESSION, "")      (NS_NORMAL, NS_SYSTEM, NS_WILL)
-    //   R2 (B2): (NS_SESSION, "") .. (NS_SESSION, "m")
-    //   R3 (B1): (NS_SESSION, "m") .. (NS_INDEX, "")  (upper NS_SESSION + NS_SHARE_CURSOR)
+    //   R2 (B2): (NS_SESSION, "") .. (NS_SESSION, "8")
+    //   R3 (B1): (NS_SESSION, "8") .. (NS_INDEX, "")  (upper NS_SESSION + NS_SHARE_CURSOR)
     //   R4 (B2): (NS_INDEX, "") .. +inf        (NS_INDEX)
     pm_exec(Change::Bootstrap {
         table: TableId(1),
@@ -299,11 +299,11 @@ async fn main() {
             spec(
                 2,
                 Some(PartitionKey::new(NS_SESSION, "")),
-                Some(PartitionKey::new(NS_SESSION, "m")),
+                Some(PartitionKey::new(NS_SESSION, "8")),
             ),
             spec(
                 3,
-                Some(PartitionKey::new(NS_SESSION, "m")),
+                Some(PartitionKey::new(NS_SESSION, "8")),
                 Some(PartitionKey::new(NS_INDEX, "")),
             ),
             spec(4, Some(PartitionKey::new(NS_INDEX, "")), None),
@@ -743,9 +743,10 @@ async fn main() {
         let st = Instant::now();
         assert!(
             store1
-                .upsert_inflight_out(cid, lease1.generation, lease1.root_revision, 9, &inf)
+                .upsert_inflight_out(cid, lease1.generation, lease1.root_revision, 9, &inf, None)
                 .await
                 .unwrap()
+                .is_some()
         );
         let write_dur = st.elapsed();
         drop(cli1);

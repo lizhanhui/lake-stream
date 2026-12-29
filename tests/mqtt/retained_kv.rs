@@ -613,6 +613,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
             )
             .await
             .unwrap()
+            .is_some()
     );
     assert!(
         b1.mqtt
