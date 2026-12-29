@@ -1,6 +1,7 @@
 //! Inbound packet dispatch (`PUBLISH`, QoS 1/2 ACKs, `SUBSCRIBE`, `UNSUBSCRIBE`, `AUTH`)
 //! and outbound delivery coordination.
 
+mod batch;
 mod outbound;
 mod publish;
 mod subscribe;
@@ -16,13 +17,18 @@ use crate::codec::{
     AckPacket, AuthPacket, DisconnectPacket, Packet, ProtocolVersion, reason,
     write_packet_with_policy,
 };
-use crate::store::{CloseDecision, InflightStep, Qos2DeleteOutcome, ShareCursorUpdate};
+use crate::store::{
+    CloseDecision, InflightOutWrite, InflightStep, Qos2DeleteOutcome, ShareCursorUpdate,
+};
 use crate::sub_trie::SessionDelivery;
 
 use super::lifecycle::{record_cursor_advance, unix_now_ms};
 use super::{MqttRuntime, SessionState};
 
-pub(super) use self::outbound::send_outbound_delivery;
+pub(super) use self::batch::{MAX_INBOUND_DECODE_BATCH, handle_inbound_batch};
+pub(super) use self::outbound::{
+    MAX_OUTBOUND_DELIVERY_BATCH, send_outbound_deliveries, send_outbound_delivery,
+};
 use self::publish::handle_inbound_publish;
 use self::subscribe::{handle_subscribe, handle_unsubscribe};
 
@@ -170,16 +176,15 @@ async fn handle_pubrec<W: AsyncWrite + Unpin>(
         entry.inflight.sub_ids.clear();
         entry.inflight.payload = Bytes::new();
         if state.session_expiry_secs > 0 || is_shared {
+            let write = InflightOutWrite {
+                packet_id: a.packet_id,
+                inflight: &entry.inflight,
+                stream_ref: None,
+                known_chunks: entry.persisted_chunks,
+            };
             match rt
                 .store
-                .upsert_inflight_out(
-                    &state.client_id,
-                    state.generation,
-                    state.lease_rev,
-                    a.packet_id,
-                    &entry.inflight,
-                    entry.persisted_chunks,
-                )
+                .upsert_inflight_out(&state.client_id, state.generation, state.lease_rev, &write)
                 .await
             {
                 Ok(Some(chunks)) => entry.persisted_chunks = Some(chunks),
@@ -211,11 +216,11 @@ async fn handle_pubrel<W: AsyncWrite + Unpin>(
     writer: &mut W,
     a: AckPacket,
 ) -> InboundAction {
-    let removed = state.inbound_qos2_inflight.remove(&a.packet_id);
+    let removed = state.remove_inbound_qos2(a.packet_id);
     let existed = if state.session_expiry_secs == 0 {
         removed.is_some()
     } else {
-        let expected_rev = removed.flatten();
+        let expected_rev = removed.and_then(|slot| slot.kv_rev);
         match rt
             .store
             .delete_qos2_in(
@@ -362,6 +367,7 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
     let Some(entry) = state.inflight_out.remove(&packet_id) else {
         return true;
     };
+    state.replenish_outbound_quota(1);
     if state.session_expiry_secs > 0 || is_shared {
         match rt
             .store

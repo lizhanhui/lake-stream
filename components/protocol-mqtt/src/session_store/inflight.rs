@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::retained::{MAX_WAL_FRAME_BYTES, RetainedIntent};
 use crate::store::{
-    InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2InCommit, Qos2ReserveOutcome,
-    Qos2Stage, Qos2UpdateOutcome,
+    InflightIn, InflightOut, InflightOutWrite, InflightStep, InflightStreamRef, Qos2DeleteOutcome,
+    Qos2InCommit, Qos2ReserveOutcome, Qos2Stage, Qos2UpdateOutcome, StoredInflightOut,
 };
 
 use super::keys::{
@@ -27,7 +27,7 @@ impl SessionStore {
         &self,
         client_id: &str,
         generation: Uuid,
-    ) -> Result<Vec<(u16, InflightOut, u32)>, BrokerError> {
+    ) -> Result<Vec<StoredInflightOut>, BrokerError> {
         let (start, end) = gen_kind_row_range(generation, KIND_INFLIGHT);
         let rows = self
             .scan_row_range_all(
@@ -44,8 +44,8 @@ impl SessionStore {
         for (k, rec) in rows {
             let packet_id = parse_inflight_packet_id(&k.row, generation)?;
             let manifest = InflightOutManifest::decode(rec.value)?;
-            let (payload, chunk_count) = match manifest.storage {
-                InflightPayloadStorage::Inline(bytes) => (bytes, 0),
+            let (payload, chunk_count, stream_ref) = match manifest.storage {
+                InflightPayloadStorage::Inline(bytes) => (bytes, 0, None),
                 InflightPayloadStorage::Chunked {
                     inflight_nonce,
                     chunk_count,
@@ -61,7 +61,7 @@ impl SessionStore {
                     )
                     .await
                 {
-                    Ok(bytes) => (bytes, chunk_count),
+                    Ok(bytes) => (bytes, chunk_count, None),
                     Err(err) => {
                         // Distinguish concurrent deletion/update of `I` (e.g. concurrent PUBACK)
                         // from genuine corruption by rechecking `I`'s revision.
@@ -76,10 +76,23 @@ impl SessionStore {
                         return Err(err);
                     }
                 },
+                InflightPayloadStorage::StreamRef {
+                    stream_id,
+                    offset,
+                    total_payload_len,
+                } => (
+                    Bytes::new(),
+                    0,
+                    Some(InflightStreamRef {
+                        stream_id,
+                        offset,
+                        payload_len: total_payload_len,
+                    }),
+                ),
             };
-            out.push((
+            out.push(StoredInflightOut {
                 packet_id,
-                InflightOut {
+                inflight: InflightOut {
                     step: manifest.step,
                     qos: manifest.qos,
                     retain: manifest.retain,
@@ -91,7 +104,8 @@ impl SessionStore {
                     payload,
                 },
                 chunk_count,
-            ));
+                stream_ref,
+            });
         }
         Ok(out)
     }
@@ -146,10 +160,14 @@ impl SessionStore {
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        packet_id: u16,
-        rec: &InflightOut,
-        known_chunks: Option<u32>,
+        write: &InflightOutWrite<'_>,
     ) -> Result<(bool, u32), BrokerError> {
+        let InflightOutWrite {
+            packet_id,
+            inflight: rec,
+            stream_ref,
+            known_chunks,
+        } = *write;
         Self::validate_client_id(client_id)?;
         let rkey = root_key(self.table, client_id);
         let ikey = inflight_out_key(self.table, client_id, generation, packet_id);
@@ -183,6 +201,38 @@ impl SessionStore {
                 )));
             }
             return match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
+                Ok(_) => Ok((true, 0)),
+                Err(KvError::Conflict { index: 0, .. }) => Ok((false, 0)),
+                Err(e) => Err(e.into()),
+            };
+        }
+
+        // Stream-reference fast path: avoid duplicating large payloads already durable in LakeStream.
+        if let Some(sr) = stream_ref {
+            let ref_manifest = InflightOutManifest {
+                step: rec.step,
+                qos: rec.qos,
+                retain: rec.retain,
+                stream_id: rec.stream_id,
+                offset: rec.offset,
+                topic: rec.topic.clone(),
+                metadata: rec.metadata.clone(),
+                sub_ids: rec.sub_ids.clone(),
+                storage: InflightPayloadStorage::StreamRef {
+                    stream_id: sr.stream_id,
+                    offset: sr.offset,
+                    total_payload_len: sr.payload_len,
+                },
+            };
+            let ref_ops = [
+                Mutation::check(rkey.clone(), Condition::Revision(lease_rev)),
+                Mutation::put(ikey.clone(), ref_manifest.encode()?),
+            ];
+            preflight_batch(&ref_ops)?;
+            return match self
+                .write_with_idempotent_retry(Uuid::new_v4(), &ref_ops)
+                .await
+            {
                 Ok(_) => Ok((true, 0)),
                 Err(KvError::Conflict { index: 0, .. }) => Ok((false, 0)),
                 Err(e) => Err(e.into()),
@@ -316,7 +366,7 @@ impl SessionStore {
         };
         let manifest = InflightOutManifest::decode(rec.value)?;
         Ok(match manifest.storage {
-            InflightPayloadStorage::Inline(_) => 0,
+            InflightPayloadStorage::Inline(_) | InflightPayloadStorage::StreamRef { .. } => 0,
             InflightPayloadStorage::Chunked { chunk_count, .. } => chunk_count,
         })
     }

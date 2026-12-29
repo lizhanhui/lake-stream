@@ -45,7 +45,9 @@ use protocol_mqtt::codec::{
 use protocol_mqtt::index_store::NS_INDEX;
 use protocol_mqtt::retained::NS_NORMAL;
 use protocol_mqtt::session_store::NS_SESSION;
-use protocol_mqtt::store::{DurableSub, InflightOut, InflightStep, SubscribeBatch};
+use protocol_mqtt::store::{
+    DurableSub, InflightOut, InflightOutWrite, InflightStep, SubscribeBatch,
+};
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -741,9 +743,15 @@ async fn main() {
             payload: payload.clone(),
         };
         let st = Instant::now();
+        let write = InflightOutWrite {
+            packet_id: 9,
+            inflight: &inf,
+            stream_ref: None,
+            known_chunks: None,
+        };
         assert!(
             store1
-                .upsert_inflight_out(cid, lease1.generation, lease1.root_revision, 9, &inf, None)
+                .upsert_inflight_out(cid, lease1.generation, lease1.root_revision, &write)
                 .await
                 .unwrap()
                 .is_some()

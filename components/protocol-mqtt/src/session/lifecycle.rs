@@ -17,13 +17,16 @@ use crate::codec::{
     AckPacket, ConnectPacket, Packet, PublishPacket, PublishProperties, QoS, reason,
 };
 use crate::store::{
-    CloseDecision, DisconnectOutcome, DurableSub, InflightStep, LeaseAcquireOutcome, NewWill,
-    PendingClose, SessionLease, SocketId,
+    CloseDecision, DisconnectOutcome, DurableSub, InflightOut, InflightStep, LeaseAcquireOutcome,
+    NewWill, PendingClose, SessionLease, SocketId, StoredInflightOut,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
-use crate::tailer::{SessionReplayTarget, replay_stream_for_session};
+use crate::tailer::{SessionReplayTarget, read_payload_at_offset, replay_stream_for_session};
 
-use super::{CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, OutboundInflightEntry, SessionState};
+use super::{
+    CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, OutboundInflightEntry, PendingInflightResend,
+    SessionState,
+};
 
 pub(super) async fn acquire_session_lease(
     rt: &MqttRuntime,
@@ -168,6 +171,20 @@ pub(super) async fn next_delivery(
     live.recv().await
 }
 
+pub(super) fn try_next_delivery(
+    replay: &mut Option<OfflineReplay>,
+    live: &mut mpsc::Receiver<SessionDelivery>,
+) -> Option<SessionDelivery> {
+    if let Some(active) = replay {
+        match active.rx.try_recv() {
+            Ok(delivery) => return Some(delivery),
+            Err(mpsc::error::TryRecvError::Disconnected) => *replay = None,
+            Err(mpsc::error::TryRecvError::Empty) => return None,
+        }
+    }
+    live.try_recv().ok()
+}
+
 pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
@@ -189,19 +206,89 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     }
 
     let now_ms = unix_now_ms();
-    for (pkt_id, inf, chunk_count) in rt
+    for StoredInflightOut {
+        packet_id: pkt_id,
+        inflight: mut inf,
+        chunk_count,
+        stream_ref,
+    } in rt
         .store
         .list_inflight_out(&state.client_id, state.generation)
         .await?
     {
-        let pkt = match inf.step {
+        match inf.step {
             InflightStep::PublishSent => {
-                // Reconstruct full MQTT 5.0 PublishProperties (with decremented Message Expiry
-                // Interval) and Subscription Identifiers (`[MQTT-3.3.2-4..20]`, `[MQTT-3.3.4-3]`).
-                let Some(mut props) =
-                    PublishProperties::from_record_metadata(&inf.metadata, now_ms)
-                else {
-                    // Message expired while client was offline -> delete inflight row & skip.
+                if let Some(sr) = stream_ref {
+                    match read_payload_at_offset(&rt.ctx, sr.stream_id, sr.offset, sr.payload_len)
+                        .await
+                    {
+                        Ok(Some(bytes)) => inf.payload = bytes,
+                        Ok(None) | Err(BrokerError::OffsetOutOfRange { .. }) => {
+                            warn!(
+                                "MQTT inflight stream ref ({}, {}) unavailable for '{}'; discarding pkt {pkt_id}",
+                                sr.stream_id.0, sr.offset, state.client_id
+                            );
+                            let _ = rt
+                                .store
+                                .delete_inflight_out(
+                                    &state.client_id,
+                                    state.generation,
+                                    state.lease_rev,
+                                    pkt_id,
+                                    Some(chunk_count),
+                                )
+                                .await;
+                            if let Some(sid) = inf.stream_id {
+                                record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                if let Some(sid) = inf.stream_id {
+                    state
+                        .delivered_offsets
+                        .entry(sid)
+                        .or_default()
+                        .mark_delivered(inf.offset);
+                }
+                if pkt_id >= state.next_packet_id {
+                    state.next_packet_id = if pkt_id == u16::MAX { 1 } else { pkt_id + 1 };
+                }
+                if state.can_send_outbound_qos() {
+                    let _ =
+                        send_restored_publish(rt, state, writer, pkt_id, inf, chunk_count, now_ms)
+                            .await;
+                } else {
+                    // Client reconnected with a smaller Receive Maximum (`[MQTT-4.9.0-2]`):
+                    // preserve original Packet ID and resend as soon as quota is replenished.
+                    state
+                        .deferred_inflight_resends
+                        .push_back(PendingInflightResend {
+                            packet_id: pkt_id,
+                            inflight: inf,
+                            chunk_count,
+                        });
+                }
+            }
+            InflightStep::PubrelSent => {
+                // §4.9: Retransmitting PUBREL on a new connection does NOT consume send quota.
+                let pkt = Packet::PubRel(AckPacket {
+                    packet_id: pkt_id,
+                    reason_code: reason::SUCCESS,
+                    reason_string: None,
+                });
+                let sent = crate::codec::write_packet_with_policy(
+                    writer,
+                    state.version,
+                    &pkt,
+                    state.request_problem_information,
+                    state.peer_max_packet_size,
+                )
+                .await
+                .unwrap_or(false);
+                if !sent {
                     let _ = rt
                         .store
                         .delete_inflight_out(
@@ -212,78 +299,41 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                             Some(chunk_count),
                         )
                         .await;
+                    if let Some(sid) = inf.stream_id {
+                        record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+                    }
                     continue;
-                };
-                props.subscription_identifiers = inf.sub_ids.clone();
-                Packet::Publish(PublishPacket {
-                    dup: true,
-                    qos: QoS::from_u8(inf.qos).unwrap_or(QoS::AtLeastOnce),
-                    retain: inf.retain,
-                    topic: inf.topic.clone(),
-                    packet_id: Some(pkt_id),
-                    payload: inf.payload.clone(),
-                    properties: props,
-                })
-            }
-            InflightStep::PubrelSent => Packet::PubRel(AckPacket {
-                packet_id: pkt_id,
-                reason_code: reason::SUCCESS,
-                reason_string: None,
-            }),
-        };
-        let sent = crate::codec::write_packet_with_policy(
-            writer,
-            state.version,
-            &pkt,
-            state.request_problem_information,
-            state.peer_max_packet_size,
-        )
-        .await
-        .unwrap_or(false);
-        if !sent {
-            // [MQTT-3.1.2-25]: Exceeded peer Maximum Packet Size -> discard and advance cursor.
-            let _ = rt
-                .store
-                .delete_inflight_out(
-                    &state.client_id,
-                    state.generation,
-                    state.lease_rev,
+                }
+                if let Some(sid) = inf.stream_id {
+                    state
+                        .delivered_offsets
+                        .entry(sid)
+                        .or_default()
+                        .mark_delivered(inf.offset);
+                }
+                state.inflight_out.insert(
                     pkt_id,
-                    Some(chunk_count),
-                )
-                .await;
-            if let Some(sid) = inf.stream_id {
-                record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+                    OutboundInflightEntry {
+                        inflight: inf,
+                        persisted_chunks: Some(chunk_count),
+                    },
+                );
+                if pkt_id >= state.next_packet_id {
+                    state.next_packet_id = if pkt_id == u16::MAX { 1 } else { pkt_id + 1 };
+                }
             }
-            continue;
-        }
-        if let Some(sid) = inf.stream_id {
-            state
-                .delivered_offsets
-                .entry(sid)
-                .or_default()
-                .mark_delivered(inf.offset);
-        }
-        state.inflight_out.insert(
-            pkt_id,
-            OutboundInflightEntry {
-                inflight: inf,
-                persisted_chunks: Some(chunk_count),
-            },
-        );
-        if pkt_id >= state.next_packet_id {
-            state.next_packet_id = if pkt_id == u16::MAX { 1 } else { pkt_id + 1 };
         }
     }
 
     // Restore inbound QoS 2 markers + KV revisions so post-reconnect PUBREL skips the
-    // GET probe and Receive Maximum counts active unacked inbound QoS 2 packets accurately.
+    // GET probe. Per §4.9, Receive Maximum resets on each new Network Connection, so
+    // restored rows do NOT consume the new connection's `server_receive_maximum` quota.
     for (pkt_id, _marker, kv_rev) in rt
         .store
         .list_qos2_in(&state.client_id, state.generation)
         .await?
     {
-        state.inbound_qos2_inflight.insert(pkt_id, Some(kv_rev));
+        state.insert_inbound_qos2(pkt_id, Some(kv_rev), false);
     }
 
     let subs = rt
@@ -411,6 +461,89 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             }
         }
     })))
+}
+
+/// Retransmit one restored `PublishSent` packet (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`).
+/// Message expiry MUST NOT discard an already-sent packet; remaining interval saturates at `0`.
+async fn send_restored_publish<W: tokio::io::AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+    pkt_id: u16,
+    inf: InflightOut,
+    chunk_count: u32,
+    now_ms: u64,
+) -> Result<(), std::io::Error> {
+    let mut props = PublishProperties::from_record_metadata_for_retry(&inf.metadata, now_ms);
+    props.subscription_identifiers = inf.sub_ids.clone();
+    let pkt = Packet::Publish(PublishPacket {
+        dup: true,
+        qos: QoS::from_u8(inf.qos).unwrap_or(QoS::AtLeastOnce),
+        retain: inf.retain,
+        topic: inf.topic.clone(),
+        packet_id: Some(pkt_id),
+        payload: inf.payload.clone(),
+        properties: props,
+    });
+    let sent = crate::codec::write_packet_with_policy(
+        writer,
+        state.version,
+        &pkt,
+        state.request_problem_information,
+        state.peer_max_packet_size,
+    )
+    .await?;
+    if !sent {
+        // [MQTT-3.1.2-25]: Exceeded peer Maximum Packet Size -> discard and advance cursor.
+        let _ = rt
+            .store
+            .delete_inflight_out(
+                &state.client_id,
+                state.generation,
+                state.lease_rev,
+                pkt_id,
+                Some(chunk_count),
+            )
+            .await;
+        if let Some(sid) = inf.stream_id {
+            record_cursor_advance(rt, state, sid, inf.offset + 1).await;
+        }
+        return Ok(());
+    }
+    state.consume_outbound_quota(1);
+    state.inflight_out.insert(
+        pkt_id,
+        OutboundInflightEntry {
+            inflight: inf,
+            persisted_chunks: Some(chunk_count),
+        },
+    );
+    Ok(())
+}
+
+/// Drain restored `PublishSent` packets that were deferred behind a smaller reconnect
+/// `Receive Maximum` (`[MQTT-4.4.0-1]`, `[MQTT-4.9.0-2]`).
+pub(super) async fn drain_deferred_inflight_resends<W: tokio::io::AsyncWrite + Unpin>(
+    rt: &MqttRuntime,
+    state: &mut SessionState,
+    writer: &mut W,
+) -> Result<(), std::io::Error> {
+    while state.can_send_outbound_qos()
+        && let Some(pending) = state.deferred_inflight_resends.pop_front()
+    {
+        let now_ms = unix_now_ms();
+        send_restored_publish(
+            rt,
+            state,
+            writer,
+            pending.packet_id,
+            pending.inflight,
+            pending.chunk_count,
+            now_ms,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Record a monotonic per-stream cursor advance (never rewinding below `known_cursors[sid]`).

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use broker_core::BrokerContext;
+use broker_core::errors::BrokerError;
 use broker_core::mesh::MeshMsg;
 use broker_core::record_batch::{
     COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMetadata, TOPIC_HEADER_KEY,
@@ -499,6 +500,40 @@ pub async fn replay_stream_for_session(
         }
     }
     cursor
+}
+
+/// Re-read a single MQTT payload from LakeStream at `(stream_id, target_offset)` when
+/// hydrating a [`crate::store::InflightStreamRef`] during persistent session restore.
+pub async fn read_payload_at_offset(
+    ctx: &BrokerContext,
+    stream_id: StreamId,
+    target_offset: u64,
+    expected_payload_len: u32,
+) -> Result<Option<Bytes>, BrokerError> {
+    let max_bytes = expected_payload_len
+        .saturating_add(64 * 1024)
+        .max(256 * 1024);
+    let (records, _hwm) = ctx
+        .log_manager
+        .read_raw_entries(stream_id, target_offset, 4, max_bytes)
+        .await?;
+    for rec in records {
+        let rec_base = rec.offset.0;
+        let rec_next = rec.next_offset().0;
+        if target_offset < rec_base || target_offset >= rec_next {
+            continue;
+        }
+        let Ok(decoded) = decode_record_batch_to_canonical(rec.payload) else {
+            return Ok(None);
+        };
+        for (rel_off, msg) in decoded {
+            let abs_off = rec_base.saturating_add(rel_off.max(0) as u64);
+            if abs_off == target_offset {
+                return Ok(Some(msg.value.unwrap_or_default()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn is_secondary_copy(msg: &CanonicalMessage) -> bool {

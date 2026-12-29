@@ -466,6 +466,11 @@ pub enum InflightPayloadStorage {
         chunk_count: u32,
         total_payload_len: u32,
     },
+    StreamRef {
+        stream_id: StreamId,
+        offset: u64,
+        total_payload_len: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,6 +545,16 @@ impl InflightOutManifest {
                 buf.put_u8(1);
                 buf.put_slice(inflight_nonce.as_bytes());
                 buf.put_u32(*chunk_count);
+                buf.put_u32(*total_payload_len);
+            }
+            InflightPayloadStorage::StreamRef {
+                stream_id,
+                offset,
+                total_payload_len,
+            } => {
+                buf.put_u8(2);
+                buf.put_u32(stream_id.0);
+                buf.put_u64(*offset);
                 buf.put_u32(*total_payload_len);
             }
         }
@@ -620,6 +635,19 @@ impl InflightOutManifest {
                     InflightPayloadStorage::Chunked {
                         inflight_nonce,
                         chunk_count,
+                        total_payload_len,
+                    }
+                }
+                2 => {
+                    let stream_id = StreamId(src.try_get_u32().ok()?);
+                    let offset = src.try_get_u64().ok()?;
+                    let total_payload_len = src.try_get_u32().ok()?;
+                    if !src.is_empty() {
+                        return None;
+                    }
+                    InflightPayloadStorage::StreamRef {
+                        stream_id,
+                        offset,
                         total_payload_len,
                     }
                 }

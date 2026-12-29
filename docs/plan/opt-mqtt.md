@@ -112,10 +112,10 @@ When `state.session_expiry_secs == 0`, session state cannot survive disconnect (
 
 `InflightOut` duplicates the full payload into `NS_SESSION` even when the record is already durable in LakeStream at `(stream_id, offset)`. Replacing large inline/chunked payloads with a stream reference cuts KV WAL write amplification (e.g., `B7` 768 KiB inline duplication, `W5` 4 MiB chunked writes), but does **not** remove KV round-trips for inline payloads (`<= 1 MiB`).
 
-Required design safeguards before implementing:
-- **Stream retention (`trim_offset`) safety:** If `retention_ms < session_expiry_secs`, a stream can trim past `offset` while a persistent subscriber is offline, causing `OFFSET_OUT_OF_RANGE` data loss on restore. Must either fall back to inline when retention does not cover session expiry or protect referenced offsets.
-- **Non-stream sources:** Retained deliveries (`stream_origin: None`) have no stream offset and the retained key can be overwritten/deleted before ack; they must remain inline/chunked.
-- **Metadata & shared cursors:** Kafka-produced records lack `TOPIC_HEADER_KEY` (relying on `fallback_routing_topic`), so `topic`, `sub_ids`, and `retain` must stay in the manifest. Also separate payload stream reference from `InflightOut.stream_id`, which currently controls non-shared `record_cursor_advance` (`handlers.rs:1530, 989`).
+Required design safeguards:
+- **Stream retention (`trim_offset`):** Accepted data-loss case when a stream trims past an unacked offset while a persistent subscriber is offline; on restore, `OFFSET_OUT_OF_RANGE` / missing offset discards the stale inflight row and advances the cursor cleanly.
+- **Non-stream sources:** Retained deliveries (`stream_origin: None`) have no stream offset and the retained key can be overwritten/deleted before ack; keep them inline/chunked (or, if zero-duplication is later desired for large retained messages too, store the immutable `(stream_id, offset)` inside `RetainedRecordValue`).
+- **Metadata & shared cursors:** Kafka-produced records lack `TOPIC_HEADER_KEY` (relying on `fallback_routing_topic`), so `topic`, `sub_ids`, and `retain` stay in the manifest. Keep `InflightPayloadStorage::StreamRef`'s `(stream_id, offset)` separate from `InflightOut.stream_id`, which controls non-shared `record_cursor_advance`.
 
 ### P2.2. Intra-connection packet batching / pipelining
 

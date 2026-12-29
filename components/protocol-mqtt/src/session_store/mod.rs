@@ -24,6 +24,7 @@ use crate::store::MAX_CLIENT_ID_BYTES;
 use crate::will::covers_mqtt_objects;
 
 mod inflight;
+mod inflight_batch;
 mod keys;
 mod purge;
 mod records;

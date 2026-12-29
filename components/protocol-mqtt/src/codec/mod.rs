@@ -369,7 +369,7 @@ impl PublishProperties {
         let message_expiry_interval = match metadata.expiry_at_ms {
             Some(exp_ms) => {
                 if exp_ms <= now_ms {
-                    return None; // expired
+                    return None; // expired before onward delivery started ([MQTT-3.3.2-5])
                 }
                 Some(((exp_ms - now_ms).div_ceil(1000)).min(u32::MAX as u64) as u32)
             }
@@ -385,6 +385,29 @@ impl PublishProperties {
             content_type: metadata.content_type.clone(),
             user_properties: metadata.user_properties.clone(),
         })
+    }
+
+    /// Reconstruct properties for retransmitting an already-sent `PublishSent` packet after
+    /// reconnect (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`): message expiry MUST NOT discard an
+    /// already-sent QoS 2 (or unacked QoS 1) packet; remaining interval saturates at `0`.
+    pub fn from_record_metadata_for_retry(metadata: &MqttRecordMetadata, now_ms: u64) -> Self {
+        let message_expiry_interval = metadata.expiry_at_ms.map(|exp_ms| {
+            if exp_ms <= now_ms {
+                0
+            } else {
+                ((exp_ms - now_ms).div_ceil(1000)).min(u32::MAX as u64) as u32
+            }
+        });
+        Self {
+            payload_format_indicator: metadata.payload_format_indicator,
+            message_expiry_interval,
+            topic_alias: None,
+            response_topic: metadata.response_topic.clone(),
+            correlation_data: metadata.correlation_data.clone(),
+            subscription_identifiers: Vec::new(),
+            content_type: metadata.content_type.clone(),
+            user_properties: metadata.user_properties.clone(),
+        }
     }
 }
 
