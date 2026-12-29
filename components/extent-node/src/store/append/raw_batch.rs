@@ -10,67 +10,82 @@ use super::AppendOutcome;
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{BatchSequencePlan, unix_now_ms};
-use crate::store::ExtentNodeStore;
-use crate::store::PrimaryWriteReplica;
-use crate::stream::{Stream, StreamWriterState};
+use crate::store::{ExtentNodeStore, JournalAppendSlice, PrimaryWriteReplica};
+use crate::stream::{ProducerBatchCommit, Stream, StreamWriterState};
+
+/// Parameters for a raw `AppendBatch` executed under exclusive single-writer ownership.
+pub(super) struct RawBatchAppendReq<'a> {
+    pub(super) request_id: u32,
+    pub(super) stream_id: StreamId,
+    pub(super) epoch: Epoch,
+    pub(super) entry_count: u32,
+    pub(super) sequences: &'a [EntrySequence],
+    pub(super) raw_payload: Bytes,
+    pub(super) response_tx: Option<Sender<Frame>>,
+    pub(super) received_at: Option<Instant>,
+}
 
 impl ExtentNodeStore {
     /// Perform a contiguous `AppendBatch` write (universal 16-byte entry framing) into
     /// the active extent under exclusive single-writer ownership.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn do_append_raw_batch_and_respond(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
-        request_id: u32,
-        stream_id: StreamId,
-        epoch: Epoch,
-        entry_count: u32,
-        sequences: &[EntrySequence],
-        raw_payload: Bytes,
-        response_tx: Option<Sender<Frame>>,
-        received_at: Option<Instant>,
+        req: RawBatchAppendReq<'_>,
     ) -> (Option<Frame>, AppendOutcome) {
         let view = stream.view();
-        if view.is_epoch_sealed(epoch) {
+        if view.is_epoch_sealed(req.epoch) {
             let extent_id = view
-                .last_immutable_extent_at_epoch(epoch)
+                .last_immutable_extent_at_epoch(req.epoch)
                 .map(|(id, _, _, _, _)| id)
                 .unwrap_or(ExtentId(0));
             let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
+                req.request_id,
+                req.stream_id,
+                req.epoch,
                 extent_id,
                 ErrorCode::EpochSealed,
                 "epoch is sealed",
             );
-            if let Some(tx) = response_tx {
+            if let Some(tx) = req.response_tx {
                 let _ = tx.try_send(err);
                 return (None, AppendOutcome::Completed);
             }
             return (Some(err), AppendOutcome::Completed);
         }
-        let Some(replica) = view.primary_replica_at(epoch).map(|r| r.write_replica()) else {
+        let Some(replica) = view
+            .primary_replica_at(req.epoch)
+            .map(|r| r.write_replica())
+        else {
             let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
+                req.request_id,
+                req.stream_id,
+                req.epoch,
                 ExtentId(0),
                 ErrorCode::NotPrimary,
                 "this extent node is not the stream primary",
             );
-            if let Some(ref tx) = response_tx {
+            if let Some(ref tx) = req.response_tx {
                 let _ = tx.try_send(err);
                 return (None, AppendOutcome::Completed);
             }
             return (Some(err), AppendOutcome::Completed);
         };
         drop(view);
-        self.do_append_raw_batch_and_respond_with_replica(
-            stream,
-            state,
-            replica,
+        self.do_append_raw_batch_and_respond_with_replica(stream, state, replica, req)
+    }
+
+    /// Inner `AppendBatch` write when caller owns the stream's `in_flight` pipeline
+    /// and validated `replica`. Loads `StreamView` ONCE (0 RMWs).
+    pub(super) fn do_append_raw_batch_and_respond_with_replica(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        replica: PrimaryWriteReplica,
+        req: RawBatchAppendReq<'_>,
+    ) -> (Option<Frame>, AppendOutcome) {
+        let RawBatchAppendReq {
             request_id,
             stream_id,
             epoch,
@@ -79,26 +94,7 @@ impl ExtentNodeStore {
             raw_payload,
             response_tx,
             received_at,
-        )
-    }
-
-    /// Inner `AppendBatch` write when caller owns the stream's `in_flight` pipeline
-    /// and validated `replica`. Loads `StreamView` ONCE (0 RMWs).
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn do_append_raw_batch_and_respond_with_replica(
-        &self,
-        stream: &Stream,
-        state: &mut StreamWriterState,
-        replica: PrimaryWriteReplica,
-        request_id: u32,
-        stream_id: StreamId,
-        epoch: Epoch,
-        entry_count: u32,
-        sequences: &[EntrySequence],
-        raw_payload: Bytes,
-        response_tx: Option<Sender<Frame>>,
-        received_at: Option<Instant>,
-    ) -> (Option<Frame>, AppendOutcome) {
+        } = req;
         if entry_count == 0 {
             let err = Frame::append_ack_error(
                 request_id,
@@ -503,14 +499,16 @@ impl ExtentNodeStore {
             let submit_res = self
                 .push_chunked_journal_append_records(
                     &mut j_recs,
-                    stream_id,
-                    epoch,
-                    extent_id,
-                    base_offset.0,
-                    batch_result.byte_pos,
-                    &raw_slice,
-                    batch_result.entry_count,
-                    seqs_slice,
+                    JournalAppendSlice {
+                        stream_id,
+                        epoch,
+                        extent_id,
+                        base_offset: base_offset.0,
+                        base_byte_pos: batch_result.byte_pos,
+                        raw_arena_slice: &raw_slice,
+                        entry_count: batch_result.entry_count,
+                        sequences: seqs_slice,
+                    },
                 )
                 .and_then(|()| self.submit_journal_reserved(journal_res, j_recs));
             if let Err((code, msg)) = submit_res {
@@ -527,14 +525,16 @@ impl ExtentNodeStore {
         if has_idempotent_seqs {
             stream.record_producer_batch_committed_with_state(
                 state,
-                eff_sequences,
-                batch_result.base_offset.0,
-                &eff_payload,
-                eff_entry_count,
-                ts_type,
-                log_append_ts,
-                now_ms,
-                self.producer_id_expiration_ms,
+                ProducerBatchCommit {
+                    sequences: eff_sequences,
+                    base_offset: batch_result.base_offset.0,
+                    raw_payload: &eff_payload,
+                    entry_count: eff_entry_count,
+                    ts_type,
+                    log_append_ts,
+                    now_ms,
+                    expiration_ms: self.producer_id_expiration_ms,
+                },
             );
         }
 

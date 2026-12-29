@@ -4,13 +4,38 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::Guard;
 use bytes::Bytes;
-use common::types::{Epoch, ExtentId, TimestampType};
+use common::types::{EntrySequence, Epoch, ExtentId, TimestampType};
 use crossbeam_channel::{Receiver, Sender};
 
 use super::pipeline::StreamWriterState;
 use super::{Stream, StreamView};
 use crate::ack_queue::AckQueue;
+use crate::producer_state::ProducerBatchOverlay;
 use crate::store::{StreamJob, StreamOps};
+
+/// Single idempotent producer write recorded into `ProducerStateTable` or overlay.
+#[derive(Clone, Copy)]
+pub(crate) struct ProducerRecordWrite {
+    pub(crate) seq: EntrySequence,
+    pub(crate) base_offset: u64,
+    pub(crate) offset_span: u32,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) now_ms: u64,
+    pub(crate) expiration_ms: u64,
+}
+
+/// Raw batch of idempotent producer writes committed to `ProducerStateTable`.
+#[derive(Clone, Copy)]
+pub(crate) struct ProducerBatchCommit<'a> {
+    pub(crate) sequences: &'a [EntrySequence],
+    pub(crate) base_offset: u64,
+    pub(crate) raw_payload: &'a [u8],
+    pub(crate) entry_count: u32,
+    pub(crate) ts_type: TimestampType,
+    pub(crate) log_append_ts: u64,
+    pub(crate) now_ms: u64,
+    pub(crate) expiration_ms: u64,
+}
 
 /// Recalibrate the TSC-backed wall clock against `SystemTime::now()` every 5 s
 /// so NTP steps/slews and long-term TSC frequency drift never accumulate.
@@ -237,27 +262,21 @@ impl Stream {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn record_producer_speculative_with_overlay(
         &self,
         state: &StreamWriterState,
-        overlay: &mut crate::producer_state::ProducerBatchOverlay,
-        seq: common::types::EntrySequence,
-        base_offset: u64,
-        offset_span: u32,
-        timestamp_ms: u64,
-        now_ms: u64,
-        expiration_ms: u64,
+        overlay: &mut ProducerBatchOverlay,
+        write: ProducerRecordWrite,
     ) {
         overlay.record_speculative(
             &state.producer_state,
-            seq,
-            base_offset,
-            offset_span,
-            timestamp_ms,
-            now_ms,
-            expiration_ms,
+            write.seq,
+            write.base_offset,
+            write.offset_span,
+            write.timestamp_ms,
+            write.now_ms,
+            write.expiration_ms,
         );
     }
 
@@ -277,47 +296,43 @@ impl Stream {
             .plan_batch(items, now_ms, expiration_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn record_producer_committed_with_state(
         &self,
         state: &mut StreamWriterState,
-        seq: common::types::EntrySequence,
-        base_offset: u64,
-        offset_span: u32,
-        timestamp_ms: u64,
-        now_ms: u64,
-        expiration_ms: u64,
+        write: ProducerRecordWrite,
     ) {
-        if !seq.is_enabled() {
+        if !write.seq.is_enabled() {
             return;
         }
         if !self.has_producers.load(Ordering::Relaxed) {
             self.has_producers.store(true, Ordering::Release);
         }
         state.producer_state.record_committed(
-            seq,
-            base_offset,
-            offset_span,
-            timestamp_ms,
-            now_ms,
-            expiration_ms,
+            write.seq,
+            write.base_offset,
+            write.offset_span,
+            write.timestamp_ms,
+            write.now_ms,
+            write.expiration_ms,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn record_producer_batch_committed_with_state(
         &self,
         state: &mut StreamWriterState,
-        sequences: &[common::types::EntrySequence],
-        base_offset: u64,
-        raw_payload: &[u8],
-        entry_count: u32,
-        ts_type: TimestampType,
-        log_append_ts: u64,
-        now_ms: u64,
-        expiration_ms: u64,
+        commit: ProducerBatchCommit<'_>,
     ) {
+        let ProducerBatchCommit {
+            sequences,
+            base_offset,
+            raw_payload,
+            entry_count,
+            ts_type,
+            log_append_ts,
+            now_ms,
+            expiration_ms,
+        } = commit;
         if sequences.is_empty()
             || sequences.len() != entry_count as usize
             || sequences.iter().all(|s| !s.is_enabled())
@@ -456,12 +471,14 @@ impl Stream {
         self.with_standalone_state(|state| {
             self.record_producer_committed_with_state(
                 state,
-                seq,
-                base_offset,
-                offset_span,
-                timestamp_ms,
-                now_ms,
-                expiration_ms,
+                ProducerRecordWrite {
+                    seq,
+                    base_offset,
+                    offset_span,
+                    timestamp_ms,
+                    now_ms,
+                    expiration_ms,
+                },
             );
         });
     }

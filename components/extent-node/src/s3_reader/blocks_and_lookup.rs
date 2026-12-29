@@ -1,3 +1,4 @@
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -7,7 +8,7 @@ use tokio::sync::watch;
 
 use super::{
     BLOCKING_DECODE_THRESHOLD_BYTES, CachedFooterIndex, MultiSingleFlightGuard, RangeFetcher,
-    S3ReadCache, S3TimestampLookup,
+    S3ExtentRef, S3ReadCache, S3ReadRange, S3TimestampLookup, S3TimestampQuery,
 };
 use crate::extent::ENTRY_HEADER_SIZE;
 use crate::s3_codec::{CachedRecord, data_block_byte_range, s3_key};
@@ -74,18 +75,21 @@ impl S3ReadCache {
     ///
     /// Returns `loaded_blocks` where `loaded_blocks[i]` corresponds to Data Block
     /// `first_block + i`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn load_blocks_coalesced<F: RangeFetcher>(
         &self,
         fetcher: &F,
-        key: &Arc<str>,
-        stream_id: StreamId,
-        extent_id: ExtentId,
+        target: S3ExtentRef<'_>,
         cached_footer: &Arc<CachedFooterIndex>,
-        first_block: u32,
-        max_block: u32,
+        block_range: RangeInclusive<u32>,
         tail: Option<&(u64, Bytes)>,
     ) -> Result<Vec<Arc<Vec<CachedRecord>>>, StorageError> {
+        let S3ExtentRef {
+            key,
+            stream_id,
+            extent_id,
+        } = target;
+        let first_block = *block_range.start();
+        let max_block = *block_range.end();
         let first_key = (stream_id, extent_id, Arc::clone(key), first_block);
 
         loop {
@@ -278,28 +282,32 @@ impl S3ReadCache {
             key,
             stream_id,
             extent_id,
-            offset,
-            max_entries,
-            0,
-            self.max_read_wire_bytes,
+            S3ReadRange {
+                offset,
+                max_entries,
+                max_offset: 0,
+                max_bytes: self.max_read_wire_bytes,
+            },
         )
         .await
     }
 
     /// Bounded variant of [`Self::read_extent_by_key`] enforcing explicit `max_offset`
     /// (exclusive logical offset ceiling; `0` = unbounded) and `max_bytes`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn read_extent_by_key_bounded<F: RangeFetcher>(
         &self,
         fetcher: &F,
         key: &str,
         stream_id: StreamId,
         extent_id: ExtentId,
-        offset: u64,
-        max_entries: u32,
-        max_offset: u64,
-        max_bytes: usize,
+        range: S3ReadRange,
     ) -> Result<Vec<StreamRecord>, StorageError> {
+        let S3ReadRange {
+            offset,
+            max_entries,
+            max_offset,
+            max_bytes,
+        } = range;
         if max_entries == 0 {
             return Ok(Vec::new());
         }
@@ -401,12 +409,13 @@ impl S3ReadCache {
             let loaded_blocks = self
                 .load_blocks_coalesced(
                     fetcher,
-                    &key_arc,
-                    stream_id,
-                    extent_id,
+                    S3ExtentRef {
+                        key: &key_arc,
+                        stream_id,
+                        extent_id,
+                    },
                     &cached_footer,
-                    block_idx,
-                    last_block,
+                    block_idx..=last_block,
                     maybe_tail.as_ref(),
                 )
                 .await?;
@@ -433,20 +442,17 @@ impl S3ReadCache {
     }
 
     /// Cold-storage timestamp lookup on an evicted S3 extent via `EvictedExtentMeta`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn lookup_timestamp_extent<F: RangeFetcher>(
         &self,
         fetcher: &F,
         namespace: &str,
         stream_id: StreamId,
         meta: EvictedExtentMeta,
-        min_offset: u64,
-        max_offset: u64,
-        target_ts: u64,
+        query: S3TimestampQuery,
     ) -> Result<S3TimestampLookup, StorageError> {
         let key = s3_key(namespace, stream_id, meta.start_offset, meta.end_offset);
-        let eff_max = if max_offset > 0 {
-            max_offset.min(meta.end_offset)
+        let eff_max = if query.max_offset > 0 {
+            query.max_offset.min(meta.end_offset)
         } else {
             meta.end_offset
         };
@@ -455,9 +461,10 @@ impl S3ReadCache {
             &key,
             stream_id,
             meta.extent_id,
-            min_offset,
-            eff_max,
-            target_ts,
+            S3TimestampQuery {
+                max_offset: eff_max,
+                ..query
+            },
         )
         .await
     }
@@ -471,17 +478,19 @@ impl S3ReadCache {
     /// 1 Data Block fetch when `min_offset` is block-aligned or timestamps are monotonic;
     /// and at most 2 Data Block fetches even when `min_offset` lands mid-block under
     /// out-of-order `CreateTime` (warming `S3ReadCache` for the follow-up `Read`).
-    #[allow(clippy::too_many_arguments)]
     pub async fn lookup_timestamp_by_key<F: RangeFetcher>(
         &self,
         fetcher: &F,
         key: &str,
         stream_id: StreamId,
         extent_id: ExtentId,
-        min_offset: u64,
-        max_offset: u64,
-        target_ts: u64,
+        query: S3TimestampQuery,
     ) -> Result<S3TimestampLookup, StorageError> {
+        let S3TimestampQuery {
+            min_offset,
+            max_offset,
+            target_ts,
+        } = query;
         let key_arc: Arc<str> = Arc::from(key);
         let (cached_footer, maybe_tail) = self
             .load_footer_index(fetcher, &key_arc, stream_id, extent_id)
@@ -554,12 +563,13 @@ impl S3ReadCache {
             let loaded = self
                 .load_blocks_coalesced(
                     fetcher,
-                    &key_arc,
-                    stream_id,
-                    extent_id,
+                    S3ExtentRef {
+                        key: &key_arc,
+                        stream_id,
+                        extent_id,
+                    },
                     &cached_footer,
-                    candidate_block as u32,
-                    candidate_block as u32,
+                    (candidate_block as u32)..=(candidate_block as u32),
                     maybe_tail.as_ref(),
                 )
                 .await?;

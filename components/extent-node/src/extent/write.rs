@@ -4,6 +4,7 @@ use bytes::Bytes;
 use common::errors::{ExtentFullSnafu, ExtentImmutableSnafu, InvalidFrameSnafu, StorageError};
 use common::types::{Offset, TimestampType};
 
+use super::index::SparseIndexEntry;
 use super::{
     AppendBatchExtentResult, AppendResult, ENTRY_HEADER_SIZE, Extent, ExtentWriter, LIMIT_OPEN,
     decode_entry_header, encode_entry_header,
@@ -242,9 +243,11 @@ impl ExtentWriter {
             &mut self.idx_last_bp,
             &mut self.idx_tail_max,
             &mut tail_dirty,
-            rel_offset,
-            byte_pos as u32,
-            timestamp_ms,
+            SparseIndexEntry {
+                rel_offset,
+                byte_pos: byte_pos as u32,
+                timestamp_ms,
+            },
         );
         self.reader
             .index
@@ -357,9 +360,11 @@ impl ExtentWriter {
             &mut self.idx_last_bp,
             &mut self.idx_tail_max,
             &mut batch.tail_dirty,
-            rel_offset,
-            byte_pos as u32,
-            timestamp_ms,
+            SparseIndexEntry {
+                rel_offset,
+                byte_pos: byte_pos as u32,
+                timestamp_ms,
+            },
         );
 
         batch.pending_bytes = new_bytes;
@@ -534,9 +539,11 @@ impl ExtentWriter {
                         &mut idx_last_bp,
                         &mut idx_tail_max,
                         &mut tail_dirty,
-                        rel_offset,
-                        (base_off + rel) as u32,
-                        log_append_ts_ms,
+                        SparseIndexEntry {
+                            rel_offset,
+                            byte_pos: (base_off + rel) as u32,
+                            timestamp_ms: log_append_ts_ms,
+                        },
                     );
                     rel += entry_len;
                     rel_offset += span;
@@ -580,9 +587,11 @@ impl ExtentWriter {
                         &mut idx_last_bp,
                         &mut idx_tail_max,
                         &mut tail_dirty,
-                        rel_offset,
-                        (base_off + rel) as u32,
-                        ts,
+                        SparseIndexEntry {
+                            rel_offset,
+                            byte_pos: (base_off + rel) as u32,
+                            timestamp_ms: ts,
+                        },
                     );
                     rel += ENTRY_HEADER_SIZE + payload_len;
                     rel_offset += span;

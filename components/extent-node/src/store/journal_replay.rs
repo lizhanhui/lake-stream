@@ -8,16 +8,17 @@ use std::time::Duration;
 use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::errors::StorageError;
 use common::types::{
-    Epoch, ExtentId, ExtentInfo, ExtentState, Offset, ROLE_PRIMARY, StorageClass, StreamId,
+    Epoch, ExtentId, ExtentInfo, ExtentPolicy, ExtentState, Offset, ROLE_PRIMARY, StorageClass,
+    StreamId,
 };
 use journal::{JournalRecord, ReplayedBatch};
 use log::{error, info, warn};
 use smallvec::SmallVec;
 
 use super::{ExtentNodeStore, ReplicaInfo};
-use crate::producer_state::ProducerStateTable;
+use crate::producer_state::{ProducerStateTable, unix_now_ms};
 use crate::s3_flusher::FlushRequest;
-use crate::stream::Stream;
+use crate::stream::{ProducerBatchCommit, RegisterExtentSpec, Stream};
 
 const RECONCILE_DESCRIBE_WINDOW: u32 = 10_000;
 
@@ -156,15 +157,15 @@ impl ExtentNodeStore {
                     } => {
                         let stream = self.get_or_create_stream_for_replay(*stream_id);
                         stream.with_standalone_state(|state| {
+                            let effective_policy = ExtentPolicy {
+                                enable_extent_pool: !empty && policy.enable_extent_pool,
+                                ..*policy
+                            };
                             stream.apply_policy_with_state(
                                 state,
-                                (policy.cache > 0).then_some(policy.cache as usize),
                                 StorageClass::JournalS3,
                                 *timestamp_type,
-                                !empty && policy.enable_extent_pool,
-                                policy.min_capacity,
-                                policy.max_capacity,
-                                policy.scale_factor,
+                                &effective_policy,
                             );
                             let ri = Arc::new(ReplicaInfo {
                                 stream_id: *stream_id,
@@ -183,15 +184,17 @@ impl ExtentNodeStore {
                             };
                             if let Err(e) = stream.try_register_extent_with_role_with_state(
                                 state,
-                                *extent_id,
-                                Offset(*start_offset),
-                                *epoch,
-                                cap,
-                                ri,
-                                false,
-                                Some(SmallVec::new()),
-                                0,
-                                0,
+                                RegisterExtentSpec {
+                                    id: *extent_id,
+                                    start_offset: Offset(*start_offset),
+                                    epoch: *epoch,
+                                    extent_capacity: cap,
+                                    replica: ri,
+                                    clear_init_forward: false,
+                                    downstream_txs: Some(SmallVec::new()),
+                                    timestamp_floor_ms: 0,
+                                    trim_offset: 0,
+                                },
                             ) {
                                 error!(
                                     "journal replay: InitExtent registration stream={} epoch={} extent={} failed (failing closed): {e}",
@@ -234,14 +237,16 @@ impl ExtentNodeStore {
                                     let ts_type = stream.view().timestamp_type;
                                     stream.record_producer_batch_committed_with_state(
                                         state,
-                                        sequences,
-                                        *start_offset,
-                                        raw_entries,
-                                        *entry_count,
-                                        ts_type,
-                                        0,
-                                        crate::producer_state::unix_now_ms(),
-                                        self.producer_id_expiration_ms,
+                                        ProducerBatchCommit {
+                                            sequences,
+                                            base_offset: *start_offset,
+                                            raw_payload: raw_entries,
+                                            entry_count: *entry_count,
+                                            ts_type,
+                                            log_append_ts: 0,
+                                            now_ms: unix_now_ms(),
+                                            expiration_ms: self.producer_id_expiration_ms,
+                                        },
                                     );
                                 }
                             } else {

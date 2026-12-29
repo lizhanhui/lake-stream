@@ -2,9 +2,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::errors::StorageError;
-use common::types::{Epoch, ExtentId, ExtentState, Offset, StorageClass, TimestampType};
+use common::types::{
+    Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampType,
+};
 use smallvec::SmallVec;
 
+use super::inner::ExtentAllocSpec;
 use super::pipeline::StreamWriterState;
 use super::{
     DeferredSuccessor, SealNotification, SealOutcome, SealReason, Stream, drop_extents_off_hot_path,
@@ -13,6 +16,19 @@ use crate::downstream::DownstreamSender;
 use crate::extent::{ArenaReservation, ExtentWriter};
 use crate::producer_state::unix_now_ms;
 use crate::store::ReplicaInfo;
+
+/// Parameters for atomically registering an extent and publishing its role/epoch.
+pub(crate) struct RegisterExtentSpec {
+    pub(crate) id: ExtentId,
+    pub(crate) start_offset: Offset,
+    pub(crate) epoch: Epoch,
+    pub(crate) extent_capacity: u32,
+    pub(crate) replica: Arc<ReplicaInfo>,
+    pub(crate) clear_init_forward: bool,
+    pub(crate) downstream_txs: Option<SmallVec<[DownstreamSender; 4]>>,
+    pub(crate) timestamp_floor_ms: u64,
+    pub(crate) trim_offset: u64,
+}
 
 /// Outcome of atomically applying a within-epoch Secondary `ForwardInitExtent`
 /// under exclusive single-writer ownership.
@@ -187,31 +203,26 @@ impl Stream {
 
     // ── Single-writer configuration methods ────────────────────────────
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply_policy_with_state(
         &self,
         state: &mut StreamWriterState,
-        max_extents: Option<usize>,
         storage_class: StorageClass,
         timestamp_type: TimestampType,
-        enable_extent_pool: bool,
-        min_cap: u32,
-        max_cap: u32,
-        growth_factor: u8,
+        policy: &ExtentPolicy,
     ) {
-        if let Some(max_e) = max_extents {
-            state.max_extents = max_e;
+        if policy.cache > 0 {
+            state.max_extents = policy.cache as usize;
         }
         state.storage_class = storage_class;
         state.timestamp_type = timestamp_type;
-        state.enable_extent_pool = enable_extent_pool;
-        state.min_extent_capacity = min_cap;
-        state.max_extent_capacity = max_cap;
-        state.growth_factor = growth_factor;
+        state.enable_extent_pool = policy.enable_extent_pool;
+        state.min_extent_capacity = policy.min_capacity;
+        state.max_extent_capacity = policy.max_capacity;
+        state.growth_factor = policy.scale_factor;
         if state.extents.is_empty() {
-            state.next_extent_capacity = min_cap;
+            state.next_extent_capacity = policy.min_capacity;
         }
-        if !enable_extent_pool {
+        if !policy.enable_extent_pool {
             let mut to_drop: Vec<ExtentWriter> = state.extent_pool.drain(..).collect();
             self.standby.drain(|spare| to_drop.push(spare));
             self.sync_pool_stats(state);
@@ -285,10 +296,12 @@ impl Stream {
             let mut dropped = state.pre_evict_before_push(self);
             let Some((writer, stale)) = state.take_or_alloc_extent(
                 self,
-                id,
-                start_offset,
-                extent_capacity,
-                epoch,
+                ExtentAllocSpec {
+                    id,
+                    start_offset,
+                    target_capacity: extent_capacity,
+                    epoch,
+                },
                 &self.arena_budget,
                 &mut dropped,
                 None,
@@ -327,10 +340,12 @@ impl Stream {
             let mut dropped = state.pre_evict_before_push(self);
             let Some((writer, stale)) = state.take_or_alloc_extent(
                 self,
-                id,
-                start_offset,
-                extent_capacity,
-                epoch,
+                ExtentAllocSpec {
+                    id,
+                    start_offset,
+                    target_capacity: extent_capacity,
+                    epoch,
+                },
                 &self.arena_budget,
                 &mut dropped,
                 None,
@@ -372,22 +387,24 @@ impl Stream {
         Ok(existing_opt)
     }
 
-    /// Atomically register `id` (if absent) AND publish the new `(epoch, replica)`
+    /// Atomically register `spec.id` (if absent) AND publish the new `(epoch, replica)`
     /// inside `&mut StreamWriterState`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_register_extent_with_role_with_state(
         &self,
         state: &mut StreamWriterState,
-        id: ExtentId,
-        start_offset: Offset,
-        epoch: Epoch,
-        extent_capacity: u32,
-        replica: Arc<ReplicaInfo>,
-        clear_init_forward: bool,
-        downstream_txs: Option<SmallVec<[DownstreamSender; 4]>>,
-        timestamp_floor_ms: u64,
-        trim_offset: u64,
+        spec: RegisterExtentSpec,
     ) -> Result<Option<Offset>, StorageError> {
+        let RegisterExtentSpec {
+            id,
+            start_offset,
+            epoch,
+            extent_capacity,
+            replica,
+            clear_init_forward,
+            downstream_txs,
+            timestamp_floor_ms,
+            trim_offset,
+        } = spec;
         self.raise_timestamp_floor(timestamp_floor_ms);
 
         let (existing_opt, to_drop, prealloc_cap) = if let Some(existing_ext) =
@@ -421,10 +438,12 @@ impl Stream {
             let mut dropped = state.pre_evict_before_push(self);
             let Some((writer, stale)) = state.take_or_alloc_extent(
                 self,
-                id,
-                start_offset,
-                extent_capacity,
-                epoch,
+                ExtentAllocSpec {
+                    id,
+                    start_offset,
+                    target_capacity: extent_capacity,
+                    epoch,
+                },
                 &self.arena_budget,
                 &mut dropped,
                 None,
@@ -549,10 +568,12 @@ impl Stream {
             dropped = state.pre_evict_before_push(self);
             let Some((writer, stale)) = state.take_or_alloc_extent(
                 self,
-                extent_id,
-                start_offset,
-                extent_capacity,
-                epoch,
+                ExtentAllocSpec {
+                    id: extent_id,
+                    start_offset,
+                    target_capacity: extent_capacity,
+                    epoch,
+                },
                 &self.arena_budget,
                 &mut dropped,
                 None,

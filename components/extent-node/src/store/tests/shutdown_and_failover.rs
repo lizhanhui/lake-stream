@@ -1,3 +1,5 @@
+use crate::stream_manager_client::{StreamManagerClient, StreamManagerClientConfig};
+
 use super::*;
 
 /// CARBON-006 regression: batched delta progress across 5,000 streams skips unchanged streams and keeps seal latency < 50ms.
@@ -213,16 +215,18 @@ async fn batched_delta_progress_for_5000_streams_skips_unchanged_and_keeps_seal_
             .await;
     });
 
-    let sm_client = crate::stream_manager_client::StreamManagerClient::spawn(
+    let sm_client = StreamManagerClient::spawn(
         Arc::clone(&store),
-        "c006-node".to_string(),
-        "127.0.0.1:19999".to_string(),
-        String::new(),
-        String::new(),
-        vec![sm_addr],
-        100, // 100ms progress tick cadence
-        Duration::from_millis(500),
-        Duration::from_millis(2000),
+        StreamManagerClientConfig {
+            node_id: "c006-node".to_string(),
+            advertise_addr: "127.0.0.1:19999".to_string(),
+            availability_zone: String::new(),
+            placement_group: String::new(),
+            stream_manager_addrs: vec![sm_addr],
+            heartbeat_interval_ms: 100, // 100ms progress tick cadence
+            rpc_connect_timeout: Duration::from_millis(500),
+            rpc_request_timeout: Duration::from_millis(2000),
+        },
         update_rx,
     );
 
@@ -491,16 +495,18 @@ async fn stream_manager_session_fails_over_on_internal_error_and_honors_isolate_
 
     let store = Arc::new(ExtentNodeStore::new());
     let (_tx, rx) = tokio::sync::mpsc::channel(16);
-    let sm_client = crate::stream_manager_client::StreamManagerClient::spawn(
+    let sm_client = StreamManagerClient::spawn(
         store,
-        "en-failover".into(),
-        "127.0.0.1:9999".into(),
-        String::new(),
-        String::new(),
-        vec![sm1_addr, sm2_addr],
-        100,
-        Duration::from_millis(1000),
-        Duration::from_millis(1000),
+        StreamManagerClientConfig {
+            node_id: "en-failover".into(),
+            advertise_addr: "127.0.0.1:9999".into(),
+            availability_zone: String::new(),
+            placement_group: String::new(),
+            stream_manager_addrs: vec![sm1_addr, sm2_addr],
+            heartbeat_interval_ms: 100,
+            rpc_connect_timeout: Duration::from_millis(1000),
+            rpc_request_timeout: Duration::from_millis(1000),
+        },
         rx,
     );
 
@@ -604,16 +610,18 @@ async fn stream_manager_session_connect_honors_slow_forwarded_handshake() {
 
     let store = Arc::new(ExtentNodeStore::new());
     let (_tx, rx) = tokio::sync::mpsc::channel(16);
-    let sm_client = crate::stream_manager_client::StreamManagerClient::spawn(
+    let sm_client = StreamManagerClient::spawn(
         store,
-        "en-slow-connect".into(),
-        "127.0.0.1:9998".into(),
-        String::new(),
-        String::new(),
-        vec![sm_addr],
-        100,
-        Duration::from_secs(1),
-        Duration::from_secs(1),
+        StreamManagerClientConfig {
+            node_id: "en-slow-connect".into(),
+            advertise_addr: "127.0.0.1:9998".into(),
+            availability_zone: String::new(),
+            placement_group: String::new(),
+            stream_manager_addrs: vec![sm_addr],
+            heartbeat_interval_ms: 100,
+            rpc_connect_timeout: Duration::from_secs(1),
+            rpc_request_timeout: Duration::from_secs(1),
+        },
         rx,
     );
 

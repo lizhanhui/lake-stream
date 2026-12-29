@@ -9,6 +9,30 @@ use super::{PrimaryTimestampLookup, ReplicateBatchResult, Stream, StreamView};
 use crate::downstream::{DownstreamSendError, Fanout, charge};
 use crate::extent::{AppendResult, ExtentWriter};
 
+/// Single entry replicated from Primary to Secondary.
+#[derive(Clone, Copy)]
+pub(crate) struct SecondaryEntry<'a> {
+    pub(crate) extent_id: ExtentId,
+    pub(crate) expected_epoch: Epoch,
+    pub(crate) offset: Offset,
+    pub(crate) byte_pos: u64,
+    pub(crate) offset_span: u32,
+    pub(crate) timestamp_ms: u64,
+    pub(crate) payload: &'a [u8],
+}
+
+/// Wire-encoded raw batch replicated from Primary to Secondary.
+#[derive(Clone, Copy)]
+pub struct SecondaryRawBatch<'a> {
+    pub extent_id: ExtentId,
+    pub expected_epoch: Epoch,
+    pub start_offset: Offset,
+    pub start_byte_pos: u64,
+    pub entry_count: u32,
+    pub expected_offset_span: u32,
+    pub raw_entries: &'a [u8],
+}
+
 /// Outcome of a single-entry Secondary replication applied under single-writer ownership.
 pub(crate) struct SecondarySingleResult {
     pub checksum_status: Option<bool>,
@@ -72,18 +96,20 @@ impl Stream {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn replicate_as_secondary_with_state(
         &self,
         state: &mut StreamWriterState,
-        extent_id: ExtentId,
-        expected_epoch: Epoch,
-        offset: Offset,
-        byte_pos: u64,
-        offset_span: u32,
-        timestamp_ms: u64,
-        payload: &[u8],
+        entry: SecondaryEntry<'_>,
     ) -> Result<SecondaryGate<SecondarySingleResult>, StorageError> {
+        let SecondaryEntry {
+            extent_id,
+            expected_epoch,
+            offset,
+            byte_pos,
+            offset_span,
+            timestamp_ms,
+            payload,
+        } = entry;
         let view = self.view();
         if view.is_epoch_sealed(expected_epoch) {
             return Ok(SecondaryGate::Sealed);
@@ -140,18 +166,20 @@ impl Stream {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn replicate_raw_batch_as_secondary_with_state(
         &self,
         state: &mut StreamWriterState,
-        extent_id: ExtentId,
-        expected_epoch: Epoch,
-        start_offset: Offset,
-        start_byte_pos: u64,
-        entry_count: u32,
-        expected_offset_span: u32,
-        raw_entries: &[u8],
+        batch: SecondaryRawBatch<'_>,
     ) -> Result<SecondaryGate<ReplicateBatchResult>, StorageError> {
+        let SecondaryRawBatch {
+            extent_id,
+            expected_epoch,
+            start_offset,
+            start_byte_pos,
+            entry_count,
+            expected_offset_span,
+            raw_entries,
+        } = batch;
         let view = self.view();
         if view.is_epoch_sealed(expected_epoch) {
             return Ok(SecondaryGate::Sealed);
@@ -292,17 +320,19 @@ impl Stream {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn replicate_raw_batch(
         &self,
-        extent_id: ExtentId,
-        expected_epoch: Epoch,
-        start_offset: Offset,
-        start_byte_pos: u64,
-        entry_count: u32,
-        expected_offset_span: u32,
-        raw_entries: &[u8],
+        batch: SecondaryRawBatch<'_>,
     ) -> Result<Option<ReplicateBatchResult>, StorageError> {
+        let SecondaryRawBatch {
+            extent_id,
+            expected_epoch,
+            start_offset,
+            start_byte_pos,
+            entry_count,
+            expected_offset_span,
+            raw_entries,
+        } = batch;
         self.with_standalone_state(|state| {
             let Some(writer) = state.find_writer_mut(extent_id) else {
                 return Ok(None);

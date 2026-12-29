@@ -10,6 +10,14 @@ use super::{
 };
 use crate::extent::{ArenaBudget, ArenaReservation, ExtentWriter};
 
+#[derive(Clone, Copy)]
+pub(super) struct ExtentAllocSpec {
+    pub(super) id: ExtentId,
+    pub(super) start_offset: Offset,
+    pub(super) target_capacity: u32,
+    pub(super) epoch: Epoch,
+}
+
 impl StreamWriterState {
     /// Returns true if S3 flush backlog currently blocks allocating another extent.
     #[inline]
@@ -78,18 +86,20 @@ impl StreamWriterState {
     /// eviction time so a transient zero-copy `ForwardBatch` `Bytes` slice or
     /// reader `StreamView` guard at eviction time does not force permanent
     /// `munmap`/`mmap` page-fault churn on 256 MiB arenas.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn take_or_alloc_extent(
         &mut self,
         stream: &Stream,
-        id: ExtentId,
-        start_offset: Offset,
-        target_capacity: u32,
-        epoch: Epoch,
+        spec: ExtentAllocSpec,
         budget: &Arc<ArenaBudget>,
         evicted_candidates: &mut Vec<ExtentWriter>,
         pre_reservation: Option<ArenaReservation>,
     ) -> Option<(ExtentWriter, Vec<ExtentWriter>)> {
+        let ExtentAllocSpec {
+            id,
+            start_offset,
+            target_capacity,
+            epoch,
+        } = spec;
         let mut stale = stream.drain_standby_into_pool(self);
 
         // A density-limited stream may never reach its configured ceiling.
@@ -246,10 +256,12 @@ impl StreamWriterState {
             let cap = self.next_extent_capacity;
             if let Some(pair) = self.take_or_alloc_extent(
                 stream,
-                new_id,
-                end_offset,
-                cap,
-                epoch,
+                ExtentAllocSpec {
+                    id: new_id,
+                    start_offset: end_offset,
+                    target_capacity: cap,
+                    epoch,
+                },
                 budget,
                 &mut to_drop,
                 pre_reservation.take(),

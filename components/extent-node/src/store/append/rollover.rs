@@ -5,6 +5,8 @@ use log::{debug, info, warn};
 use rpc::frame::{Frame, VariableHeader};
 
 use crate::ack_queue::PendingSealBarrier;
+use crate::store::register::RegisterExtentCmd;
+use crate::store::seal::SealCommitCmd;
 use crate::store::{ExtentNodeStore, ExtentUpdate, ForwardJob, StreamOps};
 use crate::stream::{
     SealNotification, SealOutcome, SealReason, Stream, StreamWriterState, jittered_threshold,
@@ -625,11 +627,13 @@ impl ExtentNodeStore {
                 let frame = self.execute_seal_commit_on_stream(
                     stream,
                     state,
-                    request_id,
-                    extent_id,
-                    epoch,
-                    start_offset,
-                    end_offset,
+                    SealCommitCmd {
+                        request_id,
+                        extent_id,
+                        epoch,
+                        start_offset,
+                        end_offset,
+                    },
                 );
                 let _ = reply.send(frame);
             }
@@ -653,20 +657,22 @@ impl ExtentNodeStore {
                 let frame = self.execute_register_extent_on_stream(
                     stream,
                     state,
-                    request_id,
-                    extent_id,
-                    role,
-                    start_offset,
-                    epoch,
-                    replication_factor,
-                    storage_class,
-                    timestamp_type,
-                    &policy,
-                    replica_addrs,
-                    timestamp_floor_ms,
-                    trim_offset,
-                    writer_token,
-                    decoded_producer_state,
+                    RegisterExtentCmd {
+                        request_id,
+                        extent_id,
+                        role,
+                        start_offset,
+                        epoch,
+                        replication_factor,
+                        storage_class,
+                        timestamp_type,
+                        policy: &policy,
+                        replica_addrs,
+                        timestamp_floor_ms,
+                        trim_offset,
+                        writer_token,
+                        decoded_producer_state,
+                    },
                 );
                 let _ = reply.send(frame);
             }

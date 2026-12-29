@@ -11,7 +11,10 @@ use crate::extent::ExtentWriter;
 use crate::s3_codec::{
     Compression, ExtentFlushSnapshot, S3_EXTENT_FOOTER_SIZE, S3ExtentFooter, encode_extent, s3_key,
 };
-use crate::s3_reader::{RangeFetcher, S3ReadCache, S3TimestampLookup, TAIL_FOOTER_PREFETCH_BYTES};
+use crate::s3_reader::{
+    RangeFetcher, S3ReadCache, S3ReadRange, S3TimestampLookup, S3TimestampQuery,
+    TAIL_FOOTER_PREFETCH_BYTES,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corrupted_block_or_footer_or_truncated_object_is_rejected() {
@@ -380,7 +383,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
 
     // 1. target_ts <= first_timestamp_ms: 1 suffix GET, 0 Data Block GETs!
     let res = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 9_000)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 9_000,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -395,7 +408,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     // 2. target_ts > max_timestamp_ms with max_offset=0: 0 additional S3 fetches,
     //    returns footer.end_offset (220).
     let res = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 99_999)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 99_999,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -408,7 +431,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
 
     // 3. Gap query target_ts = 15_000: skips block 0 in RAM, fetches ONLY block 1 (+1 range GET)!
     let gap_res = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 15_000)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 15_000,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -423,7 +456,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     // 4. Duplicate timestamp straddling block 1 (seq 58, 59) and block 2 (seq 60):
     //    resolves to FIRST offset in block 1 (offset 158) with 0 new S3 calls (block 1 warm)!
     let dup_res = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 0, 20_140)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 20_140,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -449,7 +492,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
 
     // 6. Respect min_offset (trim_offset) clamping inside block 1.
     let trimmed = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 159, 220, 20_140)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 159,
+                max_offset: 220,
+                target_ts: 20_140,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -463,7 +516,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     // 7. T-12: Positive max_offset < footer.end_offset clamps last_block and NotFound end_offset:
     //    max_offset = 158 excludes seq 58.. (ts 20_140+) -> NotFound { end_offset: 158 }!
     let clamped_miss = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 158, 20_140)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 158,
+                target_ts: 20_140,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -476,7 +539,17 @@ async fn cold_lookup_timestamp_shortcuts_gap_skip_duplicates_and_bounds() {
     //    returns NotFound { end_offset: 130 } without fetching block 0 or block 1!
     let calls_before = fetcher.calls.load(Ordering::Relaxed);
     let clamped_block = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(21), ExtentId(9), 0, 130, 15_000)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(21),
+            ExtentId(9),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 130,
+                target_ts: 15_000,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -530,10 +603,12 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
             &key,
             StreamId(88),
             ExtentId(11),
-            1400,
-            10,
-            1660,
-            1024 * 1024,
+            S3ReadRange {
+                offset: 1400,
+                max_entries: 10,
+                max_offset: 1660,
+                max_bytes: 1024 * 1024,
+            },
         )
         .await
         .unwrap();
@@ -552,7 +627,17 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     let calls_before_shortcut = fetcher.calls.load(Ordering::Relaxed);
     for target in [500u64, 2500] {
         let r_start = cache
-            .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 0, 0, target)
+            .lookup_timestamp_by_key(
+                &fetcher,
+                &key,
+                StreamId(88),
+                ExtentId(11),
+                S3TimestampQuery {
+                    min_offset: 0,
+                    max_offset: 0,
+                    target_ts: target,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -568,7 +653,17 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     // 3. Skipping entry 0 via min_offset=1100: target_ts=4000 must scan past block 0 & 1 and hit
     //    entry [1660..101660) with ts=4500!
     let r_skip = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 1100, 0, 4000)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(88),
+            ExtentId(11),
+            S3TimestampQuery {
+                min_offset: 1100,
+                max_offset: 0,
+                target_ts: 4000,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -582,7 +677,17 @@ async fn variable_stride_and_out_of_order_create_time_s3_reads_and_lookups() {
     // 4. Mid-batch min_offset=1050 inside entry [1000..1100) (ts=5000) must clamp the
     //    returned offset to 1050 rather than returning batch base 1000 (< min_offset).
     let r_mid_batch = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(88), ExtentId(11), 1050, 0, 4000)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(88),
+            ExtentId(11),
+            S3TimestampQuery {
+                min_offset: 1050,
+                max_offset: 0,
+                target_ts: 4000,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -626,7 +731,17 @@ async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() 
 
     // Warm footer + sparse indices via a 0-Data-Block shortcut query first.
     let r0 = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 0, 0, 2500)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(89),
+            ExtentId(12),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 2500,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -641,7 +756,17 @@ async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() 
     //    ZERO S3 GETs and fetch ONLY block 4 (exactly 1 range GET)!
     let range_before = fetcher.range_calls.load(Ordering::Relaxed);
     let r_aligned = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 2, 0, 2500)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(89),
+            ExtentId(12),
+            S3TimestampQuery {
+                min_offset: 2,
+                max_offset: 0,
+                target_ts: 2500,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -663,12 +788,32 @@ async fn s3_out_of_order_create_time_block_aligned_min_offset_bounded_fetches() 
     //    and hits cached block 4 (or at most 2 GETs on a cold cache).
     let fresh_cache = S3ReadCache::default().with_tail_prefetch_bytes(256);
     let _ = fresh_cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 0, 0, 2500)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(89),
+            ExtentId(12),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 2500,
+            },
+        )
         .await
         .unwrap();
     let range_before_mid = fetcher.range_calls.load(Ordering::Relaxed);
     let r_mid = fresh_cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(89), ExtentId(12), 1, 0, 2500)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(89),
+            ExtentId(12),
+            S3TimestampQuery {
+                min_offset: 1,
+                max_offset: 0,
+                target_ts: 2500,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(

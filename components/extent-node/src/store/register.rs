@@ -12,7 +12,25 @@ use smallvec::SmallVec;
 
 use super::{ExtentNodeStore, ReplicaInfo, StreamOps};
 use crate::producer_state::ProducerStateTable;
-use crate::stream::{Stream, StreamWriterState};
+use crate::stream::{RegisterExtentSpec, Stream, StreamWriterState};
+
+/// Parameters for executing `RegisterExtent` under exclusive single-writer ownership.
+pub(super) struct RegisterExtentCmd<'a> {
+    pub(super) request_id: u32,
+    pub(super) extent_id: ExtentId,
+    pub(super) role: u8,
+    pub(super) start_offset: Offset,
+    pub(super) epoch: Epoch,
+    pub(super) replication_factor: u8,
+    pub(super) storage_class: StorageClass,
+    pub(super) timestamp_type: TimestampType,
+    pub(super) policy: &'a ExtentPolicy,
+    pub(super) replica_addrs: Vec<String>,
+    pub(super) timestamp_floor_ms: u64,
+    pub(super) trim_offset: u64,
+    pub(super) writer_token: u64,
+    pub(super) decoded_producer_state: Option<ProducerStateTable>,
+}
 
 impl ExtentNodeStore {
     /// Handle RegisterExtent from StreamManager: assign this ExtentNode a role in broadcast replication.
@@ -176,20 +194,22 @@ impl ExtentNodeStore {
                     self.execute_register_extent_on_stream(
                         &stream,
                         state,
-                        request_id,
-                        extent_id,
-                        role,
-                        start_offset,
-                        epoch,
-                        replication_factor,
-                        config.storage_class,
-                        config.timestamp_type,
-                        &policy,
-                        replica_addrs,
-                        timestamp_floor_ms,
-                        trim_offset,
-                        writer_token,
-                        decoded_producer_state,
+                        RegisterExtentCmd {
+                            request_id,
+                            extent_id,
+                            role,
+                            start_offset,
+                            epoch,
+                            replication_factor,
+                            storage_class: config.storage_class,
+                            timestamp_type: config.timestamp_type,
+                            policy: &policy,
+                            replica_addrs,
+                            timestamp_floor_ms,
+                            trim_offset,
+                            writer_token,
+                            decoded_producer_state,
+                        },
                     )
                 });
                 let _ = leader.finish();
@@ -210,20 +230,22 @@ impl ExtentNodeStore {
                     self.execute_register_extent_on_stream(
                         &stream,
                         state,
-                        request_id,
-                        extent_id,
-                        role,
-                        start_offset,
-                        epoch,
-                        replication_factor,
-                        config.storage_class,
-                        config.timestamp_type,
-                        &policy,
-                        replica_addrs,
-                        timestamp_floor_ms,
-                        trim_offset,
-                        writer_token,
-                        decoded_producer_state,
+                        RegisterExtentCmd {
+                            request_id,
+                            extent_id,
+                            role,
+                            start_offset,
+                            epoch,
+                            replication_factor,
+                            storage_class: config.storage_class,
+                            timestamp_type: config.timestamp_type,
+                            policy: &policy,
+                            replica_addrs,
+                            timestamp_floor_ms,
+                            trim_offset,
+                            writer_token,
+                            decoded_producer_state,
+                        },
                     )
                 });
                 if let Some(owned) = guard.finish() {
@@ -270,26 +292,28 @@ impl ExtentNodeStore {
     }
 
     /// Execute `RegisterExtent` on `stream` with exclusive single-writer ownership.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_register_extent_on_stream(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
-        request_id: u32,
-        extent_id: ExtentId,
-        role: u8,
-        start_offset: Offset,
-        epoch: Epoch,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        timestamp_type: TimestampType,
-        policy: &ExtentPolicy,
-        replica_addrs: Vec<String>,
-        timestamp_floor_ms: u64,
-        trim_offset: u64,
-        writer_token: u64,
-        decoded_producer_state: Option<ProducerStateTable>,
+        cmd: RegisterExtentCmd<'_>,
     ) -> Frame {
+        let RegisterExtentCmd {
+            request_id,
+            extent_id,
+            role,
+            start_offset,
+            epoch,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            replica_addrs,
+            timestamp_floor_ms,
+            trim_offset,
+            writer_token,
+            decoded_producer_state,
+        } = cmd;
         let stream_id = stream.id;
         let err_frame = |code: ErrorCode, msg: &str| {
             Frame::register_extent_ack_error(request_id, stream_id, extent_id, code, msg)
@@ -382,16 +406,7 @@ impl ExtentNodeStore {
 
         self.clear_older_forward_quarantine(stream_id, epoch);
 
-        stream.apply_policy_with_state(
-            state,
-            (policy.cache > 0).then_some(policy.cache as usize),
-            storage_class,
-            timestamp_type,
-            policy.enable_extent_pool,
-            policy.min_capacity,
-            policy.max_capacity,
-            policy.scale_factor,
-        );
+        stream.apply_policy_with_state(state, storage_class, timestamp_type, policy);
 
         let role_name = if role == ROLE_PRIMARY {
             "Primary"
@@ -442,15 +457,17 @@ impl ExtentNodeStore {
         state.writer_token = writer_token;
         match stream.try_register_extent_with_role_with_state(
             state,
-            extent_id,
-            start_offset,
-            epoch,
-            policy.min_capacity,
-            Arc::clone(&ri),
-            clear_init_forward,
-            Some(downstream_txs),
-            timestamp_floor_ms,
-            trim_offset,
+            RegisterExtentSpec {
+                id: extent_id,
+                start_offset,
+                epoch,
+                extent_capacity: policy.min_capacity,
+                replica: Arc::clone(&ri),
+                clear_init_forward,
+                downstream_txs: Some(downstream_txs),
+                timestamp_floor_ms,
+                trim_offset,
+            },
         ) {
             Ok(Some(existing)) => {
                 if existing != start_offset {

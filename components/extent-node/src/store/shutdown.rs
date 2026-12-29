@@ -18,9 +18,7 @@ use crate::s3_flusher::FlushRequest;
 use crate::store::{ExtentNodeStore, ExtentUpdate, StreamOps};
 use crate::stream::{SealOutcome, Stream, StreamWriterState};
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn sealed_only_update(
+struct SealedOnlyExtent {
     stream_id: StreamId,
     sealed_extent_id: ExtentId,
     start_offset: u64,
@@ -29,18 +27,21 @@ fn sealed_only_update(
     max_timestamp_ms: u64,
     epoch: Epoch,
     producer_state: Option<bytes::Bytes>,
-) -> ExtentUpdate {
+}
+
+#[inline]
+fn sealed_only_update(sealed: SealedOnlyExtent) -> ExtentUpdate {
     ExtentUpdate::Sealed {
-        stream_id,
-        sealed_extent_id,
-        start_offset,
-        end_offset,
-        first_timestamp_ms,
-        max_timestamp_ms,
+        stream_id: sealed.stream_id,
+        sealed_extent_id: sealed.sealed_extent_id,
+        start_offset: sealed.start_offset,
+        end_offset: sealed.end_offset,
+        first_timestamp_ms: sealed.first_timestamp_ms,
+        max_timestamp_ms: sealed.max_timestamp_ms,
         new_extent_id: ExtentId(0),
         new_extent_capacity: 0,
-        epoch,
-        producer_state,
+        epoch: sealed.epoch,
+        producer_state: sealed.producer_state,
     }
 }
 
@@ -99,16 +100,16 @@ impl ExtentNodeStore {
                 let ps = stream
                     .cached_sealed_producer_state(eid, end_offset)
                     .flatten();
-                updates.push(sealed_only_update(
-                    *stream_id,
-                    eid,
+                updates.push(sealed_only_update(SealedOnlyExtent {
+                    stream_id: *stream_id,
+                    sealed_extent_id: eid,
                     start_offset,
                     end_offset,
-                    min_ts,
-                    max_ts,
-                    ext_epoch,
-                    ps,
-                ));
+                    first_timestamp_ms: min_ts,
+                    max_timestamp_ms: max_ts,
+                    epoch: ext_epoch,
+                    producer_state: ps,
+                }));
             }
         }
         updates
@@ -254,7 +255,7 @@ impl ExtentNodeStore {
                 ..
             } = outcome
             {
-                updates.push(sealed_only_update(
+                updates.push(sealed_only_update(SealedOnlyExtent {
                     stream_id,
                     sealed_extent_id,
                     start_offset,
@@ -262,8 +263,8 @@ impl ExtentNodeStore {
                     first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
-                    ps,
-                ));
+                    producer_state: ps,
+                }));
             }
         }
         updates
@@ -410,7 +411,7 @@ impl ExtentNodeStore {
                     // Send finalized CRC32 to secondaries while downstream is still open.
                     self.send_forward_checksum(stream_id, sealed_extent_id);
                 }
-                updates.push(sealed_only_update(
+                updates.push(sealed_only_update(SealedOnlyExtent {
                     stream_id,
                     sealed_extent_id,
                     start_offset,
@@ -418,8 +419,8 @@ impl ExtentNodeStore {
                     first_timestamp_ms,
                     max_timestamp_ms,
                     epoch,
-                    ps,
-                ));
+                    producer_state: ps,
+                }));
             }
         }
         updates

@@ -3,20 +3,26 @@ use std::sync::atomic::Ordering;
 
 use bytes::Bytes;
 use common::errors::StorageError;
-use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, StreamId, TimestampType};
+#[cfg(test)]
+use common::types::StreamId;
+use common::types::{EntrySequence, Epoch, ErrorCode, ExtentId, Offset, TimestampType};
 use quanta::Instant;
 use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::oneshot;
 
-use super::AppendOutcome;
+use super::raw_batch::RawBatchAppendReq;
+use super::{AppendOutcome, SingleAppendReq};
 use crate::ack_queue::PendingAck;
 use crate::extent::ENTRY_HEADER_SIZE;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{ProducerBatchOverlay, SequenceCheck, unix_now_ms};
-use crate::store::{AppendJob, ExtentNodeStore, PrimaryWriteReplica, StreamJob, StreamOps};
+use crate::store::{
+    AppendJob, ExtentNodeStore, JournalAppendSlice, PrimaryWriteReplica, StreamJob, StreamOps,
+};
 use crate::stream::{
-    OwnedLeaderGuard, SealOutcome, SealReason, Stream, StreamView, StreamWriterState,
+    OwnedLeaderGuard, ProducerRecordWrite, SealOutcome, SealReason, Stream, StreamView,
+    StreamWriterState,
 };
 
 enum DrainRunOutcome {
@@ -106,7 +112,6 @@ impl ExtentNodeStore {
         mut leader: OwnedLeaderGuard,
     ) -> SmallVec<[SealOutcome; 1]> {
         let stream = Arc::clone(leader.stream());
-        let stream_id = stream.id;
         let mut notifications = SmallVec::with_capacity(1);
 
         loop {
@@ -159,7 +164,6 @@ impl ExtentNodeStore {
                                 self.process_drained_append_batch(
                                     &stream,
                                     state,
-                                    stream_id,
                                     &append_run,
                                     &mut notifications,
                                 );
@@ -176,7 +180,6 @@ impl ExtentNodeStore {
                     self.process_drained_append_batch(
                         &stream,
                         state,
-                        stream_id,
                         &append_run,
                         &mut notifications,
                     );
@@ -199,7 +202,6 @@ impl ExtentNodeStore {
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
-        stream_id: StreamId,
         batch: &[AppendJob],
         notifications: &mut SmallVec<[SealOutcome; 1]>,
     ) {
@@ -311,7 +313,6 @@ impl ExtentNodeStore {
                             stream,
                             state,
                             replica,
-                            stream_id,
                             run_epoch,
                             &batch[idx..run_end],
                             run_framed_bytes,
@@ -452,29 +453,33 @@ impl ExtentNodeStore {
                         stream,
                         state,
                         replica,
-                        job.request_id,
-                        job.stream_id,
-                        job.epoch,
-                        job.entry_count,
-                        &job.sequences,
-                        job.payload.clone(),
-                        job.response_tx.clone(),
-                        job.received_at,
+                        RawBatchAppendReq {
+                            request_id: job.request_id,
+                            stream_id: job.stream_id,
+                            epoch: job.epoch,
+                            entry_count: job.entry_count,
+                            sequences: &job.sequences,
+                            raw_payload: job.payload.clone(),
+                            response_tx: job.response_tx.clone(),
+                            received_at: job.received_at,
+                        },
                     )
                 } else {
                     self.do_append_and_respond_with_replica(
                         stream,
                         state,
                         replica,
-                        job.request_id,
-                        job.stream_id,
-                        job.epoch,
-                        job.offset_span,
-                        job.timestamp_ms,
-                        job.sequence,
-                        Some(&job.payload),
-                        job.response_tx.as_ref(),
-                        job.received_at,
+                        SingleAppendReq {
+                            request_id: job.request_id,
+                            stream_id: job.stream_id,
+                            epoch: job.epoch,
+                            offset_span: job.offset_span,
+                            req_timestamp_ms: job.timestamp_ms,
+                            sequence: job.sequence,
+                            payload: Some(&job.payload),
+                            response_tx: job.response_tx.as_ref(),
+                            received_at: job.received_at,
+                        },
                     )
                 };
                 match outcome {
@@ -574,17 +579,16 @@ impl ExtentNodeStore {
     /// one `StreamView` load, one `LogAppendTime` sample, one deferred frontier
     /// publish (contiguous SIMD CRC32), and one coalesced zero-copy `ForwardBatch`
     /// — including pipelined sequenced jobs via [`ProducerBatchOverlay`].
-    #[allow(clippy::too_many_arguments)]
     fn drain_single_append_run(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
         replica: PrimaryWriteReplica,
-        stream_id: StreamId,
         epoch: Epoch,
         jobs: &[AppendJob],
         mut remaining_framed_bytes: usize,
     ) -> DrainRunOutcome {
+        let stream_id = stream.id;
         let mut view: Arc<StreamView> = stream.view_full();
         if view.deferred_successor.is_some()
             && self.try_resume_deferred_successor_on_stream(stream_id, stream, state)
@@ -810,12 +814,14 @@ impl ExtentNodeStore {
                         stream.record_producer_speculative_with_overlay(
                             state,
                             &mut overlay,
-                            job.sequence,
-                            result.offset.0,
-                            result.offset_span,
-                            result.timestamp_ms,
-                            now_ms,
-                            self.producer_id_expiration_ms,
+                            ProducerRecordWrite {
+                                seq: job.sequence,
+                                base_offset: result.offset.0,
+                                offset_span: result.offset_span,
+                                timestamp_ms: result.timestamp_ms,
+                                now_ms,
+                                expiration_ms: self.producer_id_expiration_ms,
+                            },
                         );
                     }
                     batch_total_span += result.offset_span;
@@ -898,14 +904,16 @@ impl ExtentNodeStore {
                 let raw_slice = batch_arena_slice.clone().unwrap_or_default();
                 self.push_chunked_journal_append_records(
                     &mut j_recs,
-                    stream_id,
-                    epoch,
-                    batch_extent_id,
-                    committed[0].offset.0,
-                    committed[0].byte_pos,
-                    &raw_slice,
-                    committed.len() as u32,
-                    &j_seqs,
+                    JournalAppendSlice {
+                        stream_id,
+                        epoch,
+                        extent_id: batch_extent_id,
+                        base_offset: committed[0].offset.0,
+                        base_byte_pos: committed[0].byte_pos,
+                        raw_arena_slice: &raw_slice,
+                        entry_count: committed.len() as u32,
+                        sequences: &j_seqs,
+                    },
                 )
                 .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
             } else {
@@ -938,12 +946,14 @@ impl ExtentNodeStore {
                 if entry.sequence.is_enabled() {
                     stream.record_producer_committed_with_state(
                         state,
-                        entry.sequence,
-                        entry.offset.0,
-                        entry.offset_span,
-                        entry.timestamp_ms,
-                        now_ms,
-                        self.producer_id_expiration_ms,
+                        ProducerRecordWrite {
+                            seq: entry.sequence,
+                            base_offset: entry.offset.0,
+                            offset_span: entry.offset_span,
+                            timestamp_ms: entry.timestamp_ms,
+                            now_ms,
+                            expiration_ms: self.producer_id_expiration_ms,
+                        },
                     );
                 }
             }

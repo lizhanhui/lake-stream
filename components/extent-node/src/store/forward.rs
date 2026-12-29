@@ -9,7 +9,8 @@ use super::{ExtentNodeStore, ForwardJob, StreamJob};
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::unix_now_ms;
 use crate::stream::{
-    ForwardInitOutcome, OwnedLeaderGuard, SecondaryGate, Stream, StreamWriterState,
+    ForwardInitOutcome, OwnedLeaderGuard, ProducerBatchCommit, ProducerRecordWrite, SecondaryEntry,
+    SecondaryGate, SecondaryRawBatch, Stream, StreamWriterState,
 };
 
 impl ExtentNodeStore {
@@ -284,13 +285,15 @@ impl ExtentNodeStore {
         let payload_slice = frame.payload.as_deref().unwrap_or(&[]);
         match stream.replicate_as_secondary_with_state(
             state,
-            extent_id,
-            epoch,
-            offset,
-            byte_pos,
-            offset_span,
-            timestamp_ms,
-            payload_slice,
+            SecondaryEntry {
+                extent_id,
+                expected_epoch: epoch,
+                offset,
+                byte_pos,
+                offset_span,
+                timestamp_ms,
+                payload: payload_slice,
+            },
         ) {
             Ok(SecondaryGate::Sealed) => None,
             Ok(SecondaryGate::Mismatch) => {
@@ -305,12 +308,14 @@ impl ExtentNodeStore {
                 if sequence.is_enabled() {
                     stream.record_producer_committed_with_state(
                         state,
-                        sequence,
-                        offset.0,
-                        offset_span,
-                        timestamp_ms,
-                        unix_now_ms(),
-                        self.producer_id_expiration_ms,
+                        ProducerRecordWrite {
+                            seq: sequence,
+                            base_offset: offset.0,
+                            offset_span,
+                            timestamp_ms,
+                            now_ms: unix_now_ms(),
+                            expiration_ms: self.producer_id_expiration_ms,
+                        },
                     );
                 }
                 self.metrics
@@ -498,12 +503,14 @@ impl ExtentNodeStore {
                     for (seq, off, span, ts) in seqs {
                         stream.record_producer_committed_with_state(
                             state,
-                            seq,
-                            off,
-                            span,
-                            ts,
-                            now_ms,
-                            self.producer_id_expiration_ms,
+                            ProducerRecordWrite {
+                                seq,
+                                base_offset: off,
+                                offset_span: span,
+                                timestamp_ms: ts,
+                                now_ms,
+                                expiration_ms: self.producer_id_expiration_ms,
+                            },
                         );
                     }
                 }
@@ -667,13 +674,15 @@ impl ExtentNodeStore {
         let raw_entries = frame.payload.as_deref().unwrap_or(&[]);
         match stream.replicate_raw_batch_as_secondary_with_state(
             state,
-            extent_id,
-            epoch,
-            start_offset,
-            start_byte_pos,
-            entry_count,
-            expected_offset_span,
-            raw_entries,
+            SecondaryRawBatch {
+                extent_id,
+                expected_epoch: epoch,
+                start_offset,
+                start_byte_pos,
+                entry_count,
+                expected_offset_span,
+                raw_entries,
+            },
         ) {
             Ok(SecondaryGate::Sealed) => None,
             Ok(SecondaryGate::Mismatch) => {
@@ -688,14 +697,16 @@ impl ExtentNodeStore {
                 if !sequences.is_empty() {
                     stream.record_producer_batch_committed_with_state(
                         state,
-                        sequences,
-                        start_offset.0,
-                        raw_entries,
-                        entry_count,
-                        TimestampType::CreateTime,
-                        0,
-                        unix_now_ms(),
-                        self.producer_id_expiration_ms,
+                        ProducerBatchCommit {
+                            sequences,
+                            base_offset: start_offset.0,
+                            raw_payload: raw_entries,
+                            entry_count,
+                            ts_type: TimestampType::CreateTime,
+                            log_append_ts: 0,
+                            now_ms: unix_now_ms(),
+                            expiration_ms: self.producer_id_expiration_ms,
+                        },
                     );
                 }
                 self.metrics

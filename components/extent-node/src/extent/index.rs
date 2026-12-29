@@ -38,6 +38,14 @@ pub(super) struct SparseExtentIndex {
     len: AtomicU32,
 }
 
+/// Single entry metadata fed into [`SparseExtentIndex::record_entry_batched`].
+#[derive(Clone, Copy)]
+pub(super) struct SparseIndexEntry {
+    pub(super) rel_offset: u32,
+    pub(super) byte_pos: u32,
+    pub(super) timestamp_ms: u64,
+}
+
 impl SparseExtentIndex {
     pub(super) fn new(extent_capacity: u32) -> Self {
         let slots = (extent_capacity as usize).div_ceil(INDEX_INTERVAL_BYTES as usize) + 1;
@@ -68,17 +76,19 @@ impl SparseExtentIndex {
     /// Defers both tail-span max timestamp flush and `len` `Release` publish until
     /// [`Self::commit_batch`] (or anchor advancement).
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn record_entry_batched(
         &self,
         len: &mut usize,
         last_bp: &mut u32,
         tail_max: &mut u64,
         tail_dirty: &mut bool,
-        rel_offset: u32,
-        byte_pos: u32,
-        timestamp_ms: u64,
+        entry: SparseIndexEntry,
     ) {
+        let SparseIndexEntry {
+            rel_offset,
+            byte_pos,
+            timestamp_ms,
+        } = entry;
         if *len == 0 || byte_pos.saturating_sub(*last_bp) >= INDEX_INTERVAL_BYTES {
             if *tail_dirty && *len > 0 {
                 self.entries[*len - 1].1.store(*tail_max, Ordering::Relaxed);
