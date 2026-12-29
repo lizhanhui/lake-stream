@@ -4,7 +4,7 @@ use common::errors::{InternalSnafu, StorageError};
 use common::types::{ExtentId, ExtentInfo, ExtentState, Offset, StreamId, TimestampLookupResult};
 
 use super::{ClusterClient, SmReplayPolicy, StreamRoute};
-use crate::LookupTimestampOutcome;
+use crate::{LookupTimestampOutcome, LookupTimestampRequest};
 
 impl ClusterClient {
     /// Delete a stream via StreamManager and remove its cached route.
@@ -261,45 +261,20 @@ impl ClusterClient {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn lookup_timestamp_on_en_with_reconnect(
         &self,
         addr: &str,
         stream_id: StreamId,
-        timestamp_ms: u64,
-        extent_id: Option<ExtentId>,
-        min_offset: u64,
-        max_offset: u64,
-        s3_key: Option<&str>,
+        req: LookupTimestampRequest<'_>,
     ) -> Result<LookupTimestampOutcome, StorageError> {
         let had_pooled = self.has_extent_node_client(addr).await;
         let en = self.get_extent_node_client(addr).await?;
-        match en
-            .lookup_timestamp(
-                stream_id,
-                timestamp_ms,
-                extent_id,
-                min_offset,
-                max_offset,
-                s3_key,
-            )
-            .await
-        {
+        match en.lookup_timestamp(stream_id, req).await {
             Ok(outcome) => Ok(outcome),
             Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
                 self.evict_extent_node_client_if(addr, &en).await;
                 let fresh = self.get_extent_node_client(addr).await?;
-                match fresh
-                    .lookup_timestamp(
-                        stream_id,
-                        timestamp_ms,
-                        extent_id,
-                        min_offset,
-                        max_offset,
-                        s3_key,
-                    )
-                    .await
-                {
+                match fresh.lookup_timestamp(stream_id, req).await {
                     Ok(outcome) => Ok(outcome),
                     Err(retry_err) => {
                         if matches!(retry_err, StorageError::Network { .. }) {
@@ -341,11 +316,13 @@ impl ClusterClient {
                 .lookup_timestamp_on_en_with_reconnect(
                     &route.primary_addr,
                     stream_id,
-                    timestamp_ms,
-                    None,
-                    0,
-                    0,
-                    None,
+                    LookupTimestampRequest {
+                        timestamp_ms,
+                        extent_id: None,
+                        min_offset: 0,
+                        max_offset: 0,
+                        s3_key: None,
+                    },
                 )
                 .await
             {
@@ -429,11 +406,13 @@ impl ClusterClient {
                     .lookup_timestamp_on_en_with_reconnect(
                         &addr,
                         stream_id,
-                        timestamp_ms,
-                        None,
-                        active_min_offset,
-                        0,
-                        None,
+                        LookupTimestampRequest {
+                            timestamp_ms,
+                            extent_id: None,
+                            min_offset: active_min_offset,
+                            max_offset: 0,
+                            s3_key: None,
+                        },
                     )
                     .await
                 {
@@ -489,11 +468,13 @@ impl ClusterClient {
                     .lookup_timestamp_on_en_with_reconnect(
                         addr,
                         stream_id,
-                        timestamp_ms,
-                        Some(ExtentId(extent_info.extent_id)),
-                        seek_res.trim_offset,
-                        extent_info.end_offset,
-                        cold_s3_key,
+                        LookupTimestampRequest {
+                            timestamp_ms,
+                            extent_id: Some(ExtentId(extent_info.extent_id)),
+                            min_offset: seek_res.trim_offset,
+                            max_offset: extent_info.end_offset,
+                            s3_key: cold_s3_key,
+                        },
                     )
                     .await
                 {

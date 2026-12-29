@@ -4,7 +4,10 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
+use client::{
+    ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, LookupTimestampOutcome,
+    LookupTimestampRequest, StreamClient,
+};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
 use common::types::{
     Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampLookupResult,
@@ -226,17 +229,19 @@ async fn s3_cold_timestamp_lookup_after_eviction_and_replica_replacement() {
     let direct_miss = direct_en2
         .lookup_timestamp(
             stream_id,
-            *ts_by_offset.last().unwrap() + 100_000,
-            Some(common::types::ExtentId(s3_ext.extent_id)),
-            0,
-            0,
-            s3_ext.s3_key.as_deref(),
+            LookupTimestampRequest {
+                timestamp_ms: *ts_by_offset.last().unwrap() + 100_000,
+                extent_id: Some(common::types::ExtentId(s3_ext.extent_id)),
+                min_offset: 0,
+                max_offset: 0,
+                s3_key: s3_ext.s3_key.as_deref(),
+            },
         )
         .await
         .unwrap();
     assert_eq!(
         direct_miss,
-        client::LookupTimestampOutcome::Resolved(TimestampLookupResult {
+        LookupTimestampOutcome::Resolved(TimestampLookupResult {
             offset: Offset(140),
             matched_timestamp_ms: None,
         })

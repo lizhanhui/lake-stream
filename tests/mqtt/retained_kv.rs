@@ -18,7 +18,7 @@ use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
-use protocol_mqtt::store::Qos2Stage;
+use protocol_mqtt::store::{Qos2InCommit, Qos2Stage};
 use protocol_mqtt::will::{WillStep, WorkState};
 use serial_test::serial;
 use tokio::net::TcpListener;
@@ -602,12 +602,14 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
                 "q2-recover-cli",
                 gen1,
                 rev1,
-                ep1,
-                101,
-                sid,
-                0,
-                Qos2Stage::Published,
-                Some(intent_resume),
+                Qos2InCommit {
+                    session_epoch: ep1,
+                    packet_id: 101,
+                    stream_id: sid,
+                    offset: 0,
+                    stage: Qos2Stage::Published,
+                    retain_intent: Some(intent_resume),
+                },
             )
             .await
             .unwrap()
@@ -724,12 +726,14 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
                 "q2-recover-cli",
                 gen2,
                 rev2,
-                ep2,
-                pid,
-                StreamId(0),
-                0,
-                Qos2Stage::Published,
-                Some(intent),
+                Qos2InCommit {
+                    session_epoch: ep2,
+                    packet_id: pid,
+                    stream_id: StreamId(0),
+                    offset: 0,
+                    stage: Qos2Stage::Published,
+                    retain_intent: Some(intent),
+                },
             )
             .await
             .unwrap();
@@ -804,12 +808,14 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
             "q2-recover-cli",
             gen2,
             rev2,
-            ep2,
-            104,
-            StreamId(0),
-            0,
-            Qos2Stage::Published,
-            Some(intent_pre_kv),
+            Qos2InCommit {
+                session_epoch: ep2,
+                packet_id: 104,
+                stream_id: StreamId(0),
+                offset: 0,
+                stage: Qos2Stage::Published,
+                retain_intent: Some(intent_pre_kv),
+            },
         )
         .await
         .unwrap();

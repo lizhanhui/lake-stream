@@ -31,6 +31,49 @@ pub(crate) use decisions::CloseDecision;
 pub(crate) use sessions::SocketId;
 pub use sessions::{DisconnectOutcome, LeaseAcquireOutcome, OrphanRecoveryOutcome, PendingClose};
 
+/// Parameters for acquiring or taking over an MQTT session lease.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionLeaseRequest<'a> {
+    pub client_id: &'a str,
+    pub broker_id: i32,
+    pub incarnation_id: u64,
+    pub conn_id: u64,
+    pub clean_start: bool,
+    pub session_expiry_secs: u32,
+    pub staged_will_id: Option<Uuid>,
+}
+
+/// Fenced batch of subscription, cursor, and filter-floor mutations for `SUBSCRIBE`.
+#[derive(Debug, Clone, Copy)]
+pub struct SubscribeBatch<'a> {
+    pub subs: &'a [(String, DurableSub)],
+    pub cursors: &'a [(StreamId, u64)],
+    pub filter_floors: &'a [(String, StreamId, u64)],
+    pub now_ms: u64,
+}
+
+/// Parameters for committing an inbound QoS 2 deduplication / retained-intent marker.
+#[derive(Debug, Clone, Copy)]
+pub struct Qos2InCommit {
+    pub session_epoch: u64,
+    pub packet_id: u16,
+    pub stream_id: StreamId,
+    pub offset: u64,
+    pub stage: Qos2Stage,
+    pub retain_intent: Option<RetainedIntent>,
+}
+
+/// Fenced update advancing a shared-subscription cursor (`$share/{group}/{filter}`).
+#[derive(Debug, Clone, Copy)]
+pub struct ShareCursorUpdate<'a> {
+    pub session_epoch: u64,
+    pub share_group: &'a str,
+    pub filter: &'a str,
+    pub stream_id: StreamId,
+    pub ack_offset: u64,
+    pub updated_at_ms: u64,
+}
+
 /// Maximum UTF-8 byte length for MQTT `client_id`.
 pub const MAX_CLIENT_ID_BYTES: usize = 255;
 /// Maximum UTF-8 byte length for MQTT topics and filters.
@@ -201,28 +244,16 @@ impl MqttStateStore {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn persist_subscribe_batch(
         &self,
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        subs: &[(String, DurableSub)],
-        cursors: &[(StreamId, u64)],
-        filter_floors: &[(String, StreamId, u64)],
-        now_ms: u64,
+        batch: &SubscribeBatch<'_>,
     ) -> Result<bool, BrokerError> {
         let ok = self
             .sessions
-            .persist_subscribe_batch(
-                client_id,
-                generation,
-                lease_rev,
-                subs,
-                cursors,
-                filter_floors,
-                now_ms,
-            )
+            .persist_subscribe_batch(client_id, generation, lease_rev, batch)
             .await?;
         if !ok && let Some(m) = &self.metrics {
             m.mqtt_session_epoch_mismatches_total
@@ -326,19 +357,21 @@ impl MqttStateStore {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_share_cursor(
         &self,
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        session_epoch: u64,
-        share_group: &str,
-        filter: &str,
-        stream_id: StreamId,
-        ack_offset: u64,
-        updated_at_ms: u64,
+        update: &ShareCursorUpdate<'_>,
     ) -> Result<bool, BrokerError> {
+        let ShareCursorUpdate {
+            session_epoch,
+            share_group,
+            filter,
+            stream_id,
+            ack_offset,
+            updated_at_ms,
+        } = *update;
         let kv_ok = match self.load_session(client_id).await? {
             Some(cur) => {
                 cur.connected
@@ -474,32 +507,16 @@ impl MqttStateStore {
         Ok(out)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn commit_qos2_in(
         &self,
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        session_epoch: u64,
-        packet_id: u16,
-        stream_id: StreamId,
-        offset: u64,
-        stage: Qos2Stage,
-        retain_intent: Option<RetainedIntent>,
+        commit: Qos2InCommit,
     ) -> Result<bool, BrokerError> {
         let ok = self
             .sessions
-            .commit_qos2_in(
-                client_id,
-                generation,
-                lease_rev,
-                session_epoch,
-                packet_id,
-                stream_id,
-                offset,
-                stage,
-                retain_intent,
-            )
+            .commit_qos2_in(client_id, generation, lease_rev, commit)
             .await?;
         if !ok && let Some(m) = &self.metrics {
             m.mqtt_session_epoch_mismatches_total

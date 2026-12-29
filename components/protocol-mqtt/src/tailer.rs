@@ -385,23 +385,39 @@ fn replay_batch(remaining: &Range<u64>, batch: Range<u64>) -> Option<Range<u64>>
     (!offsets.is_empty()).then_some(offsets)
 }
 
-/// Replay missed records on `stream_id` within `offsets` for a reconnecting Persistent
+/// Target stream range and subscription options for replaying missed records
+/// to a reconnecting Persistent Session.
+pub struct SessionReplayTarget<'a> {
+    pub client_id: &'a str,
+    pub stream_id: StreamId,
+    pub fallback_routing_topic: Option<&'a str>,
+    pub offsets: Range<u64>,
+    pub filter: &'a TopicFilter,
+    pub max_qos: QoS,
+    pub no_local: bool,
+    pub retain_as_published: bool,
+    pub sub_ids: &'a [u32],
+}
+
+/// Replay missed records on `target.stream_id` within `target.offsets` for a reconnecting Persistent
 /// Session, using zero-allocation [`peek_canonical_topic`] to skip non-matching `ATG` entries
 /// before decoding payloads.
-#[allow(clippy::too_many_arguments)]
 pub async fn replay_stream_for_session(
     ctx: &BrokerContext,
-    client_id: &str,
-    stream_id: StreamId,
-    fallback_routing_topic: Option<&str>,
-    offsets: Range<u64>,
-    filter: &TopicFilter,
-    max_qos: QoS,
-    no_local: bool,
-    retain_as_published: bool,
-    sub_ids: &[u32],
+    target: SessionReplayTarget<'_>,
     tx: &mpsc::Sender<SessionDelivery>,
 ) -> u64 {
+    let SessionReplayTarget {
+        client_id,
+        stream_id,
+        fallback_routing_topic,
+        offsets,
+        filter,
+        max_qos,
+        no_local,
+        retain_as_published,
+        sub_ids,
+    } = target;
     let mut cursor = offsets.start;
     let now_ms = unix_now_ms();
 

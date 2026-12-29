@@ -6,6 +6,7 @@ use common::types::{
 };
 
 use super::ClusterClient;
+use crate::ReadBounds;
 
 impl ClusterClient {
     /// Read up to `max_entries` entries starting at logical `offset` (floor-aligned),
@@ -346,20 +347,19 @@ impl ClusterClient {
             }
         };
 
+        let bounds = ReadBounds {
+            offset,
+            max_entries,
+            max_offset,
+            max_bytes,
+            s3_key: cold_s3_key,
+        };
+
         // Fast hedged path across the first two live replicas when enabled.
         if live_replicas.len() >= 2 && !self.hedge_delay.is_zero() {
             let (addr0, role0) = live_replicas[0].clone();
             let (addr1, role1) = live_replicas[1].clone();
-            let f0 = self.read_from_en_with_reconnect(
-                &addr0,
-                stream_id,
-                extent_id,
-                offset,
-                max_entries,
-                max_offset,
-                max_bytes,
-                cold_s3_key,
-            );
+            let f0 = self.read_from_en_with_reconnect(&addr0, stream_id, extent_id, bounds);
             tokio::pin!(f0);
 
             let fallback_start = tokio::select! {
@@ -373,16 +373,7 @@ impl ClusterClient {
                     1usize
                 }
                 _ = tokio::time::sleep(self.hedge_delay) => {
-                    let f1 = self.read_from_en_with_reconnect(
-                        &addr1,
-                        stream_id,
-                        extent_id,
-                        offset,
-                        max_entries,
-                        max_offset,
-                        max_bytes,
-                        cold_s3_key,
-                    );
+                    let f1 = self.read_from_en_with_reconnect(&addr1, stream_id, extent_id, bounds);
                     tokio::pin!(f1);
                     tokio::select! {
                         res0 = &mut f0 => {
@@ -422,16 +413,7 @@ impl ClusterClient {
 
             for (addr, role) in &live_replicas[fallback_start..] {
                 let res = self
-                    .read_from_en_with_reconnect(
-                        addr,
-                        stream_id,
-                        extent_id,
-                        offset,
-                        max_entries,
-                        max_offset,
-                        max_bytes,
-                        cold_s3_key,
-                    )
+                    .read_from_en_with_reconnect(addr, stream_id, extent_id, bounds)
                     .await;
                 let hwm_hint = res.as_ref().ok().map(|(_, h, _)| *h);
                 match classify(addr, *role, res) {
@@ -459,16 +441,7 @@ impl ClusterClient {
         // Single-replica or hedging-disabled sequential path.
         for (addr, role) in &live_replicas {
             let res = self
-                .read_from_en_with_reconnect(
-                    addr,
-                    stream_id,
-                    extent_id,
-                    offset,
-                    max_entries,
-                    max_offset,
-                    max_bytes,
-                    cold_s3_key,
-                )
+                .read_from_en_with_reconnect(addr, stream_id, extent_id, bounds)
                 .await;
             let hwm_hint = res.as_ref().ok().map(|(_, h, _)| *h);
             match classify(addr, *role, res) {

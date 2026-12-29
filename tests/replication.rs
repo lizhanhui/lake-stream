@@ -9,7 +9,10 @@ mod support;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
+use client::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, LookupTimestampOutcome,
+    LookupTimestampRequest, ReadBounds, StreamClient,
+};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, Offset, Opcode, StorageClass, StreamConfig, StreamId,
 };
@@ -647,11 +650,13 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
             .read_bounded(
                 StreamId(stream_id),
                 ExtentId(1),
-                Offset(250),
-                10,
-                510,
-                0,
-                None,
+                ReadBounds {
+                    offset: Offset(250),
+                    max_entries: 10,
+                    max_offset: 510,
+                    max_bytes: 0,
+                    s3_key: None,
+                },
             )
             .await
             .unwrap();
@@ -670,11 +675,13 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
             .read_bounded(
                 StreamId(stream_id),
                 ExtentId(1),
-                Offset(50_000),
-                10,
-                0,
-                1,
-                None,
+                ReadBounds {
+                    offset: Offset(50_000),
+                    max_entries: 10,
+                    max_offset: 0,
+                    max_bytes: 1,
+                    s3_key: None,
+                },
             )
             .await
             .unwrap();
@@ -689,23 +696,41 @@ async fn variable_stride_record_batch_and_create_time_rf2() {
     //    - Skipping [0..500) via min_offset=500: target_ts=2000 skips [500..510) (ts=1000)
     //      and lands on [510..100_510) (ts=3000)!
     let hit_start = client
-        .lookup_timestamp(StreamId(stream_id), 2000, None, 0, 0, None)
+        .lookup_timestamp(
+            StreamId(stream_id),
+            LookupTimestampRequest {
+                timestamp_ms: 2000,
+                extent_id: None,
+                min_offset: 0,
+                max_offset: 0,
+                s3_key: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
         hit_start,
-        client::LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
+        LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
             offset: Offset(0),
             matched_timestamp_ms: Some(5000),
         })
     );
     let hit_after = client
-        .lookup_timestamp(StreamId(stream_id), 2000, None, 500, 0, None)
+        .lookup_timestamp(
+            StreamId(stream_id),
+            LookupTimestampRequest {
+                timestamp_ms: 2000,
+                extent_id: None,
+                min_offset: 500,
+                max_offset: 0,
+                s3_key: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
         hit_after,
-        client::LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
+        LookupTimestampOutcome::Resolved(common::types::TimestampLookupResult {
             offset: Offset(510),
             matched_timestamp_ms: Some(3000),
         })

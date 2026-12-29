@@ -10,6 +10,7 @@ use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
+use protocol_mqtt::store::{Qos2InCommit, SessionLeaseRequest, ShareCursorUpdate, SubscribeBatch};
 use serial_test::serial;
 
 use crate::helpers::{RawKafkaClient, RawMqttClient, UnifiedTestCluster, encode_kafka_batch};
@@ -846,15 +847,15 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         .await
         .unwrap();
     store
-        .acquire_session_lease(
-            "m11-orphan",
-            dead_broker_id,
-            dead_inc,
-            1,
-            true,
-            60,
-            Some(id),
-        )
+        .acquire_session_lease(SessionLeaseRequest {
+            client_id: "m11-orphan",
+            broker_id: dead_broker_id,
+            incarnation_id: dead_inc,
+            conn_id: 1,
+            clean_start: true,
+            session_expiry_secs: 60,
+            staged_will_id: Some(id),
+        })
         .await
         .unwrap();
     store.arm_fail_orphan_recoveries(2);
@@ -891,15 +892,15 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
 
     // --- 2. MQTT-012 & MQTT-013: plain INSERT QoS 2 reserve + epoch fencing ---
     let lease1 = store
-        .acquire_session_lease(
-            "m12-client",
-            1,
-            b1.ctx.registry.local().incarnation_id,
-            1,
-            true,
-            3600,
-            None,
-        )
+        .acquire_session_lease(SessionLeaseRequest {
+            client_id: "m12-client",
+            broker_id: 1,
+            incarnation_id: b1.ctx.registry.local().incarnation_id,
+            conn_id: 1,
+            clean_start: true,
+            session_expiry_secs: 3600,
+            staged_will_id: None,
+        })
         .await
         .unwrap();
     let (gen1, rev1, ep1) = (
@@ -927,12 +928,14 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 "m12-client",
                 gen1,
                 rev1,
-                ep1,
-                7,
-                StreamId(42),
-                99,
-                Qos2Stage::Completed,
-                None,
+                Qos2InCommit {
+                    session_epoch: ep1,
+                    packet_id: 7,
+                    stream_id: StreamId(42),
+                    offset: 99,
+                    stage: Qos2Stage::Completed,
+                    retain_intent: None,
+                },
             )
             .await
             .unwrap()
@@ -963,12 +966,14 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 "m12-client",
                 gen1,
                 rev1,
-                ep1,
-                7,
-                StreamId(42),
-                99,
-                Qos2Stage::Completed,
-                None,
+                Qos2InCommit {
+                    session_epoch: ep1,
+                    packet_id: 7,
+                    stream_id: StreamId(42),
+                    offset: 99,
+                    stage: Qos2Stage::Completed,
+                    retain_intent: None,
+                },
             )
             .await
             .unwrap()
@@ -985,20 +990,22 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 "m12-client",
                 gen1,
                 rev1,
-                &[(
-                    "f/a".into(),
-                    DurableSub {
-                        max_qos: 1,
-                        no_local: false,
-                        retain_as_published: false,
-                        retain_handling: 0,
-                        sub_id: None,
-                        subscribed_at_ms: 1_000,
-                    }
-                )],
-                &[(StreamId(9), 10)],
-                &[("f/a".into(), StreamId(9), 10)],
-                1_000,
+                &SubscribeBatch {
+                    subs: &[(
+                        "f/a".into(),
+                        DurableSub {
+                            max_qos: 1,
+                            no_local: false,
+                            retain_as_published: false,
+                            retain_handling: 0,
+                            sub_id: None,
+                            subscribed_at_ms: 1_000,
+                        },
+                    )],
+                    cursors: &[(StreamId(9), 10)],
+                    filter_floors: &[("f/a".into(), StreamId(9), 10)],
+                    now_ms: 1_000,
+                },
             )
             .await
             .unwrap()
@@ -1010,10 +1017,12 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 "m12-client",
                 gen1,
                 rev1,
-                &[],
-                &[],
-                &[("f/a".into(), StreamId(9), 5)],
-                1_001,
+                &SubscribeBatch {
+                    subs: &[],
+                    cursors: &[],
+                    filter_floors: &[("f/a".into(), StreamId(9), 5)],
+                    now_ms: 1_001,
+                },
             )
             .await
             .unwrap()
@@ -1027,15 +1036,15 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     );
 
     let lease2 = store
-        .acquire_session_lease(
-            "m12-client",
-            2,
-            b2.ctx.registry.local().incarnation_id,
-            2,
-            false,
-            3600,
-            None,
-        )
+        .acquire_session_lease(SessionLeaseRequest {
+            client_id: "m12-client",
+            broker_id: 2,
+            incarnation_id: b2.ctx.registry.local().incarnation_id,
+            conn_id: 2,
+            clean_start: false,
+            session_expiry_secs: 3600,
+            staged_will_id: None,
+        })
         .await
         .unwrap();
     let (gen2, ep2) = (lease2.generation, lease2.session_epoch);
@@ -1064,20 +1073,22 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 "m12-client",
                 gen1,
                 rev1,
-                &[(
-                    "stale/sub".into(),
-                    DurableSub {
-                        max_qos: 1,
-                        no_local: false,
-                        retain_as_published: false,
-                        retain_handling: 0,
-                        sub_id: None,
-                        subscribed_at_ms: 2_001,
-                    }
-                )],
-                &[],
-                &[],
-                2_001,
+                &SubscribeBatch {
+                    subs: &[(
+                        "stale/sub".into(),
+                        DurableSub {
+                            max_qos: 1,
+                            no_local: false,
+                            retain_as_published: false,
+                            retain_handling: 0,
+                            sub_id: None,
+                            subscribed_at_ms: 2_001,
+                        },
+                    )],
+                    cursors: &[],
+                    filter_floors: &[],
+                    now_ms: 2_001,
+                },
             )
             .await
             .unwrap()
@@ -1130,12 +1141,14 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                 "m12-client",
                 gen1,
                 rev1,
-                ep1,
-                "g",
-                "f/#",
-                StreamId(9),
-                999,
-                2_001
+                &ShareCursorUpdate {
+                    session_epoch: ep1,
+                    share_group: "g",
+                    filter: "f/#",
+                    stream_id: StreamId(9),
+                    ack_offset: 999,
+                    updated_at_ms: 2_001,
+                },
             )
             .await
             .unwrap()
@@ -1361,7 +1374,15 @@ async fn takeover_after_owner_death_honors_original_deadline_before_recovery_swe
             .await
             .unwrap();
         store
-            .acquire_session_lease(client_id, owner, 1, 1, true, expiry, Some(id))
+            .acquire_session_lease(SessionLeaseRequest {
+                client_id,
+                broker_id: owner,
+                incarnation_id: 1,
+                conn_id: 1,
+                clean_start: true,
+                session_expiry_secs: expiry,
+                staged_will_id: Some(id),
+            })
             .await
             .unwrap();
         // Model a replacement committed three seconds before this reconnect.
@@ -1505,8 +1526,24 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
 
     let (a, b) = tokio::join!(stage(b1, b"one"), stage(b2, b"two"));
     let (one, two) = tokio::join!(
-        s1.acquire_session_lease(CLIENT, 1, inc1, 101, true, 60, Some(a)),
-        s2.acquire_session_lease(CLIENT, 2, inc2, 102, true, 60, Some(b)),
+        s1.acquire_session_lease(SessionLeaseRequest {
+            client_id: CLIENT,
+            broker_id: 1,
+            incarnation_id: inc1,
+            conn_id: 101,
+            clean_start: true,
+            session_expiry_secs: 60,
+            staged_will_id: Some(a),
+        }),
+        s2.acquire_session_lease(SessionLeaseRequest {
+            client_id: CLIENT,
+            broker_id: 2,
+            incarnation_id: inc2,
+            conn_id: 102,
+            clean_start: true,
+            session_expiry_secs: 60,
+            staged_will_id: Some(b),
+        }),
     );
     let winner = if one.unwrap().session_epoch > two.unwrap().session_epoch {
         a
@@ -1518,9 +1555,17 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
         !s2.abort_will(winner).await.unwrap(),
         "an ambiguous activation is not an abort"
     );
-    s1.acquire_session_lease(CLIENT, 1, inc1, 103, true, 60, None)
-        .await
-        .unwrap();
+    s1.acquire_session_lease(SessionLeaseRequest {
+        client_id: CLIENT,
+        broker_id: 1,
+        incarnation_id: inc1,
+        conn_id: 103,
+        clean_start: true,
+        session_expiry_secs: 60,
+        staged_will_id: None,
+    })
+    .await
+    .unwrap();
     let c1 = b1.mqtt.will_coordinator();
     let c2 = b2.mqtt.will_coordinator();
     let _ = tokio::join!(

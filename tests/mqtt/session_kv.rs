@@ -13,7 +13,9 @@ use bytes::Bytes;
 use common::types::StreamId;
 use protocol_mqtt::codec::{AckPacket, ConnectPacket, Packet, ProtocolVersion, QoS};
 use protocol_mqtt::session_store::{gen_row_range, root_key};
-use protocol_mqtt::store::{DurableSub, InflightOut, InflightStep};
+use protocol_mqtt::store::{
+    DurableSub, InflightOut, InflightStep, SessionLeaseRequest, ShareCursorUpdate, SubscribeBatch,
+};
 use serial_test::serial;
 use uuid::Uuid;
 
@@ -72,10 +74,12 @@ async fn clean_start_o1_cutover_and_bounded_background_purge_drains_large_genera
                 client_id,
                 gen1,
                 lease1.root_revision,
-                &subs,
-                &[(StreamId(1), 10), (StreamId(2), 20)],
-                &[],
-                1_000,
+                &SubscribeBatch {
+                    subs: &subs,
+                    cursors: &[(StreamId(1), 10), (StreamId(2), 20)],
+                    filter_floors: &[],
+                    now_ms: 1_000,
+                },
             )
             .await
             .unwrap()
@@ -303,7 +307,15 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
             .unwrap()
     );
     let late_activation = store
-        .acquire_session_lease(client_id, 1, inc1, 1, true, 60, Some(will_id))
+        .acquire_session_lease(SessionLeaseRequest {
+            client_id,
+            broker_id: 1,
+            incarnation_id: inc1,
+            conn_id: 1,
+            clean_start: true,
+            session_expiry_secs: 60,
+            staged_will_id: Some(will_id),
+        })
         .await;
     assert!(
         late_activation.is_err(),
@@ -315,7 +327,15 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
     //    - Stale revision or superseded takeover is rejected and leaves cursor untouched!
     let sc_client = "m6a-share-fence";
     let lease = store
-        .acquire_session_lease(sc_client, 1, inc1, 10, true, 60, None)
+        .acquire_session_lease(SessionLeaseRequest {
+            client_id: sc_client,
+            broker_id: 1,
+            incarnation_id: inc1,
+            conn_id: 10,
+            clean_start: true,
+            session_expiry_secs: 60,
+            staged_will_id: None,
+        })
         .await
         .unwrap();
     assert!(
@@ -324,12 +344,14 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
                 sc_client,
                 lease.generation,
                 lease.root_revision,
-                lease.session_epoch,
-                "grp",
-                "sensors/#",
-                StreamId(5),
-                100,
-                now,
+                &ShareCursorUpdate {
+                    session_epoch: lease.session_epoch,
+                    share_group: "grp",
+                    filter: "sensors/#",
+                    stream_id: StreamId(5),
+                    ack_offset: 100,
+                    updated_at_ms: now,
+                },
             )
             .await
             .unwrap()
@@ -348,12 +370,14 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
                 sc_client,
                 lease.generation,
                 lease.root_revision,
-                lease.session_epoch,
-                "grp",
-                "sensors/#",
-                StreamId(5),
-                50,
-                now + 1,
+                &ShareCursorUpdate {
+                    session_epoch: lease.session_epoch,
+                    share_group: "grp",
+                    filter: "sensors/#",
+                    stream_id: StreamId(5),
+                    ack_offset: 50,
+                    updated_at_ms: now + 1,
+                },
             )
             .await
             .unwrap()
@@ -372,19 +396,29 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
                 sc_client,
                 lease.generation,
                 lease.root_revision.saturating_sub(1),
-                lease.session_epoch,
-                "grp",
-                "sensors/#",
-                StreamId(5),
-                200,
-                now + 2,
+                &ShareCursorUpdate {
+                    session_epoch: lease.session_epoch,
+                    share_group: "grp",
+                    filter: "sensors/#",
+                    stream_id: StreamId(5),
+                    ack_offset: 200,
+                    updated_at_ms: now + 2,
+                },
             )
             .await
             .unwrap()
     );
     // Takeover invalidates old lease -> old lease rejected by KV fence!
     let lease2 = store
-        .acquire_session_lease(sc_client, 1, inc1, 11, false, 60, None)
+        .acquire_session_lease(SessionLeaseRequest {
+            client_id: sc_client,
+            broker_id: 1,
+            incarnation_id: inc1,
+            conn_id: 11,
+            clean_start: false,
+            session_expiry_secs: 60,
+            staged_will_id: None,
+        })
         .await
         .unwrap();
     assert!(lease2.root_revision > lease.root_revision);
@@ -394,12 +428,14 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
                 sc_client,
                 lease.generation,
                 lease.root_revision,
-                lease.session_epoch,
-                "grp",
-                "sensors/#",
-                StreamId(5),
-                300,
-                now + 3,
+                &ShareCursorUpdate {
+                    session_epoch: lease.session_epoch,
+                    share_group: "grp",
+                    filter: "sensors/#",
+                    stream_id: StreamId(5),
+                    ack_offset: 300,
+                    updated_at_ms: now + 3,
+                },
             )
             .await
             .unwrap()
