@@ -392,22 +392,37 @@ fn generate_incarnation_id() -> u64 {
     if mixed == 0 { 1 } else { mixed }
 }
 
+/// Configuration for spawning [`StreamManagerClient`].
+#[derive(Debug, Clone)]
+pub struct StreamManagerClientConfig {
+    pub node_id: String,
+    pub advertise_addr: String,
+    pub availability_zone: String,
+    pub placement_group: String,
+    pub stream_manager_addrs: Vec<String>,
+    pub heartbeat_interval_ms: u32,
+    pub rpc_connect_timeout: Duration,
+    pub rpc_request_timeout: Duration,
+}
+
 impl StreamManagerClient {
     /// Spawn background heartbeat, extent lifecycle, and progress tasks sharing
     /// one multiplexed [`StreamManagerSession`] TCP connection.
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         store: Arc<ExtentNodeStore>,
-        node_id: String,
-        advertise_addr: String,
-        availability_zone: String,
-        placement_group: String,
-        stream_manager_addrs: Vec<String>,
-        heartbeat_interval_ms: u32,
-        rpc_connect_timeout: Duration,
-        rpc_request_timeout: Duration,
+        config: StreamManagerClientConfig,
         update_rx: mpsc::Receiver<ExtentUpdate>,
     ) -> Self {
+        let StreamManagerClientConfig {
+            node_id,
+            advertise_addr,
+            availability_zone,
+            placement_group,
+            stream_manager_addrs,
+            heartbeat_interval_ms,
+            rpc_connect_timeout,
+            rpc_request_timeout,
+        } = config;
         let (hb_shutdown_tx, hb_shutdown_rx) = oneshot::channel::<()>();
         let (upd_shutdown_tx, upd_shutdown_rx) = oneshot::channel::<()>();
         let (prog_shutdown_tx, prog_shutdown_rx) = oneshot::channel::<()>();

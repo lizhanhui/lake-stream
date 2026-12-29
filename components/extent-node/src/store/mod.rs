@@ -24,13 +24,16 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
+use bytes::Bytes;
 use common::config::{
     DEFAULT_BACKPRESSURE_FAILOVER_GRACE_SECS, DEFAULT_FLUSH_INTERVAL_SECS,
     DEFAULT_FLUSHED_CACHE_TTL_SECS, DEFAULT_IDLE_SHRINK_THRESHOLD_SECS,
     DEFAULT_PRODUCER_ID_EXPIRATION_MS, DEFAULT_S3_FAILOVER_ERROR_THRESHOLD,
 };
 use common::hasher::IdentityBuildHasher;
-use common::types::{Epoch, ErrorCode, ExtentId, ExtentPolicy, ExtentState, Opcode, StreamId};
+use common::types::{
+    EntrySequence, Epoch, ErrorCode, ExtentId, ExtentPolicy, ExtentState, Opcode, StreamId,
+};
 use log::warn;
 use rpc::frame::{Frame, VariableHeader};
 use server::handler::RequestHandler;
@@ -258,6 +261,19 @@ impl journal::CompletionSink for ExtentNodeJournalSink {
             store.on_journal_reclaim_needed(extents);
         }
     }
+}
+
+/// Contiguous slice of already-framed 16-byte arena entries to split into journal records.
+#[derive(Clone, Copy)]
+pub(crate) struct JournalAppendSlice<'a> {
+    pub(crate) stream_id: StreamId,
+    pub(crate) epoch: Epoch,
+    pub(crate) extent_id: ExtentId,
+    pub(crate) base_offset: u64,
+    pub(crate) base_byte_pos: u64,
+    pub(crate) raw_arena_slice: &'a Bytes,
+    pub(crate) entry_count: u32,
+    pub(crate) sequences: &'a [EntrySequence],
 }
 
 impl ExtentNodeStore {
@@ -687,19 +703,21 @@ impl ExtentNodeStore {
     /// Split a contiguous slice of already-framed 16-byte arena entries into one or
     /// more `JournalRecord::AppendEntries` records, each guaranteed to fit within
     /// `journal.max_record_encoded_bytes()`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_chunked_journal_append_records(
         &self,
         out: &mut Vec<JournalRecord>,
-        stream_id: StreamId,
-        epoch: Epoch,
-        extent_id: ExtentId,
-        base_offset: u64,
-        base_byte_pos: u64,
-        raw_arena_slice: &bytes::Bytes,
-        entry_count: u32,
-        sequences: &[common::types::EntrySequence],
+        slice: JournalAppendSlice<'_>,
     ) -> Result<(), (ErrorCode, String)> {
+        let JournalAppendSlice {
+            stream_id,
+            epoch,
+            extent_id,
+            base_offset,
+            base_byte_pos,
+            raw_arena_slice,
+            entry_count,
+            sequences,
+        } = slice;
         let mut offset = base_offset;
         self.visit_journal_chunks(
             raw_arena_slice,

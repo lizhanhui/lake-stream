@@ -8,6 +8,16 @@ use super::{ExtentNodeStore, StreamOps};
 use crate::s3_flusher::FlushRequest;
 use crate::stream::{Stream, StreamWriterState};
 
+/// Parameters for executing Phase 2 `SealExtentNodeCommit` on a stream.
+#[derive(Clone, Copy)]
+pub(super) struct SealCommitCmd {
+    pub(super) request_id: u32,
+    pub(super) extent_id: ExtentId,
+    pub(super) epoch: Epoch,
+    pub(super) start_offset: u64,
+    pub(super) end_offset: u64,
+}
+
 impl ExtentNodeStore {
     /// Handle REPORT_EXTENTS: SM queries this EN for all extents it holds for a stream.
     pub(crate) fn handle_report_extents(&self, frame: Frame) -> Frame {
@@ -735,11 +745,13 @@ impl ExtentNodeStore {
                 self.execute_seal_commit_on_stream(
                     &stream,
                     state,
-                    request_id,
-                    extent_id,
-                    epoch,
-                    start_offset,
-                    end_offset,
+                    SealCommitCmd {
+                        request_id,
+                        extent_id,
+                        epoch,
+                        start_offset,
+                        end_offset,
+                    },
                 )
             },
             |reply| StreamOps::SealCommit {
@@ -764,17 +776,19 @@ impl ExtentNodeStore {
 
     /// Execute Phase 2 `SealExtentNodeCommit` with exclusive single-writer
     /// ownership of `stream`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn execute_seal_commit_on_stream(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
-        request_id: u32,
-        extent_id: ExtentId,
-        epoch: Epoch,
-        start_offset: u64,
-        end_offset: u64,
+        cmd: SealCommitCmd,
     ) -> Frame {
+        let SealCommitCmd {
+            request_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+        } = cmd;
         let stream_id = stream.id;
         stream.mark_epoch_sealed(epoch);
         stream.clear_deferred_successor_with_state(state);

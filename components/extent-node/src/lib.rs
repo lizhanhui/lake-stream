@@ -34,7 +34,7 @@ use crate::metrics::{
 use crate::s3::S3Client;
 use crate::s3_flusher::FlushRequest;
 use crate::store::{ExtentNodeStore, ExtentUpdate};
-use crate::stream_manager_client::StreamManagerClient;
+use crate::stream_manager_client::{StreamManagerClient, StreamManagerClientConfig};
 use server::RequestHandler;
 
 const MAX_HEALS_PER_TICK: usize = 4;
@@ -346,14 +346,16 @@ impl ExtentNode {
         // Manages two connections: heartbeat (dedicated) and extent updates (dedicated).
         let stream_manager_client = StreamManagerClient::spawn(
             Arc::clone(&store),
-            node_id.clone(),
-            advertise_addr,
-            config.availability_zone.clone(),
-            config.placement_group.clone(),
-            config.stream_manager_addrs.clone(),
-            config.heartbeat_interval_ms,
-            Duration::from_millis(config.connect_timeout_ms),
-            Duration::from_millis(config.request_timeout_ms),
+            StreamManagerClientConfig {
+                node_id: node_id.clone(),
+                advertise_addr,
+                availability_zone: config.availability_zone.clone(),
+                placement_group: config.placement_group.clone(),
+                stream_manager_addrs: config.stream_manager_addrs.clone(),
+                heartbeat_interval_ms: config.heartbeat_interval_ms,
+                rpc_connect_timeout: Duration::from_millis(config.connect_timeout_ms),
+                rpc_request_timeout: Duration::from_millis(config.request_timeout_ms),
+            },
             update_rx,
         );
 

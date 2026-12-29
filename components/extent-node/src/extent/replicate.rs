@@ -7,6 +7,7 @@ use common::errors::{
 use common::types::Offset;
 use smallvec::SmallVec;
 
+use super::index::SparseIndexEntry;
 use super::{
     AppendResult, ENTRY_HEADER_SIZE, ExtentWriter, INDEX_INTERVAL_BYTES, LIMIT_OPEN,
     decode_entry_header, encode_entry_header,
@@ -115,9 +116,11 @@ impl ExtentWriter {
             &mut self.idx_last_bp,
             &mut self.idx_tail_max,
             &mut tail_dirty,
-            rel_offset_u64 as u32,
-            byte_pos as u32,
-            timestamp_ms,
+            SparseIndexEntry {
+                rel_offset: rel_offset_u64 as u32,
+                byte_pos: byte_pos as u32,
+                timestamp_ms,
+            },
         );
         self.reader
             .index
@@ -242,9 +245,11 @@ impl ExtentWriter {
                 &mut idx_last_bp,
                 &mut idx_tail_max,
                 &mut tail_dirty,
-                (offset.0 - start_offset) as u32,
-                byte_pos as u32,
-                timestamp_ms,
+                SparseIndexEntry {
+                    rel_offset: (offset.0 - start_offset) as u32,
+                    byte_pos: byte_pos as u32,
+                    timestamp_ms,
+                },
             );
             total_span = total_span.saturating_add(offset_span);
             total_payload_bytes += payload_len as u64;

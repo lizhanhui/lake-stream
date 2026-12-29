@@ -140,6 +140,30 @@ impl CachedFooterIndex {
 type FooterCacheKey = (StreamId, ExtentId, Arc<str>);
 type ChunkCacheKey = (StreamId, ExtentId, Arc<str>, u32);
 
+/// Bounded offset and size parameters for cold S3 extent reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct S3ReadRange {
+    pub offset: u64,
+    pub max_entries: u32,
+    pub max_offset: u64,
+    pub max_bytes: usize,
+}
+
+/// Bounded offset window and target timestamp for cold S3 timestamp lookups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct S3TimestampQuery {
+    pub min_offset: u64,
+    pub max_offset: u64,
+    pub target_ts: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct S3ExtentRef<'a> {
+    pub(super) key: &'a Arc<str>,
+    pub(super) stream_id: StreamId,
+    pub(super) extent_id: ExtentId,
+}
+
 /// Aggregated resource snapshot for [`S3ReadCache`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct S3ReadCacheStats {
@@ -332,33 +356,31 @@ impl S3ReadCache {
             namespace,
             stream_id,
             meta,
-            offset,
-            max_entries,
-            meta.end_offset,
-            self.max_read_wire_bytes,
+            S3ReadRange {
+                offset,
+                max_entries,
+                max_offset: meta.end_offset,
+                max_bytes: self.max_read_wire_bytes,
+            },
         )
         .await
     }
 
     /// Bounded variant of [`Self::read_extent`] respecting explicit `max_offset` and `max_bytes`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn read_extent_bounded<F: RangeFetcher>(
         &self,
         fetcher: &F,
         namespace: &str,
         stream_id: StreamId,
         meta: EvictedExtentMeta,
-        offset: u64,
-        max_entries: u32,
-        max_offset: u64,
-        max_bytes: usize,
+        range: S3ReadRange,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        let eff_max = if max_offset > 0 {
-            max_offset.min(meta.end_offset)
+        let eff_max = if range.max_offset > 0 {
+            range.max_offset.min(meta.end_offset)
         } else {
             meta.end_offset
         };
-        if max_entries == 0 || offset < meta.start_offset || offset >= eff_max {
+        if range.max_entries == 0 || range.offset < meta.start_offset || range.offset >= eff_max {
             return Ok(Vec::new());
         }
 
@@ -368,10 +390,10 @@ impl S3ReadCache {
             &key,
             stream_id,
             meta.extent_id,
-            offset,
-            max_entries,
-            eff_max,
-            max_bytes,
+            S3ReadRange {
+                max_offset: eff_max,
+                ..range
+            },
         )
         .await
     }

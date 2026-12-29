@@ -12,7 +12,9 @@ use crate::s3_codec::{
     S3_EXTENT_FOOTER_SIZE, S3_EXTENT_VERSION, S3ExtentFooter, encode_block_into, encode_extent,
     s3_key,
 };
-use crate::s3_reader::{S3ReadCache, S3TimestampLookup, TAIL_FOOTER_PREFETCH_BYTES};
+use crate::s3_reader::{
+    S3ReadCache, S3TimestampLookup, S3TimestampQuery, TAIL_FOOTER_PREFETCH_BYTES,
+};
 use crate::stream::EvictedExtentMeta;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -87,7 +89,17 @@ async fn small_extent_cold_lookup_timestamp_completes_in_one_s3_call() {
 
     // Lookup in the middle of the extent: 1 suffix GET, 0 range GETs!
     let res = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(14), ExtentId(4), 0, 0, 50_420)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(14),
+            ExtentId(4),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 50_420,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -188,7 +200,17 @@ async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
 
     // Trigger footer load via zero-data-block timestamp shortcut so ONLY footer+index calls occur.
     let hit0 = cache
-        .lookup_timestamp_by_key(&fetcher, &key, StreamId(12), ExtentId(5), 0, 0, 1)
+        .lookup_timestamp_by_key(
+            &fetcher,
+            &key,
+            StreamId(12),
+            ExtentId(5),
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 1,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -222,9 +244,11 @@ async fn oversized_index_fallback_fetches_exact_missing_index_prefix() {
             &key,
             StreamId(12),
             ExtentId(5),
-            0,
-            0,
-            5_000 + 123 * 5,
+            S3TimestampQuery {
+                min_offset: 0,
+                max_offset: 0,
+                target_ts: 5_000 + 123 * 5,
+            },
         )
         .await
         .unwrap();
@@ -343,9 +367,11 @@ async fn concurrent_cold_readers_on_small_extent_issue_zero_range_gets() {
                             &k,
                             StreamId(22),
                             ExtentId(2),
-                            0,
-                            0,
-                            100_000 + 75 * 10,
+                            S3TimestampQuery {
+                                min_offset: 0,
+                                max_offset: 0,
+                                target_ts: 100_000 + 75 * 10,
+                            },
                         )
                         .await
                         .unwrap();

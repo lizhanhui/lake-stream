@@ -6,12 +6,12 @@ use rpc::frame::{Frame, VariableHeader};
 use smallvec::SmallVec;
 use tokio::sync::mpsc::Sender;
 
-use super::AppendOutcome;
+use super::{AppendOutcome, SingleAppendReq};
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{ProducerBatchOverlay, SequenceCheck, unix_now_ms};
-use crate::store::{AppendJob, ExtentNodeStore, StreamJob};
-use crate::stream::{OwnedLeaderGuard, SealOutcome, SealReason};
+use crate::store::{AppendJob, ExtentNodeStore, JournalAppendSlice, StreamJob};
+use crate::stream::{OwnedLeaderGuard, ProducerRecordWrite, SealOutcome, SealReason};
 
 impl ExtentNodeStore {
     /// Optimized batch append: all frames share the same stream_id/epoch.
@@ -487,12 +487,14 @@ impl ExtentNodeStore {
                                     stream.record_producer_speculative_with_overlay(
                                         state,
                                         &mut overlay,
-                                        sequence,
-                                        result.offset.0,
-                                        result.offset_span,
-                                        result.timestamp_ms,
-                                        now_ms,
-                                        self.producer_id_expiration_ms,
+                                        ProducerRecordWrite {
+                                            seq: sequence,
+                                            base_offset: result.offset.0,
+                                            offset_span: result.offset_span,
+                                            timestamp_ms: result.timestamp_ms,
+                                            now_ms,
+                                            expiration_ms: self.producer_id_expiration_ms,
+                                        },
                                     );
                                 }
                                 batch_total_span += result.offset_span;
@@ -584,14 +586,16 @@ impl ExtentNodeStore {
                             let raw_slice = batch_arena_slice.clone().unwrap_or_default();
                             self.push_chunked_journal_append_records(
                                 &mut j_recs,
-                                stream_id,
-                                epoch,
-                                batch_extent_id,
-                                entries[0].offset.0,
-                                entries[0].byte_pos,
-                                &raw_slice,
-                                entries.len() as u32,
-                                &j_seqs,
+                                JournalAppendSlice {
+                                    stream_id,
+                                    epoch,
+                                    extent_id: batch_extent_id,
+                                    base_offset: entries[0].offset.0,
+                                    base_byte_pos: entries[0].byte_pos,
+                                    raw_arena_slice: &raw_slice,
+                                    entry_count: entries.len() as u32,
+                                    sequences: &j_seqs,
+                                },
                             )
                             .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
                         } else {
@@ -623,12 +627,14 @@ impl ExtentNodeStore {
                             if entry.sequence.is_enabled() {
                                 stream.record_producer_committed_with_state(
                                     state,
-                                    entry.sequence,
-                                    entry.offset.0,
-                                    entry.offset_span,
-                                    entry.timestamp_ms,
-                                    now_ms,
-                                    self.producer_id_expiration_ms,
+                                    ProducerRecordWrite {
+                                        seq: entry.sequence,
+                                        base_offset: entry.offset.0,
+                                        offset_span: entry.offset_span,
+                                        timestamp_ms: entry.timestamp_ms,
+                                        now_ms,
+                                        expiration_ms: self.producer_id_expiration_ms,
+                                    },
                                 );
                             }
                         }
@@ -1002,15 +1008,17 @@ impl ExtentNodeStore {
                         let (resp, outcome) = self.do_append_and_respond(
                             &stream,
                             state,
-                            ff.request_id,
-                            stream_id,
-                            epoch,
-                            ff.offset_span,
-                            ff.timestamp_ms,
-                            ff.sequence,
-                            ff.payload.clone(),
-                            response_tx.cloned(),
-                            received_at,
+                            SingleAppendReq {
+                                request_id: ff.request_id,
+                                stream_id,
+                                epoch,
+                                offset_span: ff.offset_span,
+                                req_timestamp_ms: ff.timestamp_ms,
+                                sequence: ff.sequence,
+                                payload: Some(&ff.payload),
+                                response_tx,
+                                received_at,
+                            },
                         );
                         if let Some(frame) = resp {
                             responses.push(frame);

@@ -4,6 +4,7 @@ use rpc::frame::{Frame, VariableHeader};
 
 use super::ExtentNodeStore;
 use crate::extent::ENTRY_HEADER_SIZE;
+use crate::s3_reader::{S3ReadRange, S3TimestampQuery};
 use crate::stream::PrimaryTimestampLookup;
 
 /// Cap `ReadResp` bulk payload to 32 MiB (safely below `MAX_FRAME_BODY_LEN = 64 MiB`)
@@ -226,10 +227,12 @@ impl ExtentNodeStore {
                     key,
                     stream_id,
                     extent_id,
-                    offset.0,
-                    max_entries,
-                    max_offset,
-                    effective_max_bytes,
+                    S3ReadRange {
+                        offset: offset.0,
+                        max_entries,
+                        max_offset,
+                        max_bytes: effective_max_bytes,
+                    },
                 )
                 .await
         } else if let Some(meta) = evicted_meta
@@ -241,10 +244,12 @@ impl ExtentNodeStore {
                     s3_client.namespace(),
                     stream_id,
                     meta,
-                    offset.0,
-                    max_entries,
-                    max_offset,
-                    effective_max_bytes,
+                    S3ReadRange {
+                        offset: offset.0,
+                        max_entries,
+                        max_offset,
+                        max_bytes: effective_max_bytes,
+                    },
                 )
                 .await
         } else if !stream_found {
@@ -568,9 +573,11 @@ impl ExtentNodeStore {
                             key,
                             stream_id,
                             eid,
-                            min_offset,
-                            max_offset,
-                            timestamp_ms,
+                            S3TimestampQuery {
+                                min_offset,
+                                max_offset,
+                                target_ts: timestamp_ms,
+                            },
                         )
                         .await
                 } else if let Some(meta) = evicted_meta
@@ -582,9 +589,11 @@ impl ExtentNodeStore {
                             s3_client.namespace(),
                             stream_id,
                             meta,
-                            min_offset,
-                            max_offset,
-                            timestamp_ms,
+                            S3TimestampQuery {
+                                min_offset,
+                                max_offset,
+                                target_ts: timestamp_ms,
+                            },
                         )
                         .await
                 } else if !stream_found {

@@ -13,13 +13,29 @@ use quanta::Instant;
 use rpc::frame::{Frame, VariableHeader};
 use tokio::sync::mpsc::Sender;
 
-use super::{AppendJob, ExtentNodeStore, StreamJob};
+use self::raw_batch::RawBatchAppendReq;
+use super::{AppendJob, ExtentNodeStore, PrimaryWriteReplica, StreamJob};
 use crate::ack_queue::PendingAck;
 use crate::metrics::EnLatencyPhase;
 use crate::producer_state::{SequenceCheck, unix_now_ms};
 use crate::stream::{
-    OwnedLeaderGuard, SealOutcome, SealReason, Stream, StreamWriterState, jittered_threshold,
+    OwnedLeaderGuard, ProducerRecordWrite, SealOutcome, SealReason, Stream, StreamWriterState,
+    jittered_threshold,
 };
+
+/// Parameters for a single-entry primary append executed under exclusive ownership.
+#[derive(Clone, Copy)]
+pub(super) struct SingleAppendReq<'a> {
+    pub(super) request_id: u32,
+    pub(super) stream_id: StreamId,
+    pub(super) epoch: Epoch,
+    pub(super) offset_span: u32,
+    pub(super) req_timestamp_ms: u64,
+    pub(super) sequence: EntrySequence,
+    pub(super) payload: Option<&'a Bytes>,
+    pub(super) response_tx: Option<&'a Sender<Frame>>,
+    pub(super) received_at: Option<Instant>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AppendOutcome {
@@ -308,14 +324,16 @@ impl ExtentNodeStore {
                                 stream,
                                 state,
                                 replica,
-                                request_id,
-                                stream_id,
-                                epoch,
-                                batch_entry_count,
-                                &batch_sequences,
-                                payload.clone(),
-                                response_tx.cloned(),
-                                received_at,
+                                RawBatchAppendReq {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    entry_count: batch_entry_count,
+                                    sequences: &batch_sequences,
+                                    raw_payload: payload.clone(),
+                                    response_tx: response_tx.cloned(),
+                                    received_at,
+                                },
                             )
                         });
                         let full = outcome == AppendOutcome::ExtentFull;
@@ -326,15 +344,17 @@ impl ExtentNodeStore {
                                 stream,
                                 state,
                                 replica,
-                                request_id,
-                                stream_id,
-                                epoch,
-                                single_offset_span,
-                                single_timestamp_ms,
-                                single_sequence,
-                                frame.payload.as_ref(),
-                                response_tx,
-                                received_at,
+                                SingleAppendReq {
+                                    request_id,
+                                    stream_id,
+                                    epoch,
+                                    offset_span: single_offset_span,
+                                    req_timestamp_ms: single_timestamp_ms,
+                                    sequence: single_sequence,
+                                    payload: frame.payload.as_ref(),
+                                    response_tx,
+                                    received_at,
+                                },
                             )
                         });
                         let full = outcome == AppendOutcome::ExtentFull;
@@ -508,28 +528,32 @@ impl ExtentNodeStore {
                     self.do_append_raw_batch_and_respond(
                         &stream,
                         state,
-                        request_id,
-                        stream_id,
-                        epoch,
-                        batch_entry_count,
-                        &batch_sequences,
-                        payload.clone(),
-                        response_tx.cloned(),
-                        received_at,
+                        RawBatchAppendReq {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            entry_count: batch_entry_count,
+                            sequences: &batch_sequences,
+                            raw_payload: payload.clone(),
+                            response_tx: response_tx.cloned(),
+                            received_at,
+                        },
                     )
                 } else {
                     self.do_append_and_respond(
                         &stream,
                         state,
-                        request_id,
-                        stream_id,
-                        epoch,
-                        single_offset_span,
-                        single_timestamp_ms,
-                        single_sequence,
-                        payload.clone(),
-                        response_tx.cloned(),
-                        received_at,
+                        SingleAppendReq {
+                            request_id,
+                            stream_id,
+                            epoch,
+                            offset_span: single_offset_span,
+                            req_timestamp_ms: single_timestamp_ms,
+                            sequence: single_sequence,
+                            payload: Some(&payload),
+                            response_tx,
+                            received_at,
+                        },
                     )
                 };
                 if retry_outcome == AppendOutcome::ExtentFull {
@@ -580,91 +604,74 @@ impl ExtentNodeStore {
 
     /// Perform a single append via the stream's active extent under exclusive
     /// single-writer ownership.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn do_append_and_respond(
         &self,
         stream: &Stream,
         state: &mut StreamWriterState,
-        request_id: u32,
-        stream_id: StreamId,
-        epoch: Epoch,
-        offset_span: u32,
-        req_timestamp_ms: u64,
-        sequence: EntrySequence,
-        payload: Bytes,
-        response_tx: Option<Sender<Frame>>,
-        received_at: Option<Instant>,
+        req: SingleAppendReq<'_>,
     ) -> (Option<Frame>, AppendOutcome) {
         let view = stream.view();
-        if view.is_epoch_sealed(epoch) {
+        if view.is_epoch_sealed(req.epoch) {
             let extent_id = view
-                .last_immutable_extent_at_epoch(epoch)
+                .last_immutable_extent_at_epoch(req.epoch)
                 .map(|(id, _, _, _, _)| id)
                 .unwrap_or(ExtentId(0));
             let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
+                req.request_id,
+                req.stream_id,
+                req.epoch,
                 extent_id,
                 ErrorCode::EpochSealed,
                 "epoch is sealed",
             );
-            if let Some(tx) = response_tx {
+            if let Some(tx) = req.response_tx {
                 let _ = tx.try_send(err);
                 return (None, AppendOutcome::Completed);
             }
             return (Some(err), AppendOutcome::Completed);
         }
-        let Some(replica) = view.primary_replica_at(epoch).map(|r| r.write_replica()) else {
+        let Some(replica) = view
+            .primary_replica_at(req.epoch)
+            .map(|r| r.write_replica())
+        else {
             let err = Frame::append_ack_error(
-                request_id,
-                stream_id,
-                epoch,
+                req.request_id,
+                req.stream_id,
+                req.epoch,
                 ExtentId(0),
                 ErrorCode::NotPrimary,
                 "this extent node is not the stream primary",
             );
-            if let Some(tx) = response_tx {
+            if let Some(tx) = req.response_tx {
                 let _ = tx.try_send(err);
                 return (None, AppendOutcome::Completed);
             }
             return (Some(err), AppendOutcome::Completed);
         };
         drop(view);
-        self.do_append_and_respond_with_replica(
-            stream,
-            state,
-            replica,
+        self.do_append_and_respond_with_replica(stream, state, replica, req)
+    }
+
+    /// Inner fast-path append when caller owns the stream's `in_flight` pipeline
+    /// and has validated `replica` for `(stream_id, epoch)`.
+    pub(super) fn do_append_and_respond_with_replica(
+        &self,
+        stream: &Stream,
+        state: &mut StreamWriterState,
+        replica: PrimaryWriteReplica,
+        req: SingleAppendReq<'_>,
+    ) -> (Option<Frame>, AppendOutcome) {
+        let SingleAppendReq {
             request_id,
             stream_id,
             epoch,
             offset_span,
             req_timestamp_ms,
             sequence,
-            Some(&payload),
-            response_tx.as_ref(),
+            payload,
+            response_tx,
             received_at,
-        )
-    }
-
-    /// Inner fast-path append when caller owns the stream's `in_flight` pipeline
-    /// and has validated `replica` for `(stream_id, epoch)`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn do_append_and_respond_with_replica(
-        &self,
-        stream: &Stream,
-        state: &mut StreamWriterState,
-        replica: crate::store::PrimaryWriteReplica,
-        request_id: u32,
-        stream_id: StreamId,
-        epoch: Epoch,
-        offset_span: u32,
-        req_timestamp_ms: u64,
-        sequence: EntrySequence,
-        payload: Option<&Bytes>,
-        response_tx: Option<&Sender<Frame>>,
-        received_at: Option<Instant>,
-    ) -> (Option<Frame>, AppendOutcome) {
+        } = req;
         if offset_span == 0 {
             let err = Frame::append_ack_error(
                 request_id,
@@ -994,12 +1001,14 @@ impl ExtentNodeStore {
         if sequence.is_enabled() {
             stream.record_producer_committed_with_state(
                 state,
-                sequence,
-                offset.0,
-                append_result.offset_span,
-                append_result.timestamp_ms,
-                now_ms,
-                self.producer_id_expiration_ms,
+                ProducerRecordWrite {
+                    seq: sequence,
+                    base_offset: offset.0,
+                    offset_span: append_result.offset_span,
+                    timestamp_ms: append_result.timestamp_ms,
+                    now_ms,
+                    expiration_ms: self.producer_id_expiration_ms,
+                },
             );
         }
 

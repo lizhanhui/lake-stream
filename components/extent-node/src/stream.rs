@@ -7,8 +7,10 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use io::SecondaryGate;
-pub(crate) use lifecycle_and_seal::ForwardInitOutcome;
+pub use io::SecondaryRawBatch;
+pub(crate) use io::{SecondaryEntry, SecondaryGate};
+pub(crate) use lifecycle_and_seal::{ForwardInitOutcome, RegisterExtentSpec};
+pub(crate) use metadata_and_producer::{ProducerBatchCommit, ProducerRecordWrite};
 pub(crate) use pipeline::{LeaderGuard, OwnedLeaderGuard, StreamWriterState};
 
 use std::collections::{HashMap, VecDeque};
