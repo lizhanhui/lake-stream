@@ -16,6 +16,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use super::client::PeerClientPool;
 use super::codec::{
     RAFT_RPC_APPEND_ENTRIES, RAFT_RPC_PRE_VOTE, RAFT_RPC_TRANSFER_LEADER, RAFT_RPC_VOTE,
+    SnapshotChunk,
 };
 use crate::metadata::raft::types::{SmPeerNode, SmRaftTypeConfig};
 
@@ -202,7 +203,7 @@ impl RaftNetworkV2<SmRaftTypeConfig> for SmRaftNetwork {
             })?;
             let done = offset + n as u64 >= total_bytes || n == 0;
 
-            let chunk = crate::peer::codec::SnapshotChunk {
+            let chunk = SnapshotChunk {
                 transfer_id,
                 vote_json: &vote_json,
                 meta_json: &meta_json,

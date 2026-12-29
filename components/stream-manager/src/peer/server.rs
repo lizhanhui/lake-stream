@@ -22,8 +22,8 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use super::client::MAX_PEER_FRAME_BYTES;
 use super::codec::{
     RAFT_RPC_APPEND_ENTRIES, RAFT_RPC_PRE_VOTE, RAFT_RPC_TRANSFER_LEADER, RAFT_RPC_VOTE,
-    encode_drain_safety_resp, encode_forward_frame_resp, encode_ping_resp, encode_propose_cmd_resp,
-    encode_raft_rpc_resp, encode_snapshot_chunk_resp,
+    SnapshotChunk, encode_drain_safety_resp, encode_forward_frame_resp, encode_ping_resp,
+    encode_propose_cmd_resp, encode_raft_rpc_resp, encode_snapshot_chunk_resp,
 };
 use crate::metadata::raft::RaftMetadataBackend;
 use crate::metadata::raft::fb::lake_stream::sm_raft as fb;
@@ -348,7 +348,7 @@ async fn dispatch_peer_envelope<H: PeerRpcHandler>(
             let vote_json = req.vote_json().map(|v| v.bytes()).unwrap_or_default();
             let meta_json = req.meta_json().map(|v| v.bytes()).unwrap_or_default();
 
-            let chunk = crate::peer::codec::SnapshotChunk {
+            let chunk = SnapshotChunk {
                 transfer_id,
                 vote_json,
                 meta_json,
@@ -431,9 +431,9 @@ async fn handle_snapshot_chunk(
     raft: &SmRaft,
     staging: &Arc<ConnectionStaging>,
     staging_dir: &PathBuf,
-    chunk: &crate::peer::codec::SnapshotChunk<'_>,
+    chunk: &SnapshotChunk<'_>,
 ) -> Result<Vec<u8>, String> {
-    let crate::peer::codec::SnapshotChunk {
+    let SnapshotChunk {
         transfer_id,
         vote_json,
         meta_json,

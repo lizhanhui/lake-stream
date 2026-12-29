@@ -449,38 +449,30 @@ impl ExtentNodeStore {
                 drop(view);
 
                 let (_, outcome) = if job.entry_count > 0 {
-                    self.do_append_raw_batch_and_respond_with_replica(
-                        stream,
-                        state,
-                        replica,
-                        RawBatchAppendReq {
-                            request_id: job.request_id,
-                            stream_id: job.stream_id,
-                            epoch: job.epoch,
-                            entry_count: job.entry_count,
-                            sequences: &job.sequences,
-                            raw_payload: job.payload.clone(),
-                            response_tx: job.response_tx.clone(),
-                            received_at: job.received_at,
-                        },
-                    )
+                    let req = RawBatchAppendReq {
+                        request_id: job.request_id,
+                        stream_id: job.stream_id,
+                        epoch: job.epoch,
+                        entry_count: job.entry_count,
+                        sequences: &job.sequences,
+                        raw_payload: job.payload.clone(),
+                        response_tx: job.response_tx.clone(),
+                        received_at: job.received_at,
+                    };
+                    self.do_append_raw_batch_and_respond_with_replica(stream, state, replica, req)
                 } else {
-                    self.do_append_and_respond_with_replica(
-                        stream,
-                        state,
-                        replica,
-                        SingleAppendReq {
-                            request_id: job.request_id,
-                            stream_id: job.stream_id,
-                            epoch: job.epoch,
-                            offset_span: job.offset_span,
-                            req_timestamp_ms: job.timestamp_ms,
-                            sequence: job.sequence,
-                            payload: Some(&job.payload),
-                            response_tx: job.response_tx.as_ref(),
-                            received_at: job.received_at,
-                        },
-                    )
+                    let req = SingleAppendReq {
+                        request_id: job.request_id,
+                        stream_id: job.stream_id,
+                        epoch: job.epoch,
+                        offset_span: job.offset_span,
+                        req_timestamp_ms: job.timestamp_ms,
+                        sequence: job.sequence,
+                        payload: Some(&job.payload),
+                        response_tx: job.response_tx.as_ref(),
+                        received_at: job.received_at,
+                    };
+                    self.do_append_and_respond_with_replica(stream, state, replica, req)
                 };
                 match outcome {
                     AppendOutcome::DownstreamDenied => {
@@ -811,18 +803,15 @@ impl ExtentNodeStore {
                         stream.raise_timestamp_floor(result.timestamp_ms);
                     }
                     if job.sequence.is_enabled() {
-                        stream.record_producer_speculative_with_overlay(
-                            state,
-                            &mut overlay,
-                            ProducerRecordWrite {
-                                seq: job.sequence,
-                                base_offset: result.offset.0,
-                                offset_span: result.offset_span,
-                                timestamp_ms: result.timestamp_ms,
-                                now_ms,
-                                expiration_ms: self.producer_id_expiration_ms,
-                            },
-                        );
+                        let write = ProducerRecordWrite {
+                            seq: job.sequence,
+                            base_offset: result.offset.0,
+                            offset_span: result.offset_span,
+                            timestamp_ms: result.timestamp_ms,
+                            now_ms,
+                            expiration_ms: self.producer_id_expiration_ms,
+                        };
+                        stream.record_producer_speculative_with_overlay(state, &mut overlay, write);
                     }
                     batch_total_span += result.offset_span;
                     committed.push(CommittedJob {
@@ -902,20 +891,18 @@ impl ExtentNodeStore {
                         Vec::new()
                     };
                 let raw_slice = batch_arena_slice.clone().unwrap_or_default();
-                self.push_chunked_journal_append_records(
-                    &mut j_recs,
-                    JournalAppendSlice {
-                        stream_id,
-                        epoch,
-                        extent_id: batch_extent_id,
-                        base_offset: committed[0].offset.0,
-                        base_byte_pos: committed[0].byte_pos,
-                        raw_arena_slice: &raw_slice,
-                        entry_count: committed.len() as u32,
-                        sequences: &j_seqs,
-                    },
-                )
-                .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
+                let slice = JournalAppendSlice {
+                    stream_id,
+                    epoch,
+                    extent_id: batch_extent_id,
+                    base_offset: committed[0].offset.0,
+                    base_byte_pos: committed[0].byte_pos,
+                    raw_arena_slice: &raw_slice,
+                    entry_count: committed.len() as u32,
+                    sequences: &j_seqs,
+                };
+                self.push_chunked_journal_append_records(&mut j_recs, slice)
+                    .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
             } else {
                 Err((
                     ErrorCode::InternalError,
@@ -944,17 +931,15 @@ impl ExtentNodeStore {
         if !journal_submit_failed {
             for entry in &committed {
                 if entry.sequence.is_enabled() {
-                    stream.record_producer_committed_with_state(
-                        state,
-                        ProducerRecordWrite {
-                            seq: entry.sequence,
-                            base_offset: entry.offset.0,
-                            offset_span: entry.offset_span,
-                            timestamp_ms: entry.timestamp_ms,
-                            now_ms,
-                            expiration_ms: self.producer_id_expiration_ms,
-                        },
-                    );
+                    let write = ProducerRecordWrite {
+                        seq: entry.sequence,
+                        base_offset: entry.offset.0,
+                        offset_span: entry.offset_span,
+                        timestamp_ms: entry.timestamp_ms,
+                        now_ms,
+                        expiration_ms: self.producer_id_expiration_ms,
+                    };
+                    stream.record_producer_committed_with_state(state, write);
                 }
             }
         }

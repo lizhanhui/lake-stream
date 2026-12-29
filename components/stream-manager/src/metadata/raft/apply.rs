@@ -529,7 +529,7 @@ impl<'a> ApplyCtx<'a> {
             updated_at_ms: self.now_ms,
         };
         self.put_transition(None, &rec);
-        self.insert_event(&TransitionEvent {
+        let activation_ev = TransitionEvent {
             stream_id: sid,
             epoch,
             kind,
@@ -538,9 +538,10 @@ impl<'a> ApplyCtx<'a> {
             to_state: activation.as_u8(),
             reason: "created",
             actor,
-        });
+        };
+        self.insert_event(&activation_ev);
         if effective_phase2 != Phase2State::NotApplicable {
-            self.insert_event(&TransitionEvent {
+            let phase2_ev = TransitionEvent {
                 stream_id: sid,
                 epoch,
                 kind,
@@ -549,7 +550,8 @@ impl<'a> ApplyCtx<'a> {
                 to_state: effective_phase2.as_u8(),
                 reason: "created",
                 actor,
-            });
+            };
+            self.insert_event(&phase2_ev);
         }
         Ok(Some(rec))
     }
@@ -578,7 +580,7 @@ impl<'a> ApplyCtx<'a> {
             .register_attempts
             .saturating_add(cas.register_attempt_inc);
         self.put_transition(Some(locked), &updated);
-        self.insert_event(&TransitionEvent {
+        let event = TransitionEvent {
             stream_id: locked.stream_id,
             epoch: locked.epoch,
             kind: locked.kind,
@@ -587,7 +589,8 @@ impl<'a> ApplyCtx<'a> {
             to_state: to.as_u8(),
             reason: cas.reason,
             actor: cas.actor,
-        });
+        };
+        self.insert_event(&event);
         Some(updated)
     }
 
@@ -613,7 +616,7 @@ impl<'a> ApplyCtx<'a> {
             updated.last_error = e.map(|s| truncate_to_chars(&s, 1024));
         }
         self.put_transition(Some(locked), &updated);
-        self.insert_event(&TransitionEvent {
+        let event = TransitionEvent {
             stream_id: locked.stream_id,
             epoch: locked.epoch,
             kind: locked.kind,
@@ -622,7 +625,8 @@ impl<'a> ApplyCtx<'a> {
             to_state: to.as_u8(),
             reason,
             actor,
-        });
+        };
+        self.insert_event(&event);
         Some(updated)
     }
 
@@ -1203,7 +1207,7 @@ fn apply_create_stream(
     } else {
         ActivationState::Pending
     };
-    let inserted = ctx.insert_transition(&TransitionSpec {
+    let spec = TransitionSpec {
         stream_id,
         epoch,
         kind: TransitionKind::Advance,
@@ -1212,7 +1216,8 @@ fn apply_create_stream(
         activation: initial_activation,
         phase2: Phase2State::NotApplicable,
         actor: "create_stream",
-    })?;
+    };
+    let inserted = ctx.insert_transition(&spec)?;
     let transition =
         inserted.map(|rec| Box::new(EpochTransitionRowWire::from(rec.to_row(ctx.now_ms))));
 
@@ -1328,17 +1333,18 @@ fn apply_declare_stream(
     };
     ctx.put_stream(&stream, true);
 
+    let spec = TransitionSpec {
+        stream_id,
+        epoch: Epoch(0),
+        kind: TransitionKind::Advance,
+        prev: None,
+        new_extent_id: None,
+        activation: ActivationState::Pending,
+        phase2: Phase2State::NotApplicable,
+        actor: "create_stream",
+    };
     let inserted = ctx
-        .insert_transition(&TransitionSpec {
-            stream_id,
-            epoch: Epoch(0),
-            kind: TransitionKind::Advance,
-            prev: None,
-            new_extent_id: None,
-            activation: ActivationState::Pending,
-            phase2: Phase2State::NotApplicable,
-            actor: "create_stream",
-        })?
+        .insert_transition(&spec)?
         .ok_or("failed to insert Epoch(0) initial Advance transition")?;
 
     Ok(RaftResponse::StreamDeclared {
@@ -1385,17 +1391,15 @@ fn apply_allocate_initial_extent(
                 },
             ));
         }
-        let _ = ctx.apply_activation_cas(
-            &old,
-            &ActivationCas {
-                to: ActivationState::Superseded,
-                owner: Some(None),
-                last_error: None,
-                register_attempt_inc: 0,
-                reason: "initial_extent_allocated",
-                actor: "allocate_initial_extent",
-            },
-        );
+        let cas = ActivationCas {
+            to: ActivationState::Superseded,
+            owner: Some(None),
+            last_error: None,
+            register_attempt_inc: 0,
+            reason: "initial_extent_allocated",
+            actor: "allocate_initial_extent",
+        };
+        let _ = ctx.apply_activation_cas(&old, &cas);
     }
 
     let new_epoch = Epoch(1);
@@ -1422,17 +1426,18 @@ fn apply_allocate_initial_extent(
     ctx.put_extent(None, &ext, stream.storage_class);
     ctx.put_replicas(sid, new_epoch, &nodes, true)?;
 
+    let spec = TransitionSpec {
+        stream_id: sid,
+        epoch: new_epoch,
+        kind: TransitionKind::Advance,
+        prev: None,
+        new_extent_id: Some(initial_extent_id),
+        activation: ActivationState::Pending,
+        phase2: Phase2State::NotApplicable,
+        actor: "allocate_initial_extent",
+    };
     let inserted = ctx
-        .insert_transition(&TransitionSpec {
-            stream_id: sid,
-            epoch: new_epoch,
-            kind: TransitionKind::Advance,
-            prev: None,
-            new_extent_id: Some(initial_extent_id),
-            activation: ActivationState::Pending,
-            phase2: Phase2State::NotApplicable,
-            actor: "allocate_initial_extent",
-        })?
+        .insert_transition(&spec)?
         .ok_or("failed to insert Epoch(1) initial Advance transition")?;
 
     Ok(RaftResponse::InitialExtentAllocated(
@@ -1781,6 +1786,13 @@ fn apply_bump_epoch_and_seal_allocate(
         })
         .unwrap_or_default();
 
+    let target = RaftSealTarget {
+        extent_id: ExtentId(cmd.extent_id()),
+        end_offset: cmd.end_offset(),
+        first_timestamp_ms: cmd.first_timestamp_ms(),
+        max_timestamp_ms: cmd.max_timestamp_ms(),
+        reconciled_extents: &reconciled,
+    };
     let (
         effective_sealed_eid,
         effective_end_offset,
@@ -1792,13 +1804,7 @@ fn apply_bump_epoch_and_seal_allocate(
         stream.storage_class,
         expected_epoch,
         stream.trim_offset,
-        &RaftSealTarget {
-            extent_id: ExtentId(cmd.extent_id()),
-            end_offset: cmd.end_offset(),
-            first_timestamp_ms: cmd.first_timestamp_ms(),
-            max_timestamp_ms: cmd.max_timestamp_ms(),
-            reconciled_extents: &reconciled,
-        },
+        &target,
     )?;
 
     if let Err(msg) = ApplyCtx::apply_producer_state_update(
@@ -1845,17 +1851,15 @@ fn apply_bump_epoch_and_seal_allocate(
     ctx.put_replicas(sid, new_epoch, &nodes, true)?;
 
     if let Some(old) = old_advance {
-        let _ = ctx.apply_activation_cas(
-            &old,
-            &ActivationCas {
-                to: ActivationState::Superseded,
-                owner: Some(None),
-                last_error: None,
-                register_attempt_inc: 0,
-                reason: "replaced_unready",
-                actor: "bump_epoch_if_unready",
-            },
-        );
+        let cas = ActivationCas {
+            to: ActivationState::Superseded,
+            owner: Some(None),
+            last_error: None,
+            register_attempt_inc: 0,
+            reason: "replaced_unready",
+            actor: "bump_epoch_if_unready",
+        };
+        let _ = ctx.apply_activation_cas(&old, &cas);
     }
 
     let initial_activation = if cmd.initial_ready() {
@@ -1867,7 +1871,7 @@ fn apply_bump_epoch_and_seal_allocate(
         Some(attempt_id) => format!("schedule:{attempt_id}"),
         None => "bump_epoch_and_seal_allocate".to_owned(),
     };
-    let inserted = ctx.insert_transition(&TransitionSpec {
+    let spec = TransitionSpec {
         stream_id: sid,
         epoch: new_epoch,
         kind: TransitionKind::Advance,
@@ -1880,7 +1884,8 @@ fn apply_bump_epoch_and_seal_allocate(
         activation: initial_activation,
         phase2: Phase2State::Pending,
         actor: &transition_actor,
-    })?;
+    };
+    let inserted = ctx.insert_transition(&spec)?;
     let allocated = inserted.map(|rec| {
         Box::new(AllocatedTransitionWire {
             transition: EpochTransitionRowWire::from(rec.to_row(ctx.now_ms)),
@@ -1930,19 +1935,20 @@ fn apply_seal_epoch_only(
         })
         .unwrap_or_default();
 
+    let target = RaftSealTarget {
+        extent_id: ExtentId(cmd.sealed_extent_id()),
+        end_offset: cmd.end_offset(),
+        first_timestamp_ms: cmd.first_timestamp_ms(),
+        max_timestamp_ms: cmd.max_timestamp_ms(),
+        reconciled_extents: &reconciled,
+    };
     let (effective_sealed_eid, effective_end_offset, _max_reconciled, prev_start_offset, _ts_floor) =
         ctx.seal_epoch_extents(
             sid,
             stream.storage_class,
             expected_epoch,
             stream.trim_offset,
-            &RaftSealTarget {
-                extent_id: ExtentId(cmd.sealed_extent_id()),
-                end_offset: cmd.end_offset(),
-                first_timestamp_ms: cmd.first_timestamp_ms(),
-                max_timestamp_ms: cmd.max_timestamp_ms(),
-                reconciled_extents: &reconciled,
-            },
+            &target,
         )?;
 
     if let Err(msg) = ApplyCtx::apply_producer_state_update(
@@ -1957,7 +1963,7 @@ fn apply_seal_epoch_only(
     stream.updated_at_ms = ctx.now_ms;
     ctx.put_stream(&stream, false);
 
-    ctx.insert_transition(&TransitionSpec {
+    let spec = TransitionSpec {
         stream_id: sid,
         epoch: expected_epoch,
         kind: TransitionKind::SealOnly,
@@ -1970,7 +1976,8 @@ fn apply_seal_epoch_only(
         activation: ActivationState::NotApplicable,
         phase2: Phase2State::Pending,
         actor: "seal_epoch_only",
-    })?;
+    };
+    ctx.insert_transition(&spec)?;
 
     Ok(RaftResponse::SealEpochOnly(Some((
         effective_sealed_eid.0,
@@ -2438,19 +2445,15 @@ fn apply_record_activation_failure(
     {
         return Ok(RaftResponse::Bool(false));
     }
-    let ok = ctx
-        .apply_activation_cas(
-            &locked,
-            &ActivationCas {
-                to: ActivationState::Pending,
-                owner: Some(None),
-                last_error: Some(Some(cmd.error().unwrap_or_default().to_string())),
-                register_attempt_inc: 1,
-                reason: cmd.reason().unwrap_or_default(),
-                actor: cmd.actor().unwrap_or_default(),
-            },
-        )
-        .is_some();
+    let cas = ActivationCas {
+        to: ActivationState::Pending,
+        owner: Some(None),
+        last_error: Some(Some(cmd.error().unwrap_or_default().to_string())),
+        register_attempt_inc: 1,
+        reason: cmd.reason().unwrap_or_default(),
+        actor: cmd.actor().unwrap_or_default(),
+    };
+    let ok = ctx.apply_activation_cas(&locked, &cas).is_some();
     Ok(RaftResponse::Bool(ok))
 }
 
@@ -2469,19 +2472,15 @@ fn apply_supersede_activation(
     if locked.activation_version != cmd.expected_activation_version() {
         return Ok(RaftResponse::Bool(false));
     }
-    let ok = ctx
-        .apply_activation_cas(
-            &locked,
-            &ActivationCas {
-                to: ActivationState::Superseded,
-                owner: Some(None),
-                last_error: None,
-                register_attempt_inc: 0,
-                reason: cmd.reason().unwrap_or_default(),
-                actor: cmd.actor().unwrap_or_default(),
-            },
-        )
-        .is_some();
+    let cas = ActivationCas {
+        to: ActivationState::Superseded,
+        owner: Some(None),
+        last_error: None,
+        register_attempt_inc: 0,
+        reason: cmd.reason().unwrap_or_default(),
+        actor: cmd.actor().unwrap_or_default(),
+    };
+    let ok = ctx.apply_activation_cas(&locked, &cas).is_some();
     Ok(RaftResponse::Bool(ok))
 }
 
@@ -2505,17 +2504,15 @@ fn apply_mark_ready_if_current(
         if locked.activation == ActivationState::Pending
             && locked.activation_version == cmd.expected_activation_version()
         {
-            let _ = ctx.apply_activation_cas(
-                &locked,
-                &ActivationCas {
-                    to: ActivationState::Superseded,
-                    owner: Some(None),
-                    last_error: None,
-                    register_attempt_inc: 0,
-                    reason: "epoch_advanced",
-                    actor: "mark_ready_if_current",
-                },
-            );
+            let cas = ActivationCas {
+                to: ActivationState::Superseded,
+                owner: Some(None),
+                last_error: None,
+                register_attempt_inc: 0,
+                reason: "epoch_advanced",
+                actor: "mark_ready_if_current",
+            };
+            let _ = ctx.apply_activation_cas(&locked, &cas);
         }
         return Ok(RaftResponse::Bool(false));
     }
@@ -2529,19 +2526,15 @@ fn apply_mark_ready_if_current(
         return Ok(RaftResponse::Bool(false));
     }
 
-    let ok = ctx
-        .apply_activation_cas(
-            &locked,
-            &ActivationCas {
-                to: ActivationState::Ready,
-                owner: Some(None),
-                last_error: Some(None),
-                register_attempt_inc: 1,
-                reason: "register_acked",
-                actor: "mark_ready_if_current",
-            },
-        )
-        .is_some();
+    let cas = ActivationCas {
+        to: ActivationState::Ready,
+        owner: Some(None),
+        last_error: Some(None),
+        register_attempt_inc: 1,
+        reason: "register_acked",
+        actor: "mark_ready_if_current",
+    };
+    let ok = ctx.apply_activation_cas(&locked, &cas).is_some();
     Ok(RaftResponse::Bool(ok))
 }
 

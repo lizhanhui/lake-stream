@@ -10,7 +10,8 @@ use std::time::Duration;
 use bytes::{BufMut, Bytes, BytesMut};
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::types::{Epoch, ExtentPolicy, Offset, StorageClass};
+use common::producer_state::ProducerStateUpdate;
+use common::types::{Epoch, ExtentPolicy, Offset, StorageClass, TimestampType};
 use extent_node::ExtentNode;
 use futures_util::{SinkExt, StreamExt};
 use serial_test::serial;
@@ -66,7 +67,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
             "issue5-001-e2e",
             1,
             StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -103,7 +104,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
                 first_timestamp_ms: 0,
                 max_timestamp_ms: 0,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
             &[(other_addr.clone(), 0)],
             InitialActivation::Ready,
@@ -137,7 +138,7 @@ async fn clamped_reads_and_retried_phase2_commit() {
                         replication_factor: 1,
                         epoch: Epoch(2),
                         storage_class: StorageClass::Memory,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        timestamp_type: TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: Vec::new(),
@@ -435,7 +436,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                 name: "carbon002-rf2-hedged",
                 replication_factor: 2,
                 storage_class: StorageClass::Memory,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -463,7 +464,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                         replication_factor: 2,
                         epoch: Epoch(0),
                         storage_class: StorageClass::Memory,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        timestamp_type: TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: Vec::new(),
@@ -563,7 +564,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                 name: "carbon002-rf3-killed-primary",
                 replication_factor: 3,
                 storage_class: StorageClass::Memory,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -596,7 +597,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                             replication_factor: 3,
                             epoch: Epoch(0),
                             storage_class: StorageClass::Memory,
-                            timestamp_type: common::types::TimestampType::LogAppendTime,
+                            timestamp_type: TimestampType::LogAppendTime,
                             policy: ExtentPolicy::default(),
                         },
                         replica_addrs: Vec::new(),

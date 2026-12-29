@@ -285,24 +285,21 @@ impl MySqlMetadataBackend {
                 .map(|row| row.get::<i64, _>("start_offset").max(0) as u64)
                 .unwrap_or(effective_end_offset)
                 .min(effective_end_offset);
-        Self::insert_transition_tx(
-            &mut tx,
-            &TransitionSpec {
-                stream_id,
-                epoch: expected_epoch,
-                kind: super::TransitionKind::SealOnly,
-                prev: Some((
-                    effective_sealed_eid,
-                    prev_start_offset,
-                    effective_end_offset,
-                )),
-                new_extent_id: None,
-                activation: super::ActivationState::NotApplicable,
-                phase2: super::Phase2State::Pending,
-                actor: "seal_epoch_only",
-            },
-        )
-        .await?;
+        let spec = TransitionSpec {
+            stream_id,
+            epoch: expected_epoch,
+            kind: super::TransitionKind::SealOnly,
+            prev: Some((
+                effective_sealed_eid,
+                prev_start_offset,
+                effective_end_offset,
+            )),
+            new_extent_id: None,
+            activation: super::ActivationState::NotApplicable,
+            phase2: super::Phase2State::Pending,
+            actor: "seal_epoch_only",
+        };
+        Self::insert_transition_tx(&mut tx, &spec).await?;
 
         tx.commit().await.context(DatabaseSnafu {
             message: "seal_epoch_only commit",

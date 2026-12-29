@@ -13,7 +13,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
+use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampType};
 use extent_node::ExtentNode;
 use futures_util::{SinkExt, StreamExt};
 use serial_test::serial;
@@ -162,7 +162,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                 name: "issue4-002-slow-primary-retry",
                 replication_factor: 2,
                 storage_class: StorageClass::Memory,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -210,7 +210,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                 name: "issue4-001-003-disjoint-slow",
                 replication_factor: 2,
                 storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -239,7 +239,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                         replication_factor: 2,
                         epoch: Epoch(0),
                         storage_class: StorageClass::S3,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        timestamp_type: TimestampType::LogAppendTime,
                         policy: ExtentPolicy {
                             cache: 4,
                             min_capacity: 65_536,
@@ -331,7 +331,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                 name: "issue5-003-restarted-slow-primary",
                 replication_factor: 2,
                 storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -355,7 +355,7 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
                         replication_factor: 2,
                         epoch: Epoch(0),
                         storage_class: StorageClass::S3,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        timestamp_type: TimestampType::LogAppendTime,
                         policy: ExtentPolicy {
                             cache: 4,
                             min_capacity: 65_536,
@@ -498,7 +498,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
             "carbon001-rf2-s3-killed",
             2,
             StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -582,7 +582,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
             "carbon001-rf3-mem-restarted",
             3,
             StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -744,7 +744,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
                 name: "carbon001-rf2-s3-slow-primary",
                 replication_factor: 2,
                 storage_class: StorageClass::S3,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -775,7 +775,7 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
                         replication_factor: 2,
                         epoch: Epoch(0),
                         storage_class: StorageClass::S3,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        timestamp_type: TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: Vec::new(),

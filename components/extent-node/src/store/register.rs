@@ -190,27 +190,24 @@ impl ExtentNodeStore {
                 let mut leader = stream
                     .try_acquire_leader(1)
                     .expect("fresh unpublished stream is always idle");
+                let cmd = RegisterExtentCmd {
+                    request_id,
+                    extent_id,
+                    role,
+                    start_offset,
+                    epoch,
+                    replication_factor,
+                    storage_class: config.storage_class,
+                    timestamp_type: config.timestamp_type,
+                    policy: &policy,
+                    replica_addrs,
+                    timestamp_floor_ms,
+                    trim_offset,
+                    writer_token,
+                    decoded_producer_state,
+                };
                 let resp = leader.with_state_mut(|state| {
-                    self.execute_register_extent_on_stream(
-                        &stream,
-                        state,
-                        RegisterExtentCmd {
-                            request_id,
-                            extent_id,
-                            role,
-                            start_offset,
-                            epoch,
-                            replication_factor,
-                            storage_class: config.storage_class,
-                            timestamp_type: config.timestamp_type,
-                            policy: &policy,
-                            replica_addrs,
-                            timestamp_floor_ms,
-                            trim_offset,
-                            writer_token,
-                            decoded_producer_state,
-                        },
-                    )
+                    self.execute_register_extent_on_stream(&stream, state, cmd)
                 });
                 let _ = leader.finish();
                 if !resp.is_error_response() {
@@ -226,27 +223,24 @@ impl ExtentNodeStore {
         stream.set_latency_stats(Arc::clone(&self.metrics.latency));
         match stream.try_acquire_leader(1) {
             Ok(mut guard) => {
+                let cmd = RegisterExtentCmd {
+                    request_id,
+                    extent_id,
+                    role,
+                    start_offset,
+                    epoch,
+                    replication_factor,
+                    storage_class: config.storage_class,
+                    timestamp_type: config.timestamp_type,
+                    policy: &policy,
+                    replica_addrs,
+                    timestamp_floor_ms,
+                    trim_offset,
+                    writer_token,
+                    decoded_producer_state,
+                };
                 let result = guard.with_state_mut(|state| {
-                    self.execute_register_extent_on_stream(
-                        &stream,
-                        state,
-                        RegisterExtentCmd {
-                            request_id,
-                            extent_id,
-                            role,
-                            start_offset,
-                            epoch,
-                            replication_factor,
-                            storage_class: config.storage_class,
-                            timestamp_type: config.timestamp_type,
-                            policy: &policy,
-                            replica_addrs,
-                            timestamp_floor_ms,
-                            trim_offset,
-                            writer_token,
-                            decoded_producer_state,
-                        },
-                    )
+                    self.execute_register_extent_on_stream(&stream, state, cmd)
                 });
                 if let Some(owned) = guard.finish() {
                     let seals = self.drain_follower_jobs_on_stream(owned);
@@ -455,20 +449,18 @@ impl ExtentNodeStore {
 
         let clear_init_forward = ri.is_primary() && replication_factor >= 2;
         state.writer_token = writer_token;
-        match stream.try_register_extent_with_role_with_state(
-            state,
-            RegisterExtentSpec {
-                id: extent_id,
-                start_offset,
-                epoch,
-                extent_capacity: policy.min_capacity,
-                replica: Arc::clone(&ri),
-                clear_init_forward,
-                downstream_txs: Some(downstream_txs),
-                timestamp_floor_ms,
-                trim_offset,
-            },
-        ) {
+        let spec = RegisterExtentSpec {
+            id: extent_id,
+            start_offset,
+            epoch,
+            extent_capacity: policy.min_capacity,
+            replica: Arc::clone(&ri),
+            clear_init_forward,
+            downstream_txs: Some(downstream_txs),
+            timestamp_floor_ms,
+            trim_offset,
+        };
+        match stream.try_register_extent_with_role_with_state(state, spec) {
             Ok(Some(existing)) => {
                 if existing != start_offset {
                     warn!(

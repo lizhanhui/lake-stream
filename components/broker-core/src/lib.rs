@@ -130,19 +130,16 @@ impl BrokerContext {
         let metrics = Arc::new(BrokerMetrics::default());
         metrics.apply_config(&config.stats_level, config.slow_request_threshold_us);
 
-        let registry = BrokerRegistry::start(
-            store.clone(),
-            BrokerRegistryConfig {
-                cluster_id: config.cluster_id.clone(),
-                configured_broker_id: config.broker_id,
-                advertise_host,
-                ports: advertised_ports,
-                rack: config.rack.clone(),
-                heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms.max(200)),
-                broker_ttl: Duration::from_millis(config.broker_ttl_ms.max(1_000)),
-            },
-        )
-        .await?;
+        let registry_config = BrokerRegistryConfig {
+            cluster_id: config.cluster_id.clone(),
+            configured_broker_id: config.broker_id,
+            advertise_host,
+            ports: advertised_ports,
+            rack: config.rack.clone(),
+            heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms.max(200)),
+            broker_ttl: Duration::from_millis(config.broker_ttl_ms.max(1_000)),
+        };
+        let registry = BrokerRegistry::start(store.clone(), registry_config).await?;
 
         let mesh = BrokerMesh::start(mesh_listener, registry.clone())?;
         let bindings = Arc::new(BindingStore::new(store.clone()));

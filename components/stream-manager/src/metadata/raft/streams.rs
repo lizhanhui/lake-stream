@@ -52,17 +52,14 @@ impl RaftMetadataBackend {
         policy: ExtentPolicy,
         writer_token: u64,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
-        let cmd = build_cmd_declare_stream(
-            self.stamp_now_ms(),
-            &StreamSpec {
-                name,
-                replication_factor,
-                storage_class,
-                timestamp_type,
-                policy,
-            },
-            writer_token,
-        );
+        let spec = StreamSpec {
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+        };
+        let cmd = build_cmd_declare_stream(self.stamp_now_ms(), &spec, writer_token);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::StreamDeclared {
                 stream_id,

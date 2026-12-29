@@ -182,20 +182,20 @@ impl ExtentNodeStore {
                             } else {
                                 (*extent_capacity).max(policy.min_capacity)
                             };
-                            if let Err(e) = stream.try_register_extent_with_role_with_state(
-                                state,
-                                RegisterExtentSpec {
-                                    id: *extent_id,
-                                    start_offset: Offset(*start_offset),
-                                    epoch: *epoch,
-                                    extent_capacity: cap,
-                                    replica: ri,
-                                    clear_init_forward: false,
-                                    downstream_txs: Some(SmallVec::new()),
-                                    timestamp_floor_ms: 0,
-                                    trim_offset: 0,
-                                },
-                            ) {
+                            let spec = RegisterExtentSpec {
+                                id: *extent_id,
+                                start_offset: Offset(*start_offset),
+                                epoch: *epoch,
+                                extent_capacity: cap,
+                                replica: ri,
+                                clear_init_forward: false,
+                                downstream_txs: Some(SmallVec::new()),
+                                timestamp_floor_ms: 0,
+                                trim_offset: 0,
+                            };
+                            if let Err(e) =
+                                stream.try_register_extent_with_role_with_state(state, spec)
+                            {
                                 error!(
                                     "journal replay: InitExtent registration stream={} epoch={} extent={} failed (failing closed): {e}",
                                     stream_id, epoch, extent_id
@@ -235,19 +235,18 @@ impl ExtentNodeStore {
                                     && sequences.iter().any(|s| s.is_enabled())
                                 {
                                     let ts_type = stream.view().timestamp_type;
-                                    stream.record_producer_batch_committed_with_state(
-                                        state,
-                                        ProducerBatchCommit {
-                                            sequences,
-                                            base_offset: *start_offset,
-                                            raw_payload: raw_entries,
-                                            entry_count: *entry_count,
-                                            ts_type,
-                                            log_append_ts: 0,
-                                            now_ms: unix_now_ms(),
-                                            expiration_ms: self.producer_id_expiration_ms,
-                                        },
-                                    );
+                                    let commit = ProducerBatchCommit {
+                                        sequences,
+                                        base_offset: *start_offset,
+                                        raw_payload: raw_entries,
+                                        entry_count: *entry_count,
+                                        ts_type,
+                                        log_append_ts: 0,
+                                        now_ms: unix_now_ms(),
+                                        expiration_ms: self.producer_id_expiration_ms,
+                                    };
+                                    stream
+                                        .record_producer_batch_committed_with_state(state, commit);
                                 }
                             } else {
                                 error!(

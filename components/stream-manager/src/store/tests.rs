@@ -34,6 +34,7 @@ mod stream_gate_regressions {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use common::config::{MetadataBackendKind, RaftPeerConfig, StreamManagerConfig};
+    use common::producer_state::ProducerStateUpdate;
     use common::types::{ExtentPolicy, StorageClass, TimestampType};
     use futures_util::{SinkExt, StreamExt};
     use rpc::codec::FrameCodec;
@@ -44,6 +45,7 @@ mod stream_gate_regressions {
     use super::*;
     use crate::metadata::raft::RaftMetadataBackend;
     use crate::metadata::raft::types::SmPeerNode;
+    use crate::metadata::types::WalFenceCommit;
     use crate::metadata::{
         ActivationState, EpochSealOptions, ExtentBounds, ExtentTarget, InitialActivation,
         NodeRegistration, SealedEpochData, StreamSpec,
@@ -287,14 +289,14 @@ mod stream_gate_regressions {
                     first_timestamp_ms: 10,
                     max_timestamp_ms: 20,
                     reconciled_extents: &[],
-                    producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                    producer_state: &ProducerStateUpdate::Preserve,
                 },
                 &[(desired[0].addr.clone(), 0), (desired[1].addr.clone(), 1)],
                 EpochSealOptions {
                     require_unready: false,
                     initial_activation: InitialActivation::Pending,
                     schedule: Some(&guard),
-                    wal_fence: crate::metadata::types::WalFenceCommit::default(),
+                    wal_fence: WalFenceCommit::default(),
                 },
             )
             .await
@@ -1626,7 +1628,7 @@ mod stream_gate_regressions {
                     first_timestamp_ms: 0,
                     max_timestamp_ms: 0,
                     reconciled_extents: &[],
-                    producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                    producer_state: &ProducerStateUpdate::Preserve,
                 },
                 &[(addr1.clone(), 0)],
                 InitialActivation::Pending,

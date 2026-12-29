@@ -41,7 +41,7 @@ impl RaftMetadataBackend {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
-        self.register_node_with_capabilities(&NodeRegistration {
+        let reg = NodeRegistration {
             node_id,
             addr,
             heartbeat_interval_ms,
@@ -49,8 +49,8 @@ impl RaftMetadataBackend {
             placement_group,
             incarnation_id,
             journal_enabled: false,
-        })
-        .await
+        };
+        self.register_node_with_capabilities(&reg).await
     }
 
     pub async fn register_node_with_capabilities(

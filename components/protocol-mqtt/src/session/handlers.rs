@@ -253,7 +253,7 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     .await
                     .is_allowed()
             {
-                rt.ctx.security.audit.record(AuditEvent {
+                let event = AuditEvent {
                     timestamp_ms: AuditEvent::now_ms(),
                     protocol: ProtocolKind::Mqtt,
                     principal: state.principal.clone(),
@@ -263,7 +263,8 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     resource: format!("topic:{}", p.topic),
                     outcome: AuditOutcome::Denied,
                     error_code: reason::NOT_AUTHORIZED as i16,
-                });
+                };
+                rt.ctx.security.audit.record(event);
                 if let Some(pid) = p.packet_id {
                     if state.version == ProtocolVersion::V5 {
                         let ack = AckPacket {
@@ -467,21 +468,16 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                 state.inbound_qos2_inflight.insert(pid);
                                 (reason::SUCCESS, None)
                             } else if p.retain {
-                                match complete_qos2_retained(
-                                    rt,
-                                    state,
-                                    Qos2RetainedRequest {
-                                        pid,
-                                        topic: &p.topic,
-                                        payload: p.payload,
-                                        props: &p.properties,
-                                        existing_intent: existing.retain_intent,
-                                        now_ms,
-                                        is_retry: true,
-                                    },
-                                )
-                                .await
-                                {
+                                let retained_req = Qos2RetainedRequest {
+                                    pid,
+                                    topic: &p.topic,
+                                    payload: p.payload,
+                                    props: &p.properties,
+                                    existing_intent: existing.retain_intent,
+                                    now_ms,
+                                    is_retry: true,
+                                };
+                                match complete_qos2_retained(rt, state, retained_req).await {
                                     Qos2RetainedResult::Completed => {
                                         state.inbound_qos2_inflight.insert(pid);
                                         (reason::SUCCESS, None)
@@ -545,20 +541,21 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                         outcome.canonical_stream_id.unwrap_or(StreamId(0));
                                     let offset = outcome.canonical_offset.unwrap_or(0);
                                     if !p.retain {
+                                        let commit = Qos2InCommit {
+                                            session_epoch: state.session_epoch,
+                                            packet_id: pid,
+                                            stream_id,
+                                            offset,
+                                            stage: Qos2Stage::Completed,
+                                            retain_intent: None,
+                                        };
                                         match rt
                                             .store
                                             .commit_qos2_in(
                                                 &state.client_id,
                                                 state.generation,
                                                 state.lease_rev,
-                                                Qos2InCommit {
-                                                    session_epoch: state.session_epoch,
-                                                    packet_id: pid,
-                                                    stream_id,
-                                                    offset,
-                                                    stage: Qos2Stage::Completed,
-                                                    retain_intent: None,
-                                                },
+                                                commit,
                                             )
                                             .await
                                         {
@@ -593,20 +590,21 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                             Ok(i) => (Some(i), None),
                                             Err(e) => (None, Some(e)),
                                         };
+                                        let commit = Qos2InCommit {
+                                            session_epoch: state.session_epoch,
+                                            packet_id: pid,
+                                            stream_id,
+                                            offset,
+                                            stage: Qos2Stage::Published,
+                                            retain_intent: prepared_intent,
+                                        };
                                         match rt
                                             .store
                                             .commit_qos2_in(
                                                 &state.client_id,
                                                 state.generation,
                                                 state.lease_rev,
-                                                Qos2InCommit {
-                                                    session_epoch: state.session_epoch,
-                                                    packet_id: pid,
-                                                    stream_id,
-                                                    offset,
-                                                    stage: Qos2Stage::Published,
-                                                    retain_intent: prepared_intent,
-                                                },
+                                                commit,
                                             )
                                             .await
                                         {
@@ -634,18 +632,19 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                                         )),
                                                     )
                                                 } else {
+                                                    let retained_req = Qos2RetainedRequest {
+                                                        pid,
+                                                        topic: &topic_for_ret,
+                                                        payload: payload_for_ret,
+                                                        props: &props_for_ret,
+                                                        existing_intent: prepared_intent,
+                                                        now_ms,
+                                                        is_retry: false,
+                                                    };
                                                     match complete_qos2_retained(
                                                         rt,
                                                         state,
-                                                        Qos2RetainedRequest {
-                                                            pid,
-                                                            topic: &topic_for_ret,
-                                                            payload: payload_for_ret,
-                                                            props: &props_for_ret,
-                                                            existing_intent: prepared_intent,
-                                                            now_ms,
-                                                            is_retry: false,
-                                                        },
+                                                        retained_req,
                                                     )
                                                     .await
                                                     {
@@ -967,21 +966,17 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
     }
     if let Some((group, filter, sid, off)) = was_shared {
         let now_ms = unix_now_ms();
+        let update = ShareCursorUpdate {
+            session_epoch: state.session_epoch,
+            share_group: &group,
+            filter: &filter,
+            stream_id: sid,
+            ack_offset: off + 1,
+            updated_at_ms: now_ms,
+        };
         match rt
             .store
-            .upsert_share_cursor(
-                &state.client_id,
-                state.generation,
-                state.lease_rev,
-                &ShareCursorUpdate {
-                    session_epoch: state.session_epoch,
-                    share_group: &group,
-                    filter: &filter,
-                    stream_id: sid,
-                    ack_offset: off + 1,
-                    updated_at_ms: now_ms,
-                },
-            )
+            .upsert_share_cursor(&state.client_id, state.generation, state.lease_rev, &update)
             .await
         {
             Ok(false) => return false,
@@ -1143,7 +1138,7 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             } else {
                 0x80
             };
-            rt.ctx.security.audit.record(AuditEvent {
+            let event = AuditEvent {
                 timestamp_ms: AuditEvent::now_ms(),
                 protocol: ProtocolKind::Mqtt,
                 principal: state.principal.clone(),
@@ -1153,7 +1148,8 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                 resource: format!("filter:{}", f.filter),
                 outcome: AuditOutcome::Denied,
                 error_code: rc as i16,
-            });
+            };
+            rt.ctx.security.audit.record(event);
             reason_codes.push(rc);
             continue;
         }

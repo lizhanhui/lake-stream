@@ -11,7 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use super::fb::lake_stream::sm_raft as fb;
 use crate::metadata::types::{
     ActivationState, EpochSealResult, EpochTransitionRow, MetadataGcStats, NodeRow, Phase2State,
-    TransitionKind,
+    TransitionKind, WalFenceCommit,
 };
 use crate::metadata::{ExtentBounds, NodeRegistration, SealedEpochData, StreamSpec};
 
@@ -758,7 +758,7 @@ pub struct RaftSealCmdOptions<'a> {
     pub require_unready: bool,
     pub initial_ready: bool,
     pub schedule: Option<&'a [u8]>,
-    pub wal_fence: crate::metadata::types::WalFenceCommit,
+    pub wal_fence: WalFenceCommit,
 }
 
 pub fn build_cmd_bump_epoch_and_seal_allocate(

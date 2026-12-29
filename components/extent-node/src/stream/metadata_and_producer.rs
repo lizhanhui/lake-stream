@@ -270,17 +270,15 @@ impl Stream {
         overlay: &mut ProducerBatchOverlay,
         write: ProducerRecordWrite,
     ) {
-        overlay.record_speculative(
-            &state.producer_state,
-            ProducerRecordInput {
-                seq: write.seq,
-                base_offset: write.base_offset,
-                offset_span: write.offset_span,
-                timestamp_ms: write.timestamp_ms,
-                now_ms: write.now_ms,
-                expiration_ms: write.expiration_ms,
-            },
-        );
+        let input = ProducerRecordInput {
+            seq: write.seq,
+            base_offset: write.base_offset,
+            offset_span: write.offset_span,
+            timestamp_ms: write.timestamp_ms,
+            now_ms: write.now_ms,
+            expiration_ms: write.expiration_ms,
+        };
+        overlay.record_speculative(&state.producer_state, input);
     }
 
     #[inline]
@@ -471,18 +469,16 @@ impl Stream {
         now_ms: u64,
         expiration_ms: u64,
     ) {
+        let write = ProducerRecordWrite {
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+        };
         self.with_standalone_state(|state| {
-            self.record_producer_committed_with_state(
-                state,
-                ProducerRecordWrite {
-                    seq,
-                    base_offset,
-                    offset_span,
-                    timestamp_ms,
-                    now_ms,
-                    expiration_ms,
-                },
-            );
+            self.record_producer_committed_with_state(state, write);
         });
     }
 

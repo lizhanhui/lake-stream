@@ -259,7 +259,7 @@ where
                                     .admin_resource
                                     .take()
                                     .unwrap_or_else(|| summarize_denied_response(&resp.body));
-                                this.sink.record(AuditEvent {
+                                let event = AuditEvent {
                                     timestamp_ms: AuditEvent::now_ms(),
                                     protocol: ProtocolKind::Kafka,
                                     principal: this.principal.clone(),
@@ -269,12 +269,13 @@ where
                                     resource,
                                     outcome,
                                     error_code: code,
-                                });
+                                };
+                                this.sink.record(event);
                             }
                         }
                         Err(_) => {
                             if let Some(resource) = this.admin_resource.take() {
-                                this.sink.record(AuditEvent {
+                                let event = AuditEvent {
                                     timestamp_ms: AuditEvent::now_ms(),
                                     protocol: ProtocolKind::Kafka,
                                     principal: this.principal.clone(),
@@ -284,7 +285,8 @@ where
                                     resource,
                                     outcome: AuditOutcome::Error,
                                     error_code: error_codes::UNKNOWN_SERVER_ERROR,
-                                });
+                                };
+                                this.sink.record(event);
                             }
                         }
                     }

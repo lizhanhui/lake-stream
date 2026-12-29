@@ -55,19 +55,16 @@ impl StreamManagerStore {
             }
         };
 
-        match self
-            .store
-            .register_node_with_capabilities(&NodeRegistration {
-                node_id,
-                addr,
-                heartbeat_interval_ms: interval_ms,
-                availability_zone,
-                placement_group,
-                incarnation_id,
-                journal_enabled,
-            })
-            .await
-        {
+        let reg = NodeRegistration {
+            node_id,
+            addr,
+            heartbeat_interval_ms: interval_ms,
+            availability_zone,
+            placement_group,
+            incarnation_id,
+            journal_enabled,
+        };
+        match self.store.register_node_with_capabilities(&reg).await {
             Ok(()) => {
                 let _ = self.en_pool.note_incarnation(addr, incarnation_id).await;
                 self.node_addrs

@@ -373,22 +373,18 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             let max_qos = QoS::from_u8(sub.max_qos).unwrap_or(QoS::AtLeastOnce);
             let sub_ids: Vec<u32> = sub.sub_id.into_iter().collect();
             for stream in streams {
-                replay_stream_for_session(
-                    &ctx,
-                    SessionReplayTarget {
-                        client_id: &client_id,
-                        stream_id: stream.id,
-                        fallback_routing_topic: stream.fallback_topic.as_deref(),
-                        offsets: stream.offsets,
-                        filter: &filter,
-                        max_qos,
-                        no_local: sub.no_local,
-                        retain_as_published: sub.retain_as_published,
-                        sub_ids: &sub_ids,
-                    },
-                    &tx,
-                )
-                .await;
+                let target = SessionReplayTarget {
+                    client_id: &client_id,
+                    stream_id: stream.id,
+                    fallback_routing_topic: stream.fallback_topic.as_deref(),
+                    offsets: stream.offsets,
+                    filter: &filter,
+                    max_qos,
+                    no_local: sub.no_local,
+                    retain_as_published: sub.retain_as_published,
+                    sub_ids: &sub_ids,
+                };
+                replay_stream_for_session(&ctx, target, &tx).await;
             }
         }
     })))

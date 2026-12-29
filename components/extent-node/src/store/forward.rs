@@ -283,18 +283,16 @@ impl ExtentNodeStore {
         }
 
         let payload_slice = frame.payload.as_deref().unwrap_or(&[]);
-        match stream.replicate_as_secondary_with_state(
-            state,
-            SecondaryEntry {
-                extent_id,
-                expected_epoch: epoch,
-                offset,
-                byte_pos,
-                offset_span,
-                timestamp_ms,
-                payload: payload_slice,
-            },
-        ) {
+        let entry = SecondaryEntry {
+            extent_id,
+            expected_epoch: epoch,
+            offset,
+            byte_pos,
+            offset_span,
+            timestamp_ms,
+            payload: payload_slice,
+        };
+        match stream.replicate_as_secondary_with_state(state, entry) {
             Ok(SecondaryGate::Sealed) => None,
             Ok(SecondaryGate::Mismatch) => {
                 warn!(
@@ -306,17 +304,15 @@ impl ExtentNodeStore {
             }
             Ok(SecondaryGate::Applied(res)) => {
                 if sequence.is_enabled() {
-                    stream.record_producer_committed_with_state(
-                        state,
-                        ProducerRecordWrite {
-                            seq: sequence,
-                            base_offset: offset.0,
-                            offset_span,
-                            timestamp_ms,
-                            now_ms: unix_now_ms(),
-                            expiration_ms: self.producer_id_expiration_ms,
-                        },
-                    );
+                    let write = ProducerRecordWrite {
+                        seq: sequence,
+                        base_offset: offset.0,
+                        offset_span,
+                        timestamp_ms,
+                        now_ms: unix_now_ms(),
+                        expiration_ms: self.producer_id_expiration_ms,
+                    };
+                    stream.record_producer_committed_with_state(state, write);
                 }
                 self.metrics
                     .record_secondary_append(1, payload_slice.len() as u64);
@@ -501,17 +497,15 @@ impl ExtentNodeStore {
                 if !seqs.is_empty() {
                     let now_ms = unix_now_ms();
                     for (seq, off, span, ts) in seqs {
-                        stream.record_producer_committed_with_state(
-                            state,
-                            ProducerRecordWrite {
-                                seq,
-                                base_offset: off,
-                                offset_span: span,
-                                timestamp_ms: ts,
-                                now_ms,
-                                expiration_ms: self.producer_id_expiration_ms,
-                            },
-                        );
+                        let write = ProducerRecordWrite {
+                            seq,
+                            base_offset: off,
+                            offset_span: span,
+                            timestamp_ms: ts,
+                            now_ms,
+                            expiration_ms: self.producer_id_expiration_ms,
+                        };
+                        stream.record_producer_committed_with_state(state, write);
                     }
                 }
                 self.metrics
@@ -672,18 +666,16 @@ impl ExtentNodeStore {
         }
 
         let raw_entries = frame.payload.as_deref().unwrap_or(&[]);
-        match stream.replicate_raw_batch_as_secondary_with_state(
-            state,
-            SecondaryRawBatch {
-                extent_id,
-                expected_epoch: epoch,
-                start_offset,
-                start_byte_pos,
-                entry_count,
-                expected_offset_span,
-                raw_entries,
-            },
-        ) {
+        let batch = SecondaryRawBatch {
+            extent_id,
+            expected_epoch: epoch,
+            start_offset,
+            start_byte_pos,
+            entry_count,
+            expected_offset_span,
+            raw_entries,
+        };
+        match stream.replicate_raw_batch_as_secondary_with_state(state, batch) {
             Ok(SecondaryGate::Sealed) => None,
             Ok(SecondaryGate::Mismatch) => {
                 warn!(
@@ -695,19 +687,17 @@ impl ExtentNodeStore {
             }
             Ok(SecondaryGate::Applied(res)) => {
                 if !sequences.is_empty() {
-                    stream.record_producer_batch_committed_with_state(
-                        state,
-                        ProducerBatchCommit {
-                            sequences,
-                            base_offset: start_offset.0,
-                            raw_payload: raw_entries,
-                            entry_count,
-                            ts_type: TimestampType::CreateTime,
-                            log_append_ts: 0,
-                            now_ms: unix_now_ms(),
-                            expiration_ms: self.producer_id_expiration_ms,
-                        },
-                    );
+                    let commit = ProducerBatchCommit {
+                        sequences,
+                        base_offset: start_offset.0,
+                        raw_payload: raw_entries,
+                        entry_count,
+                        ts_type: TimestampType::CreateTime,
+                        log_append_ts: 0,
+                        now_ms: unix_now_ms(),
+                        expiration_ms: self.producer_id_expiration_ms,
+                    };
+                    stream.record_producer_batch_committed_with_state(state, commit);
                 }
                 self.metrics
                     .record_secondary_append(res.entry_count as u64, res.total_bytes);

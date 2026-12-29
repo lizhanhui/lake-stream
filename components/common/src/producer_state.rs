@@ -621,17 +621,15 @@ impl ProducerStateTable {
         now_ms: u64,
         expiration_ms: u64,
     ) {
-        self.record_committed_with_cap(
-            ProducerRecordInput {
-                seq,
-                base_offset,
-                offset_span,
-                timestamp_ms,
-                now_ms,
-                expiration_ms,
-            },
-            MAX_PRODUCERS_PER_STREAM,
-        );
+        let input = ProducerRecordInput {
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+        };
+        self.record_committed_with_cap(input, MAX_PRODUCERS_PER_STREAM);
     }
 
     fn record_committed_with_cap(&mut self, input: ProducerRecordInput, max_producers: usize) {

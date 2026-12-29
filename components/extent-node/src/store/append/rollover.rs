@@ -624,17 +624,14 @@ impl ExtentNodeStore {
                 end_offset,
                 reply,
             } => {
-                let frame = self.execute_seal_commit_on_stream(
-                    stream,
-                    state,
-                    SealCommitCmd {
-                        request_id,
-                        extent_id,
-                        epoch,
-                        start_offset,
-                        end_offset,
-                    },
-                );
+                let cmd = SealCommitCmd {
+                    request_id,
+                    extent_id,
+                    epoch,
+                    start_offset,
+                    end_offset,
+                };
+                let frame = self.execute_seal_commit_on_stream(stream, state, cmd);
                 let _ = reply.send(frame);
             }
             StreamOps::RegisterExtent {
@@ -654,26 +651,23 @@ impl ExtentNodeStore {
                 decoded_producer_state,
                 reply,
             } => {
-                let frame = self.execute_register_extent_on_stream(
-                    stream,
-                    state,
-                    RegisterExtentCmd {
-                        request_id,
-                        extent_id,
-                        role,
-                        start_offset,
-                        epoch,
-                        replication_factor,
-                        storage_class,
-                        timestamp_type,
-                        policy: &policy,
-                        replica_addrs,
-                        timestamp_floor_ms,
-                        trim_offset,
-                        writer_token,
-                        decoded_producer_state,
-                    },
-                );
+                let cmd = RegisterExtentCmd {
+                    request_id,
+                    extent_id,
+                    role,
+                    start_offset,
+                    epoch,
+                    replication_factor,
+                    storage_class,
+                    timestamp_type,
+                    policy: &policy,
+                    replica_addrs,
+                    timestamp_floor_ms,
+                    trim_offset,
+                    writer_token,
+                    decoded_producer_state,
+                };
+                let frame = self.execute_register_extent_on_stream(stream, state, cmd);
                 let _ = reply.send(frame);
             }
             StreamOps::FenceStaleEpoch { epoch, reply } => {

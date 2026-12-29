@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass};
+use common::types::{Epoch, ExtentPolicy, ExtentState, Offset, StorageClass, TimestampType};
 use extent_node::ExtentNode;
 use serial_test::serial;
 use stream_manager::StreamManager;
@@ -65,7 +65,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
             "issue007-retry",
             2,
             StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -157,7 +157,7 @@ async fn proactive_failover_retries_and_handles_explicit_disconnect() {
             "issue007-disconnect",
             2,
             StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -291,7 +291,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
             "issue3-001-mem-client",
             2,
             StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             small_policy,
         )
         .await
@@ -386,7 +386,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
             "issue3-001-s3-hb",
             3,
             StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
+            TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
         .await
@@ -480,7 +480,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
                 name: "issue3-004-blackhole",
                 replication_factor: 2,
                 storage_class: StorageClass::Memory,
-                timestamp_type: common::types::TimestampType::LogAppendTime,
+                timestamp_type: TimestampType::LogAppendTime,
                 policy: ExtentPolicy::default(),
             },
             0,
@@ -512,7 +512,7 @@ async fn restarted_primary_same_addr_preserves_acknowledged_writes_and_fast_blac
                         replication_factor: 2,
                         epoch: Epoch(0),
                         storage_class: StorageClass::Memory,
-                        timestamp_type: common::types::TimestampType::LogAppendTime,
+                        timestamp_type: TimestampType::LogAppendTime,
                         policy: ExtentPolicy::default(),
                     },
                     replica_addrs: Vec::new(),

@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
+use common::producer_state::ProducerStateUpdate;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, Offset, StorageClass};
 use extent_node::ExtentNode;
 use extent_node::s3::S3Client;
@@ -413,7 +414,7 @@ async fn older_rf1_epoch_flushes_on_stop_after_e2_registered_and_concurrent_isol
                 first_timestamp_ms: 0,
                 max_timestamp_ms: 0,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
             &[(en1_addr.clone(), 0)],
             InitialActivation::Ready,

@@ -484,17 +484,18 @@ impl ExtentNodeStore {
                                     stream.raise_timestamp_floor(result.timestamp_ms);
                                 }
                                 if sequence.is_enabled() {
+                                    let write = ProducerRecordWrite {
+                                        seq: sequence,
+                                        base_offset: result.offset.0,
+                                        offset_span: result.offset_span,
+                                        timestamp_ms: result.timestamp_ms,
+                                        now_ms,
+                                        expiration_ms: self.producer_id_expiration_ms,
+                                    };
                                     stream.record_producer_speculative_with_overlay(
                                         state,
                                         &mut overlay,
-                                        ProducerRecordWrite {
-                                            seq: sequence,
-                                            base_offset: result.offset.0,
-                                            offset_span: result.offset_span,
-                                            timestamp_ms: result.timestamp_ms,
-                                            now_ms,
-                                            expiration_ms: self.producer_id_expiration_ms,
-                                        },
+                                        write,
                                     );
                                 }
                                 batch_total_span += result.offset_span;
@@ -584,20 +585,18 @@ impl ExtentNodeStore {
                                     Vec::new()
                                 };
                             let raw_slice = batch_arena_slice.clone().unwrap_or_default();
-                            self.push_chunked_journal_append_records(
-                                &mut j_recs,
-                                JournalAppendSlice {
-                                    stream_id,
-                                    epoch,
-                                    extent_id: batch_extent_id,
-                                    base_offset: entries[0].offset.0,
-                                    base_byte_pos: entries[0].byte_pos,
-                                    raw_arena_slice: &raw_slice,
-                                    entry_count: entries.len() as u32,
-                                    sequences: &j_seqs,
-                                },
-                            )
-                            .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
+                            let slice = JournalAppendSlice {
+                                stream_id,
+                                epoch,
+                                extent_id: batch_extent_id,
+                                base_offset: entries[0].offset.0,
+                                base_byte_pos: entries[0].byte_pos,
+                                raw_arena_slice: &raw_slice,
+                                entry_count: entries.len() as u32,
+                                sequences: &j_seqs,
+                            };
+                            self.push_chunked_journal_append_records(&mut j_recs, slice)
+                                .and_then(|()| self.submit_journal_reserved(journal_res, j_recs))
                         } else {
                             Err((
                                 ErrorCode::InternalError,
@@ -625,17 +624,15 @@ impl ExtentNodeStore {
                     if journal_submit_err.is_none() {
                         for entry in &entries {
                             if entry.sequence.is_enabled() {
-                                stream.record_producer_committed_with_state(
-                                    state,
-                                    ProducerRecordWrite {
-                                        seq: entry.sequence,
-                                        base_offset: entry.offset.0,
-                                        offset_span: entry.offset_span,
-                                        timestamp_ms: entry.timestamp_ms,
-                                        now_ms,
-                                        expiration_ms: self.producer_id_expiration_ms,
-                                    },
-                                );
+                                let write = ProducerRecordWrite {
+                                    seq: entry.sequence,
+                                    base_offset: entry.offset.0,
+                                    offset_span: entry.offset_span,
+                                    timestamp_ms: entry.timestamp_ms,
+                                    now_ms,
+                                    expiration_ms: self.producer_id_expiration_ms,
+                                };
+                                stream.record_producer_committed_with_state(state, write);
                             }
                         }
                     }
@@ -1005,21 +1002,18 @@ impl ExtentNodeStore {
                     let mut retry_full_at: Option<usize> = None;
                     let mut denied = false;
                     for (offset, ff) in failed_frames[cursor..].iter().enumerate() {
-                        let (resp, outcome) = self.do_append_and_respond(
-                            &stream,
-                            state,
-                            SingleAppendReq {
-                                request_id: ff.request_id,
-                                stream_id,
-                                epoch,
-                                offset_span: ff.offset_span,
-                                req_timestamp_ms: ff.timestamp_ms,
-                                sequence: ff.sequence,
-                                payload: Some(&ff.payload),
-                                response_tx,
-                                received_at,
-                            },
-                        );
+                        let req = SingleAppendReq {
+                            request_id: ff.request_id,
+                            stream_id,
+                            epoch,
+                            offset_span: ff.offset_span,
+                            req_timestamp_ms: ff.timestamp_ms,
+                            sequence: ff.sequence,
+                            payload: Some(&ff.payload),
+                            response_tx,
+                            received_at,
+                        };
+                        let (resp, outcome) = self.do_append_and_respond(&stream, state, req);
                         if let Some(frame) = resp {
                             responses.push(frame);
                         }

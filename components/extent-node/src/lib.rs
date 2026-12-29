@@ -344,20 +344,18 @@ impl ExtentNode {
 
         // Spawn StreamManagerClient (RAII: sends Disconnect when dropped).
         // Manages two connections: heartbeat (dedicated) and extent updates (dedicated).
-        let stream_manager_client = StreamManagerClient::spawn(
-            Arc::clone(&store),
-            StreamManagerClientConfig {
-                node_id: node_id.clone(),
-                advertise_addr,
-                availability_zone: config.availability_zone.clone(),
-                placement_group: config.placement_group.clone(),
-                stream_manager_addrs: config.stream_manager_addrs.clone(),
-                heartbeat_interval_ms: config.heartbeat_interval_ms,
-                rpc_connect_timeout: Duration::from_millis(config.connect_timeout_ms),
-                rpc_request_timeout: Duration::from_millis(config.request_timeout_ms),
-            },
-            update_rx,
-        );
+        let sm_client_config = StreamManagerClientConfig {
+            node_id: node_id.clone(),
+            advertise_addr,
+            availability_zone: config.availability_zone.clone(),
+            placement_group: config.placement_group.clone(),
+            stream_manager_addrs: config.stream_manager_addrs.clone(),
+            heartbeat_interval_ms: config.heartbeat_interval_ms,
+            rpc_connect_timeout: Duration::from_millis(config.connect_timeout_ms),
+            rpc_request_timeout: Duration::from_millis(config.request_timeout_ms),
+        };
+        let stream_manager_client =
+            StreamManagerClient::spawn(Arc::clone(&store), sm_client_config, update_rx);
 
         if !recovered_journal_streams.is_empty() && !config.stream_manager_addrs.is_empty() {
             let rec_store = Arc::clone(&store);

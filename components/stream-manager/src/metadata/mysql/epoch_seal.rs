@@ -1,4 +1,5 @@
 use common::errors::{DatabaseSnafu, InternalSnafu, StorageError};
+use common::producer_state::ProducerStateUpdate;
 use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
 use snafu::ResultExt;
 use sqlx::{Acquire, Row};
@@ -7,7 +8,7 @@ use super::{
     ActivationState, AllocatedTransition, EpochBootstrap, EpochSealResult, ExtentRow,
     InitialActivation, MySqlMetadataBackend, StreamReplicaRow,
 };
-use crate::metadata::types::{ActivationCas, TransitionSpec};
+use crate::metadata::types::{ActivationCas, TransitionSpec, WalFenceCommit};
 use crate::metadata::{EpochSealOptions, ExtentBounds, SealedEpochData};
 
 impl MySqlMetadataBackend {
@@ -32,19 +33,14 @@ impl MySqlMetadataBackend {
         nodes: &[(String, u8)],
         initial_activation: InitialActivation,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
-        self.bump_epoch_and_seal_allocate_inner(
-            stream_id,
-            expected_epoch,
-            sealed,
-            nodes,
-            EpochSealOptions {
-                require_unready: false,
-                initial_activation,
-                schedule: None,
-                wal_fence: crate::metadata::types::WalFenceCommit::default(),
-            },
-        )
-        .await
+        let options = EpochSealOptions {
+            require_unready: false,
+            initial_activation,
+            schedule: None,
+            wal_fence: WalFenceCommit::default(),
+        };
+        self.bump_epoch_and_seal_allocate_inner(stream_id, expected_epoch, sealed, nodes, options)
+            .await
     }
 
     /// Atomically replace a never-activated epoch (`activation == Pending`) with
@@ -63,26 +59,22 @@ impl MySqlMetadataBackend {
         start_offset: u64,
         nodes: &[(String, u8)],
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
-        self.bump_epoch_and_seal_allocate_inner(
-            stream_id,
-            expected_epoch,
-            &SealedEpochData {
-                extent_id,
-                end_offset: start_offset,
-                first_timestamp_ms: 0,
-                max_timestamp_ms: 0,
-                reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
-            },
-            nodes,
-            EpochSealOptions {
-                require_unready: true,
-                initial_activation: InitialActivation::Pending,
-                schedule: None,
-                wal_fence: crate::metadata::types::WalFenceCommit::default(),
-            },
-        )
-        .await
+        let sealed = SealedEpochData {
+            extent_id,
+            end_offset: start_offset,
+            first_timestamp_ms: 0,
+            max_timestamp_ms: 0,
+            reconciled_extents: &[],
+            producer_state: &ProducerStateUpdate::Preserve,
+        };
+        let options = EpochSealOptions {
+            require_unready: true,
+            initial_activation: InitialActivation::Pending,
+            schedule: None,
+            wal_fence: WalFenceCommit::default(),
+        };
+        self.bump_epoch_and_seal_allocate_inner(stream_id, expected_epoch, &sealed, nodes, options)
+            .await
     }
 
     /// Upsert one reconciled autonomous predecessor/sealed extent inside an open
@@ -446,19 +438,15 @@ impl MySqlMetadataBackend {
             )
             .await?
         {
-            Self::apply_activation_cas_tx(
-                &mut tx,
-                &old,
-                &ActivationCas {
-                    to: super::ActivationState::Superseded,
-                    owner: Some(None),
-                    last_error: None,
-                    register_attempt_inc: 0,
-                    reason: "replaced_unready",
-                    actor: "bump_epoch_if_unready",
-                },
-            )
-            .await?;
+            let cas = ActivationCas {
+                to: super::ActivationState::Superseded,
+                owner: Some(None),
+                last_error: None,
+                register_attempt_inc: 0,
+                reason: "replaced_unready",
+                actor: "bump_epoch_if_unready",
+            };
+            Self::apply_activation_cas_tx(&mut tx, &old, &cas).await?;
         }
         // The sealed extent row can already be gone: the caller named an extent
         // id the prune step removed (or that was never inserted). Phase 2 then
@@ -479,24 +467,21 @@ impl MySqlMetadataBackend {
             Some(g) => format!("schedule:{}", g.fence.intent.attempt_id),
             None => "bump_epoch_and_seal_allocate".to_owned(),
         };
-        let inserted = Self::insert_transition_tx(
-            &mut tx,
-            &TransitionSpec {
-                stream_id,
-                epoch: new_epoch,
-                kind: super::TransitionKind::Advance,
-                prev: Some((
-                    effective_sealed_eid,
-                    prev_start_offset,
-                    effective_end_offset,
-                )),
-                new_extent_id: Some(new_extent_id),
-                activation: initial_activation.as_activation_state(),
-                phase2: super::Phase2State::Pending,
-                actor: &transition_actor,
-            },
-        )
-        .await?;
+        let spec = TransitionSpec {
+            stream_id,
+            epoch: new_epoch,
+            kind: super::TransitionKind::Advance,
+            prev: Some((
+                effective_sealed_eid,
+                prev_start_offset,
+                effective_end_offset,
+            )),
+            new_extent_id: Some(new_extent_id),
+            activation: initial_activation.as_activation_state(),
+            phase2: super::Phase2State::Pending,
+            actor: &transition_actor,
+        };
+        let inserted = Self::insert_transition_tx(&mut tx, &spec).await?;
 
         let allocated = if let Some(transition) = inserted {
             let ts_floor: u64 = sqlx::query(

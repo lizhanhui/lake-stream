@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::StreamManagerConfig;
+use common::producer_state::ProducerStateUpdate;
 use common::types::{Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, Offset, StorageClass};
 use extent_node::ExtentNode;
 use rpc::frame::{Frame, VariableHeader};
@@ -598,7 +599,7 @@ async fn heartbeat_sweep_and_repair_unready_extents_evacuate_draining_node() {
                 first_timestamp_ms: 0,
                 max_timestamp_ms: 0,
                 reconciled_extents: &[],
-                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+                producer_state: &ProducerStateUpdate::Preserve,
             },
             &[(primary_addr.clone(), 0), (alive_peer_addr, 1)],
             InitialActivation::Pending,
@@ -722,7 +723,7 @@ async fn cluster_client_same_route_sm_seal_and_read_reseek() {
             first_timestamp_ms: 0,
             max_timestamp_ms: 0,
             reconciled_extents: &[],
-            producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            producer_state: &ProducerStateUpdate::Preserve,
         },
         &[(new_primary_addr.clone(), 0)],
         InitialActivation::Pending,
