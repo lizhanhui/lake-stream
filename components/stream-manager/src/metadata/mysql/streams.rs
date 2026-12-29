@@ -13,6 +13,8 @@ use super::{
     AllocatedTransition, EpochBootstrap, EpochTransitionRow, InitialExtentAllocation,
     MySqlMetadataBackend, SealedOnlyStreamInfo, StreamCleanupTargets, StreamRow,
 };
+use crate::metadata::StreamSpec;
+use crate::metadata::types::{ActivationCas, TransitionSpec};
 
 impl MySqlMetadataBackend {
     // ── Stream operations ──
@@ -23,19 +25,21 @@ impl MySqlMetadataBackend {
     ///
     /// If any step fails, the entire transaction rolls back so the unique stream
     /// name is never left orphaned without a usable initial extent.
-    #[allow(clippy::too_many_arguments)]
     pub async fn create_stream_with_initial_extent(
         &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        timestamp_type: TimestampType,
-        policy: ExtentPolicy,
+        spec: &StreamSpec<'_>,
         start_offset: u64,
         nodes: &[(String, u8)],
         epoch: Epoch,
         initial_activation: super::InitialActivation,
     ) -> Result<(StreamId, ExtentId, Option<super::EpochTransitionRow>), StorageError> {
+        let StreamSpec {
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+        } = *spec;
         if nodes.is_empty() {
             return InternalSnafu {
                 message: "create_stream_with_initial_extent: empty node list",
@@ -127,14 +131,16 @@ impl MySqlMetadataBackend {
         // Initial Advance transition (prev NULL, Phase 2 NotApplicable).
         let transition = Self::insert_transition_tx(
             &mut tx,
-            stream_id,
-            epoch,
-            super::TransitionKind::Advance,
-            None,
-            Some(initial_extent_id),
-            initial_activation.as_activation_state(),
-            super::Phase2State::NotApplicable,
-            "create_stream",
+            &TransitionSpec {
+                stream_id,
+                epoch,
+                kind: super::TransitionKind::Advance,
+                prev: None,
+                new_extent_id: Some(initial_extent_id),
+                activation: initial_activation.as_activation_state(),
+                phase2: super::Phase2State::NotApplicable,
+                actor: "create_stream",
+            },
         )
         .await?;
 
@@ -266,14 +272,16 @@ impl MySqlMetadataBackend {
 
         let transition = Self::insert_transition_tx(
             &mut tx,
-            stream_id,
-            Epoch(0),
-            super::TransitionKind::Advance,
-            None,
-            None,
-            super::ActivationState::Pending,
-            super::Phase2State::NotApplicable,
-            "create_stream",
+            &TransitionSpec {
+                stream_id,
+                epoch: Epoch(0),
+                kind: super::TransitionKind::Advance,
+                prev: None,
+                new_extent_id: None,
+                activation: super::ActivationState::Pending,
+                phase2: super::Phase2State::NotApplicable,
+                actor: "create_stream",
+            },
         )
         .await?
         .ok_or_else(|| {
@@ -348,12 +356,14 @@ impl MySqlMetadataBackend {
             Self::apply_activation_cas_tx(
                 &mut tx,
                 &old,
-                super::ActivationState::Superseded,
-                Some(None),
-                None,
-                0,
-                "initial_extent_allocated",
-                "allocate_initial_extent",
+                &ActivationCas {
+                    to: super::ActivationState::Superseded,
+                    owner: Some(None),
+                    last_error: None,
+                    register_attempt_inc: 0,
+                    reason: "initial_extent_allocated",
+                    actor: "allocate_initial_extent",
+                },
             )
             .await?;
         }
@@ -417,14 +427,16 @@ impl MySqlMetadataBackend {
 
         let transition = Self::insert_transition_tx(
             &mut tx,
-            stream_id,
-            new_epoch,
-            super::TransitionKind::Advance,
-            None,
-            Some(initial_extent_id),
-            super::ActivationState::Pending,
-            super::Phase2State::NotApplicable,
-            "allocate_initial_extent",
+            &TransitionSpec {
+                stream_id,
+                epoch: new_epoch,
+                kind: super::TransitionKind::Advance,
+                prev: None,
+                new_extent_id: Some(initial_extent_id),
+                activation: super::ActivationState::Pending,
+                phase2: super::Phase2State::NotApplicable,
+                actor: "allocate_initial_extent",
+            },
         )
         .await?
         .ok_or_else(|| {

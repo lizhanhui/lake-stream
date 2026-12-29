@@ -11,6 +11,7 @@ use super::{
     PRIMARY_SEAL_PROBE_TIMEOUT, SealPrepareReply, SealResolution, SealResolutionSource,
     StreamManagerStore, resolve_secondary_seal_quorum, seal_extent_node_pooled,
 };
+use crate::metadata::ExtentTarget;
 
 impl StreamManagerStore {
     /// Seal an extent for a stream and allocate a new replica set.
@@ -68,10 +69,12 @@ impl StreamManagerStore {
         let managed_wal = stream.as_ref().is_some_and(|s| s.writer_token > 0);
         let replicas = self.store.get_replicas(stream_id, epoch).await?;
         self.resolve_committed_offset_with_replicas(
-            stream_id,
-            extent_id,
-            start_offset,
-            epoch,
+            ExtentTarget {
+                stream_id,
+                extent_id,
+                start_offset,
+                epoch,
+            },
             storage_class,
             &replicas,
             false,
@@ -80,18 +83,20 @@ impl StreamManagerStore {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_committed_offset_with_replicas(
         &self,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        start_offset: u64,
-        epoch: Epoch,
+        target: ExtentTarget,
         storage_class: StorageClass,
         replicas: &[crate::metadata::StreamReplicaRow],
         allow_data_loss: bool,
         managed_wal: bool,
     ) -> Result<SealResolution, StorageError> {
+        let ExtentTarget {
+            stream_id,
+            extent_id,
+            start_offset,
+            epoch,
+        } = target;
         if replicas.is_empty() {
             return Err(InternalSnafu {
                 message: format!(

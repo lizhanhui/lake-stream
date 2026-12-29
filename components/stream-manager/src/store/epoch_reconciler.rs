@@ -13,8 +13,8 @@ use rpc::frame::{Frame, VariableHeader};
 use super::StreamManagerStore;
 use super::stream_gate::StreamPermit;
 use crate::metadata::{
-    ActivationState, EpochBootstrap, EpochTransitionRow, InitialExtentAllocation, Phase2State,
-    StreamRow, TransitionKind,
+    ActivationState, EpochBootstrap, EpochTransitionRow, ExtentTarget, InitialExtentAllocation,
+    Phase2State, SealedExtentSpan, StreamRow, TransitionKind,
 };
 
 /// Pre-planned `Epoch(0)` placement computed from a shared wave
@@ -562,11 +562,13 @@ impl StreamManagerStore {
         let completed = Self::deliver_seal_phase2_commits_with_attempts(
             self.store.clone(),
             self.en_pool.clone(),
-            row.stream_id,
-            prev_eid,
-            prev_epoch,
-            start,
-            end,
+            SealedExtentSpan {
+                stream_id: row.stream_id,
+                extent_id: prev_eid,
+                epoch: prev_epoch,
+                start_offset: start,
+                end_offset: end,
+            },
             1,
         )
         .await;
@@ -1022,10 +1024,12 @@ impl StreamManagerStore {
                 match self
                     .try_replace_unready_epoch_excluding_locked(
                         &permit,
-                        fresh.stream_id,
-                        fresh.epoch,
-                        ext.extent_id,
-                        ext.start_offset,
+                        ExtentTarget {
+                            stream_id: fresh.stream_id,
+                            extent_id: ext.extent_id,
+                            start_offset: ext.start_offset,
+                            epoch: fresh.epoch,
+                        },
                         &suspect_addrs,
                         true,
                     )

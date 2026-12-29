@@ -10,6 +10,7 @@ use rpc::frame::{Frame, VariableHeader};
 use super::{
     MAX_STALE_FLUSH_BACKOFF, StaleFlushState, StreamManagerStore, UNRECOVERABLE_STALE_ATTEMPTS,
 };
+use crate::metadata::{ExtentBounds, SealedExtentSpan};
 
 impl StreamManagerStore {
     /// UpdateExtent: ordered request-response lifecycle RPCs from EN.
@@ -45,10 +46,12 @@ impl StreamManagerStore {
                         *stream_id,
                         *epoch,
                         *sealed_extent_id,
-                        start_offset.0,
-                        end_offset.0,
-                        *first_timestamp_ms,
-                        *max_timestamp_ms,
+                        ExtentBounds {
+                            start_offset: start_offset.0,
+                            end_offset: end_offset.0,
+                            first_timestamp_ms: *first_timestamp_ms,
+                            max_timestamp_ms: *max_timestamp_ms,
+                        },
                         *new_extent_id,
                         producer_state.as_deref(),
                     )
@@ -165,11 +168,13 @@ impl StreamManagerStore {
                             *stream_id,
                             *epoch,
                             *extent_id,
-                            start_offset.0,
-                            end_offset.0,
+                            ExtentBounds {
+                                start_offset: start_offset.0,
+                                end_offset: end_offset.0,
+                                first_timestamp_ms: *first_timestamp_ms,
+                                max_timestamp_ms: *max_timestamp_ms,
+                            },
                             s3_key.as_deref(),
-                            *first_timestamp_ms,
-                            *max_timestamp_ms,
                         )
                         .await
                 };
@@ -437,11 +442,13 @@ impl StreamManagerStore {
                 .fetch_add(1, Ordering::Relaxed);
             self.send_flush_extent_to_all_replicas(
                 &alive_replicas,
-                extent.stream_id,
-                extent.extent_id,
-                extent.epoch,
-                extent.start_offset,
-                extent.end_offset,
+                SealedExtentSpan {
+                    stream_id: extent.stream_id,
+                    extent_id: extent.extent_id,
+                    epoch: extent.epoch,
+                    start_offset: extent.start_offset,
+                    end_offset: extent.end_offset,
+                },
                 "flush_stale_extents",
             )
             .await;
@@ -455,17 +462,19 @@ impl StreamManagerStore {
     /// further failures. S3 PUT is idempotent so concurrent uploads to the
     /// same key are safe. Includes the dead Primary (best-effort, in case it
     /// recovered). Each send is request-response via `tokio::spawn`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn send_flush_extent_to_all_replicas(
         &self,
         replicas: &[crate::metadata::StreamReplicaRow],
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        epoch: Epoch,
-        start_offset: u64,
-        end_offset: u64,
+        span: SealedExtentSpan,
         caller: &str,
     ) {
+        let SealedExtentSpan {
+            stream_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+        } = span;
         let mut sent_count = 0u32;
         for replica in replicas {
             let pool = self.en_pool.clone();

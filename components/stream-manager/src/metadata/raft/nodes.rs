@@ -9,6 +9,7 @@ use super::types::{
     build_cmd_mark_node_dead, build_cmd_mark_node_draining, build_cmd_persist_node_metrics,
     build_cmd_register_node,
 };
+use crate::metadata::NodeRegistration;
 use crate::metadata::types::{AllocationSnapshot, NodeRow, SealContext, StaleExtentRow};
 
 impl RaftMetadataBackend {
@@ -40,39 +41,23 @@ impl RaftMetadataBackend {
         placement_group: &str,
         incarnation_id: u64,
     ) -> Result<(), StorageError> {
-        self.register_node_with_capabilities(
+        self.register_node_with_capabilities(&NodeRegistration {
             node_id,
             addr,
             heartbeat_interval_ms,
             availability_zone,
             placement_group,
             incarnation_id,
-            false,
-        )
+            journal_enabled: false,
+        })
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn register_node_with_capabilities(
         &self,
-        node_id: &str,
-        addr: &str,
-        heartbeat_interval_ms: u32,
-        availability_zone: &str,
-        placement_group: &str,
-        incarnation_id: u64,
-        journal_enabled: bool,
+        reg: &NodeRegistration<'_>,
     ) -> Result<(), StorageError> {
-        let cmd = build_cmd_register_node(
-            self.stamp_now_ms(),
-            node_id,
-            addr,
-            heartbeat_interval_ms,
-            availability_zone,
-            placement_group,
-            incarnation_id,
-            journal_enabled,
-        );
+        let cmd = build_cmd_register_node(self.stamp_now_ms(), reg);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::Unit => Ok(()),
             other => Err(other),

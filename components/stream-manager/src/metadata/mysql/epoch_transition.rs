@@ -9,6 +9,7 @@ use super::{
     Phase2State, StaleExtentRow, TransitionAxis, TransitionKind, can_transition_activation,
     can_transition_phase2,
 };
+use crate::metadata::types::{ActivationCas, TransitionEvent, TransitionSpec};
 
 /// Bound free-form text to its column width (in characters). Registration
 /// errors flow through `e.to_string()` unbounded; storing an over-long value
@@ -83,31 +84,23 @@ fn map_transition_row(r: &sqlx::mysql::MySqlRow) -> Result<EpochTransitionRow, S
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn insert_event_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-    stream_id: StreamId,
-    epoch: Epoch,
-    kind: TransitionKind,
-    axis: TransitionAxis,
-    from_state: u8,
-    to_state: u8,
-    reason: &str,
-    actor: &str,
+    event: &TransitionEvent<'_>,
 ) -> Result<(), StorageError> {
     sqlx::query(
         "INSERT INTO epoch_transition_event \
          (stream_id, epoch, kind, axis, from_state, to_state, reason, actor) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
-    .bind(stream_id.0)
-    .bind(epoch.0 as i32)
-    .bind(kind.as_u8())
-    .bind(axis.as_u8())
-    .bind(from_state)
-    .bind(to_state)
-    .bind(truncate_to_chars(reason, 512))
-    .bind(truncate_to_chars(actor, 256))
+    .bind(event.stream_id.0)
+    .bind(event.epoch.0 as i32)
+    .bind(event.kind.as_u8())
+    .bind(event.axis.as_u8())
+    .bind(event.from_state)
+    .bind(event.to_state)
+    .bind(truncate_to_chars(event.reason, 512))
+    .bind(truncate_to_chars(event.actor, 256))
     .execute(&mut **tx)
     .await
     .context(DatabaseSnafu {
@@ -126,18 +119,20 @@ impl MySqlMetadataBackend {
     /// `NotApplicable` so exactly one row drives that delivery. Idempotent:
     /// returns `Ok(false)` without writing events when the
     /// `(stream_id, epoch, kind)` row already exists.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn insert_transition_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
-        stream_id: StreamId,
-        epoch: Epoch,
-        kind: TransitionKind,
-        prev: Option<(ExtentId, u64, u64)>,
-        new_extent_id: Option<ExtentId>,
-        activation: ActivationState,
-        phase2: Phase2State,
-        actor: &str,
+        spec: &TransitionSpec<'_>,
     ) -> Result<Option<EpochTransitionRow>, StorageError> {
+        let TransitionSpec {
+            stream_id,
+            epoch,
+            kind,
+            prev,
+            new_extent_id,
+            activation,
+            phase2,
+            actor,
+        } = *spec;
         let mut effective_phase2 = phase2;
         if phase2 == Phase2State::Pending
             && let Some((prev_eid, _, _)) = prev
@@ -190,27 +185,31 @@ impl MySqlMetadataBackend {
 
         insert_event_tx(
             tx,
-            stream_id,
-            epoch,
-            kind,
-            TransitionAxis::Activation,
-            activation.as_u8(),
-            activation.as_u8(),
-            "created",
-            actor,
+            &TransitionEvent {
+                stream_id,
+                epoch,
+                kind,
+                axis: TransitionAxis::Activation,
+                from_state: activation.as_u8(),
+                to_state: activation.as_u8(),
+                reason: "created",
+                actor,
+            },
         )
         .await?;
         if effective_phase2 != Phase2State::NotApplicable {
             insert_event_tx(
                 tx,
-                stream_id,
-                epoch,
-                kind,
-                TransitionAxis::Phase2,
-                effective_phase2.as_u8(),
-                effective_phase2.as_u8(),
-                "created",
-                actor,
+                &TransitionEvent {
+                    stream_id,
+                    epoch,
+                    kind,
+                    axis: TransitionAxis::Phase2,
+                    from_state: effective_phase2.as_u8(),
+                    to_state: effective_phase2.as_u8(),
+                    reason: "created",
+                    actor,
+                },
             )
             .await?;
         }
@@ -269,17 +268,12 @@ impl MySqlMetadataBackend {
         row.as_ref().map(map_transition_row).transpose()
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn apply_activation_cas_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
         locked: &EpochTransitionRow,
-        to: ActivationState,
-        owner: Option<Option<String>>,
-        last_error: Option<Option<String>>,
-        register_attempt_inc: u32,
-        reason: &str,
-        actor: &str,
+        cas: &ActivationCas<'_>,
     ) -> Result<bool, StorageError> {
+        let to = cas.to;
         if !can_transition_activation(locked.activation, to) {
             warn!(
                 "epoch_transition illegal activation {} -> {} for stream {} epoch {} kind {:?} (version {})",
@@ -293,12 +287,12 @@ impl MySqlMetadataBackend {
             return Ok(false);
         }
         // `owner` / `last_error` use: flag 0 = keep, 1 = set to bound value (may be NULL).
-        let (owner_flag, owner_val): (u8, Option<String>) = match &owner {
+        let (owner_flag, owner_val): (u8, Option<String>) = match &cas.owner {
             Some(Some(v)) => (1, Some(truncate_to_chars(v, 256))),
             Some(None) => (1, None),
             None => (0, None),
         };
-        let (error_flag, error_val): (u8, Option<String>) = match &last_error {
+        let (error_flag, error_val): (u8, Option<String>) = match &cas.last_error {
             Some(Some(v)) => (1, Some(truncate_to_chars(v, 1024))),
             Some(None) => (1, None),
             None => (0, None),
@@ -317,7 +311,7 @@ impl MySqlMetadataBackend {
         .bind(owner_val)
         .bind(error_flag)
         .bind(error_val)
-        .bind(register_attempt_inc)
+        .bind(cas.register_attempt_inc)
         .bind(locked.id)
         .bind(locked.activation_version)
         .bind(locked.activation.as_u8())
@@ -331,14 +325,16 @@ impl MySqlMetadataBackend {
         }
         insert_event_tx(
             tx,
-            locked.stream_id,
-            locked.epoch,
-            locked.kind,
-            TransitionAxis::Activation,
-            locked.activation.as_u8(),
-            to.as_u8(),
-            reason,
-            actor,
+            &TransitionEvent {
+                stream_id: locked.stream_id,
+                epoch: locked.epoch,
+                kind: locked.kind,
+                axis: TransitionAxis::Activation,
+                from_state: locked.activation.as_u8(),
+                to_state: to.as_u8(),
+                reason: cas.reason,
+                actor: cas.actor,
+            },
         )
         .await?;
         Ok(true)
@@ -397,14 +393,16 @@ impl MySqlMetadataBackend {
         }
         insert_event_tx(
             tx,
-            locked.stream_id,
-            locked.epoch,
-            locked.kind,
-            TransitionAxis::Phase2,
-            locked.phase2.as_u8(),
-            to.as_u8(),
-            reason,
-            actor,
+            &TransitionEvent {
+                stream_id: locked.stream_id,
+                epoch: locked.epoch,
+                kind: locked.kind,
+                axis: TransitionAxis::Phase2,
+                from_state: locked.phase2.as_u8(),
+                to_state: to.as_u8(),
+                reason,
+                actor,
+            },
         )
         .await?;
         Ok(true)
@@ -670,12 +668,14 @@ impl MySqlMetadataBackend {
         let ok = Self::apply_activation_cas_tx(
             &mut tx,
             &locked,
-            ActivationState::Pending,
-            Some(None),
-            Some(Some(error.to_string())),
-            1,
-            reason,
-            actor,
+            &ActivationCas {
+                to: ActivationState::Pending,
+                owner: Some(None),
+                last_error: Some(Some(error.to_string())),
+                register_attempt_inc: 1,
+                reason,
+                actor,
+            },
         )
         .await?;
         tx.commit().await.context(DatabaseSnafu {
@@ -715,12 +715,14 @@ impl MySqlMetadataBackend {
         let ok = Self::apply_activation_cas_tx(
             &mut tx,
             &locked,
-            ActivationState::Superseded,
-            Some(None),
-            None,
-            0,
-            reason,
-            actor,
+            &ActivationCas {
+                to: ActivationState::Superseded,
+                owner: Some(None),
+                last_error: None,
+                register_attempt_inc: 0,
+                reason,
+                actor,
+            },
         )
         .await?;
         tx.commit().await.context(DatabaseSnafu {
@@ -775,12 +777,14 @@ impl MySqlMetadataBackend {
                 let _ = Self::apply_activation_cas_tx(
                     &mut tx,
                     &locked,
-                    ActivationState::Superseded,
-                    Some(None),
-                    None,
-                    0,
-                    "epoch_advanced",
-                    "mark_ready_if_current",
+                    &ActivationCas {
+                        to: ActivationState::Superseded,
+                        owner: Some(None),
+                        last_error: None,
+                        register_attempt_inc: 0,
+                        reason: "epoch_advanced",
+                        actor: "mark_ready_if_current",
+                    },
                 )
                 .await?;
             }
@@ -807,12 +811,14 @@ impl MySqlMetadataBackend {
         let ok = Self::apply_activation_cas_tx(
             &mut tx,
             &locked,
-            ActivationState::Ready,
-            Some(None),
-            Some(None),
-            1,
-            "register_acked",
-            "mark_ready_if_current",
+            &ActivationCas {
+                to: ActivationState::Ready,
+                owner: Some(None),
+                last_error: Some(None),
+                register_attempt_inc: 1,
+                reason: "register_acked",
+                actor: "mark_ready_if_current",
+            },
         )
         .await?;
         tx.commit().await.context(DatabaseSnafu {

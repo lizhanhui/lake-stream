@@ -24,6 +24,7 @@ use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{ExtentBounds, InitialActivation, SealedEpochData};
 
 use crate::helpers::{RawKafkaClient, encode_idempotent_batch};
 use crate::support;
@@ -745,10 +746,12 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         wrap_sid,
         Epoch(1),
         ExtentId(1),
-        0,
-        2,
-        1000,
-        1001,
+        ExtentBounds {
+            start_offset: 0,
+            end_offset: 2,
+            first_timestamp_ms: 1000,
+            max_timestamp_ms: 1001,
+        },
         ExtentId(2),
         Some(&old_blob),
     )
@@ -768,14 +771,16 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         meta.bump_epoch_and_seal_allocate(
             wrap_sid,
             Epoch(1),
-            ExtentId(2),
-            2,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(2),
+                end_offset: 2,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Replace(Some(Bytes::from(bad_blob))),
+            },
             &[(en_addr.clone(), 0)],
-            &[],
-            &ProducerStateUpdate::Replace(Some(Bytes::from(bad_blob))),
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .is_err(),
@@ -802,14 +807,16 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         .bump_epoch_and_seal_allocate(
             wrap_sid,
             Epoch(1),
-            ExtentId(2),
-            2,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(2),
+                end_offset: 2,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Replace(Some(future_blob)),
+            },
             &[(en_addr.clone(), 0)],
-            &[],
-            &ProducerStateUpdate::Replace(Some(future_blob)),
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -850,14 +857,16 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         .bump_epoch_and_seal_allocate(
             wrap_sid,
             Epoch(2),
-            ExtentId(3),
-            2,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(3),
+                end_offset: 2,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Replace(Some(wrap_blob)),
+            },
             &[(en_addr.clone(), 0)],
-            &[],
-            &ProducerStateUpdate::Replace(Some(wrap_blob)),
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();

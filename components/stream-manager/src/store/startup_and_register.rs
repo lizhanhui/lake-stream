@@ -13,7 +13,7 @@ use rpc::frame::{Frame, VariableHeader};
 use super::epoch_reconciler::{DriveOutcome, RegInputs};
 use super::stream_gate::StreamPermit;
 use super::{StreamManagerStore, report_extents_from_node_pooled};
-use crate::metadata::EpochSealResult;
+use crate::metadata::{EpochSealResult, ExtentTarget};
 
 impl StreamManagerStore {
     /// Reconcile SM metadata with EN state on startup.
@@ -370,27 +370,31 @@ impl StreamManagerStore {
     ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
         self.try_replace_unready_epoch_excluding_locked(
             permit,
-            stream_id,
-            expected_epoch,
-            extent_id,
-            start_offset,
+            ExtentTarget {
+                stream_id,
+                extent_id,
+                start_offset,
+                epoch: expected_epoch,
+            },
             &[],
             false,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn try_replace_unready_epoch_excluding_locked(
         &self,
         permit: &StreamPermit,
-        stream_id: StreamId,
-        expected_epoch: Epoch,
-        extent_id: ExtentId,
-        start_offset: u64,
+        target: ExtentTarget,
         exclude_addrs: &[String],
         require_non_excluded: bool,
     ) -> Result<Option<(Epoch, Offset, String)>, StorageError> {
+        let ExtentTarget {
+            stream_id,
+            extent_id,
+            start_offset,
+            epoch: expected_epoch,
+        } = target;
         let Some(stream_row) = self.store.get_stream(stream_id).await? else {
             return Ok(None);
         };

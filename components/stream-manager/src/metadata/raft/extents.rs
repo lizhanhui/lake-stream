@@ -16,38 +16,30 @@ use crate::metadata::types::{
     AllocatedTransition, ClusterInventorySnapshot, EpochSealResult, ExtentRow, InitialActivation,
     MetadataGcStats, SeekTimestampDbResult, StreamReplicaRow,
 };
+use crate::metadata::{EpochSealOptions, ExtentBounds, SealedEpochData};
 
 impl RaftMetadataBackend {
     // ── Epoch seal & extents ──
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn bump_epoch_and_seal_allocate(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        sealed: &SealedEpochData<'_>,
         nodes: &[(String, u8)],
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &ProducerStateUpdate,
         initial_activation: InitialActivation,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
             expected_epoch,
-            extent_id,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            sealed,
             nodes,
-            reconciled_extents,
-            producer_state,
-            false,
-            initial_activation,
-            None,
-            crate::metadata::types::WalFenceCommit::default(),
+            EpochSealOptions {
+                require_unready: false,
+                initial_activation,
+                schedule: None,
+                wal_fence: crate::metadata::types::WalFenceCommit::default(),
+            },
         )
         .await
     }
@@ -63,59 +55,52 @@ impl RaftMetadataBackend {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
             expected_epoch,
-            extent_id,
-            start_offset,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id,
+                end_offset: start_offset,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Preserve,
+            },
             nodes,
-            &[],
-            &ProducerStateUpdate::Preserve,
-            true,
-            InitialActivation::Pending,
-            None,
-            crate::metadata::types::WalFenceCommit::default(),
+            EpochSealOptions {
+                require_unready: true,
+                initial_activation: InitialActivation::Pending,
+                schedule: None,
+                wal_fence: crate::metadata::types::WalFenceCommit::default(),
+            },
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bump_epoch_and_seal_allocate_inner(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        sealed: &SealedEpochData<'_>,
         nodes: &[(String, u8)],
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &ProducerStateUpdate,
-        require_unready: bool,
-        initial_activation: InitialActivation,
-        schedule: Option<&crate::metadata::schedule::CommitGuard>,
-        wal_fence: crate::metadata::types::WalFenceCommit,
+        options: EpochSealOptions<'_>,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
+        let schedule_bytes = options
+            .schedule
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(crate::metadata::schedule::invalid)?;
         let cmd = build_cmd_bump_epoch_and_seal_allocate(
             self.stamp_now_ms(),
             stream_id,
             expected_epoch,
-            extent_id,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            sealed,
             nodes,
-            reconciled_extents,
-            producer_state,
-            require_unready,
-            initial_activation.is_ready(),
-            schedule
-                .map(serde_json::to_vec)
-                .transpose()
-                .map_err(crate::metadata::schedule::invalid)?
-                .as_deref(),
-            wal_fence,
+            super::types::RaftSealCmdOptions {
+                require_unready: options.require_unready,
+                initial_ready: options.initial_activation.is_ready(),
+                schedule: schedule_bytes.as_deref(),
+                wal_fence: options.wal_fence,
+            },
         );
-        let response = if schedule.is_some() {
+        let response = if options.schedule.is_some() {
             self.local_schedule_write(cmd).await?
         } else {
             self.propose(cmd).await?
@@ -126,16 +111,12 @@ impl RaftMetadataBackend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn record_extent_sealed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         sealed_extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        bounds: ExtentBounds,
         new_extent_id: ExtentId,
         producer_state: Option<&[u8]>,
     ) -> Result<bool, StorageError> {
@@ -144,10 +125,7 @@ impl RaftMetadataBackend {
             stream_id,
             epoch,
             sealed_extent_id,
-            start_offset,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            bounds,
             new_extent_id,
             producer_state,
         );
@@ -157,29 +135,13 @@ impl RaftMetadataBackend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn seal_epoch_only(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        sealed_extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &ProducerStateUpdate,
+        sealed: &SealedEpochData<'_>,
     ) -> Result<Option<(ExtentId, u64)>, StorageError> {
-        let cmd = build_cmd_seal_epoch_only(
-            self.stamp_now_ms(),
-            stream_id,
-            expected_epoch,
-            sealed_extent_id,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
-            reconciled_extents,
-            producer_state,
-        );
+        let cmd = build_cmd_seal_epoch_only(self.stamp_now_ms(), stream_id, expected_epoch, sealed);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::SealEpochOnly(opt) => Ok(opt.map(|(eid, off)| (ExtentId(eid), off))),
             other => Err(other),
@@ -367,23 +329,22 @@ impl RaftMetadataBackend {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn record_extent_flushed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
+        bounds: ExtentBounds,
         s3_key: Option<&str>,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
     ) -> Result<bool, StorageError> {
         let owned_default;
         let eff_key = match s3_key.filter(|k| !k.is_empty()) {
             Some(k) => k,
             None => {
-                owned_default = format!("data/{}/{}_{}.dat", stream_id.0, start_offset, end_offset);
+                owned_default = format!(
+                    "data/{}/{}_{}.dat",
+                    stream_id.0, bounds.start_offset, bounds.end_offset
+                );
                 &owned_default
             }
         };
@@ -392,11 +353,8 @@ impl RaftMetadataBackend {
             stream_id,
             epoch,
             extent_id,
-            start_offset,
-            end_offset,
+            bounds,
             eff_key,
-            first_timestamp_ms,
-            max_timestamp_ms,
         );
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::Bool(b) => Ok(b),

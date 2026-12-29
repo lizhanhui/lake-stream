@@ -11,7 +11,10 @@ use common::types::{
     Offset, StorageClass, TimestampType,
 };
 use stream_manager::StreamManager;
-use stream_manager::metadata::{ActivationState, EpochSealResult, TransitionKind};
+use stream_manager::metadata::{
+    ActivationState, EpochSealResult, ExtentBounds, InitialActivation, SealedEpochData, StreamSpec,
+    TransitionKind,
+};
 use tempfile::TempDir;
 
 async fn start_single_raft_sm() -> (StreamManager, TempDir) {
@@ -213,15 +216,17 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
 
     let (sid, eid1, _) = store
         .create_stream_with_initial_extent(
-            "conf-stream",
-            2,
-            StorageClass::S3,
-            TimestampType::CreateTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "conf-stream",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: TimestampType::CreateTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &replicas,
             Epoch(1),
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -229,15 +234,17 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
 
     let dup = store
         .create_stream_with_initial_extent(
-            "conf-stream",
-            2,
-            StorageClass::S3,
-            TimestampType::CreateTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "conf-stream",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: TimestampType::CreateTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &replicas,
             Epoch(1),
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await;
     assert!(matches!(dup, Err(StorageError::StreamAlreadyExists { .. })));
@@ -337,7 +344,18 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     // Flushing a Mutable extent must be rejected.
     assert!(
         !store
-            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 42, Some("k1"), 1000, 2000)
+            .record_extent_flushed(
+                sid,
+                Epoch(1),
+                ExtentId(1),
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 42,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
+                Some("k1"),
+            )
             .await
             .unwrap()
     );
@@ -349,10 +367,12 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
                 sid,
                 Epoch(1),
                 ExtentId(1),
-                0,
-                100,
-                1000,
-                2000,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 100,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
                 ExtentId(2),
                 None,
             )
@@ -363,7 +383,18 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
     // Mismatched end_offset on flush must be rejected.
     assert!(
         !store
-            .record_extent_flushed(sid, Epoch(1), ExtentId(1), 0, 99, Some("k1"), 1000, 2000)
+            .record_extent_flushed(
+                sid,
+                Epoch(1),
+                ExtentId(1),
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 99,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
+                Some("k1"),
+            )
             .await
             .unwrap()
     );
@@ -374,11 +405,13 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
                 sid,
                 Epoch(1),
                 ExtentId(1),
-                0,
-                100,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 100,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
                 Some("s3://b/e1"),
-                1000,
-                2000
             )
             .await
             .unwrap()
@@ -389,11 +422,13 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
                 sid,
                 Epoch(1),
                 ExtentId(1),
-                0,
-                100,
+                ExtentBounds {
+                    start_offset: 0,
+                    end_offset: 100,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                },
                 Some("s3://b/e1"),
-                1000,
-                2000
             )
             .await
             .unwrap()
@@ -408,10 +443,12 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
                     sid,
                     Epoch(1),
                     ExtentId(2),
-                    100,
-                    200,
-                    3500,
-                    3500,
+                    ExtentBounds {
+                        start_offset: 100,
+                        end_offset: 200,
+                        first_timestamp_ms: 3500,
+                        max_timestamp_ms: 3500,
+                    },
                     ExtentId(3),
                     None,
                 )
@@ -438,14 +475,16 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .bump_epoch_and_seal_allocate(
             sid,
             Epoch(1),
-            ExtentId(3),
-            250,
-            4000,
-            5000,
+            &SealedEpochData {
+                extent_id: ExtentId(3),
+                end_offset: 250,
+                first_timestamp_ms: 4000,
+                max_timestamp_ms: 5000,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Preserve,
+            },
             &replicas,
-            &[],
-            &ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -469,14 +508,16 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .bump_epoch_and_seal_allocate(
             sid,
             Epoch(1),
-            ExtentId(3),
-            250,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: ExtentId(3),
+                end_offset: 250,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Preserve,
+            },
             &replicas,
-            &[],
-            &ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Pending,
+            InitialActivation::Pending,
         )
         .await
         .unwrap();
@@ -536,12 +577,14 @@ async fn raft_metadata_conformance_streams_nodes_seal_transitions_and_gc() {
         .seal_epoch_only(
             sid,
             Epoch(3),
-            e3_eid,
-            260,
-            6000,
-            6000,
-            &[],
-            &ProducerStateUpdate::Preserve,
+            &SealedEpochData {
+                extent_id: e3_eid,
+                end_offset: 260,
+                first_timestamp_ms: 6000,
+                max_timestamp_ms: 6000,
+                reconciled_extents: &[],
+                producer_state: &ProducerStateUpdate::Preserve,
+            },
         )
         .await
         .unwrap();
@@ -603,15 +646,17 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
 
     let (sid, eid1, _) = store
         .create_stream_with_initial_extent(
-            "rollback-and-batch-stream",
-            1,
-            StorageClass::S3,
-            TimestampType::CreateTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "rollback-and-batch-stream",
+                replication_factor: 1,
+                storage_class: StorageClass::S3,
+                timestamp_type: TimestampType::CreateTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &replicas,
             Epoch(1),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -674,21 +719,34 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
             .bump_epoch_and_seal_allocate(
                 sid,
                 Epoch(1),
-                eid1,
-                50,
-                1000,
-                2000,
+                &SealedEpochData {
+                    extent_id: eid1,
+                    end_offset: 50,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                    reconciled_extents: &[],
+                    producer_state: &corrupt_ps,
+                },
                 &replicas,
-                &[],
-                &corrupt_ps,
-                stream_manager::metadata::InitialActivation::Pending,
+                InitialActivation::Pending,
             )
             .await
             .is_err()
     );
     assert!(
         store
-            .seal_epoch_only(sid, Epoch(1), eid1, 50, 1000, 2000, &[], &corrupt_ps)
+            .seal_epoch_only(
+                sid,
+                Epoch(1),
+                &SealedEpochData {
+                    extent_id: eid1,
+                    end_offset: 50,
+                    first_timestamp_ms: 1000,
+                    max_timestamp_ms: 2000,
+                    reconciled_extents: &[],
+                    producer_state: &corrupt_ps,
+                },
+            )
             .await
             .is_err()
     );
@@ -715,22 +773,36 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
     for i in 1..=70u32 {
         let (s, e1, _) = store
             .create_stream_with_initial_extent(
-                &format!("gc-stream-{i}"),
-                1,
-                StorageClass::S3,
-                TimestampType::CreateTime,
-                ExtentPolicy::default(),
+                &StreamSpec {
+                    name: &format!("gc-stream-{i}"),
+                    replication_factor: 1,
+                    storage_class: StorageClass::S3,
+                    timestamp_type: TimestampType::CreateTime,
+                    policy: ExtentPolicy::default(),
+                },
                 0,
                 &replicas,
                 Epoch(1),
-                stream_manager::metadata::InitialActivation::Ready,
+                InitialActivation::Ready,
             )
             .await
             .unwrap();
         let new_eid = if i <= 65 { ExtentId(0) } else { ExtentId(2) };
         assert!(
             store
-                .record_extent_sealed(s, Epoch(1), e1, 0, 100, 1000, 2000, new_eid, None)
+                .record_extent_sealed(
+                    s,
+                    Epoch(1),
+                    e1,
+                    ExtentBounds {
+                        start_offset: 0,
+                        end_offset: 100,
+                        first_timestamp_ms: 1000,
+                        max_timestamp_ms: 2000,
+                    },
+                    new_eid,
+                    None,
+                )
                 .await
                 .unwrap()
         );
@@ -740,11 +812,13 @@ async fn raft_apply_rollback_duplicate_batch_and_gc_starvation_regression() {
                     s,
                     Epoch(1),
                     e1,
-                    0,
-                    100,
+                    ExtentBounds {
+                        start_offset: 0,
+                        end_offset: 100,
+                        first_timestamp_ms: 1000,
+                        max_timestamp_ms: 2000,
+                    },
                     Some(&format!("s3://b/gc-{i}")),
-                    1000,
-                    2000
                 )
                 .await
                 .unwrap()
@@ -784,18 +858,20 @@ async fn memory_window_counts_real_extents_and_fences_old_epochs() {
     ] {
         let (sid, _, _) = store
             .create_stream_with_initial_extent(
-                &format!("window-{class:?}"),
-                1,
-                class,
-                TimestampType::CreateTime,
-                ExtentPolicy {
-                    cache: 2,
-                    ..Default::default()
+                &StreamSpec {
+                    name: &format!("window-{class:?}"),
+                    replication_factor: 1,
+                    storage_class: class,
+                    timestamp_type: TimestampType::CreateTime,
+                    policy: ExtentPolicy {
+                        cache: 2,
+                        ..Default::default()
+                    },
                 },
                 0,
                 &replicas,
                 Epoch(1),
-                stream_manager::metadata::InitialActivation::Ready,
+                InitialActivation::Ready,
             )
             .await
             .unwrap();
@@ -806,12 +882,14 @@ async fn memory_window_counts_real_extents_and_fences_old_epochs() {
                         sid,
                         Epoch(1),
                         ExtentId(id),
-                        from,
-                        to,
-                        1,
-                        2,
+                        ExtentBounds {
+                            start_offset: from,
+                            end_offset: to,
+                            first_timestamp_ms: 1,
+                            max_timestamp_ms: 2,
+                        },
                         ExtentId(next),
-                        None
+                        None,
                     )
                     .await
                     .unwrap()
@@ -832,14 +910,16 @@ async fn memory_window_counts_real_extents_and_fences_old_epochs() {
             .bump_epoch_and_seal_allocate(
                 sid,
                 Epoch(1),
-                ExtentId(3),
-                40,
-                3,
-                4,
+                &SealedEpochData {
+                    extent_id: ExtentId(3),
+                    end_offset: 40,
+                    first_timestamp_ms: 3,
+                    max_timestamp_ms: 4,
+                    reconciled_extents: &[],
+                    producer_state: &ProducerStateUpdate::Preserve,
+                },
                 &replicas,
-                &[],
-                &ProducerStateUpdate::Preserve,
-                stream_manager::metadata::InitialActivation::Ready,
+                InitialActivation::Ready,
             )
             .await
             .unwrap();
@@ -850,12 +930,14 @@ async fn memory_window_counts_real_extents_and_fences_old_epochs() {
                     sid,
                     Epoch(1),
                     ExtentId(8),
-                    100,
-                    110,
-                    5,
-                    6,
+                    ExtentBounds {
+                        start_offset: 100,
+                        end_offset: 110,
+                        first_timestamp_ms: 5,
+                        max_timestamp_ms: 6,
+                    },
                     ExtentId(9),
-                    None
+                    None,
                 )
                 .await
                 .unwrap()

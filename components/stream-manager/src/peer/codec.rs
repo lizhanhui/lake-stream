@@ -202,33 +202,35 @@ pub fn encode_raft_rpc_resp(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn encode_snapshot_chunk_req(
-    peer_req_id: u64,
-    transfer_id: u64,
-    vote_json: &[u8],
-    meta_json: &[u8],
-    offset: u64,
-    data: &[u8],
-    done: bool,
-    total_bytes: u64,
-) -> Bytes {
+/// Parameters for one streaming Raft snapshot chunk transfer.
+#[derive(Debug, Clone, Copy)]
+pub struct SnapshotChunk<'a> {
+    pub transfer_id: u64,
+    pub vote_json: &'a [u8],
+    pub meta_json: &'a [u8],
+    pub offset: u64,
+    pub data: &'a [u8],
+    pub done: bool,
+    pub total_bytes: u64,
+}
+
+pub fn encode_snapshot_chunk_req(peer_req_id: u64, chunk: &SnapshotChunk<'_>) -> Bytes {
     let mut b = flatbuffers::FlatBufferBuilder::with_capacity(
-        128 + vote_json.len() + meta_json.len() + data.len(),
+        128 + chunk.vote_json.len() + chunk.meta_json.len() + chunk.data.len(),
     );
-    let vote_off = b.create_vector(vote_json);
-    let meta_off = b.create_vector(meta_json);
-    let data_off = b.create_vector(data);
+    let vote_off = b.create_vector(chunk.vote_json);
+    let meta_off = b.create_vector(chunk.meta_json);
+    let data_off = b.create_vector(chunk.data);
     let msg = fb::SnapshotChunkReq::create(
         &mut b,
         &fb::SnapshotChunkReqArgs {
-            transfer_id,
+            transfer_id: chunk.transfer_id,
             vote_json: Some(vote_off),
             meta_json: Some(meta_off),
-            offset,
+            offset: chunk.offset,
             data: Some(data_off),
-            done,
-            total_bytes,
+            done: chunk.done,
+            total_bytes: chunk.total_bytes,
         },
     );
     finish_envelope(

@@ -15,6 +15,7 @@ use extent_node::ExtentNode;
 use futures_util::{SinkExt, StreamExt};
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{InitialActivation, SealedEpochData, StreamSpec};
 use tokio::time::sleep;
 use tokio_util::codec::Framed;
 
@@ -96,14 +97,16 @@ async fn clamped_reads_and_retried_phase2_commit() {
         .bump_epoch_and_seal_allocate(
             stream_id,
             Epoch(1),
-            e1,
-            4,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id: e1,
+                end_offset: 4,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             &[(other_addr.clone(), 0)],
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -428,15 +431,17 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     // ── Part 1: RF=2 hedged read with slow Primary + lagging/quarantined Secondary S1 ──
     let (s_rf2, e_rf2, _) = meta
         .create_stream_with_initial_extent(
-            "carbon002-rf2-hedged",
-            2,
-            StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "carbon002-rf2-hedged",
+                replication_factor: 2,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(slow_pri_addr.clone(), 0), (s1_addr.clone(), 1)],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -554,11 +559,13 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
     // ── Part 2: RF=3 killed Primary + quarantined S1 (role=1, 0..3) + complete S2 (role=2, 0..8) ──
     let (s_rf3, e_rf3, _) = meta
         .create_stream_with_initial_extent(
-            "carbon002-rf3-killed-primary",
-            3,
-            StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "carbon002-rf3-killed-primary",
+                replication_factor: 3,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[
                 (slow_pri_addr.clone(), 0),
@@ -566,7 +573,7 @@ async fn cluster_read_skips_quarantined_and_lagging_secondaries_rf2_and_rf3() {
                 (s2_addr.clone(), 2),
             ],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();

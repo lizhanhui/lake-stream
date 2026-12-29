@@ -4,7 +4,7 @@ use common::types::{Epoch, ExtentId, StreamId};
 use futures_util::future;
 
 use super::{EnClientPool, StreamManagerStore};
-use crate::metadata::MetadataStore;
+use crate::metadata::{MetadataStore, SealedExtentSpan};
 
 impl StreamManagerStore {
     /// Deliver Phase 2 `SealExtentNodeCommit` to every live replica of a sealed
@@ -25,27 +25,31 @@ impl StreamManagerStore {
         Self::deliver_seal_phase2_commits_with_attempts(
             store,
             pool,
-            stream_id,
-            extent_id,
-            epoch,
-            start_offset,
-            end_offset,
+            SealedExtentSpan {
+                stream_id,
+                extent_id,
+                epoch,
+                start_offset,
+                end_offset,
+            },
             3,
         )
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn deliver_seal_phase2_commits_with_attempts(
         store: MetadataStore,
         pool: EnClientPool,
-        stream_id: StreamId,
-        extent_id: ExtentId,
-        epoch: Epoch,
-        start_offset: u64,
-        end_offset: u64,
+        span: SealedExtentSpan,
         max_attempts: usize,
     ) -> bool {
+        let SealedExtentSpan {
+            stream_id,
+            extent_id,
+            epoch,
+            start_offset,
+            end_offset,
+        } = span;
         let max_attempts = max_attempts.max(1);
         let replicas = match store.get_replicas_with_liveness(stream_id, epoch).await {
             Ok(r) => r,

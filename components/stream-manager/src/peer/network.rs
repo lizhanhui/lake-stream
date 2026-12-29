@@ -202,17 +202,18 @@ impl RaftNetworkV2<SmRaftTypeConfig> for SmRaftNetwork {
             })?;
             let done = offset + n as u64 >= total_bytes || n == 0;
 
-            let send_fut = self.pool.send_snapshot_chunk(
-                &self.target_addr,
+            let chunk = crate::peer::codec::SnapshotChunk {
                 transfer_id,
-                &vote_json,
-                &meta_json,
+                vote_json: &vote_json,
+                meta_json: &meta_json,
                 offset,
-                &buf[..n],
+                data: &buf[..n],
                 done,
                 total_bytes,
-                timeout,
-            );
+            };
+            let send_fut = self
+                .pool
+                .send_snapshot_chunk(&self.target_addr, &chunk, timeout);
             let resp_bytes = tokio::select! {
                 closed = &mut cancel => {
                     return Err(StreamingError::Closed(closed));

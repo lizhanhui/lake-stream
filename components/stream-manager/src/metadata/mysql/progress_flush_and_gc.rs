@@ -6,6 +6,7 @@ use snafu::ResultExt;
 use sqlx::{Acquire, Row};
 
 use super::{ClusterInventorySnapshot, MetadataGcStats, MySqlMetadataBackend};
+use crate::metadata::ExtentBounds;
 
 impl MySqlMetadataBackend {
     /// Record a progress update for an active extent (periodic observability report).
@@ -134,18 +135,20 @@ impl MySqlMetadataBackend {
     /// `ExtentState::Flushed` for `epoch` at `end_offset >= db_end_offset`.
     /// Returns `Ok(false)` when a truncated or wrong-epoch flush was rejected so
     /// the caller does NOT broadcast `ForwardFlushed` and evict unflushed RAM (#5).
-    #[allow(clippy::too_many_arguments)]
     pub async fn record_extent_flushed(
         &self,
         stream_id: StreamId,
         epoch: Epoch,
         extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
+        bounds: ExtentBounds,
         s3_key: Option<&str>,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
     ) -> Result<bool, StorageError> {
+        let ExtentBounds {
+            start_offset,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+        } = bounds;
         let owned_default;
         let s3_key = match s3_key.filter(|k| !k.is_empty()) {
             Some(k) => k,

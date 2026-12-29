@@ -18,6 +18,7 @@ use extent_node::ExtentNode;
 use futures_util::{SinkExt, StreamExt};
 use serial_test::serial;
 use stream_manager::StreamManager;
+use stream_manager::metadata::{ExtentBounds, InitialActivation, StreamSpec};
 use tokio::time::sleep;
 use tokio_util::codec::Framed;
 
@@ -157,15 +158,17 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     // ── Part 1 (ISSUE4-002): RF=2 with dead Secondary + slow (>100ms) live Primary ──
     let (s_retry, _e_retry, _) = meta
         .create_stream_with_initial_extent(
-            "issue4-002-slow-primary-retry",
-            2,
-            StorageClass::Memory,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "issue4-002-slow-primary-retry",
+                replication_factor: 2,
+                storage_class: StorageClass::Memory,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(slow_addr.clone(), 0), ("127.0.0.1:1".to_string(), 1)],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -203,15 +206,17 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
     let sec_addr = en_live_1.addr().to_string();
     let (s_disjoint, e1, _) = meta
         .create_stream_with_initial_extent(
-            "issue4-001-003-disjoint-slow",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "issue4-001-003-disjoint-slow",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(slow_addr.clone(), 0), (sec_addr.clone(), 1)],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -322,15 +327,17 @@ async fn slow_primary_retry_no_redundant_dr_flush_and_disjoint_ranges() {
         .unwrap();
     let (s_restarted_slow, e_rs, _) = meta
         .create_stream_with_initial_extent(
-            "issue5-003-restarted-slow-primary",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "issue5-003-restarted-slow-primary",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(slow_addr.clone(), 0), (sec_addr.clone(), 1)],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -511,9 +518,20 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     // before Secondaries ever received E2.
     let e2_k = common::types::ExtentId(e1_k.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_killed, Epoch(1), e1_k, 0, 4, 0, 0, e2_k, None)
-            .await
-            .unwrap()
+        meta.record_extent_sealed(
+            s_killed,
+            Epoch(1),
+            e1_k,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 4,
+                ..Default::default()
+            },
+            e2_k,
+            None,
+        )
+        .await
+        .unwrap()
     );
     meta.record_extent_progress(s_killed, Epoch(1), e2_k, 9)
         .await
@@ -582,9 +600,20 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     }
     let e2_r = common::types::ExtentId(e1_r.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_restarted, Epoch(1), e1_r, 0, 5, 0, 0, e2_r, None)
-            .await
-            .unwrap()
+        meta.record_extent_sealed(
+            s_restarted,
+            Epoch(1),
+            e1_r,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 5,
+                ..Default::default()
+            },
+            e2_r,
+            None,
+        )
+        .await
+        .unwrap()
     );
     meta.record_extent_progress(s_restarted, Epoch(1), e2_r, 12)
         .await
@@ -711,15 +740,17 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     let sec_live_addr = nodes[0].2.as_ref().unwrap().addr().to_string();
     let (s_slow, e1_s, _) = meta
         .create_stream_with_initial_extent(
-            "carbon001-rf2-s3-slow-primary",
-            2,
-            StorageClass::S3,
-            common::types::TimestampType::LogAppendTime,
-            ExtentPolicy::default(),
+            &StreamSpec {
+                name: "carbon001-rf2-s3-slow-primary",
+                replication_factor: 2,
+                storage_class: StorageClass::S3,
+                timestamp_type: common::types::TimestampType::LogAppendTime,
+                policy: ExtentPolicy::default(),
+            },
             0,
             &[(slow_addr.clone(), 0), (sec_live_addr.clone(), 1)],
             Epoch(0),
-            stream_manager::metadata::InitialActivation::Ready,
+            InitialActivation::Ready,
         )
         .await
         .unwrap();
@@ -785,9 +816,20 @@ async fn fallback_seal_prunes_phantom_successor_across_killed_restarted_and_slow
     // Record E1 [0, 3) Sealed + E2 [3, 8) Active (progress) in MySQL before slow-Primary fallback seal.
     let e2_s = common::types::ExtentId(e1_s.0 + 1);
     assert!(
-        meta.record_extent_sealed(s_slow, Epoch(0), e1_s, 0, 3, 0, 0, e2_s, None)
-            .await
-            .unwrap()
+        meta.record_extent_sealed(
+            s_slow,
+            Epoch(0),
+            e1_s,
+            ExtentBounds {
+                start_offset: 0,
+                end_offset: 3,
+                ..Default::default()
+            },
+            e2_s,
+            None,
+        )
+        .await
+        .unwrap()
     );
     meta.record_extent_progress(s_slow, Epoch(0), e2_s, 8)
         .await

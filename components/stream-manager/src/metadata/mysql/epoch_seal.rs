@@ -7,6 +7,8 @@ use super::{
     ActivationState, AllocatedTransition, EpochBootstrap, EpochSealResult, ExtentRow,
     InitialActivation, MySqlMetadataBackend, StreamReplicaRow,
 };
+use crate::metadata::types::{ActivationCas, TransitionSpec};
+use crate::metadata::{EpochSealOptions, ExtentBounds, SealedEpochData};
 
 impl MySqlMetadataBackend {
     // ── Extent operations ──
@@ -22,34 +24,25 @@ impl MySqlMetadataBackend {
     ///
     /// If another caller already advanced `stream.epoch` past `expected_epoch`,
     /// no rows are modified and `EpochSealResult::EpochAlreadyAdvanced` is returned.
-    #[allow(clippy::too_many_arguments)]
     pub async fn bump_epoch_and_seal_allocate(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        sealed: &SealedEpochData<'_>,
         nodes: &[(String, u8)],
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &common::producer_state::ProducerStateUpdate,
         initial_activation: InitialActivation,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
             expected_epoch,
-            extent_id,
-            end_offset,
-            first_timestamp_ms,
-            max_timestamp_ms,
+            sealed,
             nodes,
-            reconciled_extents,
-            producer_state,
-            false,
-            initial_activation,
-            None,
-            crate::metadata::types::WalFenceCommit::default(),
+            EpochSealOptions {
+                require_unready: false,
+                initial_activation,
+                schedule: None,
+                wal_fence: crate::metadata::types::WalFenceCommit::default(),
+            },
         )
         .await
     }
@@ -73,35 +66,41 @@ impl MySqlMetadataBackend {
         self.bump_epoch_and_seal_allocate_inner(
             stream_id,
             expected_epoch,
-            extent_id,
-            start_offset,
-            0,
-            0,
+            &SealedEpochData {
+                extent_id,
+                end_offset: start_offset,
+                first_timestamp_ms: 0,
+                max_timestamp_ms: 0,
+                reconciled_extents: &[],
+                producer_state: &common::producer_state::ProducerStateUpdate::Preserve,
+            },
             nodes,
-            &[],
-            &common::producer_state::ProducerStateUpdate::Preserve,
-            true,
-            InitialActivation::Pending,
-            None,
-            crate::metadata::types::WalFenceCommit::default(),
+            EpochSealOptions {
+                require_unready: true,
+                initial_activation: InitialActivation::Pending,
+                schedule: None,
+                wal_fence: crate::metadata::types::WalFenceCommit::default(),
+            },
         )
         .await
     }
 
     /// Upsert one reconciled autonomous predecessor/sealed extent inside an open
     /// MySQL transaction without ever regressing `Flushed -> Sealed`.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn upsert_reconciled_extent_tx(
         tx: &mut sqlx::Transaction<'_, sqlx::MySql>,
         stream_id: StreamId,
         expected_epoch: Epoch,
         extent_id: ExtentId,
-        start_offset: u64,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        bounds: ExtentBounds,
         context_msg: &'static str,
     ) -> Result<(), StorageError> {
+        let ExtentBounds {
+            start_offset,
+            end_offset,
+            first_timestamp_ms,
+            max_timestamp_ms,
+        } = bounds;
         let (eff_min_ts, eff_max_ts) = if end_offset > start_offset {
             (first_timestamp_ms, max_timestamp_ms)
         } else {
@@ -139,23 +138,21 @@ impl MySqlMetadataBackend {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bump_epoch_and_seal_allocate_inner(
         &self,
         stream_id: StreamId,
         expected_epoch: Epoch,
-        extent_id: ExtentId,
-        end_offset: u64,
-        first_timestamp_ms: u64,
-        max_timestamp_ms: u64,
+        sealed: &SealedEpochData<'_>,
         nodes: &[(String, u8)],
-        reconciled_extents: &[(ExtentId, u64, u64, ExtentState, u64, u64)],
-        producer_state: &common::producer_state::ProducerStateUpdate,
-        require_unready: bool,
-        initial_activation: InitialActivation,
-        schedule: Option<&crate::metadata::schedule::CommitGuard>,
-        wal_fence: crate::metadata::types::WalFenceCommit,
+        options: EpochSealOptions<'_>,
     ) -> Result<(EpochSealResult, Option<AllocatedTransition>), StorageError> {
+        let producer_state = sealed.producer_state;
+        let EpochSealOptions {
+            require_unready,
+            initial_activation,
+            schedule,
+            wal_fence,
+        } = options;
         if nodes.is_empty() {
             return InternalSnafu {
                 message: "bump_epoch_and_seal_allocate: empty node list",
@@ -305,18 +302,8 @@ impl MySqlMetadataBackend {
         }
 
         let (effective_sealed_eid, effective_end_offset, max_reconciled_eid) =
-            Self::seal_epoch_extents_tx(
-                &mut tx,
-                stream_id,
-                expected_epoch,
-                trim_offset,
-                extent_id,
-                end_offset,
-                first_timestamp_ms,
-                max_timestamp_ms,
-                reconciled_extents,
-            )
-            .await?;
+            Self::seal_epoch_extents_tx(&mut tx, stream_id, expected_epoch, trim_offset, sealed)
+                .await?;
 
         if wal_fence.new_writer_token > 0 {
             sqlx::query(
@@ -462,12 +449,14 @@ impl MySqlMetadataBackend {
             Self::apply_activation_cas_tx(
                 &mut tx,
                 &old,
-                super::ActivationState::Superseded,
-                Some(None),
-                None,
-                0,
-                "replaced_unready",
-                "bump_epoch_if_unready",
+                &ActivationCas {
+                    to: super::ActivationState::Superseded,
+                    owner: Some(None),
+                    last_error: None,
+                    register_attempt_inc: 0,
+                    reason: "replaced_unready",
+                    actor: "bump_epoch_if_unready",
+                },
             )
             .await?;
         }
@@ -492,18 +481,20 @@ impl MySqlMetadataBackend {
         };
         let inserted = Self::insert_transition_tx(
             &mut tx,
-            stream_id,
-            new_epoch,
-            super::TransitionKind::Advance,
-            Some((
-                effective_sealed_eid,
-                prev_start_offset,
-                effective_end_offset,
-            )),
-            Some(new_extent_id),
-            initial_activation.as_activation_state(),
-            super::Phase2State::Pending,
-            &transition_actor,
+            &TransitionSpec {
+                stream_id,
+                epoch: new_epoch,
+                kind: super::TransitionKind::Advance,
+                prev: Some((
+                    effective_sealed_eid,
+                    prev_start_offset,
+                    effective_end_offset,
+                )),
+                new_extent_id: Some(new_extent_id),
+                activation: initial_activation.as_activation_state(),
+                phase2: super::Phase2State::Pending,
+                actor: &transition_actor,
+            },
         )
         .await?;
 
