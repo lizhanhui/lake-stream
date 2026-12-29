@@ -908,13 +908,13 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         lease1.root_revision,
         lease1.session_epoch,
     );
-    assert_eq!(
+    assert!(matches!(
         store
             .reserve_qos2_in("m12-client", gen1, rev1, ep1, 7)
             .await
             .unwrap(),
-        Qos2ReserveOutcome::Reserved
-    );
+        Qos2ReserveOutcome::Reserved(_)
+    ));
     let committed_marker = InflightIn {
         stream_id: StreamId(42),
         offset: 99,
@@ -922,31 +922,30 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         stage: Qos2Stage::Completed,
         retain_intent: None,
     };
-    assert!(
-        store
-            .commit_qos2_in(
-                "m12-client",
-                gen1,
-                rev1,
-                Qos2InCommit {
-                    session_epoch: ep1,
-                    packet_id: 7,
-                    stream_id: StreamId(42),
-                    offset: 99,
-                    stage: Qos2Stage::Completed,
-                    retain_intent: None,
-                },
-            )
-            .await
-            .unwrap()
-    );
+    let committed_rev = store
+        .commit_qos2_in(
+            "m12-client",
+            gen1,
+            rev1,
+            Qos2InCommit {
+                session_epoch: ep1,
+                packet_id: 7,
+                stream_id: StreamId(42),
+                offset: 99,
+                stage: Qos2Stage::Completed,
+                retain_intent: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("commit_qos2_in should succeed");
     // Duplicate reserve returns AlreadyExists and does NOT zero (42, 99).
     assert_eq!(
         store
             .reserve_qos2_in("m12-client", gen1, rev1, ep1, 7)
             .await
             .unwrap(),
-        Qos2ReserveOutcome::AlreadyExists(committed_marker)
+        Qos2ReserveOutcome::AlreadyExists(committed_marker, committed_rev)
     );
     assert_eq!(
         store.get_qos2_in("m12-client", gen1, 7).await.unwrap(),
@@ -955,7 +954,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     // If marker vanished while still at (gen1, rev1), commit_qos2_in reconciles it.
     assert_eq!(
         store
-            .delete_qos2_in("m12-client", gen1, rev1, 7)
+            .delete_qos2_in("m12-client", gen1, rev1, 7, Some(committed_rev))
             .await
             .unwrap(),
         Qos2DeleteOutcome::Deleted
@@ -977,6 +976,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             )
             .await
             .unwrap()
+            .is_some()
     );
     assert_eq!(
         store.get_qos2_in("m12-client", gen1, 7).await.unwrap(),
@@ -1108,7 +1108,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         1
     );
     assert!(
-        !store
+        store
             .upsert_inflight_out(
                 "m12-client",
                 gen1,
@@ -1124,14 +1124,16 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
                     metadata: Default::default(),
                     sub_ids: Vec::new(),
                     payload: Bytes::from_static(b"x"),
-                }
+                },
+                None,
             )
             .await
             .unwrap()
+            .is_none()
     );
     assert!(
         !store
-            .delete_inflight_out("m12-client", gen1, rev1, 1)
+            .delete_inflight_out("m12-client", gen1, rev1, 1, None)
             .await
             .unwrap()
     );
@@ -1162,7 +1164,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     );
     assert_eq!(
         store
-            .delete_qos2_in("m12-client", gen1, rev1, 7)
+            .delete_qos2_in("m12-client", gen1, rev1, 7, None)
             .await
             .unwrap(),
         Qos2DeleteOutcome::EpochMismatch

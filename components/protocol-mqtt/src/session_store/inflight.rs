@@ -8,17 +8,18 @@ use uuid::Uuid;
 use crate::retained::{MAX_WAL_FRAME_BYTES, RetainedIntent};
 use crate::store::{
     InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2InCommit, Qos2ReserveOutcome,
-    Qos2Stage,
+    Qos2Stage, Qos2UpdateOutcome,
 };
 
 use super::keys::{
     gen_kind_row_range, inflight_chunk_key, inflight_chunk_row_range, inflight_out_key,
-    parse_inflight_chunk_idx, parse_inflight_packet_id, qos2_in_key, root_key,
+    parse_inflight_chunk_idx, parse_inflight_packet_id, parse_qos2_in_packet_id, qos2_in_key,
+    root_key,
 };
 use super::{
     INFLIGHT_CHUNK_BYTES, InflightChunkRecord, InflightOutManifest, InflightPayloadStorage,
-    KIND_INFLIGHT, MAX_INFLIGHT_CHUNKS, SessionStore, corrupt, decode_qos2_in, encode_qos2_in,
-    estimate_batch_wal_bytes, preflight_batch,
+    KIND_INFLIGHT, KIND_QOS2_IN, MAX_INFLIGHT_CHUNKS, SessionStore, corrupt, decode_qos2_in,
+    encode_qos2_in, estimate_batch_wal_bytes, preflight_batch,
 };
 
 impl SessionStore {
@@ -26,7 +27,7 @@ impl SessionStore {
         &self,
         client_id: &str,
         generation: Uuid,
-    ) -> Result<Vec<(u16, InflightOut)>, BrokerError> {
+    ) -> Result<Vec<(u16, InflightOut, u32)>, BrokerError> {
         let (start, end) = gen_kind_row_range(generation, KIND_INFLIGHT);
         let rows = self
             .scan_row_range_all(
@@ -43,8 +44,8 @@ impl SessionStore {
         for (k, rec) in rows {
             let packet_id = parse_inflight_packet_id(&k.row, generation)?;
             let manifest = InflightOutManifest::decode(rec.value)?;
-            let payload = match manifest.storage {
-                InflightPayloadStorage::Inline(bytes) => bytes,
+            let (payload, chunk_count) = match manifest.storage {
+                InflightPayloadStorage::Inline(bytes) => (bytes, 0),
                 InflightPayloadStorage::Chunked {
                     inflight_nonce,
                     chunk_count,
@@ -60,7 +61,7 @@ impl SessionStore {
                     )
                     .await
                 {
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => (bytes, chunk_count),
                     Err(err) => {
                         // Distinguish concurrent deletion/update of `I` (e.g. concurrent PUBACK)
                         // from genuine corruption by rechecking `I`'s revision.
@@ -89,6 +90,7 @@ impl SessionStore {
                     sub_ids: manifest.sub_ids,
                     payload,
                 },
+                chunk_count,
             ));
         }
         Ok(out)
@@ -138,6 +140,7 @@ impl SessionStore {
     /// Persist or update an outbound QoS 1/2 `InflightOut` record fenced by `Check(b"s", lease_rev)`.
     /// Uses 1 inline batch when `<= MAX_WAL_FRAME_BYTES`, or writes `512 KiB` `K` chunks before
     /// committing the manifest `I`. `PubrelSent` strips payload/metadata and deletes any `K` chunks.
+    /// When `known_chunks` is `Some(n)`, `PubrelSent` skips the KV GET probe for prior chunk count.
     pub async fn upsert_inflight_out(
         &self,
         client_id: &str,
@@ -145,16 +148,21 @@ impl SessionStore {
         lease_rev: u64,
         packet_id: u16,
         rec: &InflightOut,
-    ) -> Result<(bool, u64), BrokerError> {
+        known_chunks: Option<u32>,
+    ) -> Result<(bool, u32), BrokerError> {
         Self::validate_client_id(client_id)?;
         let rkey = root_key(self.table, client_id);
         let ikey = inflight_out_key(self.table, client_id, generation, packet_id);
 
         // If transitioning to `PubrelSent`, strip payload/metadata and delete any old chunks atomically.
         if rec.step == InflightStep::PubrelSent {
-            let old_chunks = self
-                .existing_inflight_chunk_count(client_id, generation, packet_id)
-                .await?;
+            let old_chunks = match known_chunks {
+                Some(n) => n,
+                None => {
+                    self.existing_inflight_chunk_count(client_id, generation, packet_id)
+                        .await?
+                }
+            };
             let manifest = InflightOutManifest {
                 step: InflightStep::PubrelSent,
                 qos: rec.qos,
@@ -277,7 +285,7 @@ impl SessionStore {
                 .await
             {
                 Ok(_) => {}
-                Err(KvError::Conflict { index: 0, .. }) => return Ok((false, idx as u64)),
+                Err(KvError::Conflict { index: 0, .. }) => return Ok((false, idx as u32)),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -285,8 +293,8 @@ impl SessionStore {
             .write_with_idempotent_retry(Uuid::new_v4(), &manifest_ops)
             .await
         {
-            Ok(_) => Ok((true, chunks.len() as u64)),
-            Err(KvError::Conflict { index: 0, .. }) => Ok((false, chunks.len() as u64)),
+            Ok(_) => Ok((true, chunks.len() as u32)),
+            Err(KvError::Conflict { index: 0, .. }) => Ok((false, chunks.len() as u32)),
             Err(e) => Err(e.into()),
         }
     }
@@ -319,11 +327,16 @@ impl SessionStore {
         generation: Uuid,
         lease_rev: u64,
         packet_id: u16,
+        known_chunks: Option<u32>,
     ) -> Result<bool, BrokerError> {
         Self::validate_client_id(client_id)?;
-        let chunk_count = self
-            .existing_inflight_chunk_count(client_id, generation, packet_id)
-            .await?;
+        let chunk_count = match known_chunks {
+            Some(n) => n,
+            None => {
+                self.existing_inflight_chunk_count(client_id, generation, packet_id)
+                    .await?
+            }
+        };
         let mut ops = Vec::with_capacity(2 + chunk_count as usize);
         ops.push(Mutation::check(
             root_key(self.table, client_id),
@@ -342,6 +355,24 @@ impl SessionStore {
             Err(KvError::Conflict { index: 0, .. }) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub async fn list_qos2_in(
+        &self,
+        client_id: &str,
+        generation: Uuid,
+    ) -> Result<Vec<(u16, InflightIn, u64)>, BrokerError> {
+        let (start, end) = gen_kind_row_range(generation, KIND_QOS2_IN);
+        let rows = self
+            .scan_row_range_all(client_id, start, end, PageLimit::default())
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (k, rec) in rows {
+            let packet_id = parse_qos2_in_packet_id(&k.row, generation)?;
+            let marker = decode_qos2_in(rec.value)?;
+            out.push((packet_id, marker, rec.revision));
+        }
+        Ok(out)
     }
 
     pub async fn get_qos2_in(
@@ -386,11 +417,11 @@ impl SessionStore {
             Mutation::put(qkey, encode_qos2_in(&reserved)?).when(Condition::Absent),
         ];
         match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
-            Ok(_) => Ok(Qos2ReserveOutcome::Reserved),
+            Ok(rev) => Ok(Qos2ReserveOutcome::Reserved(rev)),
             Err(KvError::Conflict { index: 0, .. }) => Ok(Qos2ReserveOutcome::EpochMismatch),
             Err(KvError::Conflict { index: 1, .. }) => {
                 match self.get_qos2_in(client_id, generation, packet_id).await? {
-                    Some((existing, _)) => Ok(Qos2ReserveOutcome::AlreadyExists(existing)),
+                    Some((existing, rev)) => Ok(Qos2ReserveOutcome::AlreadyExists(existing, rev)),
                     None => Err(corrupt("QoS 2 marker disappeared after Absent conflict")),
                 }
             }
@@ -404,7 +435,7 @@ impl SessionStore {
         generation: Uuid,
         lease_rev: u64,
         commit: Qos2InCommit,
-    ) -> Result<bool, BrokerError> {
+    ) -> Result<Option<u64>, BrokerError> {
         let Qos2InCommit {
             session_epoch,
             packet_id,
@@ -432,8 +463,8 @@ impl SessionStore {
             ),
         ];
         match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
-            Ok(_) => Ok(true),
-            Err(KvError::Conflict { index: 0, .. }) => Ok(false),
+            Ok(rev) => Ok(Some(rev)),
+            Err(KvError::Conflict { index: 0, .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -444,39 +475,62 @@ impl SessionStore {
         generation: Uuid,
         lease_rev: u64,
         packet_id: u16,
-    ) -> Result<bool, BrokerError> {
+        known: Option<(InflightIn, u64)>,
+    ) -> Result<Qos2UpdateOutcome, BrokerError> {
         Self::validate_client_id(client_id)?;
+        let rkey = root_key(self.table, client_id);
+        let qkey = qos2_in_key(self.table, client_id, generation, packet_id);
+
+        if let Some((mut marker, q_rev)) = known {
+            marker.stage = Qos2Stage::Completed;
+            marker.retain_intent = None;
+            let ops = [
+                Mutation::check(rkey.clone(), Condition::Revision(lease_rev)),
+                Mutation::put(qkey.clone(), encode_qos2_in(&marker)?)
+                    .when(Condition::Revision(q_rev)),
+            ];
+            match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
+                Ok(new_rev) => return Ok(Qos2UpdateOutcome::Updated(new_rev)),
+                Err(KvError::Conflict { index: 0, .. }) => {
+                    return Ok(Qos2UpdateOutcome::EpochMismatch);
+                }
+                Err(KvError::Conflict { index: 1, .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
         let Some((mut marker, q_rev)) = self.get_qos2_in(client_id, generation, packet_id).await?
         else {
             let live = self
                 .get_root(client_id)
                 .await?
                 .is_some_and(|(_, rev)| rev == lease_rev);
-            return Ok(live);
+            return Ok(if live {
+                Qos2UpdateOutcome::NotFoundLive
+            } else {
+                Qos2UpdateOutcome::EpochMismatch
+            });
         };
+        if marker.stage == Qos2Stage::Completed && marker.retain_intent.is_none() {
+            return Ok(Qos2UpdateOutcome::Updated(q_rev));
+        }
         marker.stage = Qos2Stage::Completed;
         marker.retain_intent = None;
         let ops = [
-            Mutation::check(
-                root_key(self.table, client_id),
-                Condition::Revision(lease_rev),
-            ),
-            Mutation::put(
-                qos2_in_key(self.table, client_id, generation, packet_id),
-                encode_qos2_in(&marker)?,
-            )
-            .when(Condition::Revision(q_rev)),
+            Mutation::check(rkey, Condition::Revision(lease_rev)),
+            Mutation::put(qkey, encode_qos2_in(&marker)?).when(Condition::Revision(q_rev)),
         ];
         match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
-            Ok(_) => Ok(true),
-            Err(KvError::Conflict { index: 0, .. }) => Ok(false),
+            Ok(new_rev) => Ok(Qos2UpdateOutcome::Updated(new_rev)),
+            Err(KvError::Conflict { index: 0, .. }) => Ok(Qos2UpdateOutcome::EpochMismatch),
             Err(KvError::Conflict { index: 1, .. }) => {
                 // Concurrent update on same packet; re-check if already Completed.
-                let done = self
-                    .get_qos2_in(client_id, generation, packet_id)
-                    .await?
-                    .is_some_and(|(m, _)| m.stage == Qos2Stage::Completed);
-                Ok(done)
+                match self.get_qos2_in(client_id, generation, packet_id).await? {
+                    Some((m, rev)) if m.stage == Qos2Stage::Completed => {
+                        Ok(Qos2UpdateOutcome::Updated(rev))
+                    }
+                    _ => Ok(Qos2UpdateOutcome::EpochMismatch),
+                }
             }
             Err(e) => Err(e.into()),
         }
@@ -489,31 +543,49 @@ impl SessionStore {
         lease_rev: u64,
         packet_id: u16,
         retain_intent: RetainedIntent,
-    ) -> Result<bool, BrokerError> {
+        known: Option<(InflightIn, u64)>,
+    ) -> Result<Qos2UpdateOutcome, BrokerError> {
         Self::validate_client_id(client_id)?;
+        let rkey = root_key(self.table, client_id);
+        let qkey = qos2_in_key(self.table, client_id, generation, packet_id);
+
+        if let Some((mut marker, q_rev)) = known {
+            marker.retain_intent = Some(retain_intent);
+            let ops = [
+                Mutation::check(rkey.clone(), Condition::Revision(lease_rev)),
+                Mutation::put(qkey.clone(), encode_qos2_in(&marker)?)
+                    .when(Condition::Revision(q_rev)),
+            ];
+            match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
+                Ok(new_rev) => return Ok(Qos2UpdateOutcome::Updated(new_rev)),
+                Err(KvError::Conflict { index: 0, .. }) => {
+                    return Ok(Qos2UpdateOutcome::EpochMismatch);
+                }
+                Err(KvError::Conflict { index: 1, .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
         let Some((mut marker, q_rev)) = self.get_qos2_in(client_id, generation, packet_id).await?
         else {
             let live = self
                 .get_root(client_id)
                 .await?
                 .is_some_and(|(_, rev)| rev == lease_rev);
-            return Ok(live);
+            return Ok(if live {
+                Qos2UpdateOutcome::NotFoundLive
+            } else {
+                Qos2UpdateOutcome::EpochMismatch
+            });
         };
         marker.retain_intent = Some(retain_intent);
         let ops = [
-            Mutation::check(
-                root_key(self.table, client_id),
-                Condition::Revision(lease_rev),
-            ),
-            Mutation::put(
-                qos2_in_key(self.table, client_id, generation, packet_id),
-                encode_qos2_in(&marker)?,
-            )
-            .when(Condition::Revision(q_rev)),
+            Mutation::check(rkey, Condition::Revision(lease_rev)),
+            Mutation::put(qkey, encode_qos2_in(&marker)?).when(Condition::Revision(q_rev)),
         ];
         match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
-            Ok(_) => Ok(true),
-            Err(KvError::Conflict { index: 0, .. }) => Ok(false),
+            Ok(new_rev) => Ok(Qos2UpdateOutcome::Updated(new_rev)),
+            Err(KvError::Conflict { index: 0, .. }) => Ok(Qos2UpdateOutcome::EpochMismatch),
             Err(e) => Err(e.into()),
         }
     }
@@ -524,9 +596,27 @@ impl SessionStore {
         generation: Uuid,
         lease_rev: u64,
         packet_id: u16,
+        expected_rev: Option<u64>,
     ) -> Result<Qos2DeleteOutcome, BrokerError> {
         Self::validate_client_id(client_id)?;
+        let rkey = root_key(self.table, client_id);
         let qkey = qos2_in_key(self.table, client_id, generation, packet_id);
+
+        if let Some(q_rev) = expected_rev {
+            let ops = [
+                Mutation::check(rkey.clone(), Condition::Revision(lease_rev)),
+                Mutation::delete(qkey.clone()).when(Condition::Revision(q_rev)),
+            ];
+            match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
+                Ok(_) => return Ok(Qos2DeleteOutcome::Deleted),
+                Err(KvError::Conflict { index: 0, .. }) => {
+                    return Ok(Qos2DeleteOutcome::EpochMismatch);
+                }
+                Err(KvError::Conflict { index: 1, .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+
         let Some((_, q_rev)) = self.get_qos2_in(client_id, generation, packet_id).await? else {
             let live = self
                 .get_root(client_id)
@@ -539,10 +629,7 @@ impl SessionStore {
             });
         };
         let ops = [
-            Mutation::check(
-                root_key(self.table, client_id),
-                Condition::Revision(lease_rev),
-            ),
+            Mutation::check(rkey, Condition::Revision(lease_rev)),
             Mutation::delete(qkey).when(Condition::Revision(q_rev)),
         ];
         match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {

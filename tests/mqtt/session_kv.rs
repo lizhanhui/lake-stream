@@ -11,7 +11,10 @@ use broker_core::record_batch::MqttRecordMetadata;
 use broker_kv::PageLimit;
 use bytes::Bytes;
 use common::types::StreamId;
-use protocol_mqtt::codec::{AckPacket, ConnectPacket, Packet, ProtocolVersion, QoS};
+use protocol_mqtt::codec::{
+    AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
+    SubscribeFilter, SubscribePacket, reason,
+};
 use protocol_mqtt::session_store::{gen_row_range, root_key};
 use protocol_mqtt::store::{
     DurableSub, InflightOut, InflightStep, SessionLeaseRequest, ShareCursorUpdate, SubscribeBatch,
@@ -206,11 +209,19 @@ async fn large_chunked_outbound_inflight_redelivers_byte_identical_across_broker
         sub_ids: vec![42],
         payload: payload.clone(),
     };
-    assert!(
+    assert_eq!(
         store1
-            .upsert_inflight_out(client_id, lease1.generation, lease1.root_revision, 77, &inf)
+            .upsert_inflight_out(
+                client_id,
+                lease1.generation,
+                lease1.root_revision,
+                77,
+                &inf,
+                None,
+            )
             .await
-            .unwrap()
+            .unwrap(),
+        Some(5)
     );
     assert!(
         b1.ctx
@@ -492,6 +503,163 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
     ] {
         assert!(prom.contains(metric), "missing Prometheus metric {metric}");
     }
+
+    cluster.stop().await;
+}
+
+/// Verifies P1.1 & P1.4: transient (`session_expiry_secs == 0`) QoS 2 sessions write ZERO
+/// `NS_SESSION` `Q` markers on inbound publish (non-retained and retained) and ZERO `I` rows
+/// on outbound `PUBLISH` / `PUBREC` while preserving full MQTT 5.0 deduplication semantics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn transient_qos2_skips_session_kv_for_inbound_and_outbound_pubrec() {
+    let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    let b1 = cluster.broker(0);
+    let b2 = cluster.broker(1);
+    let topic = "opt/qos2/transient";
+
+    // Connect transient QoS 2 subscriber on Broker 2 (`session_expiry_secs = 0`).
+    let sub_cid = "opt-q2-trans-sub";
+    let mut sub = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
+    sub.send(&connect_v5(sub_cid, true, 0)).await;
+    assert!(matches!(
+        sub.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0
+    ));
+    let sub_pkt = Packet::Subscribe(SubscribePacket {
+        packet_id: 1,
+        subscription_identifier: None,
+        filters: vec![SubscribeFilter {
+            filter: topic.into(),
+            max_qos: QoS::ExactlyOnce,
+            no_local: false,
+            retain_as_published: false,
+            retain_handling: 0,
+        }],
+    });
+    sub.send(&sub_pkt).await;
+    assert!(matches!(
+        sub.recv(Duration::from_secs(3)).await,
+        Some(Packet::SubAck(_))
+    ));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Connect transient QoS 2 publisher on Broker 1 (`session_expiry_secs = 0`).
+    let pub_cid = "opt-q2-trans-pub";
+    let mut pub_cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
+    pub_cli.send(&connect_v5(pub_cid, true, 0)).await;
+    assert!(matches!(
+        pub_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::ConnAck(a)) if a.reason_code == 0
+    ));
+    let pub_lease = b1
+        .mqtt
+        .state_store()
+        .load_session(pub_cid)
+        .await
+        .unwrap()
+        .unwrap();
+    let sub_lease = b2
+        .mqtt
+        .state_store()
+        .load_session(sub_cid)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Retained QoS 2 publish on transient session -> PUBREC(0x00), retained persisted, 0 KV Q rows.
+    let pub_pkt = Packet::Publish(PublishPacket {
+        dup: false,
+        qos: QoS::ExactlyOnce,
+        retain: true,
+        topic: topic.into(),
+        packet_id: Some(10),
+        payload: Bytes::from_static(b"transient-qos2"),
+        properties: PublishProperties::default(),
+    });
+    pub_cli.send(&pub_pkt).await;
+    assert!(matches!(
+        pub_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::PubRec(a)) if a.packet_id == 10 && a.reason_code == reason::SUCCESS
+    ));
+    assert!(
+        b1.mqtt
+            .state_store()
+            .list_qos2_in(pub_cid, pub_lease.generation)
+            .await
+            .unwrap()
+            .is_empty(),
+        "transient inbound QoS 2 must not persist NS_SESSION Q markers"
+    );
+    assert_eq!(
+        b1.mqtt
+            .retained_store()
+            .get(topic)
+            .await
+            .unwrap()
+            .unwrap()
+            .payload
+            .as_ref(),
+        b"transient-qos2"
+    );
+
+    // Duplicate `dup=0` with active pid=10 still returns 0x91 PACKET_IDENTIFIER_IN_USE.
+    pub_cli.send(&pub_pkt).await;
+    assert!(matches!(
+        pub_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::PubRec(a))
+            if a.packet_id == 10 && a.reason_code == reason::PACKET_IDENTIFIER_IN_USE
+    ));
+
+    // PUBREL for pid=10 -> PUBCOMP(0x00); second PUBREL -> PUBCOMP(0x92 NOT_FOUND).
+    let pubrel = Packet::PubRel(AckPacket {
+        packet_id: 10,
+        ..Default::default()
+    });
+    pub_cli.send(&pubrel).await;
+    assert!(matches!(
+        pub_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::PubComp(a)) if a.packet_id == 10 && a.reason_code == reason::SUCCESS
+    ));
+    pub_cli.send(&pubrel).await;
+    assert!(matches!(
+        pub_cli.recv(Duration::from_secs(3)).await,
+        Some(Packet::PubComp(a))
+            if a.packet_id == 10 && a.reason_code == reason::PACKET_IDENTIFIER_NOT_FOUND
+    ));
+
+    // 2. Transient outbound QoS 2 delivery on Broker 2 -> PUBREC must NOT leak an `I` row in NS_SESSION.
+    let sub_pid = match sub.recv(Duration::from_secs(5)).await {
+        Some(Packet::Publish(p)) => {
+            assert_eq!(p.qos, QoS::ExactlyOnce);
+            assert_eq!(p.payload.as_ref(), b"transient-qos2");
+            p.packet_id.expect("QoS 2 delivery packet_id")
+        }
+        other => panic!("expected QoS 2 PUBLISH on transient subscriber, got {other:?}"),
+    };
+    sub.send(&Packet::PubRec(AckPacket {
+        packet_id: sub_pid,
+        ..Default::default()
+    }))
+    .await;
+    assert!(matches!(
+        sub.recv(Duration::from_secs(3)).await,
+        Some(Packet::PubRel(a)) if a.packet_id == sub_pid
+    ));
+    assert!(
+        b2.mqtt
+            .state_store()
+            .list_inflight_out(sub_cid, sub_lease.generation)
+            .await
+            .unwrap()
+            .is_empty(),
+        "transient outbound QoS 2 PUBREC must not persist/leak NS_SESSION inflight_out row"
+    );
+    sub.send(&Packet::PubComp(AckPacket {
+        packet_id: sub_pid,
+        ..Default::default()
+    }))
+    .await;
 
     cluster.stop().await;
 }

@@ -152,8 +152,15 @@ pub struct InflightIn {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qos2ReserveOutcome {
-    Reserved,
-    AlreadyExists(InflightIn),
+    Reserved(u64),
+    AlreadyExists(InflightIn, u64),
+    EpochMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qos2UpdateOutcome {
+    Updated(u64),
+    NotFoundLive,
     EpochMismatch,
 }
 
@@ -420,7 +427,7 @@ impl MqttStateStore {
         &self,
         client_id: &str,
         generation: Uuid,
-    ) -> Result<Vec<(u16, InflightOut)>, BrokerError> {
+    ) -> Result<Vec<(u16, InflightOut, u32)>, BrokerError> {
         self.sessions.list_inflight_out(client_id, generation).await
     }
 
@@ -431,22 +438,33 @@ impl MqttStateStore {
         lease_rev: u64,
         packet_id: u16,
         inf: &InflightOut,
-    ) -> Result<bool, BrokerError> {
+        known_chunks: Option<u32>,
+    ) -> Result<Option<u32>, BrokerError> {
         let (ok, chunks) = self
             .sessions
-            .upsert_inflight_out(client_id, generation, lease_rev, packet_id, inf)
+            .upsert_inflight_out(
+                client_id,
+                generation,
+                lease_rev,
+                packet_id,
+                inf,
+                known_chunks,
+            )
             .await?;
         if chunks > 0
             && let Some(m) = &self.metrics
         {
             m.mqtt_session_inflight_chunks_written_total
-                .fetch_add(chunks, Ordering::Relaxed);
+                .fetch_add(u64::from(chunks), Ordering::Relaxed);
         }
-        if !ok && let Some(m) = &self.metrics {
-            m.mqtt_session_epoch_mismatches_total
-                .fetch_add(1, Ordering::Relaxed);
+        if !ok {
+            if let Some(m) = &self.metrics {
+                m.mqtt_session_epoch_mismatches_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            return Ok(None);
         }
-        Ok(ok)
+        Ok(Some(chunks))
     }
 
     pub async fn delete_inflight_out(
@@ -455,16 +473,25 @@ impl MqttStateStore {
         generation: Uuid,
         lease_rev: u64,
         packet_id: u16,
+        known_chunks: Option<u32>,
     ) -> Result<bool, BrokerError> {
         let ok = self
             .sessions
-            .delete_inflight_out(client_id, generation, lease_rev, packet_id)
+            .delete_inflight_out(client_id, generation, lease_rev, packet_id, known_chunks)
             .await?;
         if !ok && let Some(m) = &self.metrics {
             m.mqtt_session_epoch_mismatches_total
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(ok)
+    }
+
+    pub async fn list_qos2_in(
+        &self,
+        client_id: &str,
+        generation: Uuid,
+    ) -> Result<Vec<(u16, InflightIn, u64)>, BrokerError> {
+        self.sessions.list_qos2_in(client_id, generation).await
     }
 
     pub async fn get_qos2_in(
@@ -513,16 +540,18 @@ impl MqttStateStore {
         generation: Uuid,
         lease_rev: u64,
         commit: Qos2InCommit,
-    ) -> Result<bool, BrokerError> {
-        let ok = self
+    ) -> Result<Option<u64>, BrokerError> {
+        let rev = self
             .sessions
             .commit_qos2_in(client_id, generation, lease_rev, commit)
             .await?;
-        if !ok && let Some(m) = &self.metrics {
+        if rev.is_none()
+            && let Some(m) = &self.metrics
+        {
             m.mqtt_session_epoch_mismatches_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(ok)
+        Ok(rev)
     }
 
     pub async fn complete_qos2_in(
@@ -531,16 +560,19 @@ impl MqttStateStore {
         generation: Uuid,
         lease_rev: u64,
         packet_id: u16,
-    ) -> Result<bool, BrokerError> {
-        let ok = self
+        known: Option<(InflightIn, u64)>,
+    ) -> Result<Qos2UpdateOutcome, BrokerError> {
+        let out = self
             .sessions
-            .complete_qos2_in(client_id, generation, lease_rev, packet_id)
+            .complete_qos2_in(client_id, generation, lease_rev, packet_id, known)
             .await?;
-        if !ok && let Some(m) = &self.metrics {
+        if out == Qos2UpdateOutcome::EpochMismatch
+            && let Some(m) = &self.metrics
+        {
             m.mqtt_session_epoch_mismatches_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(ok)
+        Ok(out)
     }
 
     pub async fn update_qos2_retain_intent(
@@ -550,16 +582,26 @@ impl MqttStateStore {
         lease_rev: u64,
         packet_id: u16,
         retain_intent: RetainedIntent,
-    ) -> Result<bool, BrokerError> {
-        let ok = self
+        known: Option<(InflightIn, u64)>,
+    ) -> Result<Qos2UpdateOutcome, BrokerError> {
+        let out = self
             .sessions
-            .update_qos2_retain_intent(client_id, generation, lease_rev, packet_id, retain_intent)
+            .update_qos2_retain_intent(
+                client_id,
+                generation,
+                lease_rev,
+                packet_id,
+                retain_intent,
+                known,
+            )
             .await?;
-        if !ok && let Some(m) = &self.metrics {
+        if out == Qos2UpdateOutcome::EpochMismatch
+            && let Some(m) = &self.metrics
+        {
             m.mqtt_session_epoch_mismatches_total
                 .fetch_add(1, Ordering::Relaxed);
         }
-        Ok(ok)
+        Ok(out)
     }
 
     pub async fn delete_qos2_in(
@@ -568,10 +610,11 @@ impl MqttStateStore {
         generation: Uuid,
         lease_rev: u64,
         packet_id: u16,
+        expected_rev: Option<u64>,
     ) -> Result<Qos2DeleteOutcome, BrokerError> {
         let out = self
             .sessions
-            .delete_qos2_in(client_id, generation, lease_rev, packet_id)
+            .delete_qos2_in(client_id, generation, lease_rev, packet_id, expected_rev)
             .await?;
         if out == Qos2DeleteOutcome::EpochMismatch
             && let Some(m) = &self.metrics

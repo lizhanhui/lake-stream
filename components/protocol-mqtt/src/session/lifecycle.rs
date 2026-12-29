@@ -23,7 +23,7 @@ use crate::store::{
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 use crate::tailer::{SessionReplayTarget, replay_stream_for_session};
 
-use super::{CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, SessionState};
+use super::{CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, OutboundInflightEntry, SessionState};
 
 pub(super) async fn acquire_session_lease(
     rt: &MqttRuntime,
@@ -189,7 +189,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     }
 
     let now_ms = unix_now_ms();
-    for (pkt_id, inf) in rt
+    for (pkt_id, inf, chunk_count) in rt
         .store
         .list_inflight_out(&state.client_id, state.generation)
         .await?
@@ -209,6 +209,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                             state.generation,
                             state.lease_rev,
                             pkt_id,
+                            Some(chunk_count),
                         )
                         .await;
                     continue;
@@ -243,7 +244,13 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             // [MQTT-3.1.2-25]: Exceeded peer Maximum Packet Size -> discard and advance cursor.
             let _ = rt
                 .store
-                .delete_inflight_out(&state.client_id, state.generation, state.lease_rev, pkt_id)
+                .delete_inflight_out(
+                    &state.client_id,
+                    state.generation,
+                    state.lease_rev,
+                    pkt_id,
+                    Some(chunk_count),
+                )
                 .await;
             if let Some(sid) = inf.stream_id {
                 record_cursor_advance(rt, state, sid, inf.offset + 1).await;
@@ -257,10 +264,26 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
                 .or_default()
                 .mark_delivered(inf.offset);
         }
-        state.inflight_out.insert(pkt_id, inf);
+        state.inflight_out.insert(
+            pkt_id,
+            OutboundInflightEntry {
+                inflight: inf,
+                persisted_chunks: Some(chunk_count),
+            },
+        );
         if pkt_id >= state.next_packet_id {
             state.next_packet_id = if pkt_id == u16::MAX { 1 } else { pkt_id + 1 };
         }
+    }
+
+    // Restore inbound QoS 2 markers + KV revisions so post-reconnect PUBREL skips the
+    // GET probe and Receive Maximum counts active unacked inbound QoS 2 packets accurately.
+    for (pkt_id, _marker, kv_rev) in rt
+        .store
+        .list_qos2_in(&state.client_id, state.generation)
+        .await?
+    {
+        state.inbound_qos2_inflight.insert(pkt_id, Some(kv_rev));
     }
 
     let subs = rt
