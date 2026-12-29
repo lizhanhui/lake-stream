@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::Guard;
 use bytes::Bytes;
+use common::producer_state::ProducerRecordInput;
 use common::types::{EntrySequence, Epoch, ExtentId, TimestampType};
 use crossbeam_channel::{Receiver, Sender};
 
@@ -271,12 +272,14 @@ impl Stream {
     ) {
         overlay.record_speculative(
             &state.producer_state,
-            write.seq,
-            write.base_offset,
-            write.offset_span,
-            write.timestamp_ms,
-            write.now_ms,
-            write.expiration_ms,
+            ProducerRecordInput {
+                seq: write.seq,
+                base_offset: write.base_offset,
+                offset_span: write.offset_span,
+                timestamp_ms: write.timestamp_ms,
+                now_ms: write.now_ms,
+                expiration_ms: write.expiration_ms,
+            },
         );
     }
 

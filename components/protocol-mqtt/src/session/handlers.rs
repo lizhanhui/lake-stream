@@ -253,16 +253,17 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                     .await
                     .is_allowed()
             {
-                rt.ctx.security.audit.record(AuditEvent::now(
-                    ProtocolKind::Mqtt,
-                    state.principal.clone(),
-                    state.peer_host.clone(),
-                    state.client_id.clone(),
-                    "PUBLISH",
-                    format!("topic:{}", p.topic),
-                    AuditOutcome::Denied,
-                    reason::NOT_AUTHORIZED as i16,
-                ));
+                rt.ctx.security.audit.record(AuditEvent {
+                    timestamp_ms: AuditEvent::now_ms(),
+                    protocol: ProtocolKind::Mqtt,
+                    principal: state.principal.clone(),
+                    client_host: state.peer_host.clone(),
+                    client_id: state.client_id.clone(),
+                    action: "PUBLISH".into(),
+                    resource: format!("topic:{}", p.topic),
+                    outcome: AuditOutcome::Denied,
+                    error_code: reason::NOT_AUTHORIZED as i16,
+                });
                 if let Some(pid) = p.packet_id {
                     if state.version == ProtocolVersion::V5 {
                         let ack = AckPacket {
@@ -1142,16 +1143,17 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
             } else {
                 0x80
             };
-            rt.ctx.security.audit.record(AuditEvent::now(
-                ProtocolKind::Mqtt,
-                state.principal.clone(),
-                state.peer_host.clone(),
-                state.client_id.clone(),
-                "SUBSCRIBE",
-                format!("filter:{}", f.filter),
-                AuditOutcome::Denied,
-                rc as i16,
-            ));
+            rt.ctx.security.audit.record(AuditEvent {
+                timestamp_ms: AuditEvent::now_ms(),
+                protocol: ProtocolKind::Mqtt,
+                principal: state.principal.clone(),
+                client_host: state.peer_host.clone(),
+                client_id: state.client_id.clone(),
+                action: "SUBSCRIBE".into(),
+                resource: format!("filter:{}", f.filter),
+                outcome: AuditOutcome::Denied,
+                error_code: rc as i16,
+            });
             reason_codes.push(rc);
             continue;
         }

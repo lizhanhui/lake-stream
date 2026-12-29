@@ -580,16 +580,17 @@ pub async fn serve_mqtt_stream<S>(
             {
                 Ok((p, final_data)) => (p, Some(method.clone()), final_data),
                 Err((rc, msg)) => {
-                    rt.ctx.security.audit.record(AuditEvent::now(
-                        ProtocolKind::Mqtt,
-                        Principal::anonymous(),
-                        peer_host,
-                        connect.client_id.clone(),
-                        "CONNECT",
-                        "cluster",
-                        AuditOutcome::Denied,
-                        rc as i16,
-                    ));
+                    rt.ctx.security.audit.record(AuditEvent {
+                        timestamp_ms: AuditEvent::now_ms(),
+                        protocol: ProtocolKind::Mqtt,
+                        principal: Principal::anonymous(),
+                        client_host: peer_host,
+                        client_id: connect.client_id.clone(),
+                        action: "CONNECT".into(),
+                        resource: "cluster".into(),
+                        outcome: AuditOutcome::Denied,
+                        error_code: rc as i16,
+                    });
                     let _ = write_packet_with_policy(
                         &mut writer,
                         version,
@@ -643,16 +644,17 @@ pub async fn serve_mqtt_stream<S>(
                     } else {
                         0x05 // MQTT 3.1.1: Connection Refused, not authorized
                     };
-                    rt.ctx.security.audit.record(AuditEvent::now(
-                        ProtocolKind::Mqtt,
-                        Principal::anonymous(),
-                        peer_host,
-                        connect.client_id.clone(),
-                        "CONNECT",
-                        "cluster",
-                        AuditOutcome::Denied,
-                        rc as i16,
-                    ));
+                    rt.ctx.security.audit.record(AuditEvent {
+                        timestamp_ms: AuditEvent::now_ms(),
+                        protocol: ProtocolKind::Mqtt,
+                        principal: Principal::anonymous(),
+                        client_host: peer_host,
+                        client_id: connect.client_id.clone(),
+                        action: "CONNECT".into(),
+                        resource: "cluster".into(),
+                        outcome: AuditOutcome::Denied,
+                        error_code: rc as i16,
+                    });
                     let _ = write_packet_with_policy(
                         &mut writer,
                         version,
@@ -850,16 +852,17 @@ pub async fn serve_mqtt_stream<S>(
             } else {
                 0x05
             };
-            rt.ctx.security.audit.record(AuditEvent::now(
-                ProtocolKind::Mqtt,
+            rt.ctx.security.audit.record(AuditEvent {
+                timestamp_ms: AuditEvent::now_ms(),
+                protocol: ProtocolKind::Mqtt,
                 principal,
-                peer_host,
+                client_host: peer_host,
                 client_id,
-                "CONNECT",
-                format!("topic:{}", w.topic),
-                AuditOutcome::Denied,
-                rc as i16,
-            ));
+                action: "CONNECT".into(),
+                resource: format!("topic:{}", w.topic),
+                outcome: AuditOutcome::Denied,
+                error_code: rc as i16,
+            });
             let _ = write_packet_with_policy(
                 &mut writer,
                 version,

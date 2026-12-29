@@ -377,7 +377,6 @@ fn print_header() {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn print_interval(
     elapsed: Duration,
     interval_dur: Duration,

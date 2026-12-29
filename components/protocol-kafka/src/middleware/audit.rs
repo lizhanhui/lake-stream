@@ -259,30 +259,32 @@ where
                                     .admin_resource
                                     .take()
                                     .unwrap_or_else(|| summarize_denied_response(&resp.body));
-                                this.sink.record(AuditEvent::now(
-                                    ProtocolKind::Kafka,
-                                    this.principal.clone(),
-                                    this.client_host.to_string(),
-                                    this.client_id.as_deref().unwrap_or("").to_string(),
-                                    *this.action,
+                                this.sink.record(AuditEvent {
+                                    timestamp_ms: AuditEvent::now_ms(),
+                                    protocol: ProtocolKind::Kafka,
+                                    principal: this.principal.clone(),
+                                    client_host: this.client_host.to_string(),
+                                    client_id: this.client_id.as_deref().unwrap_or("").to_string(),
+                                    action: (*this.action).to_string(),
                                     resource,
                                     outcome,
-                                    code,
-                                ));
+                                    error_code: code,
+                                });
                             }
                         }
                         Err(_) => {
                             if let Some(resource) = this.admin_resource.take() {
-                                this.sink.record(AuditEvent::now(
-                                    ProtocolKind::Kafka,
-                                    this.principal.clone(),
-                                    this.client_host.to_string(),
-                                    this.client_id.as_deref().unwrap_or("").to_string(),
-                                    *this.action,
+                                this.sink.record(AuditEvent {
+                                    timestamp_ms: AuditEvent::now_ms(),
+                                    protocol: ProtocolKind::Kafka,
+                                    principal: this.principal.clone(),
+                                    client_host: this.client_host.to_string(),
+                                    client_id: this.client_id.as_deref().unwrap_or("").to_string(),
+                                    action: (*this.action).to_string(),
                                     resource,
-                                    AuditOutcome::Error,
-                                    error_codes::UNKNOWN_SERVER_ERROR,
-                                ));
+                                    outcome: AuditOutcome::Error,
+                                    error_code: error_codes::UNKNOWN_SERVER_ERROR,
+                                });
                             }
                         }
                     }

@@ -259,32 +259,11 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
-    #[allow(clippy::too_many_arguments)]
-    pub fn now(
-        protocol: ProtocolKind,
-        principal: Principal,
-        client_host: impl Into<String>,
-        client_id: impl Into<String>,
-        action: impl Into<String>,
-        resource: impl Into<String>,
-        outcome: AuditOutcome,
-        error_code: i16,
-    ) -> Self {
-        let timestamp_ms = SystemTime::now()
+    pub fn now_ms() -> u64 {
+        SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis() as u64;
-        Self {
-            timestamp_ms,
-            protocol,
-            principal,
-            client_host: client_host.into(),
-            client_id: client_id.into(),
-            action: action.into(),
-            resource: resource.into(),
-            outcome,
-            error_code,
-        }
+            .as_millis() as u64
     }
 }
 

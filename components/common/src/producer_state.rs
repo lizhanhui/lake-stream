@@ -32,6 +32,17 @@ pub struct ProducerBatchOverlay {
     index: Option<HashMap<i64, usize, IdentityBuildHasher>>,
 }
 
+/// Input fields for recording a single idempotent producer write.
+#[derive(Debug, Clone, Copy)]
+pub struct ProducerRecordInput {
+    pub seq: EntrySequence,
+    pub base_offset: u64,
+    pub offset_span: u32,
+    pub timestamp_ms: u64,
+    pub now_ms: u64,
+    pub expiration_ms: u64,
+}
+
 impl ProducerBatchOverlay {
     // Short scans beat hashing for small turns. Index only after the scan cost
     // becomes significant, and keep indices stable by appending only.
@@ -82,17 +93,15 @@ impl ProducerBatchOverlay {
         ProducerStateTable::check_against_entry(existing, seq, offset_span, now_ms, expiration_ms)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_speculative(
-        &mut self,
-        table: &ProducerStateTable,
-        seq: EntrySequence,
-        base_offset: u64,
-        offset_span: u32,
-        timestamp_ms: u64,
-        now_ms: u64,
-        expiration_ms: u64,
-    ) {
+    pub fn record_speculative(&mut self, table: &ProducerStateTable, input: ProducerRecordInput) {
+        let ProducerRecordInput {
+            seq,
+            base_offset,
+            offset_span,
+            timestamp_ms,
+            now_ms,
+            expiration_ms,
+        } = input;
         if !seq.is_enabled() || seq.producer_epoch < 0 || seq.base_sequence < 0 || offset_span == 0
         {
             return;
@@ -613,27 +622,27 @@ impl ProducerStateTable {
         expiration_ms: u64,
     ) {
         self.record_committed_with_cap(
+            ProducerRecordInput {
+                seq,
+                base_offset,
+                offset_span,
+                timestamp_ms,
+                now_ms,
+                expiration_ms,
+            },
+            MAX_PRODUCERS_PER_STREAM,
+        );
+    }
+
+    fn record_committed_with_cap(&mut self, input: ProducerRecordInput, max_producers: usize) {
+        let ProducerRecordInput {
             seq,
             base_offset,
             offset_span,
             timestamp_ms,
             now_ms,
             expiration_ms,
-            MAX_PRODUCERS_PER_STREAM,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn record_committed_with_cap(
-        &mut self,
-        seq: EntrySequence,
-        base_offset: u64,
-        offset_span: u32,
-        timestamp_ms: u64,
-        now_ms: u64,
-        expiration_ms: u64,
-        max_producers: usize,
-    ) {
+        } = input;
         if !seq.is_enabled() || seq.producer_epoch < 0 || seq.base_sequence < 0 || offset_span == 0
         {
             return;

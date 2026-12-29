@@ -106,12 +106,14 @@ impl KafkaServer {
                                     serve_connection(
                                         stream,
                                         peer_addr,
-                                        conn_ctx,
-                                        conn_svc,
-                                        conn_shutdown,
-                                        conn_notify,
-                                        byte_sem,
-                                        max_in_flight_kib as u32,
+                                        ConnectionContext {
+                                            ctx: conn_ctx,
+                                            service: conn_svc,
+                                            shutdown_rx: conn_shutdown,
+                                            drain_notify: conn_notify,
+                                            in_flight_byte_sem: byte_sem,
+                                            max_in_flight_kib: max_in_flight_kib as u32,
+                                        },
                                     )
                                     .await;
                                 });
@@ -183,17 +185,24 @@ type InFlightFuture = Pin<Box<dyn Future<Output = crate::errors::Result<Option<B
 /// Serve one Kafka client TCP connection using a cancellation-safe [`KafkaFrameReader`]
 /// (`KBC-001`), incremental read buffer + partial-frame timeout + in-flight byte budget
 /// (`KBC-007`), and strict FIFO response ordering (`FuturesOrdered`).
-#[allow(clippy::too_many_arguments)]
-async fn serve_connection(
-    stream: TcpStream,
-    peer_addr: SocketAddr,
+struct ConnectionContext {
     ctx: Arc<BrokerContext>,
     service: KafkaService,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
     drain_notify: Arc<Notify>,
     in_flight_byte_sem: Arc<Semaphore>,
     max_in_flight_kib: u32,
-) {
+}
+
+async fn serve_connection(stream: TcpStream, peer_addr: SocketAddr, conn: ConnectionContext) {
+    let ConnectionContext {
+        ctx,
+        service,
+        mut shutdown_rx,
+        drain_notify,
+        in_flight_byte_sem,
+        max_in_flight_kib,
+    } = conn;
     let _ = stream.set_nodelay(true);
     ctx.metrics
         .active_connections

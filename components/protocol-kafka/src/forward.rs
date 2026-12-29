@@ -39,17 +39,43 @@ pub enum ForwardResult {
 /// If `advertise_vip` mode is enabled, `allow_forward` is true (hop 0), and this pod is NOT
 /// the rendezvous coordinator for `group_id`, transparently forward the raw Kafka request frame
 /// to the owning pod over the internal pod network using `io_timeout`.
-#[allow(clippy::too_many_arguments)]
+/// Parameters for 1-hop raw group-coordinator request forwarding.
+#[derive(Clone, Copy)]
+pub struct GroupForwardRequest<'a> {
+    pub api_key: ApiKey,
+    pub api_version: i16,
+    pub resp_hdr_ver: i16,
+    pub group_id: &'a str,
+    pub raw_request: &'a Bytes,
+    pub io_timeout: Duration,
+    pub allow_forward: bool,
+}
+
+/// Target metadata for a 1-hop typed sub-request forwarded to a peer broker.
+#[derive(Clone, Copy)]
+pub struct ForwardSubRequestTarget<'a> {
+    pub target_addr: &'a str,
+    pub api_key: ApiKey,
+    pub api_version: i16,
+    pub correlation_id: i32,
+    pub client_id: &'a str,
+    pub max_frame_bytes: usize,
+    pub io_timeout: Duration,
+}
+
 pub async fn maybe_forward_group_request(
     ctx: &Arc<BrokerContext>,
-    api_key: ApiKey,
-    api_version: i16,
-    resp_hdr_ver: i16,
-    group_id: &str,
-    raw_request: &Bytes,
-    io_timeout: Duration,
-    allow_forward: bool,
+    req: GroupForwardRequest<'_>,
 ) -> ForwardResult {
+    let GroupForwardRequest {
+        api_key,
+        api_version,
+        resp_hdr_ver,
+        group_id,
+        raw_request,
+        io_timeout,
+        allow_forward,
+    } = req;
     if !allow_forward || ctx.config.advertise_vip.is_none() || group_id.is_empty() {
         return ForwardResult::HandleLocal;
     }
@@ -100,17 +126,19 @@ pub async fn maybe_forward_group_request(
 
 /// Forward a typed sub-request over a 1-hop [`INTERNAL_FORWARD_MAGIC`] connection and decode
 /// its typed response (used for VIP-mode batched multi-group `OffsetFetch` / `DescribeGroups`, `KBC-006`).
-#[allow(clippy::too_many_arguments)]
 pub async fn forward_typed_sub_request<Req: Encodable, Resp: Decodable>(
-    target_addr: &str,
-    api_key: ApiKey,
-    api_version: i16,
-    correlation_id: i32,
-    client_id: &str,
+    target: ForwardSubRequestTarget<'_>,
     req: &Req,
-    max_frame_bytes: usize,
-    io_timeout: Duration,
 ) -> crate::errors::Result<Resp> {
+    let ForwardSubRequestTarget {
+        target_addr,
+        api_key,
+        api_version,
+        correlation_id,
+        client_id,
+        max_frame_bytes,
+        io_timeout,
+    } = target;
     let req_hdr_ver = api_key.request_header_version(api_version);
     let resp_hdr_ver = api_key.response_header_version(api_version);
 

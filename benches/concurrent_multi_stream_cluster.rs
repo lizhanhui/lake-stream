@@ -335,7 +335,17 @@ async fn async_main() {
             let counters = Arc::clone(&counters);
             handles.push(tokio::spawn(async move {
                 writer_task(
-                    stream_id, w, epoch, primary, sm_addr, pipe_depth, pay_size, deadline, counters,
+                    WriterTaskConfig {
+                        stream_id,
+                        writer_id: w,
+                        initial_epoch: epoch,
+                        initial_primary: primary,
+                        sm_addr,
+                        pipeline_depth: pipe_depth,
+                        payload_bytes: pay_size,
+                        deadline,
+                    },
+                    counters,
                 )
                 .await;
             }));
@@ -450,8 +460,7 @@ async fn async_main() {
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn writer_task(
+struct WriterTaskConfig {
     stream_id: StreamId,
     writer_id: usize,
     initial_epoch: Epoch,
@@ -460,8 +469,19 @@ async fn writer_task(
     pipeline_depth: usize,
     payload_bytes: usize,
     deadline: Instant,
-    counters: Arc<SharedCounters>,
-) {
+}
+
+async fn writer_task(cfg: WriterTaskConfig, counters: Arc<SharedCounters>) {
+    let WriterTaskConfig {
+        stream_id,
+        writer_id,
+        initial_epoch,
+        initial_primary,
+        sm_addr,
+        pipeline_depth,
+        payload_bytes,
+        deadline,
+    } = cfg;
     let payload = Bytes::from(vec![0xCDu8; payload_bytes]);
     let mut primary = initial_primary;
     let mut epoch = initial_epoch;

@@ -95,21 +95,35 @@ pub struct BrokerRegistry {
     fence_task: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
+/// Configuration for starting a [`BrokerRegistry`].
+#[derive(Debug, Clone)]
+pub struct BrokerRegistryConfig {
+    pub cluster_id: String,
+    pub configured_broker_id: i32,
+    pub advertise_host: String,
+    pub ports: BoundBrokerPorts,
+    pub rack: String,
+    pub heartbeat_interval: Duration,
+    pub broker_ttl: Duration,
+}
+
 impl BrokerRegistry {
     /// Register this broker node in MySQL (auto-allocating a positive `broker_id`
-    /// if `configured_broker_id <= 0`), refresh live peers, and spawn background
+    /// if `config.configured_broker_id <= 0`), refresh live peers, and spawn background
     /// heartbeat + topology refresh.
-    #[allow(clippy::too_many_arguments)]
     pub async fn start(
         store: BrokerMetadataStore,
-        cluster_id: String,
-        configured_broker_id: i32,
-        advertise_host: String,
-        ports: BoundBrokerPorts,
-        rack: String,
-        heartbeat_interval: Duration,
-        broker_ttl: Duration,
+        config: BrokerRegistryConfig,
     ) -> Result<Arc<Self>, BrokerError> {
+        let BrokerRegistryConfig {
+            cluster_id,
+            configured_broker_id,
+            advertise_host,
+            ports,
+            rack,
+            heartbeat_interval,
+            broker_ttl,
+        } = config;
         // Also collect history on pure Kafka-only clusters without an MQTT sweeper.
         if ports.mqtt_port == 0 {
             let has_mqtt_peers: bool =
@@ -911,13 +925,15 @@ mod tests {
         store.migrate().await.unwrap();
         let registry = BrokerRegistry::start(
             store.clone(),
-            "registration-test".into(),
-            702,
-            "localhost".into(),
-            BoundBrokerPorts::default(),
-            String::new(),
-            Duration::from_millis(50),
-            Duration::from_millis(500),
+            BrokerRegistryConfig {
+                cluster_id: "registration-test".into(),
+                configured_broker_id: 702,
+                advertise_host: "localhost".into(),
+                ports: BoundBrokerPorts::default(),
+                rack: String::new(),
+                heartbeat_interval: Duration::from_millis(50),
+                broker_ttl: Duration::from_millis(500),
+            },
         )
         .await
         .unwrap();

@@ -399,7 +399,6 @@ fn print_header(num_streams: usize, writers_per_stream: usize, total_writers: us
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 fn print_interval(
     elapsed: Duration,
     interval_dur: Duration,

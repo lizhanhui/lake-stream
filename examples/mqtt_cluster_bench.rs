@@ -1151,16 +1151,16 @@ async fn main() {
             reconnect_wave,
             qos1_duration_secs,
         } => {
-            run_scale_suite(
-                &brokers,
-                &health_addrs,
+            run_scale_suite(ScaleSuiteConfig {
+                brokers: &brokers,
+                health_addrs: &health_addrs,
                 clients,
-                ramp_concurrency.max(1),
+                ramp_concurrency: ramp_concurrency.max(1),
                 session_expiry_secs,
                 fanout_msgs,
-                reconnect_wave.min(clients),
+                reconnect_wave: reconnect_wave.min(clients),
                 qos1_duration_secs,
-            )
+            })
             .await;
         }
     }
@@ -1232,17 +1232,28 @@ fn encode_v5_bytes(pkt: &Packet) -> Bytes {
     buf.freeze()
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_scale_suite(
-    brokers: &str,
-    health_addrs: &str,
+struct ScaleSuiteConfig<'a> {
+    brokers: &'a str,
+    health_addrs: &'a str,
     clients: usize,
     ramp_concurrency: usize,
     session_expiry_secs: u32,
     fanout_msgs: usize,
     reconnect_wave: usize,
     qos1_duration_secs: u64,
-) {
+}
+
+async fn run_scale_suite(cfg: ScaleSuiteConfig<'_>) {
+    let ScaleSuiteConfig {
+        brokers,
+        health_addrs,
+        clients,
+        ramp_concurrency,
+        session_expiry_secs,
+        fanout_msgs,
+        reconnect_wave,
+        qos1_duration_secs,
+    } = cfg;
     let addrs: Vec<SocketAddr> = brokers
         .split(',')
         .map(|s| s.trim().parse().expect("valid broker SocketAddr"))
