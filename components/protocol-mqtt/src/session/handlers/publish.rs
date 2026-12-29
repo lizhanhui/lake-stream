@@ -330,10 +330,11 @@ async fn handle_qos2_publish<W: AsyncWrite + Unpin>(
     now_ms: u64,
 ) -> InboundAction {
     let pid = p.packet_id.unwrap_or(1);
-    // [MQTT-3.3.4-7]: Enforce server-side Receive Maximum on concurrent unacked QoS 2.
+    // [MQTT-3.3.4-7] & §4.9: Enforce server-side Receive Maximum on concurrent unacked QoS 2
+    // packets received on the current Network Connection.
     if state.version == ProtocolVersion::V5
-        && !state.inbound_qos2_inflight.contains_key(&pid)
-        && state.inbound_qos2_inflight.len() >= state.server_receive_maximum
+        && !state.inbound_qos2_counts_for_quota(pid)
+        && state.conn_inbound_qos2_count >= state.server_receive_maximum
     {
         return InboundAction::DisconnectWithError {
             reason_code: reason::RECEIVE_MAXIMUM_EXCEEDED,
@@ -421,7 +422,7 @@ async fn handle_qos2_transient(
                     Some(format!("failed to persist retained message: {e}")),
                 );
             }
-            state.inbound_qos2_inflight.insert(pid, None);
+            state.insert_inbound_qos2(pid, None, true);
             if state.version == ProtocolVersion::V5 && !outcome.matched_any_subscriber {
                 Qos2PublishStep::Ack(reason::NO_MATCHING_SUBSCRIBERS, None)
             } else {
@@ -485,7 +486,7 @@ async fn handle_qos2_persistent(
                 return Qos2PublishStep::Action(action);
             }
             if existing.stage == Qos2Stage::Completed {
-                state.inbound_qos2_inflight.insert(pid, Some(existing_rev));
+                state.insert_inbound_qos2(pid, Some(existing_rev), true);
                 return Qos2PublishStep::Ack(reason::SUCCESS, None);
             }
             if p.retain {
@@ -501,7 +502,7 @@ async fn handle_qos2_persistent(
                 };
                 match complete_qos2_retained(rt, state, retained_req).await {
                     Qos2RetainedResult::Completed { kv_rev } => {
-                        state.inbound_qos2_inflight.insert(pid, kv_rev);
+                        state.insert_inbound_qos2(pid, kv_rev, true);
                         Qos2PublishStep::Ack(reason::SUCCESS, None)
                     }
                     Qos2RetainedResult::EpochMismatch => {
@@ -525,11 +526,11 @@ async fn handle_qos2_persistent(
                     .await
                 {
                     Ok(Qos2UpdateOutcome::Updated(new_rev)) => {
-                        state.inbound_qos2_inflight.insert(pid, Some(new_rev));
+                        state.insert_inbound_qos2(pid, Some(new_rev), true);
                         Qos2PublishStep::Ack(reason::SUCCESS, None)
                     }
                     Ok(Qos2UpdateOutcome::NotFoundLive) => {
-                        state.inbound_qos2_inflight.insert(pid, None);
+                        state.insert_inbound_qos2(pid, None, true);
                         Qos2PublishStep::Ack(reason::SUCCESS, None)
                     }
                     Ok(Qos2UpdateOutcome::EpochMismatch) => {
@@ -627,7 +628,7 @@ async fn handle_qos2_persistent(
                 };
                 match complete_qos2_retained(rt, state, retained_req).await {
                     Qos2RetainedResult::Completed { kv_rev } => {
-                        state.inbound_qos2_inflight.insert(pid, kv_rev);
+                        state.insert_inbound_qos2(pid, kv_rev, true);
                         if state.version == ProtocolVersion::V5 && !outcome.matched_any_subscriber {
                             Qos2PublishStep::Ack(reason::NO_MATCHING_SUBSCRIBERS, None)
                         } else {
@@ -678,7 +679,7 @@ async fn handle_qos2_persistent(
                         )
                     }
                     Ok(Some(completed_rev)) => {
-                        state.inbound_qos2_inflight.insert(pid, Some(completed_rev));
+                        state.insert_inbound_qos2(pid, Some(completed_rev), true);
                         if state.version == ProtocolVersion::V5 && !outcome.matched_any_subscriber {
                             Qos2PublishStep::Ack(reason::NO_MATCHING_SUBSCRIBERS, None)
                         } else {

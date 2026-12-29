@@ -131,6 +131,33 @@ pub struct InflightOut {
     pub payload: Bytes,
 }
 
+/// Durable LakeStream payload reference for large outbound `InflightOut` records so
+/// payloads already durable in LakeStream are not duplicated into `NS_SESSION`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InflightStreamRef {
+    pub stream_id: StreamId,
+    pub offset: u64,
+    pub payload_len: u32,
+}
+
+/// Restored outbound inflight row returned by `list_inflight_out`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInflightOut {
+    pub packet_id: u16,
+    pub inflight: InflightOut,
+    pub chunk_count: u32,
+    pub stream_ref: Option<InflightStreamRef>,
+}
+
+/// Fenced write descriptor for one outbound QoS 1/2 `InflightOut` row.
+#[derive(Debug, Clone, Copy)]
+pub struct InflightOutWrite<'a> {
+    pub packet_id: u16,
+    pub inflight: &'a InflightOut,
+    pub stream_ref: Option<InflightStreamRef>,
+    pub known_chunks: Option<u32>,
+}
+
 /// Durable progress stage for an inbound QoS 2 exchange in KV `NS_SESSION = 4`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -169,6 +196,22 @@ pub enum Qos2DeleteOutcome {
     Deleted,
     NotFound,
     EpochMismatch,
+}
+
+/// Batched inbound QoS 2 mutations applied atomically under one `Check(b"s", lease_rev)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Qos2InBatch<'a> {
+    pub session_epoch: u64,
+    pub deletes: &'a [(u16, u64)],
+    pub reserves: &'a [u16],
+    pub commits: &'a [Qos2InCommit],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Qos2BatchOutcome {
+    Committed(u64),
+    EpochMismatch,
+    ConditionConflict,
 }
 
 /// Immutable Will input staged before [`MqttStateStore::acquire_session_lease`].
@@ -427,7 +470,7 @@ impl MqttStateStore {
         &self,
         client_id: &str,
         generation: Uuid,
-    ) -> Result<Vec<(u16, InflightOut, u32)>, BrokerError> {
+    ) -> Result<Vec<StoredInflightOut>, BrokerError> {
         self.sessions.list_inflight_out(client_id, generation).await
     }
 
@@ -436,20 +479,11 @@ impl MqttStateStore {
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        packet_id: u16,
-        inf: &InflightOut,
-        known_chunks: Option<u32>,
+        write: &InflightOutWrite<'_>,
     ) -> Result<Option<u32>, BrokerError> {
         let (ok, chunks) = self
             .sessions
-            .upsert_inflight_out(
-                client_id,
-                generation,
-                lease_rev,
-                packet_id,
-                inf,
-                known_chunks,
-            )
+            .upsert_inflight_out(client_id, generation, lease_rev, write)
             .await?;
         if chunks > 0
             && let Some(m) = &self.metrics
@@ -484,6 +518,81 @@ impl MqttStateStore {
                 .fetch_add(1, Ordering::Relaxed);
         }
         Ok(ok)
+    }
+
+    pub async fn upsert_inflight_out_batch(
+        &self,
+        client_id: &str,
+        generation: Uuid,
+        lease_rev: u64,
+        items: &[InflightOutWrite<'_>],
+    ) -> Result<Option<Vec<u32>>, BrokerError> {
+        match self
+            .sessions
+            .upsert_inflight_out_batch(client_id, generation, lease_rev, items)
+            .await?
+        {
+            Some((chunk_counts, chunks_written)) => {
+                if chunks_written > 0
+                    && let Some(m) = &self.metrics
+                {
+                    m.mqtt_session_inflight_chunks_written_total
+                        .fetch_add(chunks_written, Ordering::Relaxed);
+                }
+                Ok(Some(chunk_counts))
+            }
+            None => {
+                if let Some(m) = &self.metrics {
+                    m.mqtt_session_epoch_mismatches_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    pub async fn delete_inflight_out_batch(
+        &self,
+        client_id: &str,
+        generation: Uuid,
+        lease_rev: u64,
+        items: &[(u16, u32)],
+    ) -> Result<bool, BrokerError> {
+        let ok = self
+            .sessions
+            .delete_inflight_out_batch(client_id, generation, lease_rev, items)
+            .await?;
+        if !ok && let Some(m) = &self.metrics {
+            m.mqtt_session_epoch_mismatches_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(ok)
+    }
+
+    pub async fn apply_qos2_in_batch(
+        &self,
+        client_id: &str,
+        generation: Uuid,
+        lease_rev: u64,
+        batch: &Qos2InBatch<'_>,
+    ) -> Result<Qos2BatchOutcome, BrokerError> {
+        if !batch.reserves.is_empty() && take_failpoint(&self.fail_next_qos2_in_inserts) {
+            return InternalSnafu {
+                message: "injected reserve_qos2_in failure",
+            }
+            .fail();
+        }
+        let out = self
+            .sessions
+            .apply_qos2_in_batch(client_id, generation, lease_rev, batch)
+            .await?;
+        if out == Qos2BatchOutcome::EpochMismatch
+            && let Some(m) = &self.metrics
+        {
+            m.mqtt_session_epoch_mismatches_total
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(out)
     }
 
     pub async fn list_qos2_in(

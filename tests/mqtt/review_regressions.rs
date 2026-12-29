@@ -1107,26 +1107,26 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
             .len(),
         1
     );
+    let stale_inf = InflightOut {
+        step: InflightStep::PublishSent,
+        qos: 1,
+        retain: false,
+        stream_id: None,
+        offset: 0,
+        topic: "t".into(),
+        metadata: Default::default(),
+        sub_ids: Vec::new(),
+        payload: Bytes::from_static(b"x"),
+    };
+    let stale_write = protocol_mqtt::store::InflightOutWrite {
+        packet_id: 1,
+        inflight: &stale_inf,
+        stream_ref: None,
+        known_chunks: None,
+    };
     assert!(
         store
-            .upsert_inflight_out(
-                "m12-client",
-                gen1,
-                rev1,
-                1,
-                &InflightOut {
-                    step: InflightStep::PublishSent,
-                    qos: 1,
-                    retain: false,
-                    stream_id: None,
-                    offset: 0,
-                    topic: "t".into(),
-                    metadata: Default::default(),
-                    sub_ids: Vec::new(),
-                    payload: Bytes::from_static(b"x"),
-                },
-                None,
-            )
+            .upsert_inflight_out("m12-client", gen1, rev1, &stale_write)
             .await
             .unwrap()
             .is_none()

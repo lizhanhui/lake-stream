@@ -712,6 +712,23 @@ impl RawMqttClient {
             .expect("write mqtt packet");
     }
 
+    pub(crate) async fn send_many(&mut self, pkts: &[Packet]) {
+        use bytes::BytesMut;
+        use protocol_mqtt::codec::encode_packet_with_policy;
+        use tokio::io::AsyncWriteExt;
+
+        let mut buf = BytesMut::with_capacity(pkts.len() * 64);
+        for pkt in pkts {
+            encode_packet_with_policy(self.version, pkt, true, None, &mut buf)
+                .expect("encode mqtt packet");
+        }
+        self.stream
+            .write_all(&buf)
+            .await
+            .expect("write mqtt packet batch");
+        self.stream.flush().await.expect("flush mqtt packet batch");
+    }
+
     pub(crate) async fn recv(&mut self, timeout: Duration) -> Option<Packet> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {

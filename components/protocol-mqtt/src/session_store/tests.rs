@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use crate::retained::RetainedIntent;
 use crate::store::{
-    DurableSub, InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2InCommit,
-    Qos2ReserveOutcome, Qos2Stage, Qos2UpdateOutcome, SubscribeBatch,
+    DurableSub, InflightIn, InflightOut, InflightOutWrite, InflightStep, InflightStreamRef,
+    Qos2BatchOutcome, Qos2DeleteOutcome, Qos2InBatch, Qos2InCommit, Qos2ReserveOutcome, Qos2Stage,
+    Qos2UpdateOutcome, SubscribeBatch,
 };
 
 const TABLE: TableId = TableId(1);
@@ -381,23 +382,36 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
         sub_ids: vec![9],
         payload: big_payload.clone(),
     };
+    let write_big = InflightOutWrite {
+        packet_id: 11,
+        inflight: &inflight,
+        stream_ref: None,
+        known_chunks: None,
+    };
     let (ok, chunks) = store
-        .upsert_inflight_out(client_id, gen1, rev1, 11, &inflight, None)
+        .upsert_inflight_out(client_id, gen1, rev1, &write_big)
         .await
         .unwrap();
     assert!(ok);
     assert_eq!(chunks, 5);
     let listed = store.list_inflight_out(client_id, gen1).await.unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].0, 11);
-    assert_eq!(listed[0].1.payload, big_payload);
-    assert_eq!(listed[0].2, 5);
+    assert_eq!(listed[0].packet_id, 11);
+    assert_eq!(listed[0].inflight.payload, big_payload);
+    assert_eq!(listed[0].chunk_count, 5);
+    assert!(listed[0].stream_ref.is_none());
 
     // PubrelSent compacts I and deletes all 5 K chunks without a KV GET probe.
     let mut pubrel = inflight.clone();
     pubrel.step = InflightStep::PubrelSent;
+    let write_pubrel = InflightOutWrite {
+        packet_id: 11,
+        inflight: &pubrel,
+        stream_ref: None,
+        known_chunks: Some(listed[0].chunk_count),
+    };
     let (ok, new_chunks) = store
-        .upsert_inflight_out(client_id, gen1, rev1, 11, &pubrel, Some(listed[0].2))
+        .upsert_inflight_out(client_id, gen1, rev1, &write_pubrel)
         .await
         .unwrap();
     assert!(ok);
@@ -422,8 +436,14 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
         sub_ids: vec![],
         payload: Bytes::from_static(b"hello"),
     };
+    let write_inline = InflightOutWrite {
+        packet_id: 12,
+        inflight: &inline_inf,
+        stream_ref: None,
+        known_chunks: None,
+    };
     let (ok, inline_chunks) = store
-        .upsert_inflight_out(client_id, gen1, rev1, 12, &inline_inf, None)
+        .upsert_inflight_out(client_id, gen1, rev1, &write_inline)
         .await
         .unwrap();
     assert!(ok);
@@ -709,5 +729,230 @@ async fn qos2_revision_cached_updates_and_stale_rev_fallback_preserve_invariants
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip() {
+    let store = mem_store().await;
+    let client_id = "p2-batch-cli";
+    let gen1 = Uuid::new_v4();
+    let root = SessionRoot {
+        generation: gen1,
+        session_epoch: 1,
+        broker_id: 1,
+        incarnation_id: 1,
+        conn_id: 1,
+        connected: true,
+        expiry_secs: 3600,
+        disconnected_at_ms: 0,
+        expires_at_ms: None,
+        active_will: None,
+    };
+    let lease_rev = store
+        .write_once(
+            Uuid::new_v4(),
+            &[
+                Mutation::put(root_key(TABLE, client_id), root.encode().unwrap())
+                    .when(Condition::Absent),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // 1. Batched inbound QoS 2 reserve -> commit -> combined delete+reserve in single write_batch.
+    let Qos2BatchOutcome::Committed(rev_res) = store
+        .apply_qos2_in_batch(
+            client_id,
+            gen1,
+            lease_rev,
+            &Qos2InBatch {
+                session_epoch: 1,
+                deletes: &[],
+                reserves: &[1, 2, 3],
+                commits: &[],
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Committed for batch reserve");
+    };
+    // Duplicate reserve returns ConditionConflict without mutating anything.
+    assert_eq!(
+        store
+            .apply_qos2_in_batch(
+                client_id,
+                gen1,
+                lease_rev,
+                &Qos2InBatch {
+                    session_epoch: 1,
+                    deletes: &[],
+                    reserves: &[2, 4],
+                    commits: &[],
+                },
+            )
+            .await
+            .unwrap(),
+        Qos2BatchOutcome::ConditionConflict
+    );
+    assert!(
+        store
+            .get_qos2_in(client_id, gen1, 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Commit pid 1 & 2, roll back pid 3 in one batch.
+    let commits = [
+        Qos2InCommit {
+            session_epoch: 1,
+            packet_id: 1,
+            stream_id: StreamId(10),
+            offset: 100,
+            stage: Qos2Stage::Completed,
+            retain_intent: None,
+        },
+        Qos2InCommit {
+            session_epoch: 1,
+            packet_id: 2,
+            stream_id: StreamId(10),
+            offset: 101,
+            stage: Qos2Stage::Completed,
+            retain_intent: None,
+        },
+    ];
+    let Qos2BatchOutcome::Committed(rev_commit) = store
+        .apply_qos2_in_batch(
+            client_id,
+            gen1,
+            lease_rev,
+            &Qos2InBatch {
+                session_epoch: 1,
+                deletes: &[(3, rev_res)],
+                reserves: &[],
+                commits: &commits,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Committed for batch commit+rollback");
+    };
+    assert!(
+        store
+            .get_qos2_in(client_id, gen1, 3)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Combined PUBREL delete(1, 2) + fresh PUBLISH reserve(4, 5) in one batch.
+    let Qos2BatchOutcome::Committed(_) = store
+        .apply_qos2_in_batch(
+            client_id,
+            gen1,
+            lease_rev,
+            &Qos2InBatch {
+                session_epoch: 1,
+                deletes: &[(1, rev_commit), (2, rev_commit)],
+                reserves: &[4, 5],
+                commits: &[],
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Committed for combined delete+reserve");
+    };
+    let active_q2: Vec<u16> = store
+        .list_qos2_in(client_id, gen1)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(pid, _, _)| pid)
+        .collect();
+    assert_eq!(active_q2, vec![4, 5]);
+
+    // 2. Batched outbound inflight with StreamRef + inline + PubrelSent + batched delete.
+    let big_ref = InflightStreamRef {
+        stream_id: StreamId(77),
+        offset: 500,
+        payload_len: 768 * 1024,
+    };
+    let inf_ref = InflightOut {
+        step: InflightStep::PublishSent,
+        qos: 2,
+        retain: false,
+        stream_id: None, // Simulates shared sub where cursor tracking is separate from stream_ref.
+        offset: 500,
+        topic: "big/stream/ref".into(),
+        metadata: MqttRecordMetadata {
+            qos: 2,
+            ..Default::default()
+        },
+        sub_ids: vec![7],
+        payload: Bytes::new(),
+    };
+    let inf_inline = InflightOut {
+        step: InflightStep::PublishSent,
+        qos: 1,
+        retain: true,
+        stream_id: Some(StreamId(77)),
+        offset: 501,
+        topic: "small/inline".into(),
+        metadata: MqttRecordMetadata {
+            qos: 1,
+            retain: true,
+            ..Default::default()
+        },
+        sub_ids: vec![],
+        payload: Bytes::from_static(b"tiny"),
+    };
+    let writes = [
+        InflightOutWrite {
+            packet_id: 21,
+            inflight: &inf_ref,
+            stream_ref: Some(big_ref),
+            known_chunks: None,
+        },
+        InflightOutWrite {
+            packet_id: 22,
+            inflight: &inf_inline,
+            stream_ref: None,
+            known_chunks: None,
+        },
+    ];
+    let (counts, _) = store
+        .upsert_inflight_out_batch(client_id, gen1, lease_rev, &writes)
+        .await
+        .unwrap()
+        .expect("batch upsert should succeed");
+    assert_eq!(counts, vec![0, 0]);
+
+    let listed = store.list_inflight_out(client_id, gen1).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].packet_id, 21);
+    assert_eq!(listed[0].stream_ref, Some(big_ref));
+    assert!(listed[0].inflight.payload.is_empty());
+    assert_eq!(listed[0].inflight.topic, "big/stream/ref");
+    assert_eq!(listed[0].inflight.sub_ids, vec![7]);
+    assert_eq!(listed[1].packet_id, 22);
+    assert!(listed[1].stream_ref.is_none());
+    assert_eq!(listed[1].inflight.payload.as_ref(), b"tiny");
+
+    assert!(
+        store
+            .delete_inflight_out_batch(client_id, gen1, lease_rev, &[(21, 0), (22, 0)])
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .list_inflight_out(client_id, gen1)
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

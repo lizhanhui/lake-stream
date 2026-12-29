@@ -5,53 +5,54 @@
 mod handlers;
 mod handshake;
 mod lifecycle;
+mod state;
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::errors::BrokerError;
-use broker_core::publish::MqttPublishInput;
-use broker_core::record_batch::MqttRecordMetadata;
-use broker_core::security::{EnhancedAuthSession, Principal};
-use bytes::Bytes;
-use common::types::StreamId;
 use log::{debug, warn};
-use lru::LruCache;
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
-use uuid::Uuid;
 
 use crate::codec::{
-    DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion, QoS, reason,
-    write_packet_with_policy,
+    DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion, reason, write_packet_with_policy,
 };
-use crate::retained::{ResolvedRetained, RetainedScanStream, RetainedStore};
-use crate::store::{CloseDecision, DurableSub, InflightOut, MqttStateStore, SocketId};
+use crate::retained::RetainedStore;
+use crate::store::{CloseDecision, MqttStateStore, SocketId};
 use crate::sub_trie::{LocalSubTrie, SessionDelivery};
-use crate::tailer::StreamOffsetWindow;
 use crate::will::{WillCoordinator, WillStore};
 
-use self::handlers::{InboundAction, handle_inbound_packet, send_outbound_delivery};
+use self::handlers::{
+    InboundAction, MAX_INBOUND_DECODE_BATCH, MAX_OUTBOUND_DELIVERY_BATCH, handle_inbound_batch,
+    send_outbound_deliveries, send_outbound_delivery,
+};
 use self::handshake::establish_connection;
 use self::lifecycle::{
-    cleanup_disconnect, flush_pending_cursors, next_delivery, restore_persistent_session,
+    cleanup_disconnect, drain_deferred_inflight_resends, flush_pending_cursors, next_delivery,
+    restore_persistent_session, try_next_delivery,
+};
+use self::state::{
+    OutboundInflightEntry, OutboundTopicAliases, PendingInflightResend, Qos0ForwardJob,
+    RetainedStreamJob, SessionState, retained_delivery,
 };
 
+#[cfg(test)]
+mod tests;
+
 pub const DELIVERY_CHANNEL_CAP: usize = 2048;
-const RETAINED_STREAM_JOBS_CAP: usize = 32;
-const RETAINED_DELIVERY_CAP: usize = 16;
+pub(super) const RETAINED_STREAM_JOBS_CAP: usize = 32;
+pub(super) const RETAINED_DELIVERY_CAP: usize = 16;
 const CURSOR_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) const CURSOR_FLUSH_BATCH_COUNT: usize = 64;
 const CONNECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const MAX_OUTBOUND_TOPIC_ALIAS_CAP: u16 = 64;
+pub(super) const MAX_OUTBOUND_TOPIC_ALIAS_CAP: u16 = 64;
 
 /// Monotonic connection ID generator local to this broker process.
 pub(super) static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
@@ -204,248 +205,6 @@ pub struct MqttRuntime {
     pub active_sessions: Arc<ActiveSessions>,
 }
 
-pub(super) struct Qos0ForwardJob {
-    pub(super) topic: String,
-    pub(super) payload: Bytes,
-    pub(super) meta: MqttRecordMetadata,
-}
-
-pub(super) struct RetainedStreamJob {
-    pub(super) stream: RetainedScanStream,
-    pub(super) granted_qos: QoS,
-    pub(super) sub_ids: Vec<u32>,
-    pub(super) no_local_client: Option<String>,
-}
-
-/// Outbound unacked QoS 1/2 entry carrying its exact persisted `NS_SESSION` chunk count
-/// so `PUBREC`/`PUBCOMP`/`PUBACK` avoid a KV GET probe.
-pub(super) struct OutboundInflightEntry {
-    pub(super) inflight: InflightOut,
-    pub(super) persisted_chunks: Option<u32>,
-}
-
-/// MQTT-3.8.3-3 compares ClientIDs, including when replaying a retained
-/// publication from an earlier connection. Apply before queuing either path.
-pub(super) fn retained_delivery(
-    item: ResolvedRetained,
-    granted_qos: QoS,
-    sub_ids: &[u32],
-    no_local_client: Option<&str>,
-) -> Option<SessionDelivery> {
-    let mut metadata = item.meta;
-    if no_local_client.is_some() && metadata.publisher_client_id.as_deref() == no_local_client {
-        return None;
-    }
-    let msg_qos = QoS::from_u8(metadata.qos).unwrap_or(QoS::AtMostOnce);
-    metadata.retain = true;
-    Some(SessionDelivery {
-        topic: item.topic,
-        payload: item.payload,
-        publisher_client_id: metadata.publisher_client_id.clone(),
-        meta: metadata,
-        granted_qos: granted_qos.min_qos(msg_qos),
-        retain_as_published: true,
-        sub_ids: sub_ids.to_vec(),
-        stream_origin: None,
-        share_group: None,
-        preencoded_v5_qos0: None,
-    })
-}
-
-/// Per-connection bounded LRU allocator for Server-to-Client Topic Aliases (§3.3.2.3.4).
-pub(super) struct OutboundTopicAliases {
-    max_aliases: u16,
-    next_alias: u16,
-    /// `topic -> alias` ordered by recency.
-    lru: LruCache<String, u16>,
-}
-
-impl OutboundTopicAliases {
-    pub(super) fn new(client_max: u16) -> Option<Self> {
-        let cap = client_max.min(MAX_OUTBOUND_TOPIC_ALIAS_CAP);
-        let nz = NonZeroUsize::new(cap as usize)?;
-        Some(Self {
-            max_aliases: cap,
-            next_alias: 1,
-            lru: LruCache::new(nz),
-        })
-    }
-
-    /// Peek the `(wire_topic, alias, is_new_mapping)` that would be used without mutating state,
-    /// so callers only commit the mapping after confirming the packet fits `Maximum Packet Size`.
-    pub(super) fn prepare(&self, topic: &str) -> (String, Option<u16>, bool) {
-        if topic.is_empty() {
-            return (String::new(), None, false);
-        }
-        if let Some(&alias) = self.lru.peek(topic) {
-            return (String::new(), Some(alias), false);
-        }
-        let alias = if self.next_alias <= self.max_aliases {
-            self.next_alias
-        } else if let Some((_, &evicted_alias)) = self.lru.peek_lru() {
-            evicted_alias
-        } else {
-            return (topic.to_string(), None, false);
-        };
-        (topic.to_string(), Some(alias), true)
-    }
-
-    /// Commit a mapping previously prepared by [`Self::prepare`] after the packet was sent.
-    pub(super) fn commit(&mut self, topic: &str, alias: u16, is_new: bool) {
-        if is_new {
-            if alias == self.next_alias && self.next_alias <= self.max_aliases {
-                self.next_alias += 1;
-            } else {
-                let _ = self.lru.pop_lru();
-            }
-            self.lru.put(topic.to_string(), alias);
-        } else {
-            let _ = self.lru.get(topic);
-        }
-    }
-}
-
-pub(super) struct SessionState {
-    pub(super) client_id: String,
-    pub(super) principal: Principal,
-    pub(super) peer_host: String,
-    pub(super) version: ProtocolVersion,
-    pub(super) generation: Uuid,
-    pub(super) lease_rev: u64,
-    pub(super) session_epoch: u64,
-    pub(super) socket: SocketId,
-    pub(super) connect_expiry_secs: u32,
-    pub(super) session_expiry_secs: u32,
-    pub(super) keep_alive_secs: u16,
-    /// Client-advertised MQTT v5 `Receive Maximum` (max unacked outbound QoS 1/2 packets).
-    pub(super) peer_receive_maximum: usize,
-    /// Server-advertised MQTT v5 `Receive Maximum` (max unacked inbound QoS 2 packets).
-    pub(super) server_receive_maximum: usize,
-    /// Server-advertised MQTT v5 `Topic Alias Maximum` (inbound alias upper bound).
-    pub(super) server_topic_alias_maximum: u16,
-    /// Client-advertised MQTT v5 §3.1.2.11.7 `Request Problem Information` (`0x17`).
-    pub(super) request_problem_information: bool,
-    /// Client-advertised MQTT v5 §3.1.2.11.4 `Maximum Packet Size` (`0x27`).
-    pub(super) peer_max_packet_size: Option<u32>,
-    /// Negotiated MQTT v5 Enhanced Authentication method (enables §4.12.1 re-authentication).
-    pub(super) auth_method: Option<String>,
-    /// Active in-progress §4.12.1 re-authentication session, if any.
-    pub(super) reauth_session: Option<Box<dyn EnhancedAuthSession>>,
-    pub(super) next_packet_id: u16,
-    pub(super) inflight_out: HashMap<u16, OutboundInflightEntry>,
-    /// Active inbound QoS 2 packet IDs awaiting `PUBREL` (`[MQTT-3.3.4-7]`) mapped to their
-    /// cached `NS_SESSION` `Q` row revision (`None` for transient sessions).
-    pub(super) inbound_qos2_inflight: HashMap<u16, Option<u64>>,
-    /// Shared-subscription group metadata for currently inflight outbound packet IDs.
-    pub(super) inflight_share_meta: HashMap<u16, (String, String, StreamId, u64)>,
-    /// Highest monotonically persisted or seeded cursor per stream (prevents rewinding).
-    pub(super) known_cursors: HashMap<StreamId, u64>,
-    pub(super) pending_cursors: HashMap<StreamId, u64>,
-    pub(super) pending_cursor_acks: usize,
-    pub(super) delivered_offsets: HashMap<StreamId, StreamOffsetWindow>,
-    pub(super) inbound_topic_aliases: HashMap<u16, String>,
-    pub(super) outbound_topic_aliases: Option<OutboundTopicAliases>,
-    pub(super) known_filters: HashMap<String, DurableSub>,
-    /// Queued retained or deferred deliveries waiting for `inflight_out.len() < peer_receive_maximum`.
-    pub(super) deferred_outbound: VecDeque<SessionDelivery>,
-    /// Ordered per-session QoS 0 forward queue (lazily spawned on first QoS 0 publish so idle
-    /// connections pay zero background task/channel memory).
-    pub(super) qos0_tx: Option<mpsc::Sender<Qos0ForwardJob>>,
-    pub(super) qos0_worker: Option<JoinHandle<()>>,
-    /// Bounded queue feeding the per-connection paginated retained-message streamer (lazily
-    /// spawned on first wildcard retained subscribe).
-    pub(super) retained_jobs_tx: Option<mpsc::Sender<RetainedStreamJob>>,
-    pub(super) retained_rx: Option<mpsc::Receiver<Result<SessionDelivery, BrokerError>>>,
-    pub(super) retained_worker: Option<JoinHandle<()>>,
-}
-
-impl SessionState {
-    pub(super) fn ensure_qos0_tx(&mut self, rt: &MqttRuntime) -> &mpsc::Sender<Qos0ForwardJob> {
-        if self.qos0_tx.is_none() {
-            let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
-            let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
-            let qos0_rt = rt.clone();
-            let handle = tokio::spawn(async move {
-                while let Some(job) = qos0_rx.recv().await {
-                    if !qos0_rt.ctx.registry.is_registered_alive() {
-                        break;
-                    }
-                    let input = MqttPublishInput {
-                        topic: job.topic,
-                        payload: job.payload,
-                        meta: job.meta,
-                    };
-                    if let Err(e) = qos0_rt.ctx.publish_router.publish_mqtt(input).await {
-                        warn!("mqtt QoS 0 pipelined publish failed: {e}");
-                    }
-                }
-            });
-            self.qos0_tx = Some(qos0_tx);
-            self.qos0_worker = Some(handle);
-        }
-        self.qos0_tx.as_ref().expect("qos0_tx initialized")
-    }
-
-    pub(super) fn ensure_retained_jobs_tx(&mut self) -> &mpsc::Sender<RetainedStreamJob> {
-        if self.retained_jobs_tx.is_none() {
-            let (retained_jobs_tx, mut retained_jobs_rx) =
-                mpsc::channel::<RetainedStreamJob>(RETAINED_STREAM_JOBS_CAP);
-            let (retained_tx, retained_rx) =
-                mpsc::channel::<Result<SessionDelivery, BrokerError>>(RETAINED_DELIVERY_CAP);
-            let handle = tokio::spawn(async move {
-                while let Some(mut job) = retained_jobs_rx.recv().await {
-                    loop {
-                        match job.stream.next_page().await {
-                            Ok(Some(items)) => {
-                                for item in items {
-                                    let Some(delivery) = retained_delivery(
-                                        item,
-                                        job.granted_qos,
-                                        &job.sub_ids,
-                                        job.no_local_client.as_deref(),
-                                    ) else {
-                                        continue;
-                                    };
-                                    if retained_tx.send(Ok(delivery)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                            }
-                            Ok(None) => break,
-                            Err(e) => {
-                                let _ = retained_tx.send(Err(e)).await;
-                                return;
-                            }
-                        }
-                    }
-                }
-            });
-            self.retained_jobs_tx = Some(retained_jobs_tx);
-            self.retained_rx = Some(retained_rx);
-            self.retained_worker = Some(handle);
-        }
-        self.retained_jobs_tx
-            .as_ref()
-            .expect("retained_jobs_tx initialized")
-    }
-
-    pub(super) fn alloc_packet_id(&mut self) -> u16 {
-        for _ in 0..u16::MAX {
-            let pid = self.next_packet_id;
-            self.next_packet_id = if pid == u16::MAX { 1 } else { pid + 1 };
-            if !self.inflight_out.contains_key(&pid) {
-                return pid;
-            }
-        }
-        1
-    }
-
-    #[inline]
-    pub(super) fn can_send_outbound_qos(&self) -> bool {
-        self.inflight_out.len() < self.peer_receive_maximum
-    }
-}
-
 /// Serve one plaintext MQTT TCP connection.
 pub async fn serve_mqtt_connection(
     stream: TcpStream,
@@ -563,11 +322,28 @@ pub async fn serve_mqtt_stream<S>(
                 takeover = Some(rc);
                 break 'conn;
             }
-            // Drain deferred deliveries (e.g. retained QoS 1/2) while within peer_receive_maximum.
-            while state.can_send_outbound_qos()
-                && let Some(delivery) = state.deferred_outbound.pop_front()
+            // Drain restored PublishSent resends first (`[MQTT-4.4.0-1]`, `[MQTT-4.9.0-2]`),
+            // then deferred deliveries (e.g. retained QoS 1/2), while outbound send quota permits.
+            if drain_deferred_inflight_resends(&rt, &mut state, &mut writer)
+                .await
+                .is_err()
             {
-                if send_outbound_delivery(&rt, &mut state, &mut writer, delivery)
+                break 'conn;
+            }
+            while state.can_send_outbound_qos()
+                && state.deferred_inflight_resends.is_empty()
+                && !state.deferred_outbound.is_empty()
+            {
+                let max_batch = state
+                    .outbound_send_quota
+                    .clamp(1, MAX_OUTBOUND_DELIVERY_BATCH);
+                let mut batch = Vec::with_capacity(max_batch.min(state.deferred_outbound.len()));
+                while batch.len() < max_batch
+                    && let Some(delivery) = state.deferred_outbound.pop_front()
+                {
+                    batch.push(delivery);
+                }
+                if send_outbound_deliveries(&rt, &mut state, &mut writer, batch)
                     .await
                     .is_err()
                 {
@@ -575,29 +351,51 @@ pub async fn serve_mqtt_stream<S>(
                 }
             }
 
-            while let Some(pkt) = match frame_reader.try_decode(Some(version)) {
-                Ok(p) => p,
-                Err(e) => {
-                    debug!("mqtt {peer_addr} decode error: {e}");
-                    // [MQTT-4.13.1-1]: Send v5 DISCONNECT with specific error code before closing.
-                    if version == ProtocolVersion::V5 {
-                        let disc = Packet::Disconnect(DisconnectPacket {
-                            reason_code: e.v5_reason_code(),
-                            reason_string: Some(e.to_string()),
-                            ..Default::default()
-                        });
-                        let _ = write_packet_with_policy(
-                            &mut writer,
-                            version,
-                            &disc,
-                            state.request_problem_information,
-                            state.peer_max_packet_size,
-                        )
-                        .await;
+            let mut decoded_batch = VecDeque::new();
+            let mut decode_failed = false;
+            while decoded_batch.len() < MAX_INBOUND_DECODE_BATCH {
+                match frame_reader.try_decode(Some(version)) {
+                    Ok(Some(p)) => decoded_batch.push_back(p),
+                    Ok(None) => break,
+                    Err(e) => {
+                        debug!("mqtt {peer_addr} decode error: {e}");
+                        // Process any already-decoded valid packets before emitting the error DISCONNECT.
+                        if !decoded_batch.is_empty() {
+                            last_rx = tokio::time::Instant::now();
+                            let _ = handle_inbound_batch(
+                                &rt,
+                                &mut state,
+                                &mut writer,
+                                &delivery_tx,
+                                &mut decoded_batch,
+                            )
+                            .await;
+                        }
+                        // [MQTT-4.13.1-1]: Send v5 DISCONNECT with specific error code before closing.
+                        if version == ProtocolVersion::V5 {
+                            let disc = Packet::Disconnect(DisconnectPacket {
+                                reason_code: e.v5_reason_code(),
+                                reason_string: Some(e.to_string()),
+                                ..Default::default()
+                            });
+                            let _ = write_packet_with_policy(
+                                &mut writer,
+                                version,
+                                &disc,
+                                state.request_problem_information,
+                                state.peer_max_packet_size,
+                            )
+                            .await;
+                        }
+                        decode_failed = true;
+                        break;
                     }
-                    break 'conn;
                 }
-            } {
+            }
+            if decode_failed {
+                break 'conn;
+            }
+            if !decoded_batch.is_empty() {
                 if let Ok(rc) = kick_rx.try_recv() {
                     takeover = Some(rc);
                     break 'conn;
@@ -606,7 +404,15 @@ pub async fn serve_mqtt_stream<S>(
                     break 'conn;
                 }
                 last_rx = tokio::time::Instant::now();
-                match handle_inbound_packet(&rt, &mut state, &mut writer, &delivery_tx, pkt).await {
+                match handle_inbound_batch(
+                    &rt,
+                    &mut state,
+                    &mut writer,
+                    &delivery_tx,
+                    &mut decoded_batch,
+                )
+                .await
+                {
                     InboundAction::Continue => {}
                     InboundAction::ClientDisconnect(action) => {
                         decision = action;
@@ -635,17 +441,36 @@ pub async fn serve_mqtt_stream<S>(
                     }
                     InboundAction::CloseAbrupt => break 'conn,
                 }
-                // Re-drain deferred deliveries immediately after PUBACK/PUBCOMP/PUBREC freed quota.
-                while state.can_send_outbound_qos()
-                    && let Some(delivery) = state.deferred_outbound.pop_front()
+                // Re-drain restored resends and deferred deliveries after ACKs replenished quota.
+                if drain_deferred_inflight_resends(&rt, &mut state, &mut writer)
+                    .await
+                    .is_err()
                 {
-                    if send_outbound_delivery(&rt, &mut state, &mut writer, delivery)
+                    break 'conn;
+                }
+                while state.can_send_outbound_qos()
+                    && state.deferred_inflight_resends.is_empty()
+                    && !state.deferred_outbound.is_empty()
+                {
+                    let max_batch = state
+                        .outbound_send_quota
+                        .clamp(1, MAX_OUTBOUND_DELIVERY_BATCH);
+                    let mut batch =
+                        Vec::with_capacity(max_batch.min(state.deferred_outbound.len()));
+                    while batch.len() < max_batch
+                        && let Some(delivery) = state.deferred_outbound.pop_front()
+                    {
+                        batch.push(delivery);
+                    }
+                    if send_outbound_deliveries(&rt, &mut state, &mut writer, batch)
                         .await
                         .is_err()
                     {
                         break 'conn;
                     }
                 }
+                // If more packets remain buffered in `frame_reader`, loop immediately without select.
+                continue 'conn;
             }
 
             let ka_sleep = async {
@@ -665,8 +490,9 @@ pub async fn serve_mqtt_stream<S>(
                 }
             };
 
-            let can_recv_delivery =
-                state.can_send_outbound_qos() && state.deferred_outbound.is_empty();
+            let can_recv_delivery = state.can_send_outbound_qos()
+                && state.deferred_inflight_resends.is_empty()
+                && state.deferred_outbound.is_empty();
             let has_retained_rx = state.retained_rx.is_some();
             let has_pending_cursors = !state.pending_cursors.is_empty();
 
@@ -710,7 +536,17 @@ pub async fn serve_mqtt_stream<S>(
                     }
                 }
                 Some(delivery) = next_delivery(&mut replay, &mut delivery_rx), if can_recv_delivery => {
-                    if send_outbound_delivery(&rt, &mut state, &mut writer, delivery).await.is_err() {
+                    let max_batch = state
+                        .outbound_send_quota
+                        .clamp(1, MAX_OUTBOUND_DELIVERY_BATCH);
+                    let mut batch = Vec::with_capacity(max_batch);
+                    batch.push(delivery);
+                    while batch.len() < max_batch
+                        && let Some(more) = try_next_delivery(&mut replay, &mut delivery_rx)
+                    {
+                        batch.push(more);
+                    }
+                    if send_outbound_deliveries(&rt, &mut state, &mut writer, batch).await.is_err() {
                         break 'conn;
                     }
                 }
@@ -854,106 +690,4 @@ pub async fn serve_mqtt_stream<S>(
         .metrics
         .mqtt_active_connections
         .fetch_sub(1, Ordering::AcqRel);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn fencing_drops_stalled_handler_before_it_can_start_a_retained_write() {
-        let (started, fence) = oneshot::channel();
-        let (resume, stalled) = oneshot::channel();
-        let handler = async {
-            started.send(()).unwrap();
-            stalled.await.unwrap();
-            panic!("handler resumed after fencing");
-        };
-        let decision = tokio::time::timeout(
-            Duration::from_secs(1),
-            serve_until_fenced(handler, async { fence.await.unwrap() }),
-        )
-        .await
-        .expect("fence must not wait for the blocked handler");
-        assert_eq!(decision, None);
-        assert!(resume.send(()).is_err());
-    }
-
-    #[tokio::test]
-    async fn serving_deadline_refreshes_then_fences_blocked_io() {
-        let calls = AtomicU64::new(0);
-        let wait = wait_for_fence(|| match calls.fetch_add(1, Ordering::Relaxed) {
-            0 | 1 => Some(tokio::time::Instant::now() + Duration::from_millis(5)),
-            _ => None,
-        });
-        tokio::time::timeout(Duration::from_secs(1), wait)
-            .await
-            .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 3);
-        wait_for_fence(|| Some(tokio::time::Instant::now())).await;
-    }
-
-    #[test]
-    fn retained_replay_only_filters_matching_no_local_client() {
-        let item = ResolvedRetained {
-            topic: "status/client".into(),
-            timestamp_ms: 123,
-            revision: 5,
-            payload: Bytes::from_static(b"offline"),
-            meta: MqttRecordMetadata {
-                publisher_client_id: Some("owner".into()),
-                qos: 2,
-                ..Default::default()
-            },
-        };
-        assert!(retained_delivery(item.clone(), QoS::AtLeastOnce, &[], Some("owner")).is_none());
-        for excluded in [None, Some("another")] {
-            let result = retained_delivery(item.clone(), QoS::AtLeastOnce, &[7], excluded).unwrap();
-            assert_eq!(result.publisher_client_id.as_deref(), Some("owner"));
-            assert_eq!(result.granted_qos, QoS::AtLeastOnce);
-            assert_eq!(result.sub_ids, vec![7]);
-            assert!(result.meta.retain);
-        }
-    }
-
-    #[test]
-    fn delayed_kick_and_teardown_cannot_remove_a_recreated_socket() {
-        let active = ActiveSessions::default();
-        let old = SocketId {
-            broker_id: 1,
-            incarnation_id: 1,
-            conn_id: 2,
-        };
-        let mut displaced = active.register("client".into(), 10, old).unwrap();
-        let current = SocketId { conn_id: 3, ..old };
-        let mut registered = active.register("client".into(), 11, current).unwrap();
-        assert_eq!(displaced.try_recv().unwrap(), reason::SESSION_TAKEN_OVER);
-        // Delayed registration with lower KV revision is refused without displacing current!
-        assert!(active.register("client".into(), 10, old).is_none());
-        for stale in [
-            old,
-            SocketId {
-                incarnation_id: 2,
-                ..current
-            },
-        ] {
-            assert!(
-                active
-                    .remove("client", stale, || panic!("stale cleanup"))
-                    .is_none()
-            );
-            assert!(
-                active
-                    .if_current("client", stale, || panic!("stale subscribe"))
-                    .is_none()
-            );
-        }
-        assert_eq!(active.if_current("client", current, || 1), Some(1));
-        active
-            .remove("client", current, || ())
-            .unwrap()
-            .send(reason::SESSION_TAKEN_OVER)
-            .unwrap();
-        assert_eq!(registered.try_recv().unwrap(), reason::SESSION_TAKEN_OVER);
-    }
 }
