@@ -21,7 +21,10 @@ use tower_service::Service;
 
 use crate::envelope::{KafkaRequest, KafkaRequestBody, KafkaResponse, KafkaResponseBody};
 use crate::error_codes;
-use crate::forward::{ForwardResult, forward_typed_sub_request, maybe_forward_group_request};
+use crate::forward::{
+    ForwardResult, ForwardSubRequestTarget, GroupForwardRequest, forward_typed_sub_request,
+    maybe_forward_group_request,
+};
 use crate::handlers::groups;
 
 /// Tower [`Layer`] transparently forwarding consumer-group requests to the rendezvous
@@ -219,13 +222,15 @@ where
                     && let ForwardResult::Forwarded { framed, error_code } =
                         maybe_forward_group_request(
                             &ctx,
-                            req.api_key,
-                            req.api_version,
-                            req.resp_hdr_ver,
-                            group_id,
-                            &req.raw_original,
-                            io_timeout,
-                            req.allow_forward,
+                            GroupForwardRequest {
+                                api_key: req.api_key,
+                                api_version: req.api_version,
+                                resp_hdr_ver: req.resp_hdr_ver,
+                                group_id,
+                                raw_request: &req.raw_original,
+                                io_timeout,
+                                allow_forward: req.allow_forward,
+                            },
                         )
                         .await
                 {
@@ -308,14 +313,16 @@ async fn fanout_batched_offset_fetch(
                 .with_groups(items.into_iter().map(|(_, g)| g).collect())
                 .with_require_stable(require_stable);
             match forward_typed_sub_request::<OffsetFetchRequest, OffsetFetchResponse>(
-                &addr,
-                ApiKey::OffsetFetch,
-                api_version,
-                correlation_id,
-                &client_id,
+                ForwardSubRequestTarget {
+                    target_addr: &addr,
+                    api_key: ApiKey::OffsetFetch,
+                    api_version,
+                    correlation_id,
+                    client_id: &client_id,
+                    max_frame_bytes: max_bytes,
+                    io_timeout: Duration::from_secs(30),
+                },
                 &sub_req,
-                max_bytes,
-                Duration::from_secs(30),
             )
             .await
             {
@@ -412,14 +419,16 @@ async fn fanout_batched_describe_groups(
                 .with_groups(gids.clone())
                 .with_include_authorized_operations(include_auth);
             match forward_typed_sub_request::<DescribeGroupsRequest, DescribeGroupsResponse>(
-                &addr,
-                ApiKey::DescribeGroups,
-                api_version,
-                correlation_id,
-                &client_id,
+                ForwardSubRequestTarget {
+                    target_addr: &addr,
+                    api_key: ApiKey::DescribeGroups,
+                    api_version,
+                    correlation_id,
+                    client_id: &client_id,
+                    max_frame_bytes: max_bytes,
+                    io_timeout: Duration::from_secs(30),
+                },
                 &sub_req,
-                max_bytes,
-                Duration::from_secs(30),
             )
             .await
             {

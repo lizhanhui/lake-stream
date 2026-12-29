@@ -128,16 +128,17 @@ where
                     }
                     Err(_) => {
                         if audit.is_enabled() {
-                            audit.record(AuditEvent::now(
-                                ProtocolKind::Kafka,
-                                req.principal.clone(),
-                                req.client_host.to_string(),
-                                req.client_id_str().to_string(),
-                                req.api_label(),
-                                "cluster",
-                                AuditOutcome::Denied,
-                                error_codes::SASL_AUTHENTICATION_FAILED,
-                            ));
+                            audit.record(AuditEvent {
+                                timestamp_ms: AuditEvent::now_ms(),
+                                protocol: ProtocolKind::Kafka,
+                                principal: req.principal.clone(),
+                                client_host: req.client_host.to_string(),
+                                client_id: req.client_id_str().to_string(),
+                                action: req.api_label().to_string(),
+                                resource: "cluster".into(),
+                                outcome: AuditOutcome::Denied,
+                                error_code: error_codes::SASL_AUTHENTICATION_FAILED,
+                            });
                         }
                         Ok(deny_entire_request(
                             &req,

@@ -10,6 +10,7 @@ use protocol_mqtt::codec::{
 };
 
 use super::MbtHarness;
+use super::fanout::ExpectedPublish;
 use super::model::{ModelSession, ModelWill, TOPICS};
 use super::will::ClosedSession;
 use super::wire::{LiveClient, WireClient, recv_until_control};
@@ -302,14 +303,16 @@ impl MbtHarness {
     async fn verify_will(&mut self, cid: &str, released: Option<ModelWill>) {
         if let Some(w) = released {
             self.verify_publish_fanout(
-                cid,
-                &w.topic,
-                &w.payload,
-                w.qos,
-                w.retain,
-                &w.user_properties,
-                None,
-                None,
+                ExpectedPublish {
+                    publisher_id: cid,
+                    topic: &w.topic,
+                    payload: &w.payload,
+                    pub_qos: w.qos,
+                    pub_retain: w.retain,
+                    user_properties: &w.user_properties,
+                    pfi: None,
+                    content_type: None,
+                },
                 HashMap::new(),
             )
             .await;
@@ -452,14 +455,16 @@ impl MbtHarness {
 
         // Server-initiated error disconnect MUST fire the Will message!
         self.verify_publish_fanout(
-            &probe_cid,
-            &will_topic,
-            &will_payload,
-            QoS::AtLeastOnce,
-            false,
-            &will_uprops,
-            None,
-            None,
+            ExpectedPublish {
+                publisher_id: &probe_cid,
+                topic: &will_topic,
+                payload: &will_payload,
+                pub_qos: QoS::AtLeastOnce,
+                pub_retain: false,
+                user_properties: &will_uprops,
+                pfi: None,
+                content_type: None,
+            },
             HashMap::new(),
         )
         .await;

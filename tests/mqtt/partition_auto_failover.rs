@@ -196,17 +196,28 @@ async fn pm_exec(pm: &PartitionManager, change: Change) {
     assert!(res.is_ok(), "PM command failed: {res:?}");
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn start_ps_broker(
+struct PsBrokerConfig<'a> {
     broker_id: i32,
     srv: Server,
     ps_listener: TcpListener,
     partitions: Vec<HostedRange>,
-    sm_addr: &str,
-    pm_addr: &str,
+    sm_addr: &'a str,
+    pm_addr: &'a str,
     wal_class: WalStorageClass,
-    domain: &str,
-) -> Arc<BrokerContext> {
+    domain: &'a str,
+}
+
+async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContext> {
+    let PsBrokerConfig {
+        broker_id,
+        srv,
+        ps_listener,
+        partitions,
+        sm_addr,
+        pm_addr,
+        wal_class,
+        domain,
+    } = cfg;
     BrokerContext::start_with_options(
         BrokerConfig {
             broker_id,
@@ -347,44 +358,44 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     )
     .await;
 
-    let ctx1 = start_ps_broker(
-        1,
-        ps1.clone(),
-        ps1_l,
-        vec![HostedRange {
+    let ctx1 = start_ps_broker(PsBrokerConfig {
+        broker_id: 1,
+        srv: ps1.clone(),
+        ps_listener: ps1_l,
+        partitions: vec![HostedRange {
             id: 1,
             mode: OpenMode::Create,
         }],
-        &sm_addr,
-        &pm_addr,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
         wal_class,
-        "az-a",
-    )
+        domain: "az-a",
+    })
     .await;
-    let ctx2 = start_ps_broker(
-        2,
-        ps2.clone(),
-        ps2_l,
-        vec![HostedRange {
+    let ctx2 = start_ps_broker(PsBrokerConfig {
+        broker_id: 2,
+        srv: ps2.clone(),
+        ps_listener: ps2_l,
+        partitions: vec![HostedRange {
             id: 2,
             mode: OpenMode::Create,
         }],
-        &sm_addr,
-        &pm_addr,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
         wal_class,
-        "az-a",
-    )
+        domain: "az-a",
+    })
     .await;
-    let ctx3 = start_ps_broker(
-        3,
-        ps3.clone(),
-        ps3_l,
-        vec![],
-        &sm_addr,
-        &pm_addr,
+    let ctx3 = start_ps_broker(PsBrokerConfig {
+        broker_id: 3,
+        srv: ps3.clone(),
+        ps_listener: ps3_l,
+        partitions: vec![],
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
         wal_class,
-        "az-b",
-    )
+        domain: "az-b",
+    })
     .await;
 
     // Write acknowledged rows + idempotent receipt to Range 1 (key < "m") and Range 2 (key >= "m").
@@ -582,30 +593,30 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     )
     .await;
 
-    let ctx1 = start_ps_broker(
-        1,
-        ps1.clone(),
-        ps1_l,
-        vec![HostedRange {
+    let ctx1 = start_ps_broker(PsBrokerConfig {
+        broker_id: 1,
+        srv: ps1.clone(),
+        ps_listener: ps1_l,
+        partitions: vec![HostedRange {
             id: 1,
             mode: OpenMode::Create,
         }],
-        &sm_addr,
-        &b1_pm_proxy_addr,
-        WalStorageClass::JournalS3,
-        "az-a",
-    )
+        sm_addr: &sm_addr,
+        pm_addr: &b1_pm_proxy_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-a",
+    })
     .await;
-    let ctx2 = start_ps_broker(
-        2,
-        ps2.clone(),
-        ps2_l,
-        vec![],
-        &sm_addr,
-        &pm_addr,
-        WalStorageClass::JournalS3,
-        "az-b",
-    )
+    let ctx2 = start_ps_broker(PsBrokerConfig {
+        broker_id: 2,
+        srv: ps2.clone(),
+        ps_listener: ps2_l,
+        partitions: vec![],
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-b",
+    })
     .await;
 
     let k = Key::new(TableId(1), 1, "asym-key", "r");
@@ -976,30 +987,30 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     )
     .await;
 
-    let ctx1 = start_ps_broker(
-        1,
-        ps1.clone(),
-        ps1_l,
-        vec![HostedRange {
+    let ctx1 = start_ps_broker(PsBrokerConfig {
+        broker_id: 1,
+        srv: ps1.clone(),
+        ps_listener: ps1_l,
+        partitions: vec![HostedRange {
             id: 1,
             mode: OpenMode::Create,
         }],
-        &sm_addr,
-        &pm_addr,
-        WalStorageClass::JournalS3,
-        "az-a",
-    )
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-a",
+    })
     .await;
-    let ctx2 = start_ps_broker(
-        2,
-        ps2.clone(),
-        ps2_l,
-        vec![],
-        &sm_addr,
-        &pm_addr,
-        WalStorageClass::JournalS3,
-        "az-b",
-    )
+    let ctx2 = start_ps_broker(PsBrokerConfig {
+        broker_id: 2,
+        srv: ps2.clone(),
+        ps_listener: ps2_l,
+        partitions: vec![],
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-b",
+    })
     .await;
 
     let k = Key::new(TableId(1), 1, "manual-key", "r");

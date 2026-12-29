@@ -299,13 +299,53 @@ fn producer_expiration_and_capacity_eviction() {
     let mut tbl = ProducerStateTable::new();
     let exp = 1_000;
 
-    tbl.record_committed_with_cap(seq(1000, 0, 0), 0, 1, 10, 100, exp, 3);
-    tbl.record_committed_with_cap(seq(1001, 0, 0), 1, 1, 11, 200, exp, 3);
-    tbl.record_committed_with_cap(seq(1002, 0, 0), 2, 1, 12, 300, exp, 3);
+    tbl.record_committed_with_cap(
+        ProducerRecordInput {
+            seq: seq(1000, 0, 0),
+            base_offset: 0,
+            offset_span: 1,
+            timestamp_ms: 10,
+            now_ms: 100,
+            expiration_ms: exp,
+        },
+        3,
+    );
+    tbl.record_committed_with_cap(
+        ProducerRecordInput {
+            seq: seq(1001, 0, 0),
+            base_offset: 1,
+            offset_span: 1,
+            timestamp_ms: 11,
+            now_ms: 200,
+            expiration_ms: exp,
+        },
+        3,
+    );
+    tbl.record_committed_with_cap(
+        ProducerRecordInput {
+            seq: seq(1002, 0, 0),
+            base_offset: 2,
+            offset_span: 1,
+            timestamp_ms: 12,
+            now_ms: 300,
+            expiration_ms: exp,
+        },
+        3,
+    );
     assert_eq!(tbl.len(), 3);
 
     // 4th distinct producer within TTL evicts oldest (pid 1000 at t=100).
-    tbl.record_committed_with_cap(seq(1003, 0, 0), 3, 1, 13, 400, exp, 3);
+    tbl.record_committed_with_cap(
+        ProducerRecordInput {
+            seq: seq(1003, 0, 0),
+            base_offset: 3,
+            offset_span: 1,
+            timestamp_ms: 13,
+            now_ms: 400,
+            expiration_ms: exp,
+        },
+        3,
+    );
     assert_eq!(tbl.len(), 3);
     assert!(tbl.get(1000).is_none());
     assert!(tbl.get(1001).is_some());
@@ -371,7 +411,17 @@ fn overlay_promotes_without_losing_sequences_or_mutating_rollback_history() {
         } else {
             seq(pid, 0, 0)
         };
-        overlay.record_speculative(&table, s, pid as u64 + 2, 1, 102, 102, 0);
+        overlay.record_speculative(
+            &table,
+            ProducerRecordInput {
+                seq: s,
+                base_offset: pid as u64 + 2,
+                offset_span: 1,
+                timestamp_ms: 102,
+                now_ms: 102,
+                expiration_ms: 0,
+            },
+        );
         assert_eq!(
             overlay.index.is_some(),
             pid as usize >= ProducerBatchOverlay::INDEX_THRESHOLD
@@ -400,7 +450,17 @@ fn overlay_promotes_without_losing_sequences_or_mutating_rollback_history() {
         overlay.check_entry(&table, seq(0, 1, 0), 1, 103, 0),
         SequenceCheck::Duplicate(_)
     ));
-    overlay.record_speculative(&table, seq(0, 2, 0), 1026, 1, 104, 104, 0);
+    overlay.record_speculative(
+        &table,
+        ProducerRecordInput {
+            seq: seq(0, 2, 0),
+            base_offset: 1026,
+            offset_span: 1,
+            timestamp_ms: 104,
+            now_ms: 104,
+            expiration_ms: 0,
+        },
+    );
     assert!(matches!(
         overlay.check_entry(&table, seq(0, 1, 1), 1, 105, 0),
         SequenceCheck::Reject {
@@ -413,7 +473,17 @@ fn overlay_promotes_without_losing_sequences_or_mutating_rollback_history() {
         overlay.check_entry(&table, seq(0, 0, 0), 1, 200, 10),
         SequenceCheck::AcceptNew
     );
-    overlay.record_speculative(&table, seq(0, 0, 0), 1027, 1, 200, 200, 10);
+    overlay.record_speculative(
+        &table,
+        ProducerRecordInput {
+            seq: seq(0, 0, 0),
+            base_offset: 1027,
+            offset_span: 1,
+            timestamp_ms: 200,
+            now_ms: 200,
+            expiration_ms: 10,
+        },
+    );
     assert_eq!(
         overlay.check_entry(&table, seq(0, 0, 1), 1, 201, 10),
         SequenceCheck::AcceptNext

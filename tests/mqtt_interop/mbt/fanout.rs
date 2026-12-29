@@ -10,23 +10,38 @@ use protocol_mqtt::codec::{Packet, ProtocolVersion, PublishPacket, QoS};
 use super::MbtHarness;
 use super::model::{ExpectedMsg, RetainedEntry, match_non_shared, parse_share, topic_matches};
 
+/// Published message metadata checked by [`MbtHarness::verify_publish_fanout`].
+#[derive(Clone, Copy)]
+pub(super) struct ExpectedPublish<'a> {
+    pub(super) publisher_id: &'a str,
+    pub(super) topic: &'a str,
+    pub(super) payload: &'a Bytes,
+    pub(super) pub_qos: QoS,
+    pub(super) pub_retain: bool,
+    pub(super) user_properties: &'a [(String, String)],
+    pub(super) pfi: Option<u8>,
+    pub(super) content_type: Option<&'a str>,
+}
+
 impl MbtHarness {
     /// Verify a published message (live publish or fired Will) is delivered accurately to every
     /// connected non-shared subscriber, exactly once per matching `$share` group, and queued for
     /// offline persistent sessions when QoS > 0.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn verify_publish_fanout(
         &mut self,
-        publisher_id: &str,
-        topic: &str,
-        payload: &Bytes,
-        pub_qos: QoS,
-        pub_retain: bool,
-        user_properties: &[(String, String)],
-        pfi: Option<u8>,
-        content_type: Option<&str>,
+        expected: ExpectedPublish<'_>,
         mut pre_buffered: HashMap<usize, Vec<PublishPacket>>,
     ) {
+        let ExpectedPublish {
+            publisher_id,
+            topic,
+            payload,
+            pub_qos,
+            pub_retain,
+            user_properties,
+            pfi,
+            content_type,
+        } = expected;
         // 1. Update reference retained store.
         if pub_retain {
             if payload.is_empty() {

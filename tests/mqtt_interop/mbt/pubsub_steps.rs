@@ -10,6 +10,7 @@ use protocol_mqtt::codec::{
 };
 
 use super::MbtHarness;
+use super::fanout::ExpectedPublish;
 use super::model::{FILTERS, ModelSub, RetainedEntry, TOPICS, parse_share, topic_matches};
 use super::wire::recv_until_control;
 
@@ -448,14 +449,16 @@ impl MbtHarness {
         }
 
         self.verify_publish_fanout(
-            &cid,
-            &topic,
-            &payload,
-            qos,
-            retain,
-            &user_properties,
-            pfi,
-            content_type.as_deref(),
+            ExpectedPublish {
+                publisher_id: &cid,
+                topic: &topic,
+                payload: &payload,
+                pub_qos: qos,
+                pub_retain: retain,
+                user_properties: &user_properties,
+                pfi,
+                content_type: content_type.as_deref(),
+            },
             pre_buffered,
         )
         .await;
@@ -472,16 +475,19 @@ async fn retained_no_local_excludes_only_the_current_publishers_own_entries() {
         ("mbt-c1", "mbt/a", "seq:7"),
         ("mbt-c2", "mbt/a/1", "will:3"),
     ] {
+        let payload_bytes = Bytes::from(payload);
         model
             .verify_publish_fanout(
-                publisher,
-                topic,
-                &Bytes::from(payload),
-                QoS::AtLeastOnce,
-                true,
-                &[],
-                None,
-                None,
+                ExpectedPublish {
+                    publisher_id: publisher,
+                    topic,
+                    payload: &payload_bytes,
+                    pub_qos: QoS::AtLeastOnce,
+                    pub_retain: true,
+                    user_properties: &[],
+                    pfi: None,
+                    content_type: None,
+                },
                 HashMap::new(),
             )
             .await;

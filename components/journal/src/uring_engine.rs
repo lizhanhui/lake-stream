@@ -686,18 +686,23 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
                 pad_hdr.encode_into(pad_buf);
                 let pad_phys = RING_DATA_OFFSET + (pad_lsn % ring_bytes);
                 let pad_ud = PAD_WRAP_FLAG | (pad_lsn & PAD_LSN_MASK);
-                if let Err(e) = push_write_sqe(
-                    &mut ring,
-                    raw_fd,
-                    pad_buf.as_ptr(),
-                    BLOCK_SIZE as u32,
-                    pad_buf_idx,
-                    pad_phys,
-                    pad_ud,
-                    pad_ud | FSYNC_FLAG,
+                let caps = WriteSqeCaps {
                     rwf_dsync_supported,
                     fixed_buffers_registered,
                     fixed_files_registered,
+                };
+                if let Err(e) = push_write_sqe(
+                    &mut ring,
+                    raw_fd,
+                    WriteSqeDesc {
+                        ptr: pad_buf.as_ptr(),
+                        len: BLOCK_SIZE as u32,
+                        buf_index: pad_buf_idx,
+                        phys_offset: pad_phys,
+                        write_user_data: pad_ud,
+                        fsync_user_data: pad_ud | FSYNC_FLAG,
+                    },
+                    caps,
                 ) {
                     error!("journal PadWrap SQ submission failed: {e}");
                     impaired.store(true, Ordering::Release);
@@ -748,15 +753,19 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             if let Err(e) = push_write_sqe(
                 &mut ring,
                 raw_fd,
-                buf.as_ptr(),
-                aligned_bytes as u32,
-                slot_idx as u16,
-                phys_off,
-                slot_idx as u64,
-                (slot_idx as u64) | FSYNC_FLAG,
-                rwf_dsync_supported,
-                fixed_buffers_registered,
-                fixed_files_registered,
+                WriteSqeDesc {
+                    ptr: buf.as_ptr(),
+                    len: aligned_bytes as u32,
+                    buf_index: slot_idx as u16,
+                    phys_offset: phys_off,
+                    write_user_data: slot_idx as u64,
+                    fsync_user_data: (slot_idx as u64) | FSYNC_FLAG,
+                },
+                WriteSqeCaps {
+                    rwf_dsync_supported,
+                    fixed_buffers_registered,
+                    fixed_files_registered,
+                },
             ) {
                 error!("journal {write_op_name} SQ submission failed: {e}");
                 impaired.store(true, Ordering::Release);
@@ -844,15 +853,19 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
             if let Err(e) = push_write_sqe(
                 &mut ring,
                 raw_fd,
-                sb_buf.as_ptr(),
-                BLOCK_SIZE as u32,
-                sb_buf_idx,
-                superblock.physical_offset(),
-                SUPERBLOCK_WRITE_UD,
-                SUPERBLOCK_FSYNC_UD,
-                rwf_dsync_supported,
-                fixed_buffers_registered,
-                fixed_files_registered,
+                WriteSqeDesc {
+                    ptr: sb_buf.as_ptr(),
+                    len: BLOCK_SIZE as u32,
+                    buf_index: sb_buf_idx,
+                    phys_offset: superblock.physical_offset(),
+                    write_user_data: SUPERBLOCK_WRITE_UD,
+                    fsync_user_data: SUPERBLOCK_FSYNC_UD,
+                },
+                WriteSqeCaps {
+                    rwf_dsync_supported,
+                    fixed_buffers_registered,
+                    fixed_files_registered,
+                },
             ) {
                 error!("journal superblock SQ submission failed: {e}");
                 impaired.store(true, Ordering::Release);
@@ -1169,20 +1182,42 @@ fn run_reactor<C: CompletionSink>(prepared: PreparedUring, params: UringInitPara
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_write_sqe(
-    ring: &mut IoUring,
-    raw_fd: RawFd,
+#[derive(Clone, Copy)]
+struct WriteSqeDesc {
     ptr: *const u8,
     len: u32,
     buf_index: u16,
     phys_offset: u64,
     write_user_data: u64,
     fsync_user_data: u64,
+}
+
+#[derive(Clone, Copy)]
+struct WriteSqeCaps {
     rwf_dsync_supported: bool,
     fixed_buffers_registered: bool,
     fixed_files_registered: bool,
+}
+
+fn push_write_sqe(
+    ring: &mut IoUring,
+    raw_fd: RawFd,
+    desc: WriteSqeDesc,
+    caps: WriteSqeCaps,
 ) -> Result<(), String> {
+    let WriteSqeDesc {
+        ptr,
+        len,
+        buf_index,
+        phys_offset,
+        write_user_data,
+        fsync_user_data,
+    } = desc;
+    let WriteSqeCaps {
+        rwf_dsync_supported,
+        fixed_buffers_registered,
+        fixed_files_registered,
+    } = caps;
     let required_sqes = if rwf_dsync_supported { 1 } else { 2 };
     let sq_free = {
         let sq = ring.submission();

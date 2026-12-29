@@ -185,11 +185,9 @@ async fn get_memory_meta(db: &Db, key: &[u8]) -> Result<Option<(u64, Option<u64>
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_group_commit_loop(
+struct GroupCommitContext {
     db: Arc<Db>,
-    mut rx: mpsc::Receiver<WriteRequest>,
-    mut next_revision: u64,
+    next_revision: u64,
     receipt_ttl_ms: u64,
     closed: Arc<AtomicBool>,
     durable_revision: Arc<AtomicU64>,
@@ -198,7 +196,21 @@ async fn run_group_commit_loop(
     drain_notify: Arc<Notify>,
     grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
     metrics: Arc<ShardMetrics>,
-) {
+}
+
+async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupCommitContext) {
+    let GroupCommitContext {
+        db,
+        mut next_revision,
+        receipt_ttl_ms,
+        closed,
+        durable_revision,
+        durable_tx,
+        in_flight_writes,
+        drain_notify,
+        grant_cell,
+        metrics,
+    } = ctx;
     let receipt_put_options = PutOptions {
         ttl: Ttl::ExpireAfterMillis(receipt_ttl_ms),
     };
@@ -550,17 +562,19 @@ impl PartitionStore {
         let (write_tx, write_rx) = mpsc::channel(GROUP_COMMIT_QUEUE_CAP);
 
         tokio::spawn(run_group_commit_loop(
-            Arc::clone(&db),
             write_rx,
-            revision,
-            receipt_ttl_ms,
-            Arc::clone(&closed),
-            Arc::clone(&durable_revision),
-            Arc::clone(&durable_tx),
-            Arc::clone(&in_flight_writes),
-            Arc::clone(&drain_notify),
-            Arc::clone(&grant_cell),
-            Arc::clone(&metrics),
+            GroupCommitContext {
+                db: Arc::clone(&db),
+                next_revision: revision,
+                receipt_ttl_ms,
+                closed: Arc::clone(&closed),
+                durable_revision: Arc::clone(&durable_revision),
+                durable_tx: Arc::clone(&durable_tx),
+                in_flight_writes: Arc::clone(&in_flight_writes),
+                drain_notify: Arc::clone(&drain_notify),
+                grant_cell: Arc::clone(&grant_cell),
+                metrics: Arc::clone(&metrics),
+            },
         ));
 
         Ok(Self {
