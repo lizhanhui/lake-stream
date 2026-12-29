@@ -1,6 +1,8 @@
 mod admin;
 mod data;
 
+pub(crate) use data::CreateStreamSpec;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

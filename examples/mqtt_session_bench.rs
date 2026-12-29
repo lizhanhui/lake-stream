@@ -45,7 +45,7 @@ use protocol_mqtt::codec::{
 use protocol_mqtt::index_store::NS_INDEX;
 use protocol_mqtt::retained::NS_NORMAL;
 use protocol_mqtt::session_store::NS_SESSION;
-use protocol_mqtt::store::{DurableSub, InflightOut, InflightStep};
+use protocol_mqtt::store::{DurableSub, InflightOut, InflightStep, SubscribeBatch};
 use stream_manager::StreamManager;
 use stream_manager::metadata::MetadataStore;
 use tempfile::TempDir;
@@ -591,10 +591,12 @@ async fn main() {
                     cid,
                     lease1.generation,
                     lease1.root_revision,
-                    &subs,
-                    &[],
-                    &[],
-                    1_000,
+                    &SubscribeBatch {
+                        subs: &subs,
+                        cursors: &[],
+                        filter_floors: &[],
+                        now_ms: 1_000,
+                    },
                 )
                 .await
                 .unwrap()

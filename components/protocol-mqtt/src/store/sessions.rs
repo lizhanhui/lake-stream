@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::decisions::{
     CloseDecision, Decision, compute_expires_at, deadline, on_close, on_takeover, resumable,
 };
-use super::{MAX_TXN_RETRIES, MqttStateStore, SessionLease, take_failpoint};
+use super::{MAX_TXN_RETRIES, MqttStateStore, SessionLease, SessionLeaseRequest, take_failpoint};
 use crate::session_store::{
     AttachedWill, CursorRecord, MAX_CLOSE_INLINE_CURSORS, PurgeMarker, SessionRoot, WillDecision,
     cursor_key, purge_marker_key, root_key, will_decision_key,
@@ -224,17 +224,19 @@ impl MqttStateStore {
         Ok(Some(SessionLease::from_kv(root, rev)))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn acquire_session_lease(
         &self,
-        client_id: &str,
-        broker_id: i32,
-        incarnation_id: u64,
-        conn_id: u64,
-        clean_start: bool,
-        session_expiry_secs: u32,
-        staged_will_id: Option<Uuid>,
+        req: SessionLeaseRequest<'_>,
     ) -> Result<LeaseAcquireOutcome, BrokerError> {
+        let SessionLeaseRequest {
+            client_id,
+            broker_id,
+            incarnation_id,
+            conn_id,
+            clean_start,
+            session_expiry_secs,
+            staged_will_id,
+        } = req;
         let staged = match staged_will_id {
             Some(id) => {
                 let delay_secs = self
@@ -1242,7 +1244,15 @@ mod tests {
         let id = Uuid::new_v4();
         store.reserve_will(&client, id, 60).await.unwrap();
         let old = store
-            .acquire_session_lease(&client, 1, 10, 1, true, 60, Some(id))
+            .acquire_session_lease(SessionLeaseRequest {
+                client_id: &client,
+                broker_id: 1,
+                incarnation_id: 10,
+                conn_id: 1,
+                clean_start: true,
+                session_expiry_secs: 60,
+                staged_will_id: Some(id),
+            })
             .await
             .unwrap();
         let close = PendingClose {
@@ -1273,7 +1283,15 @@ mod tests {
         assert!(!store.promote_waiting_will(&waiting).await.unwrap());
 
         let clean = store
-            .acquire_session_lease(&client, 1, 10, 2, true, 0, None)
+            .acquire_session_lease(SessionLeaseRequest {
+                client_id: &client,
+                broker_id: 1,
+                incarnation_id: 10,
+                conn_id: 2,
+                clean_start: true,
+                session_expiry_secs: 0,
+                staged_will_id: None,
+            })
             .await
             .unwrap();
         assert_eq!(clean.ready_will_id, Some(id));
@@ -1287,7 +1305,15 @@ mod tests {
         assert!(store.load_session(&client).await.unwrap().is_none());
 
         let new = store
-            .acquire_session_lease(&client, 1, 10, 3, false, 0, None)
+            .acquire_session_lease(SessionLeaseRequest {
+                client_id: &client,
+                broker_id: 1,
+                incarnation_id: 10,
+                conn_id: 3,
+                clean_start: false,
+                session_expiry_secs: 0,
+                staged_will_id: None,
+            })
             .await
             .unwrap();
         assert_eq!(new.session_epoch, close.lease.session_epoch);

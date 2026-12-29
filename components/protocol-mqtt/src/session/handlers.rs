@@ -22,7 +22,8 @@ use crate::codec::{
 use crate::retained::{ApplyIntentOutcome, RetainedIntent};
 use crate::store::{
     CloseDecision, DurableSub, InflightOut, InflightStep, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES,
-    Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
+    Qos2DeleteOutcome, Qos2InCommit, Qos2ReserveOutcome, Qos2Stage, ShareCursorUpdate,
+    SubscribeBatch,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
 
@@ -468,13 +469,15 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                 match complete_qos2_retained(
                                     rt,
                                     state,
-                                    pid,
-                                    &p.topic,
-                                    p.payload,
-                                    &p.properties,
-                                    existing.retain_intent,
-                                    now_ms,
-                                    true,
+                                    Qos2RetainedRequest {
+                                        pid,
+                                        topic: &p.topic,
+                                        payload: p.payload,
+                                        props: &p.properties,
+                                        existing_intent: existing.retain_intent,
+                                        now_ms,
+                                        is_retry: true,
+                                    },
                                 )
                                 .await
                                 {
@@ -547,12 +550,14 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                                 &state.client_id,
                                                 state.generation,
                                                 state.lease_rev,
-                                                state.session_epoch,
-                                                pid,
-                                                stream_id,
-                                                offset,
-                                                Qos2Stage::Completed,
-                                                None,
+                                                Qos2InCommit {
+                                                    session_epoch: state.session_epoch,
+                                                    packet_id: pid,
+                                                    stream_id,
+                                                    offset,
+                                                    stage: Qos2Stage::Completed,
+                                                    retain_intent: None,
+                                                },
                                             )
                                             .await
                                         {
@@ -593,12 +598,14 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                                 &state.client_id,
                                                 state.generation,
                                                 state.lease_rev,
-                                                state.session_epoch,
-                                                pid,
-                                                stream_id,
-                                                offset,
-                                                Qos2Stage::Published,
-                                                prepared_intent,
+                                                Qos2InCommit {
+                                                    session_epoch: state.session_epoch,
+                                                    packet_id: pid,
+                                                    stream_id,
+                                                    offset,
+                                                    stage: Qos2Stage::Published,
+                                                    retain_intent: prepared_intent,
+                                                },
                                             )
                                             .await
                                         {
@@ -629,13 +636,15 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                                                     match complete_qos2_retained(
                                                         rt,
                                                         state,
-                                                        pid,
-                                                        &topic_for_ret,
-                                                        payload_for_ret,
-                                                        &props_for_ret,
-                                                        prepared_intent,
-                                                        now_ms,
-                                                        false,
+                                                        Qos2RetainedRequest {
+                                                            pid,
+                                                            topic: &topic_for_ret,
+                                                            payload: payload_for_ret,
+                                                            props: &props_for_ret,
+                                                            existing_intent: prepared_intent,
+                                                            now_ms,
+                                                            is_retry: false,
+                                                        },
                                                     )
                                                     .await
                                                     {
@@ -963,12 +972,14 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
                 &state.client_id,
                 state.generation,
                 state.lease_rev,
-                state.session_epoch,
-                &group,
-                &filter,
-                sid,
-                off + 1,
-                now_ms,
+                &ShareCursorUpdate {
+                    session_epoch: state.session_epoch,
+                    share_group: &group,
+                    filter: &filter,
+                    stream_id: sid,
+                    ack_offset: off + 1,
+                    updated_at_ms: now_ms,
+                },
             )
             .await
         {
@@ -1280,10 +1291,12 @@ async fn handle_subscribe<W: AsyncWrite + Unpin>(
                 &state.client_id,
                 state.generation,
                 state.lease_rev,
-                &persist_subs,
-                &persist_cursors,
-                &persist_filter_floors,
-                now_ms,
+                &SubscribeBatch {
+                    subs: &persist_subs,
+                    cursors: &persist_cursors,
+                    filter_floors: &persist_filter_floors,
+                    now_ms,
+                },
             )
             .await
         {
@@ -1584,18 +1597,30 @@ enum Qos2RetainedResult {
     Failed(u8, String),
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn complete_qos2_retained(
-    rt: &MqttRuntime,
-    state: &SessionState,
+struct Qos2RetainedRequest<'a> {
     pid: u16,
-    topic: &str,
+    topic: &'a str,
     payload: Bytes,
-    props: &PublishProperties,
+    props: &'a PublishProperties,
     existing_intent: Option<RetainedIntent>,
     now_ms: u64,
     is_retry: bool,
+}
+
+async fn complete_qos2_retained(
+    rt: &MqttRuntime,
+    state: &SessionState,
+    req: Qos2RetainedRequest<'_>,
 ) -> Qos2RetainedResult {
+    let Qos2RetainedRequest {
+        pid,
+        topic,
+        payload,
+        props,
+        existing_intent,
+        now_ms,
+        is_retry,
+    } = req;
     let mut intent = match existing_intent {
         Some(i) => i,
         None => {

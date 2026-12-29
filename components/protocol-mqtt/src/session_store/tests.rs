@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use crate::retained::RetainedIntent;
 use crate::store::{
-    DurableSub, InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2ReserveOutcome,
-    Qos2Stage,
+    DurableSub, InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2InCommit,
+    Qos2ReserveOutcome, Qos2Stage, SubscribeBatch,
 };
 
 const TABLE: TableId = TableId(1);
@@ -326,10 +326,12 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
                 client_id,
                 gen1,
                 rev1,
-                &[("sensors/#".into(), sub)],
-                &[(StreamId(7), 50)],
-                &[("sensors/#".into(), StreamId(7), 50)],
-                100,
+                &SubscribeBatch {
+                    subs: &[("sensors/#".into(), sub)],
+                    cursors: &[(StreamId(7), 50)],
+                    filter_floors: &[("sensors/#".into(), StreamId(7), 50)],
+                    now_ms: 100,
+                },
             )
             .await
             .unwrap()
@@ -428,12 +430,14 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
                 client_id,
                 gen1,
                 rev1,
-                1,
-                77,
-                StreamId(7),
-                90,
-                Qos2Stage::Completed,
-                None
+                Qos2InCommit {
+                    session_epoch: 1,
+                    packet_id: 77,
+                    stream_id: StreamId(7),
+                    offset: 90,
+                    stage: Qos2Stage::Completed,
+                    retain_intent: None,
+                },
             )
             .await
             .unwrap()

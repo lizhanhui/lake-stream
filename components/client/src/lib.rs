@@ -12,6 +12,26 @@ use common::types::{EntrySequence, Epoch, ExtentId, ExtentInfo, Offset, Timestam
 pub use cluster::ClusterClient;
 pub use stream_client::StreamClient;
 
+/// Offset, count, byte cap, and optional S3 key parameters for bounded extent reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadBounds<'a> {
+    pub offset: Offset,
+    pub max_entries: u32,
+    pub max_offset: u64,
+    pub max_bytes: u32,
+    pub s3_key: Option<&'a str>,
+}
+
+/// Parameters for querying the earliest record with `timestamp_ms >= target` on an ExtentNode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LookupTimestampRequest<'a> {
+    pub timestamp_ms: u64,
+    pub extent_id: Option<ExtentId>,
+    pub min_offset: u64,
+    pub max_offset: u64,
+    pub s3_key: Option<&'a str>,
+}
+
 /// Default TCP connection budget for storage endpoints.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
 /// Default per-request budget for storage RPCs.

@@ -6,7 +6,7 @@ use common::types::StreamId;
 use uuid::Uuid;
 
 use crate::retained::MAX_WAL_FRAME_BYTES;
-use crate::store::{DurableSub, MAX_TOPIC_BYTES};
+use crate::store::{DurableSub, MAX_TOPIC_BYTES, SubscribeBatch};
 
 use super::keys::{
     cursor_key, filter_floor_key, gen_kind_row_range, parse_cursor_stream_id,
@@ -41,17 +41,19 @@ impl SessionStore {
         Ok(subs)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn persist_subscribe_batch(
         &self,
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        subs: &[(String, DurableSub)],
-        cursors: &[(StreamId, u64)],
-        filter_floors: &[(String, StreamId, u64)],
-        now_ms: u64,
+        batch: &SubscribeBatch<'_>,
     ) -> Result<bool, BrokerError> {
+        let SubscribeBatch {
+            subs,
+            cursors,
+            filter_floors,
+            now_ms,
+        } = *batch;
         Self::validate_client_id(client_id)?;
         if subs.is_empty() && cursors.is_empty() && filter_floors.is_empty() {
             return Ok(true);

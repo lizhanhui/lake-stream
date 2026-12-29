@@ -14,8 +14,8 @@ use common::types::{
 };
 use tokio::sync::Mutex;
 
-use crate::stream_client::SmRpcError;
-use crate::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
+use crate::stream_client::{CreateStreamSpec, SmRpcError};
+use crate::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, ReadBounds, StreamClient};
 
 /// Cached routing entry for a stream's active Primary replica.
 #[derive(Debug, Clone)]
@@ -545,46 +545,22 @@ impl ClusterClient {
 
     /// Read from an ExtentNode via the connection pool, transparently reconnecting
     /// once if a previously pooled TCP connection went stale (e.g. same-address EN restart).
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn read_from_en_with_reconnect(
         &self,
         addr: &str,
         stream_id: StreamId,
         extent_id: ExtentId,
-        offset: Offset,
-        max_entries: u32,
-        max_offset: u64,
-        max_bytes: u32,
-        s3_key: Option<&str>,
+        bounds: ReadBounds<'_>,
     ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
         let had_pooled = self.has_extent_node_client(addr).await;
         let en = self.get_extent_node_client(addr).await?;
-        match en
-            .read_bounded_with_hwm(
-                stream_id,
-                extent_id,
-                offset,
-                max_entries,
-                max_offset,
-                max_bytes,
-                s3_key,
-            )
-            .await
-        {
+        match en.read_bounded_with_hwm(stream_id, extent_id, bounds).await {
             Ok(res) => Ok(res),
             Err(e) if had_pooled && matches!(e, StorageError::Network { .. }) => {
                 self.evict_extent_node_client_if(addr, &en).await;
                 let fresh = self.get_extent_node_client(addr).await?;
                 match fresh
-                    .read_bounded_with_hwm(
-                        stream_id,
-                        extent_id,
-                        offset,
-                        max_entries,
-                        max_offset,
-                        max_bytes,
-                        s3_key,
-                    )
+                    .read_bounded_with_hwm(stream_id, extent_id, bounds)
                     .await
                 {
                     Ok(res) => Ok(res),
@@ -810,21 +786,21 @@ impl ClusterClient {
         initial_writer_token: u64,
     ) -> Result<StreamId, StorageError> {
         let deadline = Instant::now() + self.request_timeout;
+        let spec = CreateStreamSpec {
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            writer_token: initial_writer_token,
+        };
         self.execute_sm(
             deadline,
             self.sm_retry_attempts(),
             SmReplayPolicy::BeforeDispatchOnly,
             |sm, budget| async move {
-                sm.create_stream_with_writer_token_classified(
-                    name,
-                    replication_factor,
-                    storage_class,
-                    timestamp_type,
-                    policy,
-                    initial_writer_token,
-                    budget,
-                )
-                .await
+                sm.create_stream_with_writer_token_classified(spec, budget)
+                    .await
             },
         )
         .await
@@ -897,22 +873,22 @@ impl ClusterClient {
         }
 
         // 2. Stream does not exist yet: attempt strict (pre-dispatch-only) create.
+        let spec = CreateStreamSpec {
+            name: stream_name,
+            replication_factor,
+            storage_class,
+            timestamp_type: TimestampType::LogAppendTime,
+            policy,
+            writer_token: 0,
+        };
         let (stream_id, already_ready) = match self
             .execute_sm(
                 deadline,
                 self.sm_retry_attempts(),
                 SmReplayPolicy::BeforeDispatchOnly,
                 |sm, budget| async move {
-                    sm.create_stream_with_writer_token_classified(
-                        stream_name,
-                        replication_factor,
-                        storage_class,
-                        TimestampType::LogAppendTime,
-                        policy,
-                        0,
-                        budget,
-                    )
-                    .await
+                    sm.create_stream_with_writer_token_classified(spec, budget)
+                        .await
                 },
             )
             .await

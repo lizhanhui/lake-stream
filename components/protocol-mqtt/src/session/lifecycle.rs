@@ -21,7 +21,7 @@ use crate::store::{
     PendingClose, SessionLease, SocketId,
 };
 use crate::sub_trie::{LocalSubscriber, SessionDelivery};
-use crate::tailer::replay_stream_for_session;
+use crate::tailer::{SessionReplayTarget, replay_stream_for_session};
 
 use super::{CURSOR_FLUSH_BATCH_COUNT, MqttRuntime, SessionState};
 
@@ -375,15 +375,17 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             for stream in streams {
                 replay_stream_for_session(
                     &ctx,
-                    &client_id,
-                    stream.id,
-                    stream.fallback_topic.as_deref(),
-                    stream.offsets,
-                    &filter,
-                    max_qos,
-                    sub.no_local,
-                    sub.retain_as_published,
-                    &sub_ids,
+                    SessionReplayTarget {
+                        client_id: &client_id,
+                        stream_id: stream.id,
+                        fallback_routing_topic: stream.fallback_topic.as_deref(),
+                        offsets: stream.offsets,
+                        filter: &filter,
+                        max_qos,
+                        no_local: sub.no_local,
+                        retain_as_published: sub.retain_as_published,
+                        sub_ids: &sub_ids,
+                    },
                     &tx,
                 )
                 .await;

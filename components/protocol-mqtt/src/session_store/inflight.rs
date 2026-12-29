@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::retained::{MAX_WAL_FRAME_BYTES, RetainedIntent};
 use crate::store::{
-    InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2ReserveOutcome, Qos2Stage,
+    InflightIn, InflightOut, InflightStep, Qos2DeleteOutcome, Qos2InCommit, Qos2ReserveOutcome,
+    Qos2Stage,
 };
 
 use super::keys::{
@@ -397,19 +398,21 @@ impl SessionStore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn commit_qos2_in(
         &self,
         client_id: &str,
         generation: Uuid,
         lease_rev: u64,
-        session_epoch: u64,
-        packet_id: u16,
-        stream_id: StreamId,
-        offset: u64,
-        stage: Qos2Stage,
-        retain_intent: Option<RetainedIntent>,
+        commit: Qos2InCommit,
     ) -> Result<bool, BrokerError> {
+        let Qos2InCommit {
+            session_epoch,
+            packet_id,
+            stream_id,
+            offset,
+            stage,
+            retain_intent,
+        } = commit;
         Self::validate_client_id(client_id)?;
         let marker = InflightIn {
             stream_id,

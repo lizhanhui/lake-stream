@@ -10,7 +10,31 @@ use tokio::sync::oneshot;
 use std::time::Duration;
 
 use super::{SmRpcError, StreamClient};
-use crate::{AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOutcome};
+use crate::{
+    AppendBatchResult, AppendEntryInput, AppendResult, LookupTimestampOutcome,
+    LookupTimestampRequest, ReadBounds,
+};
+
+/// Parameters for a classified `CreateStream` RPC with optional managed WAL writer token.
+#[derive(Clone, Copy)]
+pub(crate) struct CreateStreamSpec<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) replication_factor: u8,
+    pub(crate) storage_class: StorageClass,
+    pub(crate) timestamp_type: TimestampType,
+    pub(crate) policy: ExtentPolicy,
+    pub(crate) writer_token: u64,
+}
+
+struct PackedAppendBatch {
+    stream_id: StreamId,
+    epoch: Epoch,
+    entry_count: u32,
+    sequences: Vec<EntrySequence>,
+    packed_payload: Bytes,
+    writer_token: u64,
+    on_enqueued: Option<oneshot::Sender<()>>,
+}
 
 fn check_append_size(framed: usize, sequence_slots: usize) -> Result<(), StorageError> {
     let limit = common::types::max_framed_append_bytes(sequence_slots);
@@ -60,41 +84,37 @@ impl StreamClient {
         writer_token: u64,
     ) -> Result<StreamId, StorageError> {
         self.create_stream_with_writer_token_classified(
-            name,
-            replication_factor,
-            storage_class,
-            timestamp_type,
-            policy,
-            writer_token,
+            CreateStreamSpec {
+                name,
+                replication_factor,
+                storage_class,
+                timestamp_type,
+                policy,
+                writer_token,
+            },
             self.request_timeout,
         )
         .await
         .map_err(SmRpcError::into_storage_error)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_stream_with_writer_token_classified(
         &self,
-        name: &str,
-        replication_factor: u8,
-        storage_class: StorageClass,
-        timestamp_type: TimestampType,
-        policy: ExtentPolicy,
-        writer_token: u64,
+        spec: CreateStreamSpec<'_>,
         timeout: Duration,
     ) -> Result<StreamId, SmRpcError> {
         let req = Frame::new(
             VariableHeader::CreateStream {
                 request_id: self.alloc_request_id(),
-                stream_name: Bytes::from(name.to_owned()),
-                replication_factor,
-                storage_class,
-                timestamp_type,
-                policy,
+                stream_name: Bytes::from(spec.name.to_owned()),
+                replication_factor: spec.replication_factor,
+                storage_class: spec.storage_class,
+                timestamp_type: spec.timestamp_type,
+                policy: spec.policy,
             },
             None,
         )
-        .with_writer_token(writer_token);
+        .with_writer_token(spec.writer_token);
         let resp = self.send_frame_classified(req, timeout).await?;
 
         match &resp.variable_header {
@@ -243,15 +263,15 @@ impl StreamClient {
             packed.put_u32(1); // offset_span = 1
             packed.extend_from_slice(p);
         }
-        self.send_packed_append_batch(
+        self.send_packed_append_batch(PackedAppendBatch {
             stream_id,
             epoch,
-            payloads.len() as u32,
-            Vec::new(),
-            packed.freeze(),
-            0,
-            None,
-        )
+            entry_count: payloads.len() as u32,
+            sequences: Vec::new(),
+            packed_payload: packed.freeze(),
+            writer_token: 0,
+            on_enqueued: None,
+        })
         .await
     }
 
@@ -356,15 +376,15 @@ impl StreamClient {
             packed.put_u32(e.offset_span);
             packed.extend_from_slice(&e.payload);
         }
-        self.send_packed_append_batch(
+        self.send_packed_append_batch(PackedAppendBatch {
             stream_id,
             epoch,
             entry_count,
             sequences,
-            packed.freeze(),
+            packed_payload: packed.freeze(),
             writer_token,
             on_enqueued,
-        )
+        })
         .await
     }
 
@@ -387,29 +407,22 @@ impl StreamClient {
         Ok(resp)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn send_packed_append_batch(
         &self,
-        stream_id: StreamId,
-        epoch: Epoch,
-        entry_count: u32,
-        sequences: Vec<EntrySequence>,
-        packed_payload: Bytes,
-        writer_token: u64,
-        on_enqueued: Option<oneshot::Sender<()>>,
+        batch: PackedAppendBatch,
     ) -> Result<AppendBatchResult, StorageError> {
         let req = Frame::new(
             VariableHeader::AppendBatch {
                 request_id: self.alloc_request_id(),
-                stream_id,
-                epoch,
-                entry_count,
-                sequences,
+                stream_id: batch.stream_id,
+                epoch: batch.epoch,
+                entry_count: batch.entry_count,
+                sequences: batch.sequences,
             },
-            Some(packed_payload),
+            Some(batch.packed_payload),
         )
-        .with_writer_token(writer_token);
-        let resp = self.send_append(req, on_enqueued).await?;
+        .with_writer_token(batch.writer_token);
+        let resp = self.send_append(req, batch.on_enqueued).await?;
         match &resp.variable_header {
             VariableHeader::AppendBatchAck {
                 extent_id,
@@ -445,8 +458,18 @@ impl StreamClient {
         offset: Offset,
         max_entries: u16,
     ) -> Result<Vec<StreamRecord>, StorageError> {
-        self.read_bounded(stream_id, extent_id, offset, max_entries as u32, 0, 0, None)
-            .await
+        self.read_bounded(
+            stream_id,
+            extent_id,
+            ReadBounds {
+                offset,
+                max_entries: max_entries as u32,
+                max_offset: 0,
+                max_bytes: 0,
+                s3_key: None,
+            },
+        )
+        .await
     }
 
     /// Read up to `max_entries` entries from a stream extent, optionally supplying
@@ -462,64 +485,49 @@ impl StreamClient {
         self.read_bounded(
             stream_id,
             extent_id,
-            offset,
-            max_entries as u32,
-            0,
-            0,
-            s3_key,
+            ReadBounds {
+                offset,
+                max_entries: max_entries as u32,
+                max_offset: 0,
+                max_bytes: 0,
+                s3_key,
+            },
         )
         .await
     }
 
-    /// Read up to `max_entries` entries bounded by optional `max_offset` (exclusive; `0` = unbounded)
-    /// and `max_bytes` (`0` = server default 32 MiB cap), floor-aligned to the containing entry.
-    #[allow(clippy::too_many_arguments)]
+    /// Read up to `bounds.max_entries` entries bounded by optional `max_offset`
+    /// (exclusive; `0` = unbounded) and `max_bytes` (`0` = server default 32 MiB cap),
+    /// floor-aligned to the containing entry.
     pub async fn read_bounded(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
-        offset: Offset,
-        max_entries: u32,
-        max_offset: u64,
-        max_bytes: u32,
-        s3_key: Option<&str>,
+        bounds: ReadBounds<'_>,
     ) -> Result<Vec<StreamRecord>, StorageError> {
         let (records, _, _) = self
-            .read_bounded_with_hwm(
-                stream_id,
-                extent_id,
-                offset,
-                max_entries,
-                max_offset,
-                max_bytes,
-                s3_key,
-            )
+            .read_bounded_with_hwm(stream_id, extent_id, bounds)
             .await?;
         Ok(records)
     }
 
-    /// Read up to `max_entries` entries and return `(records, high_watermark, is_active_primary)` from `ReadResp`.
-    #[allow(clippy::too_many_arguments)]
+    /// Read up to `bounds.max_entries` entries and return `(records, high_watermark, is_active_primary)` from `ReadResp`.
     pub async fn read_bounded_with_hwm(
         &self,
         stream_id: StreamId,
         extent_id: ExtentId,
-        offset: Offset,
-        max_entries: u32,
-        max_offset: u64,
-        max_bytes: u32,
-        s3_key: Option<&str>,
+        bounds: ReadBounds<'_>,
     ) -> Result<(Vec<StreamRecord>, Offset, bool), StorageError> {
         let req = Frame::new(
             VariableHeader::Read {
                 request_id: self.alloc_request_id(),
                 stream_id,
                 extent_id,
-                offset,
-                max_entries,
-                max_offset,
-                max_bytes,
-                s3_key: s3_key.map(str::to_string),
+                offset: bounds.offset,
+                max_entries: bounds.max_entries,
+                max_offset: bounds.max_offset,
+                max_bytes: bounds.max_bytes,
+                s3_key: bounds.s3_key.map(str::to_string),
             },
             None,
         );
@@ -609,33 +617,28 @@ impl StreamClient {
         Ok((records, high_watermark, is_active_primary))
     }
 
-    /// Lookup the smallest offset whose record timestamp >= `timestamp_ms` on an ExtentNode.
+    /// Lookup the smallest offset whose record timestamp >= `req.timestamp_ms` on an ExtentNode.
     ///
-    /// - When `extent_id` is `None`: stream-scoped Primary fast path.
-    /// - When `extent_id` is `Some`: extent-scoped hot RAM or stateless S3 cold lookup.
-    #[allow(clippy::too_many_arguments)]
+    /// - When `req.extent_id` is `None`: stream-scoped Primary fast path.
+    /// - When `req.extent_id` is `Some`: extent-scoped hot RAM or stateless S3 cold lookup.
     pub async fn lookup_timestamp(
         &self,
         stream_id: StreamId,
-        timestamp_ms: u64,
-        extent_id: Option<ExtentId>,
-        min_offset: u64,
-        max_offset: u64,
-        s3_key: Option<&str>,
+        req: LookupTimestampRequest<'_>,
     ) -> Result<LookupTimestampOutcome, StorageError> {
-        let req = Frame::new(
+        let frame = Frame::new(
             VariableHeader::LookupTimestamp {
                 request_id: self.alloc_request_id(),
                 stream_id,
-                timestamp_ms,
-                extent_id,
-                min_offset,
-                max_offset,
-                s3_key: s3_key.map(str::to_string),
+                timestamp_ms: req.timestamp_ms,
+                extent_id: req.extent_id,
+                min_offset: req.min_offset,
+                max_offset: req.max_offset,
+                s3_key: req.s3_key.map(str::to_string),
             },
             None,
         );
-        let resp = self.send_frame(req, self.request_timeout).await?;
+        let resp = self.send_frame(frame, self.request_timeout).await?;
         Self::check_error(&resp)?;
         match resp.variable_header {
             VariableHeader::LookupTimestampResp {
