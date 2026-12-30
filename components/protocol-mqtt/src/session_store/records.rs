@@ -552,6 +552,11 @@ impl InflightOutManifest {
                 offset,
                 total_payload_len,
             } => {
+                if self.qos != 1 {
+                    return Err(corrupt(
+                        "StreamRef inflight storage is only valid for QoS 1",
+                    ));
+                }
                 buf.put_u8(2);
                 buf.put_u32(stream_id.0);
                 buf.put_u64(*offset);
@@ -639,6 +644,9 @@ impl InflightOutManifest {
                     }
                 }
                 2 => {
+                    if qos != 1 {
+                        return None;
+                    }
                     let stream_id = StreamId(src.try_get_u32().ok()?);
                     let offset = src.try_get_u64().ok()?;
                     let total_payload_len = src.try_get_u32().ok()?;

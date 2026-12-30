@@ -875,21 +875,49 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
         .collect();
     assert_eq!(active_q2, vec![4, 5]);
 
-    // 2. Batched outbound inflight with StreamRef + inline + PubrelSent + batched delete.
+    // 2. Batched outbound inflight with QoS 1 StreamRef + inline + reject QoS 2 StreamRef.
     let big_ref = InflightStreamRef {
         stream_id: StreamId(77),
         offset: 500,
         payload_len: 768 * 1024,
     };
-    let inf_ref = InflightOut {
+    let qos2_bad_ref = InflightOut {
         step: InflightStep::PublishSent,
         qos: 2,
+        retain: false,
+        stream_id: Some(StreamId(77)),
+        offset: 500,
+        topic: "qos2/must/not/streamref".into(),
+        metadata: MqttRecordMetadata {
+            qos: 2,
+            ..Default::default()
+        },
+        sub_ids: vec![],
+        payload: Bytes::new(),
+    };
+    let bad_write = InflightOutWrite {
+        packet_id: 20,
+        inflight: &qos2_bad_ref,
+        stream_ref: Some(big_ref),
+        known_chunks: None,
+    };
+    assert!(
+        store
+            .upsert_inflight_out(client_id, gen1, lease_rev, &bad_write)
+            .await
+            .is_err(),
+        "QoS 2 InflightOut must reject StreamRef storage"
+    );
+
+    let inf_ref = InflightOut {
+        step: InflightStep::PublishSent,
+        qos: 1,
         retain: false,
         stream_id: None, // Simulates shared sub where cursor tracking is separate from stream_ref.
         offset: 500,
         topic: "big/stream/ref".into(),
         metadata: MqttRecordMetadata {
-            qos: 2,
+            qos: 1,
             ..Default::default()
         },
         sub_ids: vec![7],

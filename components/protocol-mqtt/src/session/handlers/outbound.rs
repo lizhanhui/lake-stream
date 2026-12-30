@@ -24,15 +24,21 @@ pub(in crate::session) const MAX_OUTBOUND_DELIVERY_BATCH: usize = 16;
 /// already durable in LakeStream into `NS_SESSION`.
 pub(super) const INFLIGHT_STREAM_REF_MIN_BYTES: usize = 256;
 
-/// Build a durable LakeStream payload reference when `delivery` carries a `stream_origin`
-/// and exceeds `INFLIGHT_STREAM_REF_MIN_BYTES`. Trimmed offsets on reconnect are an accepted
-/// expiry case handled cleanly by `restore_persistent_session`.
+/// Build a durable LakeStream payload reference for **QoS 1** deliveries carrying a
+/// `stream_origin` and exceeding `INFLIGHT_STREAM_REF_MIN_BYTES`.
+///
+/// QoS 2 deliveries MUST NOT use `StreamRef` (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`): once
+/// `PUBLISH(QoS 2, pid=P)` is transmitted, the server must be able to complete the 4-way
+/// handshake even if LakeStream log retention trims the backing stream before reconnect.
+/// QoS 1 receivers retain no Packet ID state after `PUBACK` (`[MQTT-4.3.2-5]`), so a
+/// retention-trimmed QoS 1 offset can be discarded cleanly on restore.
 #[inline]
 pub(super) fn resolve_inflight_stream_ref(
+    qos: QoS,
     payload_len: usize,
     stream_origin: Option<(StreamId, u64)>,
 ) -> Option<InflightStreamRef> {
-    if payload_len < INFLIGHT_STREAM_REF_MIN_BYTES {
+    if qos != QoS::AtLeastOnce || payload_len < INFLIGHT_STREAM_REF_MIN_BYTES {
         return None;
     }
     let (stream_id, offset) = stream_origin?;
@@ -163,7 +169,11 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
             payload: delivery.payload,
         };
         let persisted_chunks = if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
-            let stream_ref = resolve_inflight_stream_ref(inf.payload.len(), delivery.stream_origin);
+            let stream_ref = resolve_inflight_stream_ref(
+                delivery.granted_qos,
+                inf.payload.len(),
+                delivery.stream_origin,
+            );
             let write = InflightOutWrite {
                 packet_id: pid,
                 inflight: &inf,
@@ -369,7 +379,13 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
             };
             let persist = state.session_expiry_secs > 0 || is_shared;
             let stream_ref = persist
-                .then(|| resolve_inflight_stream_ref(inf.payload.len(), delivery.stream_origin))
+                .then(|| {
+                    resolve_inflight_stream_ref(
+                        delivery.granted_qos,
+                        inf.payload.len(),
+                        delivery.stream_origin,
+                    )
+                })
                 .flatten();
             let share_meta = match (delivery.share_group, delivery.stream_origin) {
                 (Some((group, filter)), Some((sid, off))) => Some((group, filter, sid, off)),
