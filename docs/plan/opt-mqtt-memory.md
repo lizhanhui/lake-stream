@@ -254,3 +254,44 @@ Verify zero regressions across existing suites:
 2. **PR 2 (P0.4 + P0.5):** Make the delivery channel lazy and introduce `Arc<SharedPublication>` + compact `DeliveryEnvelope`. Verify idle `CONNECT`-only and 2-sub RSS + B10a/B10b fan-out throughput.
 3. **PR 3 (P1.1 + P1.2):** Retire idle `qos0_worker` / `retained_worker` (or move QoS 0 to a sharded pool) and bound idle WS/TLS buffers.
 4. **PR 4 (P2.1 + P2.2):** Split cold `SessionState` maps and share `Arc<str>` ClientIDs, guided by jemalloc profiling after PR 1–3.
+
+---
+
+## 6. Design Rationale: `Box::pin` Allocation Trade-Off
+
+Boxing async sub-futures trades **transient heap allocations on active I/O paths** for **permanent per-connection memory (`O(N_connections)`)**. For an MQTT broker targeting millions of mostly idle IoT devices, that trade-off is heavily asymmetric in our favor as long as boxing is applied selectively.
+
+### 6.1. Memory Scaling: `O(N_connections)` vs. `O(in_flight_ops)`
+
+Rust compiles every `async fn` into a single flat `enum` sized to its **largest `.await` state**, pinned for the **entire lifetime of the connection** (hours or days):
+
+- **Without `Box::pin`:** Every idle connection permanently reserves `36 KiB` in jemalloc (`33,072 B` future) for cold or RPC-heavy paths (`WillCoordinator::dispatch` `27 KiB`, `establish_connection` `30 KiB`, `cleanup_disconnect` `27 KiB`, persistent QoS 2 batching `12.8 KiB`).
+  - 1,000,000 idle devices × `36 KiB` = **`36 GiB`**.
+- **With `Box::pin`:** Every idle connection holds **`6 KiB`** (`5,400 B` future), and the `8–10 KiB` RPC futures live on the heap only for the **~0.3–3 ms** an operation is in flight:
+  - 1,000,000 devices × `6 KiB` + 10,000 concurrent RPCs × `10 KiB` = `6.0 GiB + 0.1 GiB` = **`6.1 GiB`**.
+
+### 6.2. Where `Box::pin` Allocates vs. Stays Zero-Box
+
+| Path | `Box::pin` Allocations | Rationale |
+| --- | --- | --- |
+| `PINGREQ -> PINGRESP` | **0** | Inline in `handle_inbound_packet` |
+| QoS 0 non-retained publish (steady state) | **0** | Inline `enqueue_qos0` (only boxes on rare respawn after 15 s idle retirement) |
+| QoS 0 broadcast fan-out (`preencoded_v5_qos0`, B10a/B10b) | **0** | Inline `writer.write_all` + `flush` |
+| Transient outbound `PUBACK` / `PUBREC` / `PUBREL` / `PUBCOMP` | **0** | Only the `session_expiry_secs > 0 \|\| is_shared` KV branch is boxed |
+| `CONNECT` / `restore` / `DISCONNECT` / Will dispatch | **1–2 per connection lifetime** | One-shot; shrinking the spawned TCP task below Tokio's `16 KiB` `BOX_FUTURE_THRESHOLD` (`33 KiB -> 5.4 KiB`) also eliminates Tokio's spawn-time auto-box |
+| QoS 1 / QoS 2 inbound publish, `SUBSCRIBE`, `UNSUBSCRIBE`, persistent KV writes | **1 per packet / batch** | Already executing network, KV, or storage RPCs |
+
+### 6.3. Allocation Cost vs. Underlying I/O
+
+- **jemalloc cost:** For `4–12 KiB` transient futures, jemalloc serves alloc/free pairs out of the worker thread's lock-free `tcache` (default `tcache_max = 32 KiB`) in **`~50–150 ns`**.
+- **Underlying RPC cost:** QoS 1 `publish_mqtt` (RF=3 replication) is **`340,000 ns` (`0.34 ms`)** p50 on `S3` and **`2,860,000 ns` (`2.86 ms`)** on `JournalS3`; QoS 2 / `SUBSCRIBE` KV mutations are **`1–15 ms`**. The box allocation is **< 0.05%** of RPC latency on paths that already allocate `String`/`BytesMut`/`Vec` for packet decode and FlatBuffers RPC framing.
+- **CPU/cache upside:** Shrinking the per-connection task `6.1×` (`33 KiB -> 5.4 KiB`) improves L2/L3 cache and TLB locality across tens of thousands of sockets, validated on the 6-host cloud cluster (§2F of [profiling-mqtt.md](../testing/profiling-mqtt.md)):
+  - 200k-connection CPU dropped (`43.7–48.2%` -> `40.6–42.1%`).
+  - B8 100k `CONNECT + 2 SUB` ramp improved (`40,110 -> 41,612 conn/s`).
+  - B9b QoS 1 p50/p99 latency improved (`0.36 / 0.62 ms` -> `0.34 / 0.61 ms`), and `emqtt-bench` C3 held steady `100,000 pub/s`.
+
+### 6.4. Caveats & Future Improvement Direction
+
+1. **Large-class churn under extreme QoS 1/2 RPS:** Allocations `> 4 KiB` (such as `handle_qos1_publish` at `9 KiB` and `handle_qos2_publish` at `10 KiB`) use jemalloc large extent-backed size classes rather than small slab bins. Under sustained multi-hundred-k RPS per broker across many Tokio worker threads, `tcache` and dirty-page decay (`dirty_decay_ms`) can hold extra transient RSS (bounded by in-flight concurrency, not total device count).
+2. **Debug-build stack usage:** In `--release`, LLVM generally elides intermediate stack copies when constructing `Box::pin(fut)`, whereas in unoptimized `debug` builds a large boxed future may briefly materialize on the stack before moving to the heap.
+3. **Long-term fix for `publish_mqtt`:** Boxing one-shot lifecycle boundaries (`establish_connection`, `cleanup_disconnect`, `WillCoordinator::dispatch`, `restore_persistent_session`) is a permanent win. Boxing `handle_qos1_publish` (`9 KiB`) was primarily necessary because `PublishRouter::publish_mqtt` itself has an ~8 KiB async state machine; if single-broker QoS 1/2 throughput ever becomes allocator-bound, the right long-term fix is shrinking `PublishRouter::publish_mqtt`'s own future (reducing live locals across `.await` points inside `broker-core`) rather than un-boxing it back into every idle connection.
