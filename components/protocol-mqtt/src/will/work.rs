@@ -97,8 +97,25 @@ impl MqttStateStore {
             .await
     }
 
-    pub async fn load_will_work(&self, will_id: Uuid) -> Result<Option<WillWork>, BrokerError> {
-        self.index_store().load_will_work(will_id).await
+    pub async fn load_will_work(
+        &self,
+        client_id: &str,
+        will_id: Uuid,
+    ) -> Result<Option<WillWork>, BrokerError> {
+        self.index_store().load_will_work(client_id, will_id).await
+    }
+
+    pub async fn list_will_work_in_shard(
+        &self,
+        shard: u8,
+        state: WorkState,
+        now_ms: u64,
+        after: Option<(u64, Uuid)>,
+        limit: u32,
+    ) -> Result<WillWorkPage, BrokerError> {
+        self.index_store()
+            .list_will_work_in_shard(shard, state, now_ms, after, limit)
+            .await
     }
 
     pub async fn list_will_work(
@@ -166,9 +183,9 @@ impl MqttStateStore {
         Ok(false)
     }
 
-    pub async fn abort_will(&self, will_id: Uuid) -> Result<bool, BrokerError> {
+    pub async fn abort_will(&self, client_id: &str, will_id: Uuid) -> Result<bool, BrokerError> {
         let now = self.will_now_ms().await?;
-        let Some(work) = self.load_will_work(will_id).await? else {
+        let Some(work) = self.load_will_work(client_id, will_id).await? else {
             return Ok(false);
         };
         if work.state != WorkState::Staging {
@@ -216,6 +233,18 @@ impl MqttStateStore {
     ) -> Result<(), BrokerError> {
         self.index_store()
             .enqueue_purge_work(client_id, generation, created_at_ms, next_wake_ms)
+            .await
+    }
+
+    pub async fn list_due_purge_work_in_shard(
+        &self,
+        shard: u8,
+        cutoff_ms: u64,
+        after: Option<(u64, &str, Uuid)>,
+        limit: u32,
+    ) -> Result<Vec<PurgeWork>, BrokerError> {
+        self.index_store()
+            .list_due_purge_work_in_shard(shard, cutoff_ms, after, limit)
             .await
     }
 
@@ -305,7 +334,7 @@ mod tests {
         let id = Uuid::new_v4();
         store.reserve_will("test", id, 17).await.unwrap();
         assert!(store.reserve_will("test", id, 18).await.is_err());
-        let work = store.load_will_work(id).await.unwrap().unwrap();
+        let work = store.load_will_work("test", id).await.unwrap().unwrap();
         let wake = work.next_wake_ms.unwrap();
         assert_eq!(work.delay_secs, 17);
         assert_eq!(wake - work.created_at_ms, STAGING_TIMEOUT_MS);
@@ -322,15 +351,15 @@ mod tests {
             .unwrap();
         assert!(!rest.rows.contains(&work));
         assert!(store.reap_will(&work, wake).await.unwrap());
-        assert!(!store.abort_will(id).await.unwrap());
+        assert!(!store.abort_will("test", id).await.unwrap());
         assert!(!store.retry_will(&work, wake + 1).await.unwrap());
-        let cleanup = store.load_will_work(id).await.unwrap().unwrap();
+        let cleanup = store.load_will_work("test", id).await.unwrap().unwrap();
         assert_eq!(cleanup.state, WorkState::Cleanup);
         assert!(store.retry_will(&cleanup, wake + 1).await.unwrap());
         assert!(!store.remove_will_work(&cleanup).await.unwrap());
-        let updated = store.load_will_work(id).await.unwrap().unwrap();
+        let updated = store.load_will_work("test", id).await.unwrap().unwrap();
         assert_eq!(updated.retry_count, 1);
         assert!(store.remove_will_work(&updated).await.unwrap());
-        assert!(store.load_will_work(id).await.unwrap().is_none());
+        assert!(store.load_will_work("test", id).await.unwrap().is_none());
     }
 }

@@ -240,7 +240,7 @@ impl MqttStateStore {
         let staged = match staged_will_id {
             Some(id) => {
                 let delay_secs = self
-                    .load_will_work(id)
+                    .load_will_work(client_id, id)
                     .await?
                     .map(|w| w.delay_secs)
                     .ok_or_else(|| {
@@ -593,6 +593,17 @@ impl MqttStateStore {
         Ok(())
     }
 
+    pub(crate) async fn reconcile_session_index_if_stale(
+        &self,
+        client_id: &str,
+        root: &SessionRoot,
+        kv_revision: u64,
+    ) -> Result<bool, BrokerError> {
+        self.indexes
+            .sync_session_index_if_stale(client_id, root, kv_revision)
+            .await
+    }
+
     pub(crate) async fn delete_session_index_up_to(
         &self,
         client_id: &str,
@@ -683,7 +694,7 @@ impl MqttStateStore {
             {
                 if cur_rev > expected.root_revision {
                     let _ = self
-                        .reconcile_session_index_from_kv(client_id, &root, cur_rev)
+                        .reconcile_session_index_if_stale(client_id, &root, cur_rev)
                         .await;
                 }
                 if !root.connected
@@ -1087,6 +1098,18 @@ impl MqttStateStore {
         Ok(None)
     }
 
+    pub async fn list_expired_sessions_in_shard(
+        &self,
+        shard: u8,
+        now_ms: u64,
+        after: Option<(u64, &str)>,
+        limit: u32,
+    ) -> Result<Vec<(String, SessionLease)>, BrokerError> {
+        self.indexes
+            .list_expired_sessions_in_shard(shard, now_ms, after, limit)
+            .await
+    }
+
     pub async fn list_expired_sessions(
         &self,
         now_ms: u64,
@@ -1104,6 +1127,25 @@ impl MqttStateStore {
         limit: u32,
     ) -> Result<Vec<(i32, u64)>, BrokerError> {
         self.indexes.list_connected_owners(after, limit).await
+    }
+
+    pub async fn list_connected_sessions_by_broker_in_shard(
+        &self,
+        shard: u8,
+        broker_id: i32,
+        incarnation_id: u64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<(String, SessionLease)>, BrokerError> {
+        self.indexes
+            .list_connected_sessions_by_broker_in_shard(
+                shard,
+                broker_id,
+                incarnation_id,
+                after,
+                limit,
+            )
+            .await
     }
 
     pub async fn list_connected_sessions_by_broker(
@@ -1269,7 +1311,7 @@ mod tests {
                 ready_will_id: None
             }
         );
-        let waiting = store.load_will_work(id).await.unwrap().unwrap();
+        let waiting = store.load_will_work(&client, id).await.unwrap().unwrap();
         assert_eq!(waiting.state, WorkState::Waiting);
         assert_eq!(
             store
@@ -1335,7 +1377,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let ready = store.load_will_work(id).await.unwrap().unwrap();
+        let ready = store.load_will_work(&client, id).await.unwrap().unwrap();
         assert_eq!(ready.state, WorkState::Ready);
         assert_eq!(ready.closed_at_ms, waiting.closed_at_ms);
         assert!(ready.due_at_ms < waiting.due_at_ms);
@@ -1348,7 +1390,7 @@ mod tests {
             .await
             .unwrap();
         assert!(store.finish_will(&ready).await.unwrap());
-        let cleanup = store.load_will_work(id).await.unwrap().unwrap();
+        let cleanup = store.load_will_work(&client, id).await.unwrap().unwrap();
         assert!(store.remove_will_work(&cleanup).await.unwrap());
     }
 }

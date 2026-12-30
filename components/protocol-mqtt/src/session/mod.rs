@@ -19,7 +19,7 @@ use log::{debug, warn};
 use parking_lot::Mutex;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::codec::{
     DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion, reason, write_packet_with_policy,
@@ -193,6 +193,11 @@ impl ActiveSessions {
     }
 }
 
+/// Per-broker admission cap on concurrent `cleanup_disconnect` KV transactions so synchronized
+/// socket drop storms (e.g. 10k B11 wave) cannot flood PartitionServers while keeping local
+/// session unregistration immediate.
+pub const DEFAULT_CLOSE_CONCURRENCY: usize = 128;
+
 /// Shared runtime services passed into each connection handler.
 #[derive(Clone)]
 pub struct MqttRuntime {
@@ -203,6 +208,7 @@ pub struct MqttRuntime {
     pub(crate) wills: Arc<WillStore>,
     pub will_coord: Arc<WillCoordinator>,
     pub active_sessions: Arc<ActiveSessions>,
+    pub close_semaphore: Arc<Semaphore>,
 }
 
 /// Serve one plaintext MQTT TCP connection.

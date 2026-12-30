@@ -43,7 +43,7 @@ pub(super) struct Background {
 
 /// Freeze the upper bound during a pass. A rescheduled row must not keep
 /// appearing ahead of older failures or prevent wrapping to newly due work.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct WakePage {
     cutoff: u64,
     after: Option<(u64, Uuid)>,
@@ -52,7 +52,7 @@ struct WakePage {
 #[derive(Default)]
 struct OwnerPage {
     after: Option<(i32, u64)>,
-    sessions: Option<String>,
+    sessions: Option<(u8, Option<String>)>,
 }
 
 /// Tick counts at 250 ms resolution. Promotion to controller always starts

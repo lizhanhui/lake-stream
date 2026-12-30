@@ -28,7 +28,7 @@ impl WillCoordinator {
     }
 
     async fn dispatch_ready(&self, client_id: &str, will_id: Uuid) -> Result<(), BrokerError> {
-        let Some(work) = self.store.load_will_work(will_id).await? else {
+        let Some(work) = self.store.load_will_work(client_id, will_id).await? else {
             return Ok(());
         };
         if work.state != WorkState::Ready || work.client_id != client_id {
@@ -42,7 +42,7 @@ impl WillCoordinator {
                 // between the two reads of a multi-get. Don't alarm on a stale hint.
                 if !self
                     .store
-                    .load_will_work(will_id)
+                    .load_will_work(client_id, will_id)
                     .await?
                     .is_some_and(|row| row.state == WorkState::Ready)
                 {
@@ -103,7 +103,7 @@ impl WillCoordinator {
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-            let Some(row) = self.store.load_will_work(will_id).await? else {
+            let Some(row) = self.store.load_will_work(client_id, will_id).await? else {
                 return Ok(());
             };
             if row.state != WorkState::Ready {

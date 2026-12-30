@@ -8,6 +8,7 @@ use slatedb_wal::slatedb::{Db, config::Settings};
 
 use super::super::record::{WillClaim, WillStep, decode_body, encode_body};
 use super::*;
+use crate::client_hash::parse_client_bucket_key;
 use crate::retained::{NS_SYSTEM, RetainedIntent};
 use crate::session_store::NS_SESSION;
 use crate::store::{MAX_TOPIC_BYTES, NewWill};
@@ -108,7 +109,7 @@ fn codecs_reject_truncation_mismatched_keys_and_invalid_state() {
     let id = Uuid::new_v4();
     let [b, p] = keys(TABLE, CLIENT, id);
     assert!(b.same_group(&p));
-    assert_eq!(b.partition.key, CLIENT.as_bytes());
+    assert_eq!(parse_client_bucket_key(&b.partition.key), Some(CLIENT));
     assert_eq!(parse_row_key(&b.row), Some(id));
     assert_eq!(parse_row_key(&p.row), Some(id));
     assert_eq!(parse_row_key(&p.row[1..]), None);

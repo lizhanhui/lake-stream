@@ -8,6 +8,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use common::types::StreamId;
 use uuid::Uuid;
 
+use crate::client_hash::{client_bucket_key_bytes, parse_client_bucket_key};
 use crate::store::MAX_TOPIC_BYTES;
 
 use super::{
@@ -15,42 +16,13 @@ use super::{
     NS_SESSION, ROW_ROOT, TAG_GEN, TAG_PURGE, TAG_WILL, check_size, corrupt,
 };
 
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
-
-/// Deterministic 2-byte lowercase hex shard prefix (`00`..`ff`) derived from `client_id`
-/// so common-prefix fleets (`device-*`, `b3-q2-w*`) distribute uniformly across `NS_SESSION`
-/// KV ranges instead of hot-spotting a single PartitionServer WAL.
-#[inline]
-fn session_hash_prefix(client_id: &str) -> [u8; 2] {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in client_id.as_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    let folded =
-        ((h >> 56) ^ (h >> 48) ^ (h >> 40) ^ (h >> 32) ^ (h >> 24) ^ (h >> 16) ^ (h >> 8) ^ h)
-            as u8;
-    [
-        HEX_LOWER[(folded >> 4) as usize],
-        HEX_LOWER[(folded & 0x0f) as usize],
-    ]
-}
-
 fn session_partition_key_bytes(client_id: &str) -> Bytes {
-    let prefix = session_hash_prefix(client_id);
-    let mut buf = BytesMut::with_capacity(2 + client_id.len());
-    buf.put_slice(&prefix);
-    buf.put_slice(client_id.as_bytes());
-    buf.freeze()
+    client_bucket_key_bytes(client_id)
 }
 
 /// Extract the original MQTT `client_id` from a hash-prefixed `NS_SESSION` partition key.
 pub fn parse_session_partition_client_id(raw: &[u8]) -> Option<&str> {
-    if raw.len() < 3 {
-        return None;
-    }
-    let cid = std::str::from_utf8(&raw[2..]).ok()?;
-    (session_hash_prefix(cid) == raw[..2]).then_some(cid)
+    parse_client_bucket_key(raw)
 }
 
 pub fn session_partition(client_id: &str) -> PartitionKey {

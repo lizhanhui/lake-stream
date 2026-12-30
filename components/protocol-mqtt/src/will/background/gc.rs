@@ -5,49 +5,90 @@ use broker_core::errors::BrokerError;
 use log::warn;
 use tokio::task::JoinSet;
 
+use crate::client_hash::INDEX_SHARD_COUNT;
+use crate::index_store::SHARD_SCAN_CONCURRENCY;
+use crate::store::SessionLease;
+use crate::will::PurgeWork;
+
 use super::super::WillCoordinator;
 use super::{Cadence, PAGE, Schedule, WORKERS_PER_STATE, join_worker, retry_delay_ms};
+
+#[derive(Default, Clone)]
+struct ExpiryShardPage {
+    cutoff: u64,
+    after: Option<(u64, String)>,
+}
 
 impl WillCoordinator {
     pub(super) async fn expire_sessions(self: Arc<Self>) {
         let mut schedule = Schedule::new(Cadence::WORK);
-        let mut after = None;
-        let mut cutoff = 0;
+        let mut pages = vec![ExpiryShardPage::default(); INDEX_SHARD_COUNT as usize];
+        let mut next_shard: u8 = 0;
         loop {
             schedule.wait(&self).await;
-            if after.is_none() {
-                match self.store.will_now_ms().await {
-                    Ok(now) => cutoff = now,
-                    Err(e) => {
-                        warn!("failed to read MQTT session expiry clock: {e}");
-                        continue;
-                    }
-                }
-            }
-            let sessions = self
-                .store
-                .list_expired_sessions(
-                    cutoff,
-                    after
-                        .as_ref()
-                        .map(|(ms, id): &(u64, String)| (*ms, id.as_str())),
-                    PAGE,
-                )
-                .await;
-            let sessions = match sessions {
-                Ok(rows) => rows,
+            let now = match self.store.will_now_ms().await {
+                Ok(t) => t,
                 Err(e) => {
-                    warn!("failed to list expired MQTT sessions: {e}");
+                    warn!("failed to read MQTT session expiry clock: {e}");
                     continue;
                 }
             };
-            after = if sessions.len() == PAGE as usize {
-                sessions
-                    .last()
-                    .and_then(|(id, lease)| Some((lease.expires_at_ms?, id.clone())))
-            } else {
-                None
-            };
+
+            let total_shards = INDEX_SHARD_COUNT as usize;
+            let start = (next_shard as usize) % total_shards;
+            let mut visited = 0usize;
+            let mut sessions: Vec<(String, SessionLease)> = Vec::new();
+
+            while visited < total_shards && sessions.len() < PAGE as usize {
+                let remaining = (PAGE as usize) - sessions.len();
+                let wave_len = (total_shards - visited).min(SHARD_SCAN_CONCURRENCY);
+                let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
+
+                let mut wave_set = JoinSet::new();
+                for offset in 0..wave_len {
+                    let shard = ((start + visited + offset) % total_shards) as u8;
+                    let page = &mut pages[shard as usize];
+                    if page.after.is_none() {
+                        page.cutoff = now;
+                    }
+                    let cutoff = page.cutoff;
+                    let after = page.after.clone();
+                    let store = self.store.clone();
+                    wave_set.spawn(async move {
+                        let res = store
+                            .list_expired_sessions_in_shard(
+                                shard,
+                                cutoff,
+                                after.as_ref().map(|(ms, id)| (*ms, id.as_str())),
+                                per_shard_limit,
+                            )
+                            .await;
+                        (shard, per_shard_limit, res)
+                    });
+                }
+                visited += wave_len;
+
+                while let Some(joined) = wave_set.join_next().await {
+                    match joined {
+                        Ok((shard, limit, Ok(rows))) => {
+                            pages[shard as usize].after = if rows.len() == limit as usize {
+                                rows.last().and_then(|(id, lease)| {
+                                    Some((lease.expires_at_ms?, id.clone()))
+                                })
+                            } else {
+                                None
+                            };
+                            sessions.extend(rows);
+                        }
+                        Ok((shard, _, Err(e))) => {
+                            warn!("failed to list expired MQTT sessions on shard {shard:02x}: {e}");
+                        }
+                        Err(e) => warn!("MQTT session expiry shard scan task failed: {e}"),
+                    }
+                }
+            }
+            next_shard = ((start + visited) % total_shards) as u8;
+
             for (client_id, lease) in sessions {
                 match self.store.expire_session(&client_id, &lease).await {
                     Ok(Some(_)) => {
@@ -63,15 +104,17 @@ impl WillCoordinator {
 
     pub(super) async fn purge_generations(self: Arc<Self>) {
         let mut schedule = Schedule::new(Cadence::WORK);
+        let mut next_shard: u8 = 0;
         loop {
             tokio::select! {
                 _ = schedule.wait(&self) => {}
                 _ = self.background.purge.notified() => {}
             }
             if !self.ctx.registry.is_registered_alive() {
+                next_shard = 0;
                 continue;
             }
-            if let Err(e) = self.sweep_due_purges().await {
+            if let Err(e) = self.sweep_due_purges_from(&mut next_shard).await {
                 warn!("MQTT generation purge sweep failed: {e}");
             }
         }
@@ -79,11 +122,53 @@ impl WillCoordinator {
 
     /// Run one bounded page of dead-generation KV child purges (`NS_INDEX` purge queue).
     pub async fn sweep_due_purges(self: &Arc<Self>) -> Result<(), BrokerError> {
+        let mut start = 0u8;
+        self.sweep_due_purges_from(&mut start).await
+    }
+
+    async fn sweep_due_purges_from(
+        self: &Arc<Self>,
+        next_shard: &mut u8,
+    ) -> Result<(), BrokerError> {
         if !self.serves_wills() {
             return Ok(());
         }
         let now = self.store.will_now_ms().await?;
-        let rows = self.store.list_due_purge_work(now, None, PAGE).await?;
+        let total_shards = INDEX_SHARD_COUNT as usize;
+        let start = (*next_shard as usize) % total_shards;
+        let mut visited = 0usize;
+        let mut rows: Vec<PurgeWork> = Vec::new();
+
+        while visited < total_shards && rows.len() < PAGE as usize {
+            let remaining = (PAGE as usize) - rows.len();
+            let wave_len = (total_shards - visited).min(SHARD_SCAN_CONCURRENCY);
+            let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
+
+            let mut wave_set = JoinSet::new();
+            for offset in 0..wave_len {
+                let shard = ((start + visited + offset) % total_shards) as u8;
+                let store = self.store.clone();
+                wave_set.spawn(async move {
+                    let res = store
+                        .list_due_purge_work_in_shard(shard, now, None, per_shard_limit)
+                        .await;
+                    (shard, res)
+                });
+            }
+            visited += wave_len;
+
+            while let Some(joined) = wave_set.join_next().await {
+                match joined {
+                    Ok((_, Ok(shard_rows))) => rows.extend(shard_rows),
+                    Ok((shard, Err(e))) => {
+                        warn!("MQTT purge discovery failed on shard {shard:02x}: {e}");
+                    }
+                    Err(e) => warn!("MQTT purge shard scan task failed: {e}"),
+                }
+            }
+        }
+        *next_shard = ((start + visited) % total_shards) as u8;
+
         let mut workers = JoinSet::new();
         for work in rows {
             if !self.ctx.registry.is_registered_alive() {

@@ -724,6 +724,15 @@ pub fn append_partition_prometheus(
             "lake_broker_kv_stale_route_retries_total {}",
             r.stale_route_retries_total
         );
+        let _ = writeln!(
+            out,
+            "# TYPE lake_broker_kv_overloaded_retries_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_broker_kv_overloaded_retries_total {}",
+            r.overloaded_retries_total
+        );
         let _ = writeln!(out, "# TYPE lake_broker_kv_unknown_outcome_total counter");
         let _ = writeln!(
             out,

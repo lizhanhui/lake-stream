@@ -1,5 +1,6 @@
 //! Stateless MQTT v3.1.1 and v5.0 protocol adapter backed by [`broker_core::BrokerContext`].
 
+pub mod client_hash;
 pub mod codec;
 pub mod index_store;
 pub mod retained;

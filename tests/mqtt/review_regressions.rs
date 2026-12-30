@@ -1554,7 +1554,7 @@ async fn concurrent_will_activations_and_dispatchers_preserve_each_generation() 
     };
     assert_eq!(b1.armed_will(CLIENT).await, winner);
     assert!(
-        !s2.abort_will(winner).await.unwrap(),
+        !s2.abort_will(CLIENT, winner).await.unwrap(),
         "an ambiguous activation is not an abort"
     );
     s1.acquire_session_lease(SessionLeaseRequest {
