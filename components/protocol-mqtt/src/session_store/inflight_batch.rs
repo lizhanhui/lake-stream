@@ -94,7 +94,7 @@ impl SessionStore {
     }
 
     /// Persist a batch of outbound `InflightOut` records (`PublishSent` or `PubrelSent`),
-    /// coalescing inline / `StreamRef` / known-chunk `PubrelSent` items into WAL-budgeted
+    /// coalescing inline / `RecordRef` / known-chunk `PubrelSent` items into WAL-budgeted
     /// `write_batch`es under one `Check(b"s", lease_rev)` per flush.
     ///
     /// Returns `Ok(Some(chunk_counts))` (matching `items` order) or `Ok(None)` on `EpochMismatch`.
@@ -215,7 +215,7 @@ impl SessionStore {
         let InflightOutWrite {
             packet_id,
             inflight: rec,
-            stream_ref,
+            record_ref,
             known_chunks,
         } = *write;
         let ikey = inflight_out_key(self.table, client_id, generation, packet_id);
@@ -244,8 +244,8 @@ impl SessionStore {
             return Ok(Some(item_ops));
         }
 
-        let storage = match stream_ref {
-            Some(sr) => InflightPayloadStorage::StreamRef {
+        let storage = match record_ref {
+            Some(sr) => InflightPayloadStorage::RecordRef {
                 stream_id: sr.stream_id,
                 offset: sr.offset,
                 total_payload_len: sr.payload_len,

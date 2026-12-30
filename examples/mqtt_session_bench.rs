@@ -746,7 +746,7 @@ async fn main() {
         let write = InflightOutWrite {
             packet_id: 9,
             inflight: &inf,
-            stream_ref: None,
+            record_ref: None,
             known_chunks: None,
         };
         assert!(

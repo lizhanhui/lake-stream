@@ -466,7 +466,7 @@ pub enum InflightPayloadStorage {
         chunk_count: u32,
         total_payload_len: u32,
     },
-    StreamRef {
+    RecordRef {
         stream_id: StreamId,
         offset: u64,
         total_payload_len: u32,
@@ -547,14 +547,14 @@ impl InflightOutManifest {
                 buf.put_u32(*chunk_count);
                 buf.put_u32(*total_payload_len);
             }
-            InflightPayloadStorage::StreamRef {
+            InflightPayloadStorage::RecordRef {
                 stream_id,
                 offset,
                 total_payload_len,
             } => {
                 if self.qos != 1 {
                     return Err(corrupt(
-                        "StreamRef inflight storage is only valid for QoS 1",
+                        "RecordRef inflight storage is only valid for QoS 1",
                     ));
                 }
                 buf.put_u8(2);
@@ -653,7 +653,7 @@ impl InflightOutManifest {
                     if !src.is_empty() {
                         return None;
                     }
-                    InflightPayloadStorage::StreamRef {
+                    InflightPayloadStorage::RecordRef {
                         stream_id,
                         offset,
                         total_payload_len,

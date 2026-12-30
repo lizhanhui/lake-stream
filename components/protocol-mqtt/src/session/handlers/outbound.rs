@@ -10,7 +10,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 use crate::codec::{
     Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, encode_packet_with_policy,
 };
-use crate::store::{InflightOut, InflightOutWrite, InflightStep, InflightStreamRef};
+use crate::store::{InflightOut, InflightOutWrite, InflightRecordRef, InflightStep};
 use crate::sub_trie::SessionDelivery;
 
 use super::super::lifecycle::{record_cursor_advance, unix_now_ms};
@@ -19,31 +19,31 @@ use super::super::{MqttRuntime, OutboundInflightEntry, SessionState};
 /// Maximum queued outbound deliveries coalesced into a single TCP flush + `NS_SESSION` batch.
 pub(in crate::session) const MAX_OUTBOUND_DELIVERY_BATCH: usize = 16;
 
-/// Minimum payload size eligible for `InflightPayloadStorage::StreamRef` (17 B on disk vs.
+/// Minimum payload size eligible for `InflightPayloadStorage::RecordRef` (17 B on disk vs.
 /// `5 + len` inline). Tiny payloads stay inline; anything larger avoids duplicating bytes
 /// already durable in LakeStream into `NS_SESSION`.
-pub(super) const INFLIGHT_STREAM_REF_MIN_BYTES: usize = 256;
+pub(super) const INFLIGHT_RECORD_REF_MIN_BYTES: usize = 256;
 
 /// Build a durable LakeStream payload reference for **QoS 1** deliveries carrying a
-/// `stream_origin` and exceeding `INFLIGHT_STREAM_REF_MIN_BYTES`.
+/// `stream_origin` and exceeding `INFLIGHT_RECORD_REF_MIN_BYTES`.
 ///
-/// QoS 2 deliveries MUST NOT use `StreamRef` (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`): once
+/// QoS 2 deliveries MUST NOT use `RecordRef` (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`): once
 /// `PUBLISH(QoS 2, pid=P)` is transmitted, the server must be able to complete the 4-way
 /// handshake even if LakeStream log retention trims the backing stream before reconnect.
 /// QoS 1 receivers retain no Packet ID state after `PUBACK` (`[MQTT-4.3.2-5]`), so a
 /// retention-trimmed QoS 1 offset can be discarded cleanly on restore.
 #[inline]
-pub(super) fn resolve_inflight_stream_ref(
+pub(super) fn resolve_inflight_record_ref(
     qos: QoS,
     payload_len: usize,
     stream_origin: Option<(StreamId, u64)>,
-) -> Option<InflightStreamRef> {
-    if qos != QoS::AtLeastOnce || payload_len < INFLIGHT_STREAM_REF_MIN_BYTES {
+) -> Option<InflightRecordRef> {
+    if qos != QoS::AtLeastOnce || payload_len < INFLIGHT_RECORD_REF_MIN_BYTES {
         return None;
     }
     let (stream_id, offset) = stream_origin?;
     let payload_len = u32::try_from(payload_len).ok()?;
-    Some(InflightStreamRef {
+    Some(InflightRecordRef {
         stream_id,
         offset,
         payload_len,
@@ -169,7 +169,7 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
             payload: delivery.payload,
         };
         let persisted_chunks = if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
-            let stream_ref = resolve_inflight_stream_ref(
+            let record_ref = resolve_inflight_record_ref(
                 delivery.granted_qos,
                 inf.payload.len(),
                 delivery.stream_origin,
@@ -177,7 +177,7 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
             let write = InflightOutWrite {
                 packet_id: pid,
                 inflight: &inf,
-                stream_ref,
+                record_ref,
                 known_chunks: None,
             };
             match rt
@@ -260,7 +260,7 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
     struct PendingInflight {
         pid: u16,
         inflight: InflightOut,
-        stream_ref: Option<InflightStreamRef>,
+        record_ref: Option<InflightRecordRef>,
         share_meta: Option<(String, String, StreamId, u64)>,
         persist: bool,
     }
@@ -378,9 +378,9 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
                 payload: delivery.payload,
             };
             let persist = state.session_expiry_secs > 0 || is_shared;
-            let stream_ref = persist
+            let record_ref = persist
                 .then(|| {
-                    resolve_inflight_stream_ref(
+                    resolve_inflight_record_ref(
                         delivery.granted_qos,
                         inf.payload.len(),
                         delivery.stream_origin,
@@ -396,7 +396,7 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
             pending_inflight.push(PendingInflight {
                 pid,
                 inflight: inf,
-                stream_ref,
+                record_ref,
                 share_meta,
                 persist,
             });
@@ -411,7 +411,7 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
         .map(|p| InflightOutWrite {
             packet_id: p.pid,
             inflight: &p.inflight,
-            stream_ref: p.stream_ref,
+            record_ref: p.record_ref,
             known_chunks: None,
         })
         .collect();

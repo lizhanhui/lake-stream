@@ -213,7 +213,7 @@ async fn large_chunked_outbound_inflight_redelivers_byte_identical_across_broker
     let write = InflightOutWrite {
         packet_id: 77,
         inflight: &inf,
-        stream_ref: None,
+        record_ref: None,
         known_chunks: None,
     };
     assert_eq!(
@@ -664,19 +664,19 @@ async fn transient_qos2_skips_session_kv_for_inbound_and_outbound_pubrec() {
     cluster.stop().await;
 }
 
-/// Verifies P2.1 (StreamRef outbound inflight hydration across broker failover without duplicating
+/// Verifies P2.1 (RecordRef outbound inflight hydration across broker failover without duplicating
 /// large payloads into NS_SESSION) and P2.2 (pipelined persistent QoS 2 PUBLISH + PUBREL +
 /// outbound PUBREC/PUBCOMP batching preserving MQTT §4.6 per-topic ordering).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
+async fn p2_record_ref_failover_and_pipelined_qos2_ordering() {
     let cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
     let b1 = cluster.broker(0);
     let b2 = cluster.broker(1);
 
-    // --- 1. P2.1: StreamRef outbound inflight across Broker 1 -> Broker 2 failover ---
-    let big_topic = "p2/streamref/big";
-    let sub_cid = "p2-streamref-sub";
+    // --- 1. P2.1: RecordRef outbound inflight across Broker 1 -> Broker 2 failover ---
+    let big_topic = "p2/recordref/big";
+    let sub_cid = "p2-recordref-sub";
     let mut sub1 = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
     sub1.send(&connect_v5(sub_cid, true, 3600)).await;
     assert!(matches!(
@@ -709,7 +709,7 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
         .unwrap()
         .unwrap();
 
-    // Publish 64 KiB QoS 1 (uses StreamRef) + 64 KiB QoS 2 (stays inline in NS_SESSION).
+    // Publish 64 KiB QoS 1 (uses RecordRef) + 64 KiB QoS 2 (stays inline in NS_SESSION).
     let q1_payload = Bytes::from(vec![0xA1u8; 64 * 1024]);
     let q2_payload = Bytes::from(vec![0xB2u8; 64 * 1024]);
     let mut pub_cli = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
@@ -785,13 +785,13 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
     assert_eq!(stored.len(), 2);
     let q1_row = stored.iter().find(|r| r.packet_id == q1_pid).unwrap();
     assert!(
-        q1_row.stream_ref.is_some(),
-        "64 KiB QoS 1 must use StreamRef"
+        q1_row.record_ref.is_some(),
+        "64 KiB QoS 1 must use RecordRef"
     );
     assert!(q1_row.inflight.payload.is_empty());
     let q2_row = stored.iter().find(|r| r.packet_id == q2_pid).unwrap();
     assert!(
-        q2_row.stream_ref.is_none(),
+        q2_row.record_ref.is_none(),
         "QoS 2 must stay self-contained in NS_SESSION"
     );
     assert_eq!(q2_row.inflight.payload, q2_payload);

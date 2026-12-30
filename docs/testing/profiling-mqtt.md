@@ -182,7 +182,7 @@ Re-measured on the identical 3-host cluster (`tx.dev`, `tx2.dev`, `tx3.dev`, RF=
 | **B5:** `$share` 6-consumer QoS 1 | `825.9 ops/s` (p50 `0.51 ms`) | **`884.7 ops/s`** (p50 `0.52 ms`, `[100×6]`) | **`+7.1%` ops/s** (P1.2 zero-GET `delete_inflight_out`) |
 | **B6b:** Persistent `SUB`+`UNSUB` churn | `442.8 ops/s` (p50 `2.17 ms`, p99 `4.49 ms`) | **`487.8 ops/s`** (p50 **`1.96 ms`**, p99 **`3.33 ms`**) | **`+10.2%` ops/s**, `-25.8%` p99 |
 | **B6c:** Hot `ClientID` 3-broker takeover | `199.9 ops/s` (p50 `4.36 ms`, p99 `7.84 ms`) | **`227.8 ops/s`** (p50 **`3.88 ms`**, p99 **`6.68 ms`**) | **`+14.0%` ops/s**, `-14.8%` p99 |
-| **B7:** 768 KiB inflight (`tx3->tx1->tx2`) | pub `37.13 ms` / restore `31.31 ms` | pub **`33.61 ms`** / restore `35.40 ms` | **`-9.5%` pub** (17 B `StreamRef` vs 768 KiB KV copy; +4 ms stream read on restore) |
+| **B7:** 768 KiB inflight (`tx3->tx1->tx2`) | pub `37.13 ms` / restore `31.31 ms` | pub **`33.61 ms`** / restore `35.40 ms` | **`-9.5%` pub** (17 B `RecordRef` vs 768 KiB KV copy; +4 ms stream read on restore) |
 | **Prometheus `session_cas_conflicts_total`** (`tx1/tx2/tx3`) | `14 / 12 / 10` (`36` total) | **`3 / 1 / 7` (`11` total)** | **`3.3×` fewer CAS conflicts** |
 
 ### Focused QoS 2 Optimization Matrix (`examples/mqtt_qos2_bench.rs`, 3 Hosts, RF=3)

@@ -503,7 +503,7 @@ pub async fn replay_stream_for_session(
 }
 
 /// Re-read a single MQTT payload from LakeStream at `(stream_id, target_offset)` when
-/// hydrating a [`crate::store::InflightStreamRef`] during persistent session restore.
+/// hydrating a [`crate::store::InflightRecordRef`] during persistent session restore.
 pub async fn read_payload_at_offset(
     ctx: &BrokerContext,
     stream_id: StreamId,

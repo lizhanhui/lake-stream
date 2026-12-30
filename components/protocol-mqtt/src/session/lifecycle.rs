@@ -210,7 +210,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
         packet_id: pkt_id,
         inflight: mut inf,
         chunk_count,
-        stream_ref,
+        record_ref,
     } in rt
         .store
         .list_inflight_out(&state.client_id, state.generation)
@@ -218,10 +218,10 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
     {
         match inf.step {
             InflightStep::PublishSent => {
-                // `StreamRef` is strictly QoS 1-only (enforced by `InflightOutManifest`), so a
+                // `RecordRef` is strictly QoS 1-only (enforced by `InflightOutManifest`), so a
                 // retention-trimmed offset can be discarded cleanly (`[MQTT-4.3.2-5]`); QoS 2
                 // rows are always self-contained in `NS_SESSION` (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`).
-                if let Some(sr) = stream_ref {
+                if let Some(sr) = record_ref {
                     match read_payload_at_offset(&rt.ctx, sr.stream_id, sr.offset, sr.payload_len)
                         .await
                     {

@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use crate::retained::{MAX_WAL_FRAME_BYTES, RetainedIntent};
 use crate::store::{
-    InflightIn, InflightOut, InflightOutWrite, InflightStep, InflightStreamRef, Qos2DeleteOutcome,
+    InflightIn, InflightOut, InflightOutWrite, InflightRecordRef, InflightStep, Qos2DeleteOutcome,
     Qos2InCommit, Qos2ReserveOutcome, Qos2Stage, Qos2UpdateOutcome, StoredInflightOut,
 };
 
@@ -44,7 +44,7 @@ impl SessionStore {
         for (k, rec) in rows {
             let packet_id = parse_inflight_packet_id(&k.row, generation)?;
             let manifest = InflightOutManifest::decode(rec.value)?;
-            let (payload, chunk_count, stream_ref) = match manifest.storage {
+            let (payload, chunk_count, record_ref) = match manifest.storage {
                 InflightPayloadStorage::Inline(bytes) => (bytes, 0, None),
                 InflightPayloadStorage::Chunked {
                     inflight_nonce,
@@ -76,14 +76,14 @@ impl SessionStore {
                         return Err(err);
                     }
                 },
-                InflightPayloadStorage::StreamRef {
+                InflightPayloadStorage::RecordRef {
                     stream_id,
                     offset,
                     total_payload_len,
                 } => (
                     Bytes::new(),
                     0,
-                    Some(InflightStreamRef {
+                    Some(InflightRecordRef {
                         stream_id,
                         offset,
                         payload_len: total_payload_len,
@@ -104,7 +104,7 @@ impl SessionStore {
                     payload,
                 },
                 chunk_count,
-                stream_ref,
+                record_ref,
             });
         }
         Ok(out)
@@ -165,7 +165,7 @@ impl SessionStore {
         let InflightOutWrite {
             packet_id,
             inflight: rec,
-            stream_ref,
+            record_ref,
             known_chunks,
         } = *write;
         Self::validate_client_id(client_id)?;
@@ -208,7 +208,7 @@ impl SessionStore {
         }
 
         // Stream-reference fast path: avoid duplicating large payloads already durable in LakeStream.
-        if let Some(sr) = stream_ref {
+        if let Some(sr) = record_ref {
             let ref_manifest = InflightOutManifest {
                 step: rec.step,
                 qos: rec.qos,
@@ -218,7 +218,7 @@ impl SessionStore {
                 topic: rec.topic.clone(),
                 metadata: rec.metadata.clone(),
                 sub_ids: rec.sub_ids.clone(),
-                storage: InflightPayloadStorage::StreamRef {
+                storage: InflightPayloadStorage::RecordRef {
                     stream_id: sr.stream_id,
                     offset: sr.offset,
                     total_payload_len: sr.payload_len,
@@ -366,7 +366,7 @@ impl SessionStore {
         };
         let manifest = InflightOutManifest::decode(rec.value)?;
         Ok(match manifest.storage {
-            InflightPayloadStorage::Inline(_) | InflightPayloadStorage::StreamRef { .. } => 0,
+            InflightPayloadStorage::Inline(_) | InflightPayloadStorage::RecordRef { .. } => 0,
             InflightPayloadStorage::Chunked { chunk_count, .. } => chunk_count,
         })
     }

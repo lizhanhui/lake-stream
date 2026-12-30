@@ -134,7 +134,7 @@ pub struct InflightOut {
 /// Durable LakeStream payload reference for large outbound `InflightOut` records so
 /// payloads already durable in LakeStream are not duplicated into `NS_SESSION`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InflightStreamRef {
+pub struct InflightRecordRef {
     pub stream_id: StreamId,
     pub offset: u64,
     pub payload_len: u32,
@@ -146,7 +146,7 @@ pub struct StoredInflightOut {
     pub packet_id: u16,
     pub inflight: InflightOut,
     pub chunk_count: u32,
-    pub stream_ref: Option<InflightStreamRef>,
+    pub record_ref: Option<InflightRecordRef>,
 }
 
 /// Fenced write descriptor for one outbound QoS 1/2 `InflightOut` row.
@@ -154,7 +154,7 @@ pub struct StoredInflightOut {
 pub struct InflightOutWrite<'a> {
     pub packet_id: u16,
     pub inflight: &'a InflightOut,
-    pub stream_ref: Option<InflightStreamRef>,
+    pub record_ref: Option<InflightRecordRef>,
     pub known_chunks: Option<u32>,
 }
 

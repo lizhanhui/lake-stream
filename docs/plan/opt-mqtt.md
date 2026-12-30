@@ -110,7 +110,7 @@ When `state.session_expiry_secs == 0`, session state cannot survive disconnect (
 
 ### P2.1. Stream-reference outbound inflight for QoS 1 payloads
 
-`InflightOut` duplicates the full payload into `NS_SESSION` even when the record is already durable in LakeStream at `(stream_id, offset)`. Replacing **QoS 1** payloads (`>= 256 B`) with a 17-byte `StreamRef` cuts KV WAL write amplification (e.g., `B7` 768 KiB QoS 1), while keeping **QoS 2** self-contained (inline/chunked) in `NS_SESSION`.
+`InflightOut` duplicates the full payload into `NS_SESSION` even when the record is already durable in LakeStream at `(stream_id, offset)`. Replacing **QoS 1** payloads (`>= 256 B`) with a 17-byte `RecordRef` cuts KV WAL write amplification (e.g., `B7` 768 KiB QoS 1), while keeping **QoS 2** self-contained (inline/chunked) in `NS_SESSION`.
 
 ```mermaid
 flowchart TD
@@ -118,15 +118,15 @@ flowchart TD
     qosCheck -->|"QoS 2"| qos2Store["NS_SESSION inline or K-chunked (self-contained)"]
     qos2Store --> pubrec["PUBREC received -> PubrelSent strips payload (~20 B)"]
     qosCheck -->|"QoS 1"| originCheck{"Has stream_origin and len >= 256 B?"}
-    originCheck -->|"Yes"| qos1Ref["NS_SESSION StreamRef (17 B); hydrate from LakeStream on restore"]
+    originCheck -->|"Yes"| qos1Ref["NS_SESSION RecordRef (17 B); hydrate from LakeStream on restore"]
     originCheck -->|"No (small or retained)"| qos1Inline["NS_SESSION inline or K-chunked"]
 ```
 
-Design invariants (enforced in `InflightOutManifest::encode`/`decode` in `session_store/records.rs` and `resolve_inflight_stream_ref` in `session/handlers/outbound.rs`):
-- **QoS 2 stays self-contained in `NS_SESSION`:** Once `PUBLISH(QoS 2, pid=P)` is sent, the client may hold `P` awaiting `PUBREL(P)` (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`). If LakeStream trims `(stream_id, offset)` while offline, the server could not re-publish `P` and would leave the QoS 2 transaction incomplete / leak `P`. Keeping QoS 2 inline/chunked guarantees completion (and `PubrelSent` strips payload/chunks to ~20 B once `PUBREC` arrives). `InflightOutManifest` rejects `StreamRef` whenever `qos != 1`.
-- **QoS 1 `StreamRef` + `trim_offset`:** Per `[MQTT-4.3.2-5]`, a QoS 1 receiver retains no Packet ID state after `PUBACK`, so discarding a retention-trimmed QoS 1 offset (`OFFSET_OUT_OF_RANGE`) on restore loses only the trimmed message without leaking client protocol state.
+Design invariants (enforced in `InflightOutManifest::encode`/`decode` in `session_store/records.rs` and `resolve_inflight_record_ref` in `session/handlers/outbound.rs`):
+- **QoS 2 stays self-contained in `NS_SESSION`:** Once `PUBLISH(QoS 2, pid=P)` is sent, the client may hold `P` awaiting `PUBREL(P)` (`[MQTT-4.3.3-7]`, `[MQTT-4.4.0-1]`). If LakeStream trims `(stream_id, offset)` while offline, the server could not re-publish `P` and would leave the QoS 2 transaction incomplete / leak `P`. Keeping QoS 2 inline/chunked guarantees completion (and `PubrelSent` strips payload/chunks to ~20 B once `PUBREC` arrives). `InflightOutManifest` rejects `RecordRef` whenever `qos != 1`.
+- **QoS 1 `RecordRef` + `trim_offset`:** Per `[MQTT-4.3.2-5]`, a QoS 1 receiver retains no Packet ID state after `PUBACK`, so discarding a retention-trimmed QoS 1 offset (`OFFSET_OUT_OF_RANGE`) on restore loses only the trimmed message without leaking client protocol state.
 - **Non-stream sources:** Retained deliveries (`stream_origin: None`) remain inline/chunked.
-- **Metadata & shared cursors:** Keep `topic`, `sub_ids`, and `retain` in the manifest (Kafka-produced records lack `TOPIC_HEADER_KEY`), and keep `StreamRef`'s `(stream_id, offset)` separate from `InflightOut.stream_id` (non-shared cursor tracking).
+- **Metadata & shared cursors:** Keep `topic`, `sub_ids`, and `retain` in the manifest (Kafka-produced records lack `TOPIC_HEADER_KEY`), and keep `RecordRef`'s `(stream_id, offset)` separate from `InflightOut.stream_id` (non-shared cursor tracking).
 
 ### P2.2. Intra-connection packet batching / pipelining
 

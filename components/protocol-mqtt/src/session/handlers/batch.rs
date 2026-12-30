@@ -738,7 +738,7 @@ async fn try_handle_outbound_pubrec_batch<W: AsyncWrite + Unpin>(
             Some(InflightOutWrite {
                 packet_id: pid,
                 inflight: &entry.inflight,
-                stream_ref: None,
+                record_ref: None,
                 known_chunks: entry.persisted_chunks,
             })
         })

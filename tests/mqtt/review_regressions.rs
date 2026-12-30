@@ -1121,7 +1121,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     let stale_write = protocol_mqtt::store::InflightOutWrite {
         packet_id: 1,
         inflight: &stale_inf,
-        stream_ref: None,
+        record_ref: None,
         known_chunks: None,
     };
     assert!(

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::retained::RetainedIntent;
 use crate::store::{
-    DurableSub, InflightIn, InflightOut, InflightOutWrite, InflightStep, InflightStreamRef,
+    DurableSub, InflightIn, InflightOut, InflightOutWrite, InflightRecordRef, InflightStep,
     Qos2BatchOutcome, Qos2DeleteOutcome, Qos2InBatch, Qos2InCommit, Qos2ReserveOutcome, Qos2Stage,
     Qos2UpdateOutcome, SubscribeBatch,
 };
@@ -385,7 +385,7 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
     let write_big = InflightOutWrite {
         packet_id: 11,
         inflight: &inflight,
-        stream_ref: None,
+        record_ref: None,
         known_chunks: None,
     };
     let (ok, chunks) = store
@@ -399,7 +399,7 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
     assert_eq!(listed[0].packet_id, 11);
     assert_eq!(listed[0].inflight.payload, big_payload);
     assert_eq!(listed[0].chunk_count, 5);
-    assert!(listed[0].stream_ref.is_none());
+    assert!(listed[0].record_ref.is_none());
 
     // PubrelSent compacts I and deletes all 5 K chunks without a KV GET probe.
     let mut pubrel = inflight.clone();
@@ -407,7 +407,7 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
     let write_pubrel = InflightOutWrite {
         packet_id: 11,
         inflight: &pubrel,
-        stream_ref: None,
+        record_ref: None,
         known_chunks: Some(listed[0].chunk_count),
     };
     let (ok, new_chunks) = store
@@ -439,7 +439,7 @@ async fn chunked_inflight_monotonic_cursors_qos2_and_generation_purge_e2e() {
     let write_inline = InflightOutWrite {
         packet_id: 12,
         inflight: &inline_inf,
-        stream_ref: None,
+        record_ref: None,
         known_chunks: None,
     };
     let (ok, inline_chunks) = store
@@ -733,7 +733,7 @@ async fn qos2_revision_cached_updates_and_stale_rev_fallback_preserve_invariants
 }
 
 #[tokio::test]
-async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip() {
+async fn record_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip() {
     let store = mem_store().await;
     let client_id = "p2-batch-cli";
     let gen1 = Uuid::new_v4();
@@ -875,8 +875,8 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
         .collect();
     assert_eq!(active_q2, vec![4, 5]);
 
-    // 2. Batched outbound inflight with QoS 1 StreamRef + inline + reject QoS 2 StreamRef.
-    let big_ref = InflightStreamRef {
+    // 2. Batched outbound inflight with QoS 1 RecordRef + inline + reject QoS 2 RecordRef.
+    let big_ref = InflightRecordRef {
         stream_id: StreamId(77),
         offset: 500,
         payload_len: 768 * 1024,
@@ -887,7 +887,7 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
         retain: false,
         stream_id: Some(StreamId(77)),
         offset: 500,
-        topic: "qos2/must/not/streamref".into(),
+        topic: "qos2/must/not/recordref".into(),
         metadata: MqttRecordMetadata {
             qos: 2,
             ..Default::default()
@@ -898,7 +898,7 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
     let bad_write = InflightOutWrite {
         packet_id: 20,
         inflight: &qos2_bad_ref,
-        stream_ref: Some(big_ref),
+        record_ref: Some(big_ref),
         known_chunks: None,
     };
     assert!(
@@ -906,14 +906,14 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
             .upsert_inflight_out(client_id, gen1, lease_rev, &bad_write)
             .await
             .is_err(),
-        "QoS 2 InflightOut must reject StreamRef storage"
+        "QoS 2 InflightOut must reject RecordRef storage"
     );
 
     let inf_ref = InflightOut {
         step: InflightStep::PublishSent,
         qos: 1,
         retain: false,
-        stream_id: None, // Simulates shared sub where cursor tracking is separate from stream_ref.
+        stream_id: None, // Simulates shared sub where cursor tracking is separate from record_ref.
         offset: 500,
         topic: "big/stream/ref".into(),
         metadata: MqttRecordMetadata {
@@ -942,13 +942,13 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
         InflightOutWrite {
             packet_id: 21,
             inflight: &inf_ref,
-            stream_ref: Some(big_ref),
+            record_ref: Some(big_ref),
             known_chunks: None,
         },
         InflightOutWrite {
             packet_id: 22,
             inflight: &inf_inline,
-            stream_ref: None,
+            record_ref: None,
             known_chunks: None,
         },
     ];
@@ -962,12 +962,12 @@ async fn stream_ref_inflight_and_batched_qos2_and_outbound_mutations_roundtrip()
     let listed = store.list_inflight_out(client_id, gen1).await.unwrap();
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].packet_id, 21);
-    assert_eq!(listed[0].stream_ref, Some(big_ref));
+    assert_eq!(listed[0].record_ref, Some(big_ref));
     assert!(listed[0].inflight.payload.is_empty());
     assert_eq!(listed[0].inflight.topic, "big/stream/ref");
     assert_eq!(listed[0].inflight.sub_ids, vec![7]);
     assert_eq!(listed[1].packet_id, 22);
-    assert!(listed[1].stream_ref.is_none());
+    assert!(listed[1].record_ref.is_none());
     assert_eq!(listed[1].inflight.payload.as_ref(), b"tiny");
 
     assert!(

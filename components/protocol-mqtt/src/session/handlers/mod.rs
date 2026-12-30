@@ -179,7 +179,7 @@ async fn handle_pubrec<W: AsyncWrite + Unpin>(
             let write = InflightOutWrite {
                 packet_id: a.packet_id,
                 inflight: &entry.inflight,
-                stream_ref: None,
+                record_ref: None,
                 known_chunks: entry.persisted_chunks,
             };
             match rt
