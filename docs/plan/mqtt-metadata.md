@@ -88,7 +88,7 @@ TableId(mqtt_retained_table_id)
 └── NS_INDEX        = 6   IndexStore (secondary self-healing discovery & wake queues;
                            all keys prefixed by 2-hex-char `index_shard(client_id)` in `"00".."1d"`)
                            shard || b"C" || client_id / b"p"                                (monotonic client ptr)
-                           shard || b"O" || broker_ord:u32 || inc:u64 || client_id / b"s" | b"w"||will_id
+                           shard || b"O" || broker_ord:u32 || inc:u64 || (b's'|b'w') || client_id / b"s" | b"w"||will_id
                            shard || b"E" || expires_at_ms:u64 || client_id / b"e"           (session expiry wake)
                            shard || b"W" || will_id[16] / b"w"                              (primary WillWork)
                            shard || b"T" || state:u8 || next_wake_ms:u64 || will_id[16] / b"i" (Will wake)
@@ -143,9 +143,9 @@ All authority remains in `NS_SESSION = 4` and `NS_WILL = 3`; `NS_INDEX = 6` is a
    - `sync_session_index` CAS-updates `b"C"` when `new_kv_revision > existing.kv_revision`, returns `Ok(false)` **only** when `existing.kv_revision > new_kv_revision`, and treats `existing.kv_revision == new_kv_revision` as idempotent (`Ok(true)` while ensuring the active secondary pointer exists — preventing false `0x88` rejections when an evicted broker's reconciliation projects the new owner's exact `commit_rev` first).
    - `sync_session_index_if_stale` (used on superseded closes in `close_session`) skips the redundant `put(O)` / `put(E)` when `existing.kv_revision == kv_revision`, cutting superseded-close `NS_INDEX` writes during takeover waves while keeping `acquire_connection` and `audit_sessions` strictly idempotent.
    - Moves the active secondary pointer cleanly between `b"O"` (connected owner) and `b"E"` (expiry wake queue) and deletes the superseded pointer.
-2. **Connected owner index (`shard || b"O" || broker_ord:u32_be || inc:u64_be || client_id`):**
+2. **Connected owner index (`shard || b"O" || broker_ord:u32_be || inc:u64_be || (b's'|b'w') || client_id`):**
    - `broker_ord = (broker_id as u32) ^ 0x8000_0000` preserves signed `i32` byte ordering.
-   - `RowKey = b"s"` holds connected `SessionIndexValue`; `RowKey = b"w" || will_id` tracks `Staging` Wills for fast dead-owner reaping.
+   - A 1-byte subtype (`b's'` for connected `SessionIndexValue` with `RowKey = b"s"`, `b'w'` for `Staging` Wills with `RowKey = b"w" || will_id`) keeps session and staging-Will scans completely isolated (**O(matching rows)**, never exhausting a scan budget on ordinary sessions) while still allowing `list_connected_owners` to jump past each `(broker_id, inc)` owner in 1 probe per shard.
    - `list_connected_owners` performs 1-row jump scans per distinct owner inside each shard, unions/deduplicates across all 30 shards, and **fails closed** on any shard error so `gc_incarnation_deaths_except` never deletes death records based on an incomplete owner view.
 3. **Session expiry queue (`shard || b"E" || expires_at_ms:u64_be || client_id / b"e"`):**
    - `list_expired_sessions_in_shard(shard, now_ms, after, limit)` scans `[after, now_ms + 1)` inside one shard in **O(due)**; stale pointers are deleted lazily after verifying `NS_SESSION` `b"s"`.

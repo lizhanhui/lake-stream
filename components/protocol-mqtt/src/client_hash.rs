@@ -128,10 +128,13 @@ pub fn parse_index_shard_prefix(raw: &[u8]) -> Option<(u8, &[u8])> {
 ///
 /// Returns `(PartitionSpec, host_slot)` pairs in strictly ascending key order:
 /// - For `num_hosts == 1`: 1 range covering `(-inf .. +inf)` on host `0`.
-/// - For `num_hosts >= 2`: 1 cold `NS_NORMAL..NS_SESSION` range, `num_hosts` `NS_SESSION` ranges
-///   (1 per host), 1 cold `NS_SHARE_CURSOR` range, and `min(num_hosts, INDEX_SHARD_COUNT)`
-///   `NS_INDEX` ranges (1 per host), so every PS host receives exactly 1 `NS_SESSION` range and
-///   1 `NS_INDEX` range with 0% hot-range skew on 3- and 5-host clusters.
+/// - For `num_hosts >= 2`: 1 cold `NS_NORMAL..NS_SESSION` range (grouping `NS_NORMAL`,
+///   `NS_SYSTEM`, and `NS_WILL`—`NS_WILL` keys are already bucket-prefixed `"00".."ff"` so
+///   `NS_WILL` can be split into dedicated ranges later with zero key migration), `num_hosts`
+///   `NS_SESSION` ranges (1 per host), 1 cold `NS_SHARE_CURSOR` range, and
+///   `min(num_hosts, INDEX_SHARD_COUNT)` `NS_INDEX` ranges (1 per host), so every PS host
+///   receives exactly 1 `NS_SESSION` range and 1 `NS_INDEX` range with 0% hot-range skew on
+///   3- and 5-host clusters.
 pub fn build_mqtt_bootstrap_ranges(
     num_hosts: usize,
     table: TableId,

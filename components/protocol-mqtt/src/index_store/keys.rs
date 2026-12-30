@@ -57,6 +57,9 @@ pub(super) fn client_ptr_key(table: TableId, client_id: &str) -> Key {
     Key::new(table, NS_INDEX, pk.freeze(), Bytes::from_static(b"p"))
 }
 
+pub(super) const OWNER_KIND_SESSION: u8 = b's';
+pub(super) const OWNER_KIND_STAGING_WILL: u8 = b'w';
+
 pub(super) fn owner_session_key(
     table: TableId,
     broker_id: i32,
@@ -64,11 +67,12 @@ pub(super) fn owner_session_key(
     client_id: &str,
 ) -> Key {
     let prefix = client_index_shard_prefix(client_id);
-    let mut pk = BytesMut::with_capacity(SHARD_PREFIX_LEN + 13 + client_id.len());
+    let mut pk = BytesMut::with_capacity(SHARD_PREFIX_LEN + 14 + client_id.len());
     pk.put_slice(&prefix);
     pk.put_u8(TAG_OWNER);
     pk.put_u32(encode_i32_ordered(broker_id));
     pk.put_u64(incarnation_id);
+    pk.put_u8(OWNER_KIND_SESSION);
     pk.put_slice(client_id.as_bytes());
     Key::new(table, NS_INDEX, pk.freeze(), Bytes::from_static(b"s"))
 }
@@ -81,16 +85,28 @@ pub(super) fn owner_staging_will_key(
     will_id: Uuid,
 ) -> Key {
     let prefix = client_index_shard_prefix(client_id);
-    let mut pk = BytesMut::with_capacity(SHARD_PREFIX_LEN + 13 + client_id.len());
+    let mut pk = BytesMut::with_capacity(SHARD_PREFIX_LEN + 14 + client_id.len());
     pk.put_slice(&prefix);
     pk.put_u8(TAG_OWNER);
     pk.put_u32(encode_i32_ordered(broker_id));
     pk.put_u64(incarnation_id);
+    pk.put_u8(OWNER_KIND_STAGING_WILL);
     pk.put_slice(client_id.as_bytes());
     let mut row = BytesMut::with_capacity(17);
     row.put_u8(b'w');
     row.put_slice(will_id.as_bytes());
     Key::new(table, NS_INDEX, pk.freeze(), row.freeze())
+}
+
+pub(super) fn owner_kind_end(shard: u8, broker_id: i32, incarnation_id: u64, kind: u8) -> Bytes {
+    let prefix = index_shard_prefix(shard);
+    let mut buf = BytesMut::with_capacity(SHARD_PREFIX_LEN + 14);
+    buf.put_slice(&prefix);
+    buf.put_u8(TAG_OWNER);
+    buf.put_u32(encode_i32_ordered(broker_id));
+    buf.put_u64(incarnation_id);
+    buf.put_u8(kind + 1);
+    buf.freeze()
 }
 
 pub(super) fn expiry_key(table: TableId, expires_at_ms: u64, client_id: &str) -> Key {

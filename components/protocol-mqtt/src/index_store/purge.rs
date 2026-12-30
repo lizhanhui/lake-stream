@@ -158,9 +158,12 @@ impl IndexStore {
             })
             .await?;
         let mut merged: Vec<PurgeWork> = per_shard.into_iter().flat_map(|(_, rows)| rows).collect();
+        // Match `purge_wake_key` ordering (`next_wake_ms || cid_len:u16 || client_id || gen`)
+        // so cross-shard `after` pagination never skips entries with shorter ClientIDs.
         merged.sort_by(|a, b| {
             a.next_wake_ms
                 .cmp(&b.next_wake_ms)
+                .then_with(|| a.client_id.len().cmp(&b.client_id.len()))
                 .then_with(|| a.client_id.cmp(&b.client_id))
                 .then_with(|| a.generation.cmp(&b.generation))
         });

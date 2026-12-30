@@ -130,6 +130,18 @@ impl MqttStateStore {
             .await
     }
 
+    pub async fn list_staging_wills_by_owner_in_shard(
+        &self,
+        shard: u8,
+        broker_id: i32,
+        incarnation_id: u64,
+        limit: u32,
+    ) -> Result<Vec<WillWork>, BrokerError> {
+        self.index_store()
+            .list_staging_wills_by_owner_in_shard(shard, broker_id, incarnation_id, limit)
+            .await
+    }
+
     pub async fn list_staging_wills_by_owner(
         &self,
         broker_id: i32,

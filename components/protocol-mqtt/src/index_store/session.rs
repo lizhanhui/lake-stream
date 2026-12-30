@@ -16,8 +16,8 @@ use super::codecs::{
     ClientIndexPointer, SessionIndexValue, decode_i32_ordered, decode_will_work, encode_i32_ordered,
 };
 use super::keys::{
-    client_ptr_key, expiry_key, next_owner_prefix, owner_session_key, shard_tag_end,
-    shard_tag_start, will_primary_key_for_shard,
+    OWNER_KIND_SESSION, OWNER_KIND_STAGING_WILL, client_ptr_key, expiry_key, next_owner_prefix,
+    owner_kind_end, owner_session_key, shard_tag_end, shard_tag_start, will_primary_key_for_shard,
 };
 use super::{IndexStore, MAX_CAS_RETRIES, TAG_EXPIRY, TAG_OWNER};
 
@@ -379,31 +379,34 @@ impl IndexStore {
     ) -> Result<Vec<(String, SessionLease)>, BrokerError> {
         let kv = self.client()?;
         let prefix = index_shard_prefix(shard);
-        let mut start = BytesMut::with_capacity(SHARD_PREFIX_LEN + 14 + after.map_or(0, str::len));
+        let mut start = BytesMut::with_capacity(SHARD_PREFIX_LEN + 15 + after.map_or(0, str::len));
         start.put_slice(&prefix);
         start.put_u8(TAG_OWNER);
         start.put_u32(encode_i32_ordered(broker_id));
         start.put_u64(incarnation_id);
+        start.put_u8(OWNER_KIND_SESSION);
         if let Some(cid) = after {
             start.put_slice(cid.as_bytes());
             start.put_u8(0);
         }
-        let end = next_owner_prefix(shard, broker_id, incarnation_id);
+        let end = owner_kind_end(shard, broker_id, incarnation_id, OWNER_KIND_SESSION);
         let rows = self
-            .scan_range_bounded(kv, start.freeze(), end, (limit as usize).saturating_mul(2))
+            .scan_range_bounded(kv, start.freeze(), end, limit as usize)
             .await?;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(rows.len());
         for (key, rec) in rows {
-            if out.len() >= limit as usize {
-                break;
-            }
             let Some((k_shard, body)) = parse_index_shard_prefix(&key.partition.key) else {
                 continue;
             };
-            if k_shard != shard || key.row.as_ref() != b"s" || body.len() <= 13 {
+            if k_shard != shard
+                || key.row.as_ref() != b"s"
+                || body.len() <= 14
+                || body[0] != TAG_OWNER
+                || body[13] != OWNER_KIND_SESSION
+            {
                 continue;
             }
-            let Ok(client_id) = std::str::from_utf8(&body[13..]) else {
+            let Ok(client_id) = std::str::from_utf8(&body[14..]) else {
                 continue;
             };
             if let Ok(val) = SessionIndexValue::decode(rec.value) {
@@ -444,7 +447,11 @@ impl IndexStore {
         Ok(merged)
     }
 
-    async fn list_staging_wills_by_owner_in_shard(
+    /// Scan `Staging` Wills owned by `(broker_id, incarnation_id)` inside one `NS_INDEX` shard.
+    ///
+    /// Isolated under `OWNER_KIND_STAGING_WILL` (`b'w'`) so ordinary connected session rows
+    /// (`b's'`) can never exhaust the scan budget.
+    pub async fn list_staging_wills_by_owner_in_shard(
         &self,
         shard: u8,
         broker_id: i32,
@@ -453,21 +460,19 @@ impl IndexStore {
     ) -> Result<Vec<WillWork>, BrokerError> {
         let kv = self.client()?;
         let prefix = index_shard_prefix(shard);
-        let mut start = BytesMut::with_capacity(SHARD_PREFIX_LEN + 13);
+        let mut start = BytesMut::with_capacity(SHARD_PREFIX_LEN + 14);
         start.put_slice(&prefix);
         start.put_u8(TAG_OWNER);
         start.put_u32(encode_i32_ordered(broker_id));
         start.put_u64(incarnation_id);
-        let end = next_owner_prefix(shard, broker_id, incarnation_id);
+        start.put_u8(OWNER_KIND_STAGING_WILL);
+        let end = owner_kind_end(shard, broker_id, incarnation_id, OWNER_KIND_STAGING_WILL);
         let rows = self
-            .scan_range_bounded(kv, start.freeze(), end, (limit as usize).saturating_mul(2))
+            .scan_range_bounded(kv, start.freeze(), end, limit as usize)
             .await?;
-        let mut ids = Vec::new();
+        let mut ids = Vec::with_capacity(rows.len());
         let mut stale_keys = Vec::new();
         for (key, _) in rows {
-            if ids.len() >= limit as usize {
-                break;
-            }
             if key.row.len() == 17
                 && key.row[0] == b'w'
                 && let Ok(will_id) = Uuid::from_slice(&key.row[1..17])
@@ -513,6 +518,8 @@ impl IndexStore {
             })
             .await?;
         let mut out: Vec<WillWork> = per_shard.into_iter().flat_map(|(_, rows)| rows).collect();
+        // Order oldest-first globally so early shards never starve staging Wills on later shards.
+        out.sort_by_key(|w| (w.created_at_ms, w.will_id));
         out.truncate(limit as usize);
         Ok(out)
     }
