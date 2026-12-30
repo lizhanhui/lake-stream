@@ -326,7 +326,7 @@ Convenience cross-shard wrappers (`list_expired_sessions`, `list_will_work`, `li
 4. **Known tradeoffs & runtime tuning knobs:**
    - **`list_connected_owners` RPC fan-out:** Scans 30 shards × `N` owners every 1 s on the controller and 2 s on fallbacks (10 s in `sample_backlog`). Monitor `lake_broker_kv_scan_pages_total` and widen owner cadence if needed.
    - **Hash/shard-count stability:** Changing `hash_client_id` or `INDEX_SHARD_COUNT = 30` is a breaking KV format change; guarded by golden vectors in `client_hash.rs`.
-   - **Key knobs for B8–B11 tuning:** `SHARD_SCAN_CONCURRENCY` (`6`), `DEFAULT_CLOSE_CONCURRENCY` (`128`), `RETRY_CLOSE_WORKERS` (`32`), `Router::run` `Overloaded` backoff (`5..=100 ms`, max `12` retries within `deadline`), and `HostConfig::concurrency` (`2048` vs. `4096` hard ceiling).
+   - **Key knobs for B8–B11 tuning:** `SHARD_SCAN_CONCURRENCY` (`4`), `TIMER_SHARDS_PER_TICK` (`5`), `TIMER_SCAN_CONCURRENCY` (`2`), `DEFAULT_CLOSE_CONCURRENCY` (`128`), `RETRY_CLOSE_WORKERS` (`32`), `Router::run` `Overloaded` backoff (`5..=100 ms`, max `12` retries within `deadline`), and `HostConfig::concurrency` (`2048` vs. `4096` hard ceiling).
    - **B11 qualification targets:** `10,000 / 10,000` cross-broker reconnects, `0` `CONNACK 0x88`, `sql_index_sync_errors_total = 0`, balanced write/CPU load across `en1..en5`, while maintaining B8 100k ramp, B9b (~80k+ QoS 1 ops/s), B10a/B10b (~580–600k deliveries/s), and `emqtt-bench` 200k live connections.
 
 ---
