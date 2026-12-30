@@ -56,16 +56,26 @@ impl WillCoordinator {
         for &(broker, incarnation) in &owners {
             page.after = Some((broker, incarnation));
             if !members.contains(&(broker, incarnation)) {
-                page.sessions = self
+                let res = self
                     .recover_owner_page(broker, incarnation, None, "membership scan")
-                    .await?;
-                if page.sessions.is_none()
-                    && owners.len() < PAGE as usize
-                    && page.after.as_ref() == owners.last()
-                {
-                    page.after = None;
+                    .await;
+                let at_end_of_short_list =
+                    owners.len() < PAGE as usize && page.after.as_ref() == owners.last();
+                match res {
+                    Ok(next) => {
+                        page.sessions = next;
+                        if page.sessions.is_none() && at_end_of_short_list {
+                            page.after = None;
+                        }
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        if at_end_of_short_list {
+                            page.after = None;
+                        }
+                        return Err(e);
+                    }
                 }
-                return Ok(());
             }
         }
         if owners.len() < PAGE as usize {
@@ -105,6 +115,7 @@ impl WillCoordinator {
         let (start_shard, mut shard_cursor) = cursor.unwrap_or((0, None));
         let mut processed = 0u32;
         let mut next_cursor: Option<(u8, Option<String>)> = None;
+        let mut last_shard_err: Option<BrokerError> = None;
 
         for shard in start_shard..INDEX_SHARD_COUNT {
             if processed >= PAGE {
@@ -112,7 +123,8 @@ impl WillCoordinator {
                 break;
             }
             let rem = PAGE - processed;
-            let rows = match self
+            let mut shard_finished_sessions = false;
+            match self
                 .store
                 .list_connected_sessions_by_broker_in_shard(
                     shard,
@@ -123,103 +135,128 @@ impl WillCoordinator {
                 )
                 .await
             {
-                Ok(r) => r,
+                Ok(rows) => {
+                    shard_cursor = None;
+                    let fetched = rows.len() as u32;
+                    for (client, lease) in &rows {
+                        match self
+                            .store
+                            .recover_orphaned_session(client, lease, closed_at)
+                            .await
+                        {
+                            Ok(Some(outcome)) => {
+                                if outcome.ready_will_id.is_some() {
+                                    self.background.ready.notify_one();
+                                }
+                                self.background.purge.notify_one();
+                                self.ctx
+                                    .metrics
+                                    .mqtt_will_orphan_recoveries_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                info!(
+                                    "recovered MQTT session of dead owner {broker}/{incarnation} via {source}, ready Will: {:?}",
+                                    outcome.ready_will_id
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                warn!(
+                                    "MQTT owner {broker}/{incarnation} close failed; will rescan: {e}"
+                                );
+                            }
+                        }
+                    }
+                    processed = processed.saturating_add(fetched);
+                    if fetched == rem {
+                        next_cursor = Some((shard, rows.last().map(|(id, _)| id.clone())));
+                        break;
+                    }
+                    shard_finished_sessions = true;
+                }
                 Err(e) => {
                     warn!(
-                        "MQTT owner {broker}/{incarnation} shard {shard:02x} scan failed; continuing: {e}"
+                        "MQTT owner {broker}/{incarnation} shard {shard:02x} session scan failed; continuing healthy shards: {e}"
                     );
                     shard_cursor = None;
-                    continue;
-                }
-            };
-            shard_cursor = None;
-            let fetched = rows.len() as u32;
-            for (client, lease) in &rows {
-                match self
-                    .store
-                    .recover_orphaned_session(client, lease, closed_at)
-                    .await
-                {
-                    Ok(Some(outcome)) => {
-                        if outcome.ready_will_id.is_some() {
-                            self.background.ready.notify_one();
-                        }
-                        self.background.purge.notify_one();
-                        self.ctx
-                            .metrics
-                            .mqtt_will_orphan_recoveries_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        info!(
-                            "recovered MQTT session of dead owner {broker}/{incarnation} via {source}, ready Will: {:?}",
-                            outcome.ready_will_id
-                        );
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        warn!("MQTT owner {broker}/{incarnation} close failed; will rescan: {e}")
-                    }
+                    last_shard_err = Some(e);
                 }
             }
-            processed = processed.saturating_add(fetched);
-            if fetched == rem {
-                next_cursor = Some((shard, rows.last().map(|(id, _)| id.clone())));
-                break;
+
+            // Sweep `Staging` Wills for this same shard (isolated under `OWNER_KIND_STAGING_WILL`)
+            // so a broker that crashed between `NS_SESSION` commit and `NS_INDEX` sync recovers
+            // immediately without 30-shard fan-out or shard-0 starvation.
+            if shard_finished_sessions {
+                let staging_rem = PAGE.saturating_sub(processed).max(1);
+                match self
+                    .store
+                    .list_staging_wills_by_owner_in_shard(shard, broker, incarnation, staging_rem)
+                    .await
+                {
+                    Ok(staging) if !staging.is_empty() => {
+                        let now = self.store.will_now_ms().await?;
+                        let count = staging.len() as u32;
+                        for work in staging {
+                            if let Some(live_lease) =
+                                self.store.load_session(&work.client_id).await?
+                                && live_lease.connected
+                                && live_lease.broker_id == broker
+                                && live_lease.incarnation_id == incarnation
+                            {
+                                match self
+                                    .store
+                                    .recover_orphaned_session(
+                                        &work.client_id,
+                                        &live_lease,
+                                        closed_at,
+                                    )
+                                    .await
+                                {
+                                    Ok(Some(outcome)) => {
+                                        if outcome.ready_will_id.is_some() {
+                                            self.background.ready.notify_one();
+                                        }
+                                        self.background.purge.notify_one();
+                                        self.ctx
+                                            .metrics
+                                            .mqtt_will_orphan_recoveries_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => warn!(
+                                        "dead-owner Staging orphan recovery failed for '{}': {e}",
+                                        work.client_id
+                                    ),
+                                }
+                            } else {
+                                // Dead broker never committed KV activation; fence Aborted immediately!
+                                let _ = self
+                                    .store
+                                    .fence_and_abort_will(&work.client_id, work.will_id, now)
+                                    .await;
+                            }
+                        }
+                        processed = processed.saturating_add(count);
+                        if count == staging_rem {
+                            // More Staging Wills may remain in this shard; resume here next tick.
+                            next_cursor = Some((shard, None));
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        warn!(
+                            "dead-owner Staging Will discovery failed for {broker}/{incarnation} shard {shard:02x}: {e}"
+                        );
+                        last_shard_err = Some(e);
+                    }
+                }
             }
         }
 
-        // Also sweep `Staging` Wills owned by this dead incarnation so a broker that crashed
-        // between `NS_SESSION` `acquire_session_lease` commit and `NS_INDEX` discovery sync
-        // recovers immediately upon confirmed death without waiting 30 s!
-        let staging = match self
-            .store
-            .list_staging_wills_by_owner(broker, incarnation, PAGE)
-            .await
+        if next_cursor.is_none()
+            && let Some(err) = last_shard_err
         {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("dead-owner Staging Will discovery failed for {broker}/{incarnation}: {e}");
-                return Ok(next_cursor);
-            }
-        };
-        let now = if staging.is_empty() {
-            0
-        } else {
-            self.store.will_now_ms().await?
-        };
-        for work in staging {
-            if let Some(live_lease) = self.store.load_session(&work.client_id).await?
-                && live_lease.connected
-                && live_lease.broker_id == broker
-                && live_lease.incarnation_id == incarnation
-            {
-                match self
-                    .store
-                    .recover_orphaned_session(&work.client_id, &live_lease, closed_at)
-                    .await
-                {
-                    Ok(Some(outcome)) => {
-                        if outcome.ready_will_id.is_some() {
-                            self.background.ready.notify_one();
-                        }
-                        self.background.purge.notify_one();
-                        self.ctx
-                            .metrics
-                            .mqtt_will_orphan_recoveries_total
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    Ok(None) => {}
-                    Err(e) => warn!(
-                        "dead-owner Staging orphan recovery failed for '{}': {e}",
-                        work.client_id
-                    ),
-                }
-            } else {
-                // Dead broker never committed KV activation; fence Aborted immediately!
-                let _ = self
-                    .store
-                    .fence_and_abort_will(&work.client_id, work.will_id, now)
-                    .await;
-            }
+            return Err(err);
         }
         Ok(next_cursor)
     }

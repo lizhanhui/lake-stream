@@ -10,7 +10,7 @@
 //! All entries are lightweight, revision-fenced, self-healing pointers over `NS_SESSION`,
 //! prefixed with a 2-byte lowercase hex `index_shard(client_id)` (`"00".."1d"`):
 //! - `shard || b"C" || client_id` / `b"p"`: per-ClientID monotonic `kv_revision` index pointer
-//! - `shard || b"O" || broker_ord:u32_be || inc:u64_be || client_id` / `b"s"` or `b"w"||will_id`: owner index
+//! - `shard || b"O" || broker_ord:u32_be || inc:u64_be || (b's'|b'w') || client_id` / `b"s"` or `b"w"||will_id`: owner index
 //! - `shard || b"E" || expires_at_ms:u64_be || client_id` / `b"e"`: session expiry queue
 //! - `shard || b"W" || will_id[16]` / `b"w"`: primary `WillWork` record
 //! - `shard || b"T" || state:u8 || next_wake_ms:u64_be || will_id[16]` / `b"i"`: Will wake queue
