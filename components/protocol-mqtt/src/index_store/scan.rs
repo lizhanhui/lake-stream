@@ -12,7 +12,7 @@ use crate::client_hash::INDEX_SHARD_COUNT;
 use super::{IndexStore, MAX_STALE_CURSOR_RESTARTS, NS_INDEX};
 
 /// Maximum concurrent per-shard `Scan::Range` RPCs issued by one fan-out helper.
-pub const SHARD_SCAN_CONCURRENCY: usize = 6;
+pub const SHARD_SCAN_CONCURRENCY: usize = 4;
 
 impl IndexStore {
     /// Execute `f(store, shard)` across all `0..INDEX_SHARD_COUNT` shards with bounded concurrency.
@@ -33,6 +33,9 @@ impl IndexStore {
                 match set.join_next().await {
                     Some(Ok((s, Ok(val)))) => results.push((s, val)),
                     Some(Ok((_, Err(e)))) => return Err(e),
+                    Some(Err(e)) if e.is_cancelled() => {
+                        return Err(broker_kv::UnavailableSnafu.build().into());
+                    }
                     Some(Err(e)) => {
                         return InternalSnafu {
                             message: format!("NS_INDEX shard scan task panicked: {e}"),
@@ -50,6 +53,9 @@ impl IndexStore {
             match joined {
                 Ok((s, Ok(val))) => results.push((s, val)),
                 Ok((_, Err(e))) => return Err(e),
+                Err(e) if e.is_cancelled() => {
+                    return Err(broker_kv::UnavailableSnafu.build().into());
+                }
                 Err(e) => {
                     return InternalSnafu {
                         message: format!("NS_INDEX shard scan task panicked: {e}"),

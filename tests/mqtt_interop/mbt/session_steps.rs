@@ -279,6 +279,15 @@ impl MbtHarness {
                     ..Default::default()
                 }))
                 .await;
+            // Wait for server-side TCP EOF, which `serve_mqtt_stream` emits only after
+            // `cleanup_disconnect` (and any inline Will dispatch) completes.
+            let eof_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let rem = eof_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() || live.wire.recv(rem).await.is_none() {
+                    break;
+                }
+            }
         }
         let now = self.started.elapsed().as_millis() as u64;
         let mut closed = ClosedSession::new(
@@ -295,13 +304,47 @@ impl MbtHarness {
             self.slots[idx].session.as_mut().unwrap().closed = Some(closed);
         }
 
-        // Wait briefly for broker disconnect teardown / Will publication.
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Wait until disconnect teardown commits (and any released Ready Will finishes publishing)
+        // so slow CI runners cannot leak a Will into a subsequent step's newly added subscription.
+        self.wait_disconnect_settled(&cid, code.is_none(), released.is_some())
+            .await;
         self.verify_will(&cid, released).await;
+    }
+
+    async fn wait_disconnect_settled(&self, cid: &str, abrupt: bool, expect_will_fired: bool) {
+        let Some(store) = self.stores.first() else {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let disconnected = !abrupt
+                || store
+                    .load_session(cid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_none_or(|l| !l.connected);
+            let wills_done = !expect_will_fired
+                || store
+                    .index_store()
+                    .sample_will_backlog(0)
+                    .await
+                    .is_ok_and(|(counts, _)| {
+                        counts[protocol_mqtt::will::WorkState::Ready as usize] == 0
+                    });
+            if disconnected && wills_done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     async fn verify_will(&mut self, cid: &str, released: Option<ModelWill>) {
         if let Some(w) = released {
+            // Ensure any async takeover Will dispatch has reached `Done -> Cleanup` even when
+            // no live subscriber matches `w.topic` yet.
+            self.wait_disconnect_settled(cid, false, true).await;
             self.verify_publish_fanout(
                 ExpectedPublish {
                     publisher_id: cid,
@@ -450,8 +493,11 @@ impl MbtHarness {
                 "NegativeProbe({probe_cid}, kind={kind}) expected DISCONNECT({expected_rc:#x}), got {other:?}"
             )),
         }
+        // Wait for server TCP EOF (emitted after `cleanup_disconnect` + inline Will dispatch),
+        // then confirm any `Ready` Will (including cross-broker sweeper claims) has finished.
+        let _ = wire.recv(Duration::from_secs(5)).await;
         drop(wire);
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.wait_disconnect_settled(&probe_cid, false, true).await;
 
         // Server-initiated error disconnect MUST fire the Will message!
         self.verify_publish_fanout(

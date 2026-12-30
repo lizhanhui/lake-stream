@@ -11,7 +11,10 @@ use crate::store::SessionLease;
 use crate::will::PurgeWork;
 
 use super::super::WillCoordinator;
-use super::{Cadence, PAGE, Schedule, WORKERS_PER_STATE, join_worker, retry_delay_ms};
+use super::{
+    Cadence, PAGE, Schedule, TIMER_SCAN_CONCURRENCY, TIMER_SHARDS_PER_TICK, WORKERS_PER_STATE,
+    join_worker, retry_delay_ms,
+};
 
 #[derive(Default, Clone)]
 struct ExpiryShardPage {
@@ -23,7 +26,7 @@ impl WillCoordinator {
     pub(super) async fn expire_sessions(self: Arc<Self>) {
         let mut schedule = Schedule::new(Cadence::WORK);
         let mut pages = vec![ExpiryShardPage::default(); INDEX_SHARD_COUNT as usize];
-        let mut next_shard: u8 = 0;
+        let mut next_shard: u8 = 11 % INDEX_SHARD_COUNT;
         loop {
             schedule.wait(&self).await;
             let now = match self.store.will_now_ms().await {
@@ -35,13 +38,14 @@ impl WillCoordinator {
             };
 
             let total_shards = INDEX_SHARD_COUNT as usize;
+            let budget = TIMER_SHARDS_PER_TICK.min(total_shards);
             let start = (next_shard as usize) % total_shards;
             let mut visited = 0usize;
             let mut sessions: Vec<(String, SessionLease)> = Vec::new();
 
-            while visited < total_shards && sessions.len() < PAGE as usize {
+            while visited < budget && sessions.len() < PAGE as usize {
                 let remaining = (PAGE as usize) - sessions.len();
-                let wave_len = (total_shards - visited).min(SHARD_SCAN_CONCURRENCY);
+                let wave_len = (budget - visited).min(TIMER_SCAN_CONCURRENCY);
                 let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
 
                 let mut wave_set = JoinSet::new();
@@ -68,6 +72,7 @@ impl WillCoordinator {
                 }
                 visited += wave_len;
 
+                let mut wave_unavailable = 0usize;
                 while let Some(joined) = wave_set.join_next().await {
                     match joined {
                         Ok((shard, limit, Ok(rows))) => {
@@ -81,10 +86,22 @@ impl WillCoordinator {
                             sessions.extend(rows);
                         }
                         Ok((shard, _, Err(e))) => {
+                            if matches!(
+                                e,
+                                BrokerError::Partition {
+                                    source: broker_kv::Error::Unavailable { .. },
+                                    ..
+                                }
+                            ) {
+                                wave_unavailable += 1;
+                            }
                             warn!("failed to list expired MQTT sessions on shard {shard:02x}: {e}");
                         }
                         Err(e) => warn!("MQTT session expiry shard scan task failed: {e}"),
                     }
+                }
+                if wave_unavailable == wave_len {
+                    break;
                 }
             }
             next_shard = ((start + visited) % total_shards) as u8;
@@ -103,18 +120,26 @@ impl WillCoordinator {
     }
 
     pub(super) async fn purge_generations(self: Arc<Self>) {
-        let mut schedule = Schedule::new(Cadence::WORK);
-        let mut next_shard: u8 = 0;
+        let mut schedule = Schedule::new(Cadence::CLEANUP);
+        let mut next_shard: u8 = 17 % INDEX_SHARD_COUNT;
         loop {
-            tokio::select! {
-                _ = schedule.wait(&self) => {}
-                _ = self.background.purge.notified() => {}
-            }
+            let notified = tokio::select! {
+                _ = schedule.wait(&self) => false,
+                _ = self.background.purge.notified() => true,
+            };
             if !self.ctx.registry.is_registered_alive() {
-                next_shard = 0;
+                next_shard = 17 % INDEX_SHARD_COUNT;
                 continue;
             }
-            if let Err(e) = self.sweep_due_purges_from(&mut next_shard).await {
+            let (max_shards, concurrency) = if notified {
+                (INDEX_SHARD_COUNT as usize, SHARD_SCAN_CONCURRENCY)
+            } else {
+                (TIMER_SHARDS_PER_TICK, TIMER_SCAN_CONCURRENCY)
+            };
+            if let Err(e) = self
+                .sweep_due_purges_bounded(&mut next_shard, max_shards, concurrency)
+                .await
+            {
                 warn!("MQTT generation purge sweep failed: {e}");
             }
         }
@@ -123,25 +148,33 @@ impl WillCoordinator {
     /// Run one bounded page of dead-generation KV child purges (`NS_INDEX` purge queue).
     pub async fn sweep_due_purges(self: &Arc<Self>) -> Result<(), BrokerError> {
         let mut start = 0u8;
-        self.sweep_due_purges_from(&mut start).await
+        self.sweep_due_purges_bounded(
+            &mut start,
+            INDEX_SHARD_COUNT as usize,
+            SHARD_SCAN_CONCURRENCY,
+        )
+        .await
     }
 
-    async fn sweep_due_purges_from(
+    async fn sweep_due_purges_bounded(
         self: &Arc<Self>,
         next_shard: &mut u8,
+        max_shards: usize,
+        concurrency: usize,
     ) -> Result<(), BrokerError> {
         if !self.serves_wills() {
             return Ok(());
         }
         let now = self.store.will_now_ms().await?;
         let total_shards = INDEX_SHARD_COUNT as usize;
+        let budget = max_shards.min(total_shards);
         let start = (*next_shard as usize) % total_shards;
         let mut visited = 0usize;
         let mut rows: Vec<PurgeWork> = Vec::new();
 
-        while visited < total_shards && rows.len() < PAGE as usize {
+        while visited < budget && rows.len() < PAGE as usize {
             let remaining = (PAGE as usize) - rows.len();
-            let wave_len = (total_shards - visited).min(SHARD_SCAN_CONCURRENCY);
+            let wave_len = (budget - visited).min(concurrency.max(1));
             let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
 
             let mut wave_set = JoinSet::new();
@@ -157,14 +190,27 @@ impl WillCoordinator {
             }
             visited += wave_len;
 
+            let mut wave_unavailable = 0usize;
             while let Some(joined) = wave_set.join_next().await {
                 match joined {
                     Ok((_, Ok(shard_rows))) => rows.extend(shard_rows),
                     Ok((shard, Err(e))) => {
+                        if matches!(
+                            e,
+                            BrokerError::Partition {
+                                source: broker_kv::Error::Unavailable { .. },
+                                ..
+                            }
+                        ) {
+                            wave_unavailable += 1;
+                        }
                         warn!("MQTT purge discovery failed on shard {shard:02x}: {e}");
                     }
                     Err(e) => warn!("MQTT purge shard scan task failed: {e}"),
                 }
+            }
+            if wave_unavailable == wave_len {
+                break;
             }
         }
         *next_shard = ((start + visited) % total_shards) as u8;

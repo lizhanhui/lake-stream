@@ -29,6 +29,12 @@ const PAGE: u32 = 256;
 const TICK: Duration = Duration::from_millis(250);
 const WORKERS_PER_STATE: usize = 4;
 const ORPHAN_GRACE: Duration = Duration::from_secs(1);
+/// Shards swept per periodic background tick (30 shards / 5 = full cycle every 1.5 s on controller).
+/// Explicit notifications (`Ready`, `Purge`) and one-shot test helpers sweep all shards immediately.
+const TIMER_SHARDS_PER_TICK: usize = 5;
+/// Concurrent shard scans per background loop on periodic timer ticks (keeps aggregate background
+/// scan load low even on small single-PS or 2-vCPU CI clusters).
+const TIMER_SCAN_CONCURRENCY: usize = 2;
 
 type CloseRequest = (PendingClose, oneshot::Sender<bool>);
 
@@ -67,6 +73,14 @@ impl Cadence {
     const WORK: Self = Self {
         primary: 1,
         fallback: 4,
+    };
+    const CLEANUP: Self = Self {
+        primary: 2,
+        fallback: 8,
+    };
+    const STAGING: Self = Self {
+        primary: 4,
+        fallback: 16,
     };
     const OWNERS: Self = Self {
         primary: 4,

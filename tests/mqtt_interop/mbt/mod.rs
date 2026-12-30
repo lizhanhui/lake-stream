@@ -20,6 +20,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use protocol_mqtt::codec::{DisconnectPacket, Packet, ProtocolVersion, QoS, reason};
+use protocol_mqtt::store::MqttStateStore;
 
 use crate::InteropCluster;
 use model::{CLIENT_IDS, RetainedEntry, Rng};
@@ -30,6 +31,7 @@ struct MbtHarness {
     rng: Rng,
     started: Instant,
     broker_addrs: Vec<SocketAddr>,
+    stores: Vec<MqttStateStore>,
     slots: Vec<ClientSlot>,
     retained: BTreeMap<String, RetainedEntry>,
     seq: u64,
@@ -38,6 +40,10 @@ struct MbtHarness {
 
 impl MbtHarness {
     fn new(seed: u64, broker_addrs: Vec<SocketAddr>) -> Self {
+        Self::with_stores(seed, broker_addrs, Vec::new())
+    }
+
+    fn with_stores(seed: u64, broker_addrs: Vec<SocketAddr>, stores: Vec<MqttStateStore>) -> Self {
         let slots = CLIENT_IDS
             .iter()
             .map(|id| ClientSlot {
@@ -51,6 +57,7 @@ impl MbtHarness {
             rng: Rng::new(seed),
             started: Instant::now(),
             broker_addrs,
+            stores,
             slots,
             retained: BTreeMap::new(),
             seq: 1,
@@ -195,7 +202,8 @@ pub(crate) async fn run_single_broker_suite() {
     for seed in seeds {
         let cluster = InteropCluster::start(1, |_| {}, None).await;
         let addrs = vec![cluster.broker(0).mqtt_addr()];
-        let mut harness = MbtHarness::new(seed, addrs);
+        let stores = vec![cluster.broker(0).mqtt.state_store().clone()];
+        let mut harness = MbtHarness::with_stores(seed, addrs, stores);
         harness.run_steps(60).await;
         println!(
             "[mqtt-mbt] single-broker seed={seed:#x} PASSED ({} steps)",
@@ -210,7 +218,11 @@ pub(crate) async fn run_multi_broker_suite() {
     for seed in seeds {
         let cluster = InteropCluster::start(2, |_| {}, None).await;
         let addrs = vec![cluster.broker(0).mqtt_addr(), cluster.broker(1).mqtt_addr()];
-        let mut harness = MbtHarness::new(seed, addrs);
+        let stores = vec![
+            cluster.broker(0).mqtt.state_store().clone(),
+            cluster.broker(1).mqtt.state_store().clone(),
+        ];
+        let mut harness = MbtHarness::with_stores(seed, addrs, stores);
         harness.run_steps(50).await;
         println!(
             "[mqtt-mbt] multi-broker seed={seed:#x} PASSED ({} steps)",

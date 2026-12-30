@@ -15,7 +15,8 @@ use crate::store::{DisconnectOutcome, PendingClose};
 
 use super::super::{ABORTED_TOMBSTONE_GRACE_MS, WillCoordinator, WillWork, WorkState};
 use super::{
-    Cadence, CloseRequest, PAGE, Schedule, WORKERS_PER_STATE, WakePage, join_worker, retry_delay_ms,
+    Cadence, CloseRequest, PAGE, Schedule, TIMER_SCAN_CONCURRENCY, TIMER_SHARDS_PER_TICK,
+    WORKERS_PER_STATE, WakePage, join_worker, retry_delay_ms,
 };
 
 const RETRY_CLOSE_WORKERS: usize = 32;
@@ -86,20 +87,33 @@ impl WillCoordinator {
     }
 
     pub(super) async fn sweep_loop(self: Arc<Self>, state: WorkState) {
-        let mut schedule = Schedule::new(Cadence::WORK);
+        let cadence = match state {
+            WorkState::Staging => Cadence::STAGING,
+            WorkState::Cleanup => Cadence::CLEANUP,
+            WorkState::Waiting | WorkState::Ready | WorkState::Armed => Cadence::WORK,
+        };
+        let mut schedule = Schedule::new(cadence);
         let mut pages = vec![WakePage::default(); INDEX_SHARD_COUNT as usize];
-        let mut next_shard: u8 = 0;
+        let mut next_shard: u8 = (state as u8 * 7) % INDEX_SHARD_COUNT;
         loop {
-            tokio::select! {
-                _ = schedule.wait(&self) => {}
-                _ = self.background.ready.notified(), if state == WorkState::Ready => {}
-            }
+            let notified = tokio::select! {
+                _ = schedule.wait(&self) => false,
+                _ = self.background.ready.notified(), if state == WorkState::Ready => true,
+            };
             if !self.ctx.registry.is_registered_alive() {
                 pages.fill_with(WakePage::default);
-                next_shard = 0;
+                next_shard = (state as u8 * 7) % INDEX_SHARD_COUNT;
                 continue;
             }
-            if let Err(e) = self.sweep_shards(state, &mut pages, &mut next_shard).await {
+            let (max_shards, concurrency) = if notified {
+                (INDEX_SHARD_COUNT as usize, SHARD_SCAN_CONCURRENCY)
+            } else {
+                (TIMER_SHARDS_PER_TICK, TIMER_SCAN_CONCURRENCY)
+            };
+            if let Err(e) = self
+                .sweep_shards(state, &mut pages, &mut next_shard, max_shards, concurrency)
+                .await
+            {
                 warn!("MQTT Will {state:?} discovery failed: {e}");
             }
         }
@@ -118,7 +132,16 @@ impl WillCoordinator {
         ] {
             let mut pages = vec![WakePage::default(); INDEX_SHARD_COUNT as usize];
             let mut next_shard = 0u8;
-            if let Err(e) = self.sweep_shards(state, &mut pages, &mut next_shard).await {
+            if let Err(e) = self
+                .sweep_shards(
+                    state,
+                    &mut pages,
+                    &mut next_shard,
+                    INDEX_SHARD_COUNT as usize,
+                    SHARD_SCAN_CONCURRENCY,
+                )
+                .await
+            {
                 warn!("MQTT Will {state:?} discovery failed: {e}");
             }
         }
@@ -129,16 +152,19 @@ impl WillCoordinator {
         state: WorkState,
         pages: &mut [WakePage],
         next_shard: &mut u8,
+        max_shards: usize,
+        concurrency: usize,
     ) -> Result<(), BrokerError> {
         let now = self.store.will_now_ms().await?;
         let total_shards = INDEX_SHARD_COUNT as usize;
+        let budget = max_shards.min(total_shards);
         let start = (*next_shard as usize) % total_shards;
         let mut visited = 0usize;
         let mut collected: Vec<WillWork> = Vec::new();
 
-        while visited < total_shards && collected.len() < PAGE as usize {
+        while visited < budget && collected.len() < PAGE as usize {
             let remaining = (PAGE as usize) - collected.len();
-            let wave_len = (total_shards - visited).min(SHARD_SCAN_CONCURRENCY);
+            let wave_len = (budget - visited).min(concurrency.max(1));
             let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
 
             let mut wave_set = JoinSet::new();
@@ -160,6 +186,7 @@ impl WillCoordinator {
             }
             visited += wave_len;
 
+            let mut wave_unavailable = 0usize;
             while let Some(joined) = wave_set.join_next().await {
                 match joined {
                     Ok((shard, Ok(page))) => {
@@ -167,11 +194,23 @@ impl WillCoordinator {
                         collected.extend(page.rows);
                     }
                     Ok((shard, Err(e))) => {
+                        if matches!(
+                            e,
+                            BrokerError::Partition {
+                                source: broker_kv::Error::Unavailable { .. },
+                                ..
+                            }
+                        ) {
+                            wave_unavailable += 1;
+                        }
                         // Preserve this shard's cursor and continue sweeping healthy shards.
                         warn!("MQTT Will {state:?} shard {shard:02x} discovery failed: {e}");
                     }
                     Err(e) => warn!("MQTT Will {state:?} shard scan task failed: {e}"),
                 }
+            }
+            if wave_unavailable == wave_len {
+                break;
             }
         }
         *next_shard = ((start + visited) % total_shards) as u8;
