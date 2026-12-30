@@ -15,7 +15,6 @@ use crate::sub_trie::SessionDelivery;
 
 use super::super::lifecycle::{record_cursor_advance, unix_now_ms};
 use super::super::{MqttRuntime, OutboundInflightEntry, SessionState};
-use super::send_session_packet;
 
 /// Maximum queued outbound deliveries coalesced into a single TCP flush + `NS_SESSION` batch.
 pub(in crate::session) const MAX_OUTBOUND_DELIVERY_BATCH: usize = 16;
@@ -130,17 +129,25 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
 
     // [MQTT-3.1.2-24] / [MQTT-3.1.2-25]: Check Maximum Packet Size BEFORE persisting inflight.
     // If oversized, discard without sending and treat delivery as completed (advance cursor).
-    let sent = send_session_packet(writer, state, &pkt).await?;
-    if !sent {
+    let mut wire = BytesMut::with_capacity(delivery.topic.len() + delivery.payload.len() + 32);
+    if encode_packet_with_policy(
+        state.version,
+        &pkt,
+        state.request_problem_information,
+        state.peer_max_packet_size,
+        &mut wire,
+    )
+    .is_err()
+    {
         if !is_shared && let Some((sid, off)) = delivery.stream_origin {
             record_cursor_advance(rt, state, sid, off + 1).await;
         }
         return Ok(());
     }
-    if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
-        aliases.commit(&delivery.topic, alias, alias_is_new);
-    }
 
+    // MQTT 5.0 Figure 4.2 / 4.3 ("Store message -> Send PUBLISH"): persist durable inflight
+    // BEFORE flushing PUBLISH to TCP so a fast disconnect/failover after receipt never loses
+    // the original Packet Identifier or sends on a superseded session lease.
     if let Some(pid) = candidate_pkt_id {
         let inf = InflightOut {
             step: InflightStep::PublishSent,
@@ -150,7 +157,7 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
                 .then(|| delivery.stream_origin.map(|(s, _)| s))
                 .flatten(),
             offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
-            topic: delivery.topic,
+            topic: delivery.topic.clone(),
             metadata: delivery.meta,
             sub_ids: delivery.sub_ids,
             payload: delivery.payload,
@@ -186,6 +193,11 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         } else {
             Some(0)
         };
+        writer.write_all(&wire).await?;
+        writer.flush().await?;
+        if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
+            aliases.commit(&delivery.topic, alias, alias_is_new);
+        }
         if let (Some((group, filter)), Some((sid, off))) =
             (delivery.share_group, delivery.stream_origin)
         {
@@ -201,8 +213,15 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
                 persisted_chunks,
             },
         );
-    } else if !is_shared && let Some((sid, off)) = delivery.stream_origin {
-        record_cursor_advance(rt, state, sid, off + 1).await;
+    } else {
+        writer.write_all(&wire).await?;
+        writer.flush().await?;
+        if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
+            aliases.commit(&delivery.topic, alias, alias_is_new);
+        }
+        if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+            record_cursor_advance(rt, state, sid, off + 1).await;
+        }
     }
 
     rt.ctx
@@ -370,11 +389,6 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
         }
     }
 
-    if !wire.is_empty() {
-        writer.write_all(&wire).await?;
-        writer.flush().await?;
-    }
-
     let to_persist: Vec<InflightOutWrite<'_>> = pending_inflight
         .iter()
         .filter(|p| p.persist)
@@ -386,6 +400,7 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
         })
         .collect();
 
+    // Persist durable inflight batch BEFORE flushing PUBLISH frames to TCP (Figure 4.2 / 4.3).
     let persisted_results: Option<Vec<u32>> = if !to_persist.is_empty() {
         match rt
             .store
@@ -416,6 +431,11 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
     } else {
         Some(Vec::new())
     };
+
+    if !wire.is_empty() {
+        writer.write_all(&wire).await?;
+        writer.flush().await?;
+    }
 
     let mut persist_idx = 0usize;
     let qos_sent_count = pending_inflight.len();
