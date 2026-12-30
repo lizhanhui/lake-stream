@@ -350,6 +350,153 @@ RSS is uniform at `~1.79 GiB` per broker and CPU is balanced at `44.1–49.6%` a
 
 ---
 
+## 2E. Event-Driven Coalesced Notification Pass Results (2026-12-30, 6-Host Cloud VPC + COS, 12 Ranges)
+
+Re-measured on the identical 6-host cloud topology and 12-range layout as §2D after commit
+`3933e160` (lock-free per-shard `ShardSignal` / `DeadlineSignal` with 25–50 ms burst
+coalescing, targeted event wakes, and longer fallback cadences `WORK_FALLBACK 1.5s/2.5s`,
+`CLEANUP_FALLBACK 2s/3s`, `OWNERS 3s/6s`). RF=3, `HostConfig::concurrency = 2048`,
+`mysql_max_connections = 20`, **0 errors** across all B1–B7, Q1–Q6, B8–B11, and
+`emqtt-bench` workloads.
+
+### Functional & Throughput Suite (`B1–B7`, 5 Brokers / 12 Ranges, RF=3)
+
+**`StorageClass::S3` (before = §2D coalesced-off pass):**
+
+| Workload | §2D ops/s | §2E ops/s | Δ | §2E p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B1:** 500-client Will `CONNECT`+`DISCONNECT` burst | 6,030.2 | 5,553.7 | -7.9% | 50.81 / 76.16 |
+| **B2a:** Cross-broker QoS 1 `PUB->PUBACK` | 1,073.1 | **1,177.7** | **+9.7%** | 0.40 / 0.50 |
+| **B2b:** Cross-broker QoS 1 E2E | 1,073.0 | **1,177.6** | **+9.7%** | 0.50 / 0.64 |
+| **B3a:** Persistent QoS 1 (32w, 1 KiB) | 82,859.4 | **84,095.1** | +1.5% | 0.35 / 0.61 |
+| **B3b:** Persistent QoS 1 (64w, 1 KiB) | 144,470.9 | 143,812.1 | -0.5% | 0.43 / 0.78 |
+| **B3c:** Persistent QoS 2 (16w, 1 KiB) | 7,267.3 | 7,430.4 | +2.2% | 2.10 / 2.84 |
+| **B3d:** Persistent QoS 2 (32w, 1 KiB) | 12,638.0 | 12,703.0 | +0.5% | 2.52 / 3.50 |
+| **B4a:** Cross-broker Retained `PUB` (16w, 1 KiB) | 10,700.1 | 10,648.2 | -0.5% | 1.45 / 1.77 |
+| **B4b:** Wildcard Retained `SUB` `factory/#` | 33.2 | **40.9** | **+23.2%** | 24.16 / 30.50 |
+| **B5:** `$share` 10-consumer QoS 1 (`[60×10]`) | 619.1 | 630.6 | +1.9% | 0.46 / 42.11 |
+| **B6a:** O(1) Clean Start `en1 -> en2` (1,000 old subs) | 94.0 | **106.3** | **+13.1%** | 9.41 / 9.41 |
+| **B6b:** Persistent `SUB`+`UNSUB` churn | 610.9 | **872.0** | **+42.7%** | 1.06 / 3.08 |
+| **B6c:** Hot `ClientID` 5-broker takeover storm | 105.4 | 104.3 | -1.0% | 9.66 / 10.62 |
+| **B7:** 768 KiB cross-broker QoS 1 inflight | pub 61.97 / restore 11.58 | pub 64.28 / restore 10.52 | — | — |
+
+**`StorageClass::JournalS3` (before = §2D coalesced-off pass):**
+
+| Workload | §2D ops/s | §2E ops/s | Δ | §2E p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B1:** 500-client Will `CONNECT`+`DISCONNECT` burst | 4,084.6 | 3,946.6 | -3.4% | 76.80 / 109.89 |
+| **B2a:** Cross-broker QoS 1 `PUB->PUBACK` | 360.5 | 338.1 | -6.2% | 2.32 / 4.26 |
+| **B2b:** Cross-broker QoS 1 E2E | 360.5 | 338.1 | -6.2% | 2.45 / 4.52 |
+| **B3a:** Persistent QoS 1 (32w, 1 KiB) | 10,470.6 | **10,765.6** | +2.8% | 2.83 / 6.10 |
+| **B3b:** Persistent QoS 1 (64w, 1 KiB) | 20,925.4 | **21,739.4** | +3.9% | 2.86 / 5.82 |
+| **B3c:** Persistent QoS 2 (16w, 1 KiB) | 1,095.4 | **1,173.7** | +7.1% | 13.40 / 20.51 |
+| **B3d:** Persistent QoS 2 (32w, 1 KiB) | 1,978.9 | **2,175.5** | +9.9% | 14.49 / 21.70 |
+| **B4a:** Cross-broker Retained `PUB` (16w, 1 KiB) | 2,274.6 | **2,351.3** | +3.4% | 6.28 / 11.70 |
+| **B4b:** Wildcard Retained `SUB` `factory/#` | 79.7 | **85.6** | +7.4% | 10.92 / 17.05 |
+| **B5:** `$share` 10-consumer QoS 1 (`[60×10]`) | 354.7 | 291.9 | -17.7% | 2.16 / 42.40 |
+| **B6a:** O(1) Clean Start `en1 -> en2` | 49.6 | 46.7 | -5.8% | 21.42 / 21.42 |
+| **B6b:** Persistent `SUB`+`UNSUB` churn | 211.6 | 222.6 | +5.2% | 4.29 / 8.46 |
+| **B6c:** Hot `ClientID` 5-broker takeover storm | 66.3 | 63.6 | -4.1% | 15.68 / 18.93 |
+| **B7:** 768 KiB cross-broker QoS 1 inflight | pub 66.07 / restore 15.98 | pub 67.95 / restore 18.07 | — | — |
+
+- Differences outside retained scan are mostly run-to-run variance; B6b S3 recovered to
+  `872.0 ops/s` (above the pre-sharding baseline `841.2 ops/s`). The retained cold-range
+  co-location trade-off from §2D remains (`B4a` flat; `B4b` `40.9` vs pre-sharding `197.3 ops/s`).
+- `$share` balance remained exact `[60, 60, 60, 60, 60, 60, 60, 60, 60, 60]` on both storage
+  classes; B6a purged all `1,000` stale rows asynchronously.
+
+### Focused QoS 2 Matrix (`Q1–Q6`, 5 Brokers / 12 Ranges, RF=3)
+
+| Workload | S3 §2D | S3 §2E | Δ | S3 §2E p50 / p99 (ms) | JournalS3 §2D | JournalS3 §2E | Δ | JournalS3 §2E p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Q1:** Persistent QoS 2 sequential (32w, w=1) | 12,274.9 | 11,901.3 | -3.0% | 2.65 / 4.16 | 2,069.1 | **2,099.0** | +1.4% | 14.82 / 21.89 |
+| **Q2:** Persistent QoS 2 pipelined (32w, w=8) | 41,388.4 | 40,307.6 | -2.6% | 5.80 / 8.70 | 7,500.2 | **8,080.4** | **+7.7%** | 29.70 / 42.75 |
+| **Q3:** Transient QoS 2 inbound (32w, exp=0) | 64,142.2 | 63,377.4 | -1.2% | 0.47 / 0.81 | 11,133.5 | **11,568.4** | +3.9% | 2.75 / 5.17 |
+| **Q4:** Persistent QoS 2 E2E (`en1 -> en2+en3`) | 258.3 | 252.9 | -2.1% | 3.68 / 4.12 | 51.3 | 50.4 | -1.8% | 18.89 / 32.58 |
+| **Q5:** Transient QoS 2 E2E (`en1 -> en2+en3`) | 853.8 | 849.4 | -0.5% | 0.98 / 1.14 | 365.5 | 356.2 | -2.5% | 2.54 / 3.74 |
+| **Q6:** Persistent Retained QoS 2 (16w, exp=3600) | 4,271.9 | 4,188.9 | -1.9% | 3.65 / 5.59 | 774.1 | 783.5 | +1.2% | 19.73 / 57.15 |
+
+### High-Connection-Scale Suite (`B8–B11`: 100,000 Live Clients, RF=3 S3, 0 Errors)
+
+12-range hashed layout, `HostConfig::concurrency = 2048`, `sql_index_sync_errors_total = 0`,
+`epoch_mismatches_total = 0`, `unknown_outcomes_total = 0`, `corrupt_records_total = 0`,
+`purge_backlog = 0`; all 5 brokers reported `0` overload/error counters in the driver telemetry:
+
+| Workload | §2D | §2E | Δ | §2E p50 / p95 / p99 / max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B8:** 100,000-client `CONNECT` + 2 `SUBSCRIBE` ramp | 39,900.2 conn/s | **40,110.0 conn/s** | +0.5% | 11.96 / 21.98 / 38.56 / 1055.74 |
+| **B9a:** `PINGREQ` under 100k live conns (1,000 sampled) | 10,409.6 ops/s | 8,869.6 ops/s | -14.8% | 0.17 / 0.23 / 0.28 / 0.59 |
+| **B9b:** 32w Persistent QoS 1 under 100k conns (10 s) | 80,135.2 ops/s | **82,217.6 ops/s** | +2.6% | 0.36 / 0.55 / 0.62 / 201.98 |
+| **B10a:** `1 -> 100,000` broadcast (3 × 128 B) | 592,852.6 deliv/s | 587,390.9 deliv/s | -0.9% | 170.37 / 170.88 / 170.88 / 170.88 |
+| **B10b:** 100-shard targeted fan-out (100k subs) | 617,909.1 deliv/s | 603,891.0 deliv/s | -2.3% | 165.63 / 165.63 / 165.63 / 165.63 |
+| **B11:** 10,000-client cross-broker reconnect wave | 19,140.4 ops/s | **20,850.8 ops/s** | **+8.9%** | **26.30 / 102.85 / 131.01 / 148.22** |
+
+- B10a per-broadcast latencies: `170.31 / 170.75 / 169.60 ms`
+  (`587,147 / 585,634 / 589,637` deliveries/s; `100,000/100,000` each).
+- B11: `10,000 / 10,000` reconnects, `0` `CONNACK 0x88`, `0` errors;
+  `takeovers_total = [1, 3, 0, 0, 14]` (`18`),
+  `cas_conflicts_total = [964, 987, 860, 1148, 817]` (`4,776`),
+  `stale_cursor_restarts_total = [0, 3, 0, 4, 4]` (`11`),
+  `reconciled_drift_total = [0, 14466, 0, 14267, 14197]` (`42,930`).
+- Resource snapshots (5 brokers): post-100k ephemeral RSS **`1,057,056–1,094,588 KiB`**
+  (`1.01–1.04 GiB`); emqtt 100k subscriber peak RSS `1,334,428–1,390,384 KiB`
+  (`1.27–1.33 GiB`, FDs `19,263–20,065`/broker, CPU `120–133%`); after emqtt 1,000 QoS 1
+  publishers at steady `100,000 pub/s` (`0` connect errors), RSS `418,072–610,000 KiB` and
+  FDs `92–102`/broker.
+
+### `emqx/emqtt-bench 0.6.4`: 200,000 Concurrent Live MQTT v5 Connections
+
+Executed from `en6.cloud` with `ulimit -n 524288`, `ERL_MAX_PORTS=524288`,
+`net.ipv4.ip_local_port_range="1025 65534"`, `-V 5 -c 200000 -R 8000 -k 300 -l true --shortids`:
+
+- **Result:** **`200,000 / 200,000`** live connections established in **`1m 22s`** with **`0`
+  connect errors** (`40,000` connections per broker).
+
+| Broker Host | Open FDs | RSS | RSS / Connection | CPU (`ps %CPU`) |
+| --- | ---: | ---: | ---: | ---: |
+| `en1.cloud` | 40,060 | 1,881,360 KiB (1.79 GiB) | ~47.0 KiB | 48.2% |
+| `en2.cloud` | 40,065 | 1,880,152 KiB (1.79 GiB) | ~47.0 KiB | 43.7% |
+| `en3.cloud` | 40,058 | 1,879,084 KiB (1.79 GiB) | ~47.0 KiB | 44.6% |
+| `en4.cloud` | 40,058 | 1,877,920 KiB (1.79 GiB) | ~47.0 KiB | 44.0% |
+| `en5.cloud` | 40,060 | 1,881,320 KiB (1.79 GiB) | ~47.0 KiB | 45.3% |
+
+Resource footprint matches §2D within noise (uniform `~1.79 GiB` per broker, `~47.0 KiB/conn`,
+CPU balanced at `43.7–48.2%`).
+
+### Idle Background Scan Probe (5 Brokers, 10 s Steady State)
+
+`lake_broker_kv_scan_pages_total` delta measured over 10 s with all brokers ready and no clients:
+
+| Broker | Pre-coalesced (`424e1ac8`) | Coalesced (`3933e160`) | Reduction |
+| --- | ---: | ---: | ---: |
+| `en1.cloud` (controller) | 1,240 | 408 | 3.04× |
+| `en2.cloud` | 365 | 228 | 1.60× |
+| `en3.cloud` | 380 | 192 | 1.98× |
+| `en4.cloud` | 365 | 204 | 1.79× |
+| `en5.cloud` | 360 | 204 | 1.76× |
+| **Total** | **2,710 (271.0 pages/s)** | **1,236 (123.6 pages/s)** | **2.19×** |
+
+*Aggregate metric counts all KV scan pages emitted by background Work/Cleanup/Purge/Owners
+fallback loops across all 5 brokers.*
+
+### Single-Host Loopback Companion Re-run (`examples/mqtt_session_bench.rs`, `v0.32.0`)
+
+2 brokers, 4 ranges, RF=2 `JournalS3` WAL, `HostConfig::concurrency = 512`, **`0` errors**:
+
+| Workload | §2D Throughput | §2E Throughput | Δ | §2E p50 / p99 (ms) | Notes |
+| --- | ---: | ---: | ---: | ---: | --- |
+| **W1:** 128-client Will `CONNECT`+`DISCONNECT` burst | 884.9 ops/s | **1,026.5 ops/s** | **+16.0%** | 107.90 / 124.48 | `0` `0x88` |
+| **W2a:** Persistent QoS 1 `PUBLISH`->`PUBACK` (1 KiB) | 3,262.8 ops/s | 2,985.7 ops/s | -8.5% | 0.15 / 0.34 | Single-client pipeline |
+| **W2b:** Persistent QoS 2 4-way handshake (1 KiB) | 86.8 ops/s | **105.9 ops/s** | **+22.0%** | 8.29 / 25.25 | Sequential RF=2 `JournalS3` |
+| **W3a:** O(1) Clean Start (1,000 old subs) | 1 op / 18.40 ms | 1 op / 21.71 ms | — | 21.71 / 21.71 | 1,000 old rows purged |
+| **W3b:** Persistent `SUB`+`UNSUB` churn | 143.1 pairs/s | **175.6 pairs/s** | **+22.7%** | 5.13 / 12.71 | Zero SQL |
+| **W4:** Hot `ClientID` cross-broker takeover storm | 63.5 ops/s | **76.4 ops/s** | **+20.3%** | 12.23 / 25.41 | `0` errors |
+| **W5:** 4 MiB chunked outbound QoS 1 inflight (8 × 512 KiB) | write 88.18 / restore 59.39 ms | write 83.15 / restore 66.89 ms | — | — | Cross-broker redelivery + `PUBACK` |
+
+Background purge rows deleted: `1000`.
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
 2 brokers, 4 KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, `0.00%` errors:
