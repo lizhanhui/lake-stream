@@ -709,8 +709,9 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
         .unwrap()
         .unwrap();
 
-    // Publish 64 KiB QoS 2 message from Broker 2 -> delivered to sub1 on Broker 1 as StreamRef.
-    let big_payload = Bytes::from(vec![0xABu8; 64 * 1024]);
+    // Publish 64 KiB QoS 1 (uses StreamRef) + 64 KiB QoS 2 (stays inline in NS_SESSION).
+    let q1_payload = Bytes::from(vec![0xA1u8; 64 * 1024]);
+    let q2_payload = Bytes::from(vec![0xB2u8; 64 * 1024]);
     let mut pub_cli = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
     pub_cli.send(&connect_v5("p2-pub", true, 3600)).await;
     assert!(matches!(
@@ -720,55 +721,82 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
     pub_cli
         .send(&Packet::Publish(PublishPacket {
             dup: false,
-            qos: QoS::ExactlyOnce,
+            qos: QoS::AtLeastOnce,
             retain: false,
             topic: big_topic.into(),
             packet_id: Some(1),
-            payload: big_payload.clone(),
+            payload: q1_payload.clone(),
             properties: PublishProperties::default(),
         }))
         .await;
     assert!(matches!(
         pub_cli.recv(Duration::from_secs(5)).await,
-        Some(Packet::PubRec(a)) if a.packet_id == 1 && a.reason_code == reason::SUCCESS
+        Some(Packet::PubAck(a)) if a.packet_id == 1 && a.reason_code == reason::SUCCESS
+    ));
+    pub_cli
+        .send(&Packet::Publish(PublishPacket {
+            dup: false,
+            qos: QoS::ExactlyOnce,
+            retain: false,
+            topic: big_topic.into(),
+            packet_id: Some(2),
+            payload: q2_payload.clone(),
+            properties: PublishProperties::default(),
+        }))
+        .await;
+    assert!(matches!(
+        pub_cli.recv(Duration::from_secs(5)).await,
+        Some(Packet::PubRec(a)) if a.packet_id == 2 && a.reason_code == reason::SUCCESS
     ));
     pub_cli
         .send(&Packet::PubRel(AckPacket {
-            packet_id: 1,
+            packet_id: 2,
             ..Default::default()
         }))
         .await;
     assert!(matches!(
         pub_cli.recv(Duration::from_secs(5)).await,
-        Some(Packet::PubComp(a)) if a.packet_id == 1 && a.reason_code == reason::SUCCESS
+        Some(Packet::PubComp(a)) if a.packet_id == 2 && a.reason_code == reason::SUCCESS
     ));
 
-    // Receive initial delivery on sub1 WITHOUT sending PUBREC, then verify KV stored StreamRef!
-    let orig_pid = match sub1.recv(Duration::from_secs(5)).await {
-        Some(Packet::Publish(p)) => {
-            assert_eq!(p.payload, big_payload);
-            p.packet_id.expect("QoS 2 packet_id")
+    // Receive both 64 KiB deliveries on sub1 without acking, then verify KV storage modes!
+    let mut q1_pid = None;
+    let mut q2_pid = None;
+    for _ in 0..2 {
+        match sub1.recv(Duration::from_secs(5)).await {
+            Some(Packet::Publish(p)) if p.qos == QoS::AtLeastOnce => {
+                assert_eq!(p.payload, q1_payload);
+                q1_pid = p.packet_id;
+            }
+            Some(Packet::Publish(p)) if p.qos == QoS::ExactlyOnce => {
+                assert_eq!(p.payload, q2_payload);
+                q2_pid = p.packet_id;
+            }
+            other => panic!("expected 64 KiB QoS 1/2 PUBLISH on sub1, got {other:?}"),
         }
-        other => panic!("expected 64 KiB PUBLISH on sub1, got {other:?}"),
-    };
+    }
+    let (q1_pid, q2_pid) = (q1_pid.unwrap(), q2_pid.unwrap());
     let stored = b1
         .mqtt
         .state_store()
         .list_inflight_out(sub_cid, sub_lease.generation)
         .await
         .unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].packet_id, orig_pid);
+    assert_eq!(stored.len(), 2);
+    let q1_row = stored.iter().find(|r| r.packet_id == q1_pid).unwrap();
     assert!(
-        stored[0].stream_ref.is_some(),
-        "64 KiB live QoS 2 inflight must be persisted as StreamRef, not duplicated inline"
+        q1_row.stream_ref.is_some(),
+        "64 KiB QoS 1 must use StreamRef"
     );
+    assert!(q1_row.inflight.payload.is_empty());
+    let q2_row = stored.iter().find(|r| r.packet_id == q2_pid).unwrap();
     assert!(
-        stored[0].inflight.payload.is_empty(),
-        "StreamRef KV manifest must not duplicate payload bytes"
+        q2_row.stream_ref.is_none(),
+        "QoS 2 must stay self-contained in NS_SESSION"
     );
+    assert_eq!(q2_row.inflight.payload, q2_payload);
 
-    // Drop sub1 abruptly and reconnect on Broker 2 -> StreamRef hydrated from LakeStream!
+    // Drop sub1 abruptly and reconnect on Broker 2 -> both redeliver byte-identically!
     drop(sub1);
     tokio::time::sleep(Duration::from_millis(120)).await;
     let mut sub2 = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;
@@ -777,29 +805,43 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
         sub2.recv(Duration::from_secs(5)).await,
         Some(Packet::ConnAck(a)) if a.reason_code == 0 && a.session_present
     ));
-    match sub2.recv(Duration::from_secs(5)).await {
-        Some(Packet::Publish(p)) => {
-            assert!(p.dup);
-            assert_eq!(p.packet_id, Some(orig_pid));
-            assert_eq!(p.payload, big_payload);
-            assert_eq!(p.properties.subscription_identifiers, vec![99]);
+    for _ in 0..2 {
+        match sub2.recv(Duration::from_secs(5)).await {
+            Some(Packet::Publish(p)) if p.packet_id == Some(q1_pid) => {
+                assert!(
+                    p.dup
+                        && p.payload == q1_payload
+                        && p.properties.subscription_identifiers == vec![99]
+                );
+            }
+            Some(Packet::Publish(p)) if p.packet_id == Some(q2_pid) => {
+                assert!(
+                    p.dup
+                        && p.payload == q2_payload
+                        && p.properties.subscription_identifiers == vec![99]
+                );
+            }
+            other => panic!("expected 64 KiB redelivery on sub2, got {other:?}"),
         }
-        other => panic!("expected hydrated 64 KiB redelivery on sub2, got {other:?}"),
     }
-    sub2.send(&Packet::PubRec(AckPacket {
-        packet_id: orig_pid,
+    let ack = |packet_id| AckPacket {
+        packet_id,
         ..Default::default()
-    }))
-    .await;
+    };
+    let qos2_filter = |filter: &str| SubscribeFilter {
+        filter: filter.into(),
+        max_qos: QoS::ExactlyOnce,
+        no_local: false,
+        retain_as_published: false,
+        retain_handling: 0,
+    };
+    sub2.send(&Packet::PubAck(ack(q1_pid))).await;
+    sub2.send(&Packet::PubRec(ack(q2_pid))).await;
     assert!(matches!(
         sub2.recv(Duration::from_secs(5)).await,
-        Some(Packet::PubRel(a)) if a.packet_id == orig_pid
+        Some(Packet::PubRel(a)) if a.packet_id == q2_pid
     ));
-    sub2.send(&Packet::PubComp(AckPacket {
-        packet_id: orig_pid,
-        ..Default::default()
-    }))
-    .await;
+    sub2.send(&Packet::PubComp(ack(q2_pid))).await;
 
     // --- 2. P2.2: Pipelined persistent QoS 2 PUBLISH + PUBREL + batched outbound delivery ---
     let pipe_topic_a = "p2/pipe/a";
@@ -807,22 +849,7 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
     sub2.send(&Packet::Subscribe(SubscribePacket {
         packet_id: 2,
         subscription_identifier: None,
-        filters: vec![
-            SubscribeFilter {
-                filter: pipe_topic_a.into(),
-                max_qos: QoS::ExactlyOnce,
-                no_local: false,
-                retain_as_published: false,
-                retain_handling: 0,
-            },
-            SubscribeFilter {
-                filter: pipe_topic_b.into(),
-                max_qos: QoS::ExactlyOnce,
-                no_local: false,
-                retain_as_published: false,
-                retain_handling: 0,
-            },
-        ],
+        filters: vec![qos2_filter(pipe_topic_a), qos2_filter(pipe_topic_b)],
     }))
     .await;
     assert!(matches!(
@@ -832,23 +859,27 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
     tokio::time::sleep(Duration::from_millis(120)).await;
 
     // Pipeline 8 QoS 2 PUBLISH packets in a single TCP burst (4 on topic A, 4 on topic B).
-    let mut wave1 = Vec::new();
-    for i in 0..8u16 {
-        let topic = if i % 2 == 0 {
-            pipe_topic_a
-        } else {
-            pipe_topic_b
-        };
-        wave1.push(Packet::Publish(PublishPacket {
+    let make_q2_pub = |topic: &str, pid: u16, body: Bytes| {
+        Packet::Publish(PublishPacket {
             dup: false,
             qos: QoS::ExactlyOnce,
             retain: false,
             topic: topic.into(),
-            packet_id: Some(100 + i),
-            payload: Bytes::from(format!("seq-{i}")),
+            packet_id: Some(pid),
+            payload: body,
             properties: PublishProperties::default(),
-        }));
-    }
+        })
+    };
+    let wave1: Vec<Packet> = (0..8u16)
+        .map(|i| {
+            let topic = if i % 2 == 0 {
+                pipe_topic_a
+            } else {
+                pipe_topic_b
+            };
+            make_q2_pub(topic, 100 + i, Bytes::from(format!("seq-{i}")))
+        })
+        .collect();
     pub_cli.send_many(&wave1).await;
     for i in 0..8u16 {
         assert!(matches!(
@@ -858,32 +889,9 @@ async fn p2_stream_ref_failover_and_pipelined_qos2_ordering() {
     }
 
     // Pipeline all 8 PUBRELs + 2 brand-new PUBLISHes together in one TCP write (combined delete+reserve!).
-    let mut wave2: Vec<Packet> = (0..8u16)
-        .map(|i| {
-            Packet::PubRel(AckPacket {
-                packet_id: 100 + i,
-                ..Default::default()
-            })
-        })
-        .collect();
-    wave2.push(Packet::Publish(PublishPacket {
-        dup: false,
-        qos: QoS::ExactlyOnce,
-        retain: false,
-        topic: pipe_topic_a.into(),
-        packet_id: Some(200),
-        payload: Bytes::from_static(b"seq-8"),
-        properties: PublishProperties::default(),
-    }));
-    wave2.push(Packet::Publish(PublishPacket {
-        dup: false,
-        qos: QoS::ExactlyOnce,
-        retain: false,
-        topic: pipe_topic_b.into(),
-        packet_id: Some(201),
-        payload: Bytes::from_static(b"seq-9"),
-        properties: PublishProperties::default(),
-    }));
+    let mut wave2: Vec<Packet> = (0..8u16).map(|i| Packet::PubRel(ack(100 + i))).collect();
+    wave2.push(make_q2_pub(pipe_topic_a, 200, Bytes::from_static(b"seq-8")));
+    wave2.push(make_q2_pub(pipe_topic_b, 201, Bytes::from_static(b"seq-9")));
     pub_cli.send_many(&wave2).await;
 
     for i in 0..8u16 {
