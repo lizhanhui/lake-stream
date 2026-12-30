@@ -101,6 +101,7 @@ impl WillCoordinator {
                     .metrics
                     .mqtt_wills_fired_total
                     .fetch_add(1, Ordering::Relaxed);
+                self.notify_cleanup(client_id);
                 return Ok(());
             }
             let Some(row) = self.store.load_will_work(client_id, will_id).await? else {

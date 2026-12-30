@@ -68,6 +68,7 @@ pub struct LeaseAcquireOutcome {
     pub previous_live_owner: Option<SessionLease>,
     pub previous_disconnected_at_ms: u64,
     pub ready_will_id: Option<Uuid>,
+    pub cancelled_will: bool,
     pub purge_generation: Option<Uuid>,
     pub(crate) lease: SessionLease,
 }
@@ -85,12 +86,21 @@ pub struct PendingClose {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisconnectOutcome {
     Superseded,
-    Updated { ready_will_id: Option<Uuid> },
+    Updated {
+        ready_will_id: Option<Uuid>,
+        purge_enqueued: bool,
+        cleanup_will: bool,
+        waiting_due_at_ms: Option<u64>,
+        session_expires_at_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrphanRecoveryOutcome {
     pub ready_will_id: Option<Uuid>,
+    pub purge_enqueued: bool,
+    pub waiting_due_at_ms: Option<u64>,
+    pub session_expires_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -505,6 +515,8 @@ impl MqttStateStore {
 
             let ready_will_id = resolved_old_will
                 .and_then(|(id, dec)| matches!(dec, WillDecision::Ready { .. }).then_some(id));
+            let cancelled_will = resolved_old_will
+                .is_some_and(|(_, dec)| matches!(dec, WillDecision::Cancelled { .. }));
             let lease = SessionLease::from_kv(new_root.clone(), commit_rev);
             let outcome = LeaseAcquireOutcome {
                 generation: new_generation,
@@ -516,6 +528,7 @@ impl MqttStateStore {
                     .map_or(now, |l| l.disconnected_at_ms),
                 previous_live_owner: old_lease.filter(|l| l.connected),
                 ready_will_id,
+                cancelled_will,
                 purge_generation,
                 lease,
             };
@@ -653,9 +666,18 @@ impl MqttStateStore {
             .await?
         {
             DisconnectOutcome::Superseded => Ok(None),
-            DisconnectOutcome::Updated { ready_will_id } => {
-                Ok(Some(OrphanRecoveryOutcome { ready_will_id }))
-            }
+            DisconnectOutcome::Updated {
+                ready_will_id,
+                purge_enqueued,
+                waiting_due_at_ms,
+                session_expires_at_ms,
+                ..
+            } => Ok(Some(OrphanRecoveryOutcome {
+                ready_will_id,
+                purge_enqueued,
+                waiting_due_at_ms,
+                session_expires_at_ms,
+            })),
         }
     }
 
@@ -899,6 +921,8 @@ impl MqttStateStore {
                 Err(e) => return Err(e.into()),
             };
 
+            let purge_enqueued = disconnected_root.is_none();
+            let session_expires_at_ms = disconnected_root.as_ref().and_then(|r| r.expires_at_ms);
             if let Some(next_root) = &disconnected_root {
                 self.reconcile_session_index_from_kv(client_id, next_root, close_rev)
                     .await?;
@@ -908,11 +932,28 @@ impl MqttStateStore {
                 self.enqueue_purge_work(client_id, expected.generation, now, now)
                     .await?;
             }
+            let mut cleanup_will = false;
+            let mut waiting_due_at_ms = None;
             if let Some((will_id, _, next_dec)) = resolved_will {
+                match next_dec {
+                    WillDecision::Cancelled { .. } | WillDecision::Aborted { .. } => {
+                        cleanup_will = true;
+                    }
+                    WillDecision::Waiting { due_at_ms, .. } => {
+                        waiting_due_at_ms = Some(due_at_ms);
+                    }
+                    WillDecision::Armed { .. } | WillDecision::Ready { .. } => {}
+                }
                 self.sync_will_work_from_decision(client_id, will_id, next_dec, close_rev, now)
                     .await?;
             }
-            return Ok(DisconnectOutcome::Updated { ready_will_id });
+            return Ok(DisconnectOutcome::Updated {
+                ready_will_id,
+                purge_enqueued,
+                cleanup_will,
+                waiting_due_at_ms,
+                session_expires_at_ms,
+            });
         }
 
         unreachable!("last close attempt always returns")
@@ -1305,12 +1346,16 @@ mod tests {
             decision: CloseDecision::Trigger,
             cursors: vec![(StreamId(1), 100)],
         };
-        assert_eq!(
+        assert!(matches!(
             store.disconnect_session(&close).await.unwrap(),
             DisconnectOutcome::Updated {
-                ready_will_id: None
+                ready_will_id: None,
+                purge_enqueued: false,
+                cleanup_will: false,
+                waiting_due_at_ms: Some(_),
+                session_expires_at_ms: Some(_),
             }
-        );
+        ));
         let waiting = store.load_will_work(&client, id).await.unwrap().unwrap();
         assert_eq!(waiting.state, WorkState::Waiting);
         assert_eq!(

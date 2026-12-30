@@ -5,20 +5,26 @@ use std::sync::atomic::Ordering;
 use broker_core::errors::BrokerError;
 use log::{info, warn};
 use tokio::sync::broadcast;
+use tokio::time;
 
 use crate::client_hash::INDEX_SHARD_COUNT;
 
 use super::super::WillCoordinator;
-use super::{Cadence, OwnerPage, PAGE, Schedule};
+use super::{Cadence, OWNER_FAST_RETRY_DELAY, OwnerPage, PAGE, Schedule};
 
 impl WillCoordinator {
     pub(super) async fn reconcile_owners(self: Arc<Self>) {
         let mut events = self.ctx.registry.subscribe_expired();
         let mut schedule = Schedule::new(Cadence::OWNERS);
         let mut page = OwnerPage::default();
+        let mut fast_retry = false;
         loop {
             let event = tokio::select! {
-                _ = schedule.wait(&self) => None,
+                _ = schedule.wait(&self), if !fast_retry => None,
+                _ = time::sleep(OWNER_FAST_RETRY_DELAY), if fast_retry => {
+                    fast_retry = false;
+                    None
+                }
                 result = events.recv() => match result {
                     Err(broadcast::error::RecvError::Closed) => return,
                     _ if !self.ctx.registry.is_controller() => continue,
@@ -29,8 +35,16 @@ impl WillCoordinator {
             if let Some(event) = event {
                 self.sweep_dead_broker(event.broker_id, event.incarnation_id)
                     .await;
-            } else if let Err(e) = self.sweep_owners(&mut page).await {
-                warn!("MQTT session owner discovery failed: {e}");
+            } else {
+                match self.sweep_owners(&mut page).await {
+                    Ok(()) => {
+                        fast_retry = page.sessions.is_some();
+                    }
+                    Err(e) => {
+                        warn!("MQTT session owner discovery failed: {e}");
+                        fast_retry = self.ctx.registry.is_registered_alive();
+                    }
+                }
             }
         }
     }
@@ -145,10 +159,16 @@ impl WillCoordinator {
                             .await
                         {
                             Ok(Some(outcome)) => {
+                                self.record_disconnect_hints(
+                                    client,
+                                    outcome.purge_enqueued,
+                                    false,
+                                    outcome.waiting_due_at_ms,
+                                    outcome.session_expires_at_ms,
+                                );
                                 if outcome.ready_will_id.is_some() {
-                                    self.background.ready.notify_one();
+                                    self.notify_ready(client);
                                 }
-                                self.background.purge.notify_one();
                                 self.ctx
                                     .metrics
                                     .mqtt_will_orphan_recoveries_total
@@ -212,10 +232,16 @@ impl WillCoordinator {
                                     .await
                                 {
                                     Ok(Some(outcome)) => {
+                                        self.record_disconnect_hints(
+                                            &work.client_id,
+                                            outcome.purge_enqueued,
+                                            false,
+                                            outcome.waiting_due_at_ms,
+                                            outcome.session_expires_at_ms,
+                                        );
                                         if outcome.ready_will_id.is_some() {
-                                            self.background.ready.notify_one();
+                                            self.notify_ready(&work.client_id);
                                         }
-                                        self.background.purge.notify_one();
                                         self.ctx
                                             .metrics
                                             .mqtt_will_orphan_recoveries_total
@@ -229,10 +255,14 @@ impl WillCoordinator {
                                 }
                             } else {
                                 // Dead broker never committed KV activation; fence Aborted immediately!
-                                let _ = self
-                                    .store
-                                    .fence_and_abort_will(&work.client_id, work.will_id, now)
-                                    .await;
+                                if matches!(
+                                    self.store
+                                        .fence_and_abort_will(&work.client_id, work.will_id, now)
+                                        .await,
+                                    Ok(true)
+                                ) {
+                                    self.notify_cleanup(&work.client_id);
+                                }
                             }
                         }
                         processed = processed.saturating_add(count);

@@ -293,9 +293,13 @@ Instead, `protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges(num_hosts, tab
 
 Any hot range can later be split on any `"00".."ff"` (`NS_SESSION`/`NS_WILL`) or `"00".."1d"` (`NS_INDEX`) boundary without key migration. Consistent-hash / rendezvous range placement in PM is deferred until elastic broker add/remove is in scope (static balanced assignment suffices for fixed clusters).
 
-### 6.4 Per-Shard Discovery Scans & Failure Semantics
+### 6.4 Event-Driven Coalesced Discovery Scans & Failure Semantics
 
-Background discovery loops use **per-shard independent cursors** (`SHARD_SCAN_CONCURRENCY = 6`) rather than global k-way merge with `limit`-per-shard truncation, avoiding `30×` read amplification and cross-shard cursor-skipping when one shard transiently fails over:
+Background discovery loops combine **shard-targeted local event signals** (`components/protocol-mqtt/src/will/background/signals.rs`) with **longer periodic fallback sweeps** and **per-shard independent cursors** (`SHARD_SCAN_CONCURRENCY = 4`), eliminating both 30-shard broadcast fan-out on hot-path notifications and high-frequency idle polling (see [`mqtt-event-driven-scans.md`](mqtt-event-driven-scans.md)):
+
+- **`ShardSignal` (`AtomicU32` 30-bit dirty mask + `Notify`)** for `Ready` (`0 ms` debounce), `Cleanup` (`25 ms` burst coalescing), and `Purge` (`50 ms` burst coalescing): hundreds of disconnects or clean-start takeovers hitting the same shard merge into one bit and 1 single-shard `Scan::Range` RPC; full pages re-arm the shard immediately.
+- **`DeadlineSignal` (`[AtomicU64; 30]` earliest due timestamp + `Notify`)** for `Waiting` Wills and session `Expiry`: merges future deadlines per shard into a single wake-up at `min(due_at_ms)` and verifies against `will_now_ms()` on wake to stay immune to wall-clock skew.
+- **Periodic fallback:** rotating slices of `TIMER_SHARDS_PER_TICK = 6` shards at `TIMER_SCAN_CONCURRENCY = 2` (`1.5 s / 2.5 s` for `Ready`/`Waiting`/`Staging`/`Expiry` — full 30-shard cycle in `7.5 s` controller / `12.5 s` peer; `2 s / 3 s` for `Cleanup`/`Purge`; `3 s / 6 s` for `Owners` with `500 ms` fast local retry on error or continuation + instant `BrokerRegistry::subscribe_expired()`).
 
 | Operation | Scan key inside shard `s` | Strategy & failure semantics |
 |---|---|---|
@@ -324,10 +328,10 @@ Convenience cross-shard wrappers (`list_expired_sessions`, `list_will_work`, `li
 3. **Superseded-close `NS_INDEX` write trim:**
    - `close_session` uses `reconcile_session_index_if_stale` (`sync_session_index_if_stale`), skipping redundant `put(O)` writes when `b"C"` is already at `cur_rev`.
 4. **Known tradeoffs & runtime tuning knobs:**
-   - **`list_connected_owners` RPC fan-out:** Scans 30 shards × `N` owners every 1 s on the controller and 2 s on fallbacks (10 s in `sample_backlog`). Monitor `lake_broker_kv_scan_pages_total` and widen owner cadence if needed.
+   - **`list_connected_owners` RPC fan-out:** Scans 30 shards × `N` owners every 3 s on the controller and 6 s on fallbacks (10 s in `sample_backlog`, plus instant `subscribe_expired()` dead-broker events and 500 ms fast local retry on error). Monitor `lake_broker_kv_scan_pages_total` and adjust `Cadence::OWNERS` if needed.
    - **Hash/shard-count stability:** Changing `hash_client_id` or `INDEX_SHARD_COUNT = 30` is a breaking KV format change; guarded by golden vectors in `client_hash.rs`.
-   - **Key knobs for B8–B11 tuning:** `SHARD_SCAN_CONCURRENCY` (`4`), `TIMER_SHARDS_PER_TICK` (`5`), `TIMER_SCAN_CONCURRENCY` (`2`), `DEFAULT_CLOSE_CONCURRENCY` (`128`), `RETRY_CLOSE_WORKERS` (`32`), `Router::run` `Overloaded` backoff (`5..=100 ms`, max `12` retries within `deadline`), and `HostConfig::concurrency` (`2048` vs. `4096` hard ceiling).
-   - **B11 qualification targets:** `10,000 / 10,000` cross-broker reconnects, `0` `CONNACK 0x88`, `sql_index_sync_errors_total = 0`, balanced write/CPU load across `en1..en5`, while maintaining B8 100k ramp, B9b (~80k+ QoS 1 ops/s), B10a/B10b (~580–600k deliveries/s), and `emqtt-bench` 200k live connections.
+   - **Key knobs for B8–B11 tuning:** `SHARD_SCAN_CONCURRENCY` (`4`), `TIMER_SHARDS_PER_TICK` (`6`), `TIMER_SCAN_CONCURRENCY` (`2`), `CLEANUP_COALESCE_WINDOW` (`25 ms`), `PURGE_COALESCE_WINDOW` (`50 ms`), `OWNER_FAST_RETRY_DELAY` (`500 ms`), `DEFAULT_CLOSE_CONCURRENCY` (`128`), `RETRY_CLOSE_WORKERS` (`32`), `Router::run` `Overloaded` backoff (`5..=100 ms`, max `12` retries within `deadline`), and `HostConfig::concurrency` (`2048` vs. `4096` hard ceiling).
+   - **B11 qualification targets (met `2026-12-30`):** `10,000 / 10,000` cross-broker reconnects, `0` `CONNACK 0x88`, `sql_index_sync_errors_total = 0`, balanced write/CPU load across `en1..en5`, while maintaining B8 100k ramp, B9b (~80k+ QoS 1 ops/s), B10a/B10b (~580–600k deliveries/s), and `emqtt-bench` 200k live connections. Measured on the 6-host cloud 12-range topology: B8 `39,900 conn/s`, B9b `80,135 ops/s`, B10a `592,853 deliv/s`, B10b `617,909 deliv/s`, B11 `10,000/10,000` (`0` errors), `emqtt-bench` `200,000/200,000` in `1m 22s`; see [`profiling-mqtt.md` §2D](../testing/profiling-mqtt.md).
 
 ---
 
@@ -335,8 +339,9 @@ Convenience cross-shard wrappers (`list_expired_sessions`, `list_will_work`, `li
 
 ### 7.1 Recovery Cadences (`components/protocol-mqtt/src/will/background/mod.rs`)
 
-- **Serving MQTT controller:** polls `NS_INDEX` Will/expiry/purge work every **250 ms** (rotating per-shard waves up to `PAGE = 256` rows/tick) and connected owners every **1 s**.
-- **Non-controller serving MQTT brokers:** stagger work sweeps at **1 s** and owner sweeps at **2 s**, ensuring recovery continues unimpeded even when the cluster controller is a Kafka-only or redirect-only broker.
+- **Event-driven hot path (every serving MQTT broker):** `Ready` (`0 ms`), `Cleanup` (`25 ms` coalesce), and `Purge` (`50 ms` coalesce) scan only dirty shards via `ShardSignal`; `Waiting` and `Expiry` wake on per-shard earliest deadlines via `DeadlineSignal`; dead brokers fire immediately via `BrokerRegistry::subscribe_expired()`.
+- **Serving MQTT controller fallback:** sweeps 6 rotating `NS_INDEX` shards every **1.5 s** (`Ready`/`Waiting`/`Staging`/`Expiry`, full 30-shard cycle in 7.5 s) and **2 s** (`Cleanup`/`Purge`, full cycle in 10 s), and polls connected owners every **3 s** (with **500 ms** fast local retry on error or continuation pages).
+- **Non-controller serving MQTT broker fallback:** stagger work fallbacks at **2.5 s** (`12.5 s` full cycle) / **3 s** (`15 s` full cycle) and owner fallbacks at **6 s**, ensuring recovery continues within 15 s even when the cluster controller is a Kafka-only or redirect-only broker.
 - **Orphan audit (`audit_wills`):** periodically scans `NS_WILL` pairs (decoding `bucket || client_id` via `parse_client_bucket_key`) and batch-checks `NS_INDEX` `shard || b"W"` via `existing_will_ids` (`multi_get`) to detect and clean up orphaned Will blobs without SQL.
 
 ### 7.2 Prometheus Telemetry (`:9812/metrics`)

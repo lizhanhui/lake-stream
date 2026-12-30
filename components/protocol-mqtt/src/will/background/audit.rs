@@ -155,7 +155,7 @@ impl WillCoordinator {
                                         }
                                     }
                                     Ok(dec) => {
-                                        let _ = self
+                                        if self
                                             .store
                                             .sync_will_work_from_decision(
                                                 client_id,
@@ -164,7 +164,23 @@ impl WillCoordinator {
                                                 rec.revision,
                                                 now,
                                             )
-                                            .await;
+                                            .await
+                                            .is_ok()
+                                        {
+                                            match dec {
+                                                WillDecision::Ready { .. } => {
+                                                    self.notify_ready(client_id);
+                                                }
+                                                WillDecision::Cancelled { .. }
+                                                | WillDecision::Aborted { .. } => {
+                                                    self.notify_cleanup(client_id);
+                                                }
+                                                WillDecision::Waiting { due_at_ms, .. } => {
+                                                    self.arm_waiting_will(client_id, due_at_ms);
+                                                }
+                                                WillDecision::Armed { .. } => {}
+                                            }
+                                        }
                                     }
                                     Err(e) => {
                                         self.ctx
@@ -189,7 +205,7 @@ impl WillCoordinator {
                                                 now,
                                             )
                                             .await;
-                                        self.background.purge.notify_one();
+                                        self.notify_purge(client_id);
                                     }
                                     Err(e) => {
                                         self.ctx

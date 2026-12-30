@@ -15,8 +15,9 @@ use crate::store::{DisconnectOutcome, PendingClose};
 
 use super::super::{ABORTED_TOMBSTONE_GRACE_MS, WillCoordinator, WillWork, WorkState};
 use super::{
-    Cadence, CloseRequest, PAGE, Schedule, TIMER_SCAN_CONCURRENCY, TIMER_SHARDS_PER_TICK,
-    WORKERS_PER_STATE, WakePage, join_worker, retry_delay_ms,
+    CLEANUP_COALESCE_WINDOW, Cadence, CloseRequest, PAGE, Schedule, TIMER_SCAN_CONCURRENCY,
+    TIMER_SHARDS_PER_TICK, WORKERS_PER_STATE, WakePage, join_worker, next_fallback_shards,
+    retry_delay_ms,
 };
 
 const RETRY_CLOSE_WORKERS: usize = 32;
@@ -65,13 +66,24 @@ impl WillCoordinator {
                     .mqtt_will_close_retries_total
                     .fetch_add(1, Ordering::Relaxed);
                 let result = me.store.disconnect_session(&close).await;
-                if matches!(
-                    result,
-                    Ok(DisconnectOutcome::Updated {
-                        ready_will_id: Some(_)
-                    })
-                ) {
-                    me.background.ready.notify_one();
+                if let Ok(DisconnectOutcome::Updated {
+                    ready_will_id,
+                    purge_enqueued,
+                    cleanup_will,
+                    waiting_due_at_ms,
+                    session_expires_at_ms,
+                }) = result
+                {
+                    me.record_disconnect_hints(
+                        &close.client_id,
+                        purge_enqueued,
+                        cleanup_will,
+                        waiting_due_at_ms,
+                        session_expires_at_ms,
+                    );
+                    if ready_will_id.is_some() {
+                        me.notify_ready(&close.client_id);
+                    }
                 }
                 if let Err(e) = &result {
                     warn!("retrying MQTT session close: {e}");
@@ -88,30 +100,93 @@ impl WillCoordinator {
 
     pub(super) async fn sweep_loop(self: Arc<Self>, state: WorkState) {
         let cadence = match state {
-            WorkState::Staging => Cadence::STAGING,
-            WorkState::Cleanup => Cadence::CLEANUP,
-            WorkState::Waiting | WorkState::Ready | WorkState::Armed => Cadence::WORK,
+            WorkState::Cleanup => Cadence::CLEANUP_FALLBACK,
+            WorkState::Staging | WorkState::Waiting | WorkState::Ready | WorkState::Armed => {
+                Cadence::WORK_FALLBACK
+            }
         };
         let mut schedule = Schedule::new(cadence);
         let mut pages = vec![WakePage::default(); INDEX_SHARD_COUNT as usize];
         let mut next_shard: u8 = (state as u8 * 7) % INDEX_SHARD_COUNT;
         loop {
-            let notified = tokio::select! {
-                _ = schedule.wait(&self) => false,
-                _ = self.background.ready.notified(), if state == WorkState::Ready => true,
+            enum Trigger {
+                Fallback,
+                DirtyReady,
+                DirtyCleanup,
+                DirtyStaging,
+                DueWaiting,
+            }
+            let trigger = tokio::select! {
+                _ = schedule.wait(&self) => Trigger::Fallback,
+                _ = self.background.ready.wait_dirty(), if state == WorkState::Ready => {
+                    Trigger::DirtyReady
+                }
+                _ = self.background.cleanup.wait_dirty(), if state == WorkState::Cleanup => {
+                    Trigger::DirtyCleanup
+                }
+                _ = self.background.staging.wait_dirty(), if state == WorkState::Staging => {
+                    Trigger::DirtyStaging
+                }
+                _ = self.background.waiting.wait_until_due(), if state == WorkState::Waiting => {
+                    Trigger::DueWaiting
+                }
             };
             if !self.ctx.registry.is_registered_alive() {
                 pages.fill_with(WakePage::default);
                 next_shard = (state as u8 * 7) % INDEX_SHARD_COUNT;
+                if state == WorkState::Waiting {
+                    self.background.waiting.clear();
+                }
                 continue;
             }
-            let (max_shards, concurrency) = if notified {
-                (INDEX_SHARD_COUNT as usize, SHARD_SCAN_CONCURRENCY)
-            } else {
-                (TIMER_SHARDS_PER_TICK, TIMER_SCAN_CONCURRENCY)
+            let (shards, concurrency, now_override) = match trigger {
+                Trigger::Fallback => (
+                    next_fallback_shards(&mut next_shard, TIMER_SHARDS_PER_TICK),
+                    TIMER_SCAN_CONCURRENCY,
+                    None,
+                ),
+                Trigger::DirtyReady => (
+                    self.background.ready.take_shards(),
+                    SHARD_SCAN_CONCURRENCY,
+                    None,
+                ),
+                Trigger::DirtyCleanup => {
+                    // Merge rapid Cleanup events on the same shard into one batched scan.
+                    time::sleep(CLEANUP_COALESCE_WINDOW).await;
+                    (
+                        self.background.cleanup.take_shards(),
+                        SHARD_SCAN_CONCURRENCY,
+                        None,
+                    )
+                }
+                Trigger::DirtyStaging => (
+                    self.background.staging.take_shards(),
+                    SHARD_SCAN_CONCURRENCY,
+                    None,
+                ),
+                Trigger::DueWaiting => {
+                    let now = match self.store.will_now_ms().await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            warn!("MQTT Will Waiting clock read failed: {e}");
+                            time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        }
+                    };
+                    let due = self.background.waiting.take_due_shards(now);
+                    if due.is_empty() {
+                        // Minor local vs. cluster wall-clock skew; wait briefly without scanning.
+                        time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    (due, SHARD_SCAN_CONCURRENCY, Some(now))
+                }
             };
+            if shards.is_empty() {
+                continue;
+            }
             if let Err(e) = self
-                .sweep_shards(state, &mut pages, &mut next_shard, max_shards, concurrency)
+                .sweep_shard_list(state, &mut pages, &shards, concurrency, now_override)
                 .await
             {
                 warn!("MQTT Will {state:?} discovery failed: {e}");
@@ -124,6 +199,7 @@ impl WillCoordinator {
         if !self.serves_wills() {
             return;
         }
+        let all_shards: Vec<u8> = (0..INDEX_SHARD_COUNT).collect();
         for state in [
             WorkState::Staging,
             WorkState::Waiting,
@@ -131,15 +207,8 @@ impl WillCoordinator {
             WorkState::Cleanup,
         ] {
             let mut pages = vec![WakePage::default(); INDEX_SHARD_COUNT as usize];
-            let mut next_shard = 0u8;
             if let Err(e) = self
-                .sweep_shards(
-                    state,
-                    &mut pages,
-                    &mut next_shard,
-                    INDEX_SHARD_COUNT as usize,
-                    SHARD_SCAN_CONCURRENCY,
-                )
+                .sweep_shard_list(state, &mut pages, &all_shards, SHARD_SCAN_CONCURRENCY, None)
                 .await
             {
                 warn!("MQTT Will {state:?} discovery failed: {e}");
@@ -147,29 +216,28 @@ impl WillCoordinator {
         }
     }
 
-    async fn sweep_shards(
+    async fn sweep_shard_list(
         self: &Arc<Self>,
         state: WorkState,
         pages: &mut [WakePage],
-        next_shard: &mut u8,
-        max_shards: usize,
+        shards: &[u8],
         concurrency: usize,
+        now_override: Option<u64>,
     ) -> Result<(), BrokerError> {
-        let now = self.store.will_now_ms().await?;
-        let total_shards = INDEX_SHARD_COUNT as usize;
-        let budget = max_shards.min(total_shards);
-        let start = (*next_shard as usize) % total_shards;
-        let mut visited = 0usize;
+        let now = match now_override {
+            Some(t) => t,
+            None => self.store.will_now_ms().await?,
+        };
+        let mut idx = 0usize;
         let mut collected: Vec<WillWork> = Vec::new();
 
-        while visited < budget && collected.len() < PAGE as usize {
+        while idx < shards.len() && collected.len() < PAGE as usize {
             let remaining = (PAGE as usize) - collected.len();
-            let wave_len = (budget - visited).min(concurrency.max(1));
+            let wave_len = (shards.len() - idx).min(concurrency.max(1));
             let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
 
             let mut wave_set = JoinSet::new();
-            for offset in 0..wave_len {
-                let shard = ((start + visited + offset) % total_shards) as u8;
+            for &shard in &shards[idx..idx + wave_len] {
                 let page = &mut pages[shard as usize];
                 if page.after.is_none() {
                     page.cutoff = now;
@@ -184,13 +252,23 @@ impl WillCoordinator {
                     (shard, res)
                 });
             }
-            visited += wave_len;
+            idx += wave_len;
 
             let mut wave_unavailable = 0usize;
             while let Some(joined) = wave_set.join_next().await {
                 match joined {
                     Ok((shard, Ok(page))) => {
+                        let has_more = page.next.is_some();
                         pages[shard as usize].after = page.next;
+                        if has_more {
+                            match state {
+                                WorkState::Ready => self.background.ready.rearm_shard(shard),
+                                WorkState::Cleanup => self.background.cleanup.rearm_shard(shard),
+                                WorkState::Staging => self.background.staging.rearm_shard(shard),
+                                WorkState::Waiting => self.background.waiting.arm_shard(shard, now),
+                                WorkState::Armed => {}
+                            }
+                        }
                         collected.extend(page.rows);
                     }
                     Ok((shard, Err(e))) => {
@@ -213,7 +291,19 @@ impl WillCoordinator {
                 break;
             }
         }
-        *next_shard = ((start + visited) % total_shards) as u8;
+
+        // If the global page cap stopped us mid-list, re-arm unvisited event shards.
+        if idx < shards.len() {
+            for &shard in &shards[idx..] {
+                match state {
+                    WorkState::Ready => self.background.ready.rearm_shard(shard),
+                    WorkState::Cleanup => self.background.cleanup.rearm_shard(shard),
+                    WorkState::Staging => self.background.staging.rearm_shard(shard),
+                    WorkState::Waiting => self.background.waiting.arm_shard(shard, now),
+                    WorkState::Armed => {}
+                }
+            }
+        }
 
         let mut workers = JoinSet::new();
         for work in collected {
@@ -250,6 +340,7 @@ impl WillCoordinator {
         match work.state {
             WorkState::Staging => {
                 if self.store.reap_will(work, now).await? {
+                    self.notify_cleanup(&work.client_id);
                     self.ctx
                         .metrics
                         .mqtt_will_staging_timeouts_total
@@ -258,7 +349,7 @@ impl WillCoordinator {
             }
             WorkState::Waiting => {
                 if self.store.promote_waiting_will(work).await? {
-                    self.background.ready.notify_one();
+                    self.notify_ready(&work.client_id);
                 }
             }
             WorkState::Ready => self.dispatch(&work.client_id, work.will_id).await?,
