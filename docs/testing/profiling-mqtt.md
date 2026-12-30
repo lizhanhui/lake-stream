@@ -1,6 +1,6 @@
 # Distributed Zero-SQL MQTT Broker — Performance & Profiling Report
 
-**Complete · 2026-12-26 UTC+8 · `v0.30.0`.** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`) and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
+**Complete · 2026-12-30 UTC+8 · `v0.32.0` (`opt/mqtt-metadata-sharding`).** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`), a 6-host Tencent Cloud VPC + COS cluster (`mgr.cloud`, `en1..en6.cloud`), and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
 
 [Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling-kafka-throughput.md)
 
@@ -202,6 +202,154 @@ Measures workloads specifically targeting P1.1–P1.6 and P2.1–P2.2 (`0` error
 
 ---
 
+## 2D. ClientID Hash-Sharded Metadata Optimization Pass Results (2026-12-30, 6-Host Cloud VPC + COS, 12 Ranges)
+
+Re-measured on the identical 6-host Tencent Cloud VPC + COS topology as §2B (`mgr.cloud` control,
+`en1..en5.cloud` 8 vCPU / 30 GiB / 4 Gbps brokers + ExtentNodes, `en6.cloud` benchmark driver),
+RF=3, `HostConfig::concurrency = 2048`, `mysql_max_connections = 20`, with **0 errors**
+across all B1–B7, Q1–Q6, B8–B11, and `emqtt-bench` workloads.
+
+### Topology Change (`10` -> `12` Ranges)
+
+`protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges` replaced the old 10-range tag-split
+layout with **12 ClientID hash-sharded ranges** (1 `NS_SESSION` + 1 `NS_INDEX` range per PS host):
+
+- `R1` (`en1`): cold `-inf .. (NS_SESSION, "")` (`NS_NORMAL`, `NS_SYSTEM`, `NS_WILL`)
+- `R2..R6` (`en1..en5`): 5 `NS_SESSION` ranges over 256 buckets (`"".."33"`, `"33".."66"`, `"66".."99"`, `"99".."cc"`, `"cc"..NS_SHARE_CURSOR`)
+- `R7` (`en2`): cold `NS_SHARE_CURSOR`
+- `R8..R12` (`en1..en5`): 5 `NS_INDEX` ranges over 30 logical shards (`"".."06"`, `"06".."0c"`, `"0c".."12"`, `"12".."18"`, `"18"..+inf`)
+
+Background sweep throttling measured in this pass: `SHARD_SCAN_CONCURRENCY = 4`,
+`TIMER_SHARDS_PER_TICK = 5`, `TIMER_SCAN_CONCURRENCY = 2`, `Cadence::CLEANUP = 2s/8s`,
+`Cadence::STAGING = 4s/16s`. All brokers reported `sql_index_sync_errors_total = 0`,
+`epoch_mismatches_total = 0`, `unknown_outcomes_total = 0`, `corrupt_records_total = 0`, and
+`purge_backlog = 0`.
+
+### Functional & Throughput Suite (`B1–B7`, 5 Brokers / 12 Ranges, RF=3)
+
+**`StorageClass::S3` (before = 10-range pre-sharding run):**
+
+| Workload | Before ops/s | After ops/s | Δ | After p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B1:** 500-client Will `CONNECT`+`DISCONNECT` burst | 4,696.2 | **6,030.2** | **+28.4%** | **49.31 / 66.11** |
+| **B2a:** Cross-broker QoS 1 `PUB->PUBACK` | 1,103.6 | 1,073.1 | -2.8% | 0.45 / 0.62 |
+| **B2b:** Cross-broker QoS 1 E2E | 1,103.4 | 1,073.0 | -2.8% | 0.57 / 0.80 |
+| **B3a:** Persistent QoS 1 (32w, 1 KiB) | 84,383.1 | 82,859.4 | -1.8% | 0.35 / 0.62 |
+| **B3b:** Persistent QoS 1 (64w, 1 KiB) | 144,150.4 | **144,470.9** | +0.2% | 0.43 / 0.71 |
+| **B3c:** Persistent QoS 2 (16w, 1 KiB) | 7,596.3 | 7,267.3 | -4.3% | 2.12 / 3.67 |
+| **B3d:** Persistent QoS 2 (32w, 1 KiB) | 12,652.8 | 12,638.0 | -0.1% | 2.47 / 3.81 |
+| **B4a:** Cross-broker Retained `PUB` (16w, 1 KiB) | 13,295.9 | 10,700.1 | -19.5% | 1.43 / 1.78 |
+| **B4b:** Wildcard Retained `SUB` `factory/#` | 197.3 | 33.2* | **-83.2%** | 30.09 / 32.35 |
+| **B5:** `$share` 10-consumer QoS 1 (`[60×10]`) | 633.1 | 619.1 | -2.2% | 0.47 / 42.62 |
+| **B6a:** O(1) Clean Start `en1 -> en2` (1,000 old subs) | 98.9 | 94.0 | -5.0% | 10.64 / 10.64 |
+| **B6b:** Persistent `SUB`+`UNSUB` churn | 841.2 | 610.9† | -27.4% | 1.54 / 4.07 |
+| **B6c:** Hot `ClientID` 5-broker takeover storm | 107.2 | 105.4 | -1.7% | 9.69 / 10.33 |
+| **B7:** 768 KiB cross-broker QoS 1 inflight | pub 63.76 / restore 11.63 | **pub 61.97 / restore 11.58** | — | — |
+
+**`StorageClass::JournalS3` (before = 10-range pre-sharding run):**
+
+| Workload | Before ops/s | After ops/s | Δ | After p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B1:** 500-client Will `CONNECT`+`DISCONNECT` burst | 3,062.1 | **4,084.6** | **+33.4%** | **80.58 / 109.12** |
+| **B2a:** Cross-broker QoS 1 `PUB->PUBACK` | 323.9 | **360.5** | **+11.3%** | 2.13 / 5.31 |
+| **B2b:** Cross-broker QoS 1 E2E | 323.9 | **360.5** | **+11.3%** | 2.23 / 5.41 |
+| **B3a:** Persistent QoS 1 (32w, 1 KiB) | 10,495.6 | 10,470.6 | -0.2% | 2.94 / 5.99 |
+| **B3b:** Persistent QoS 1 (64w, 1 KiB) | 21,110.4 | 20,925.4 | -0.9% | 3.00 / 5.99 |
+| **B3c:** Persistent QoS 2 (16w, 1 KiB) | 1,096.8 | 1,095.4 | -0.1% | 14.18 / 21.49 |
+| **B3d:** Persistent QoS 2 (32w, 1 KiB) | 2,021.4 | 1,978.9 | -2.1% | 15.77 / 23.95 |
+| **B4a:** Cross-broker Retained `PUB` (16w, 1 KiB) | 2,373.6 | 2,274.6 | -4.2% | 6.49 / 12.35 |
+| **B4b:** Wildcard Retained `SUB` `factory/#` | 98.2 | 79.7 | -18.8% | 12.57 / 17.10 |
+| **B5:** `$share` 10-consumer QoS 1 (`[60×10]`) | 280.6 | **354.7** | **+26.4%** | 1.67 / 44.26 |
+| **B6a:** O(1) Clean Start `en1 -> en2` | 49.1 | 49.6 | +1.0% | 20.18 / 20.18 |
+| **B6b:** Persistent `SUB`+`UNSUB` churn | 204.8 | 211.6 | +3.3% | 4.48 / 8.50 |
+| **B6c:** Hot `ClientID` 5-broker takeover storm | 60.8 | 66.3 | +9.0% | 15.03 / 16.69 |
+| **B7:** 768 KiB cross-broker QoS 1 inflight | pub 68.87 / restore 18.38 | **pub 66.07 / restore 15.98** | — | — |
+
+- *`B4b` reproducible on a follow-up S3 run: `36.4 ops/s` (p50 `26.93 ms`); `B6b` first-run variance confirmed on the same partial rerun at `836.8 ops/s` (p50 `1.09 ms`, matching baseline `841.2 ops/s`).*
+- **Cold-range co-location trade-off:** the 12-range layout places all `NS_NORMAL` retained topics on
+  single cold range `R1` (`en1`), whereas the old 10-range layout split `NS_NORMAL` at `"m"` across
+  `en1` and `en2`. Under S3/COS this concentrates B4a retained writes and the B4b `factory/#` scan on
+  one host/range (`B4a -19.5%`, `B4b p50 5.19 -> 30.09 ms`); JournalS3 shows a smaller effect
+  (`-4.2%` / `-18.8%` since local disk avoids COS L0 flush contention). Split the cold range if
+  retained-heavy workloads become primary.
+- `$share` per-consumer balance remained exact `[60, 60, 60, 60, 60, 60, 60, 60, 60, 60]` on both
+  storage classes; B6a purged all `1,000` stale subscription rows asynchronously.
+
+### Focused QoS 2 Matrix (`Q1–Q6`, 5 Brokers / 12 Ranges, RF=3)
+
+| Workload | S3 before | S3 after | Δ | S3 after p50 / p99 (ms) | JournalS3 before | JournalS3 after | Δ | JournalS3 after p50 / p99 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Q1:** Persistent QoS 2 sequential (32w, w=1) | 11,436.2 | **12,274.9** | +7.3% | 2.54 / 4.15 | 2,000.9 | 2,069.1 | +3.4% | 14.94 / 22.48 |
+| **Q2:** Persistent QoS 2 pipelined (32w, w=8) | 38,031.9 | **41,388.4** | +8.8% | 5.84 / 9.04 | 7,308.2 | 7,500.2 | +2.6% | 32.72 / 44.38 |
+| **Q3:** Transient QoS 2 inbound (32w, exp=0) | 65,719.6 | 64,142.2 | -2.4% | 0.46 / 0.81 | 10,941.3 | 11,133.5 | +1.8% | 2.84 / 5.33 |
+| **Q4:** Persistent QoS 2 E2E (`en1 -> en2+en3`) | 237.9 | **258.3** | +8.6% | 3.58 / 4.25 | 47.0 | 51.3 | +9.1% | 19.02 / 24.98 |
+| **Q5:** Transient QoS 2 E2E (`en1 -> en2+en3`) | 863.8 | 853.8 | -1.2% | 0.97 / 1.15 | 359.5 | 365.5 | +1.7% | 2.46 / 4.93 |
+| **Q6:** Persistent Retained QoS 2 (16w, exp=3600) | 4,028.2 | **4,271.9** | +6.0% | 3.56 / 5.32 | 741.7 | 774.1 | +4.4% | 19.89 / 54.98 |
+
+### High-Connection-Scale Suite (`B8–B11`: 100,000 Live Clients, RF=3 S3, 0 Errors)
+
+12-range hashed layout, `HostConfig::concurrency = 2048`, `sql_index_sync_errors_total = 0`
+(`561` total before), `lake_broker_kv_overloaded_retries_total = 0`,
+`lake_ps_throttled_overloaded_total = 0`, `lake_broker_kv_stale_route_retries_total = 50` across
+all 5 brokers:
+
+| Workload | Before | After | Δ | After p50 / p95 / p99 / max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B8:** 100,000-client `CONNECT` + 2 `SUBSCRIBE` ramp | 37,052.3 conn/s (p99 40.48) | **39,900.2 conn/s** | **+7.7%** | **12.00 / 22.34 / 32.93 / 1068.03** |
+| **B9a:** `PINGREQ` under 100k live conns (1,000 sampled) | 9,353.3 ops/s (p99 0.30) | **10,409.6 ops/s** | +11.3% | 0.17 / 0.23 / 0.27 / 0.42 |
+| **B9b:** 32w Persistent QoS 1 under 100k conns (10 s) | 80,632.6 ops/s (p99 0.62) | 80,135.2 ops/s | -0.6% | 0.37 / 0.57 / 0.64 / 216.70 |
+| **B10a:** `1 -> 100,000` broadcast (3 × 128 B) | 598,953.2 deliv/s | 592,852.6 deliv/s | -1.0% | 167.68 / 172.41 / 172.41 / 172.41 |
+| **B10b:** 100-shard targeted fan-out (100k subs) | 597,487.5 deliv/s | **617,909.1 deliv/s** | +3.4% | 161.79 / 161.79 / 161.79 / 161.79 |
+| **B11:** 10,000-client cross-broker reconnect wave | 9,181 / **819 err** (2,941.4 ops/s) | **10,000 / 0 err (19,140.4 ops/s)** | **+550.7%** | **21.42 / 107.58 / 148.35 / 156.67** |
+
+- B10a per-broadcast latencies: `172.41 / 165.94 / 167.59 ms` (`579,996 / 602,613 / 596,680`
+  deliveries/s; `100,000/100,000` each).
+- B11 qualification metrics: `0` `CONNACK 0x88`, `sql_index_sync_errors_total = 0`,
+  `cas_conflicts_total = [1174, 996, 781, 523, 876]` (`4,350` total),
+  `stale_cursor_restarts_total = [0, 4, 0, 0, 4]` (`8` total vs `11` before),
+  `reconciled_drift_total = [0, 15724, 0, 0, 15789]` (`31,513` total vs `23,296` before).
+- Resource snapshots (5 brokers): post-100k ephemeral RSS **`1,052,132–1,104,340 KiB`**
+  (`1.00–1.05 GiB`, vs `1,050,472–1,220,200 KiB` before); emqtt 100k subscriber peak RSS
+  `1,372,436–1,401,472 KiB` (`1.31–1.34 GiB`, FDs `19,271–20,062`/broker, CPU
+  `106–117%`); after emqtt 1,000 QoS 1 publishers at steady `100,000 pub/s` (`0` connect
+  errors), RSS `530,516–538,916 KiB` and FDs `91–100`/broker.
+
+### `emqx/emqtt-bench 0.6.4`: 200,000 Concurrent Live MQTT v5 Connections
+
+Executed from `en6.cloud` with `ulimit -n 524288`, `ERL_MAX_PORTS=524288`,
+`net.ipv4.ip_local_port_range="1025 65534"`, `-V 5 -c 200000 -R 8000 -k 300 -l true --shortids`:
+
+- **Result:** **`200,000 / 200,000`** live connections established in **`1m 22s`** with **`0`
+  connect errors** (`40,000` connections per broker).
+
+| Broker Host | Open FDs | RSS | RSS / Connection | CPU (`ps %CPU`) |
+| --- | ---: | ---: | ---: | ---: |
+| `en1.cloud` | 40,061 | 1,881,256 KiB (1.79 GiB) | ~47.0 KiB | 49.6% |
+| `en2.cloud` | 40,066 | 1,879,344 KiB (1.79 GiB) | ~47.0 KiB | 44.1% |
+| `en3.cloud` | 40,056 | 1,878,188 KiB (1.79 GiB) | ~47.0 KiB | 44.6% |
+| `en4.cloud` | 40,055 | 1,878,352 KiB (1.79 GiB) | ~47.0 KiB | 44.7% |
+| `en5.cloud` | 40,058 | 1,879,304 KiB (1.79 GiB) | ~47.0 KiB | 44.3% |
+
+Compared with the pre-sharding run (`1.66–2.01 GiB`, `43.5–52.7 KiB/conn`, CPU `14.8–65.8%`),
+RSS is uniform at `~1.79 GiB` per broker and CPU is balanced at `44.1–49.6%` across all 5 hosts
+(no hottest-host skew from tag-partitioned ranges).
+
+### Single-Host Loopback Companion Re-run (`examples/mqtt_session_bench.rs`, `v0.32.0`)
+
+2 brokers, 4 ranges, RF=2 `JournalS3` WAL, `HostConfig::concurrency = 512`, **`0` errors**:
+
+| Workload | Throughput | p50 / p99 (ms) | Notes |
+| --- | ---: | ---: | --- |
+| **W1:** 128-client Will `CONNECT`+`DISCONNECT` burst | 884.9 ops/s | 128.70 / 144.51 | `0` `0x88` |
+| **W2a:** Persistent QoS 1 `PUBLISH`->`PUBACK` (1 KiB) | 3,262.8 ops/s | 0.14 / 0.30 | Single-client pipeline |
+| **W2b:** Persistent QoS 2 4-way handshake (1 KiB) | 86.8 ops/s | 10.09 / 28.66 | Sequential RF=2 `JournalS3` |
+| **W3a:** O(1) Clean Start (1,000 old subs) | 1 op | 18.40 / 18.40 | 1,000 old rows purged |
+| **W3b:** Persistent `SUB`+`UNSUB` churn | 143.1 pairs/s | 6.46 / 14.16 | Zero SQL |
+| **W4:** Hot `ClientID` cross-broker takeover storm | 63.5 ops/s | 14.61 / 30.00 | `0` errors |
+| **W5:** 4 MiB chunked outbound QoS 1 inflight (8 × 512 KiB) | 1 op | write 88.18 / restore 59.39 | Cross-broker redelivery + `PUBACK` |
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
 2 brokers, 4 KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, `0.00%` errors:
@@ -232,7 +380,7 @@ Running on real multi-host Silo S3 + fast RF=3 `S3` replication surfaced two pro
 ### Operational Sizing Notes Observed Across 3-Host & 6-Host Cloud Clusters
 
 - **PartitionServer `concurrency >= 512` (`>= 2048` for 100k+ scale bursts):** Required for `NS_SESSION` / `NS_INDEX` hosts so concurrent Will/session bursts (B1: 288 clients; B8: 100,000 clients) coalesce smoothly inside `PartitionStore`'s group-commit queue without fail-fast `Overloaded`.
-- **Shard `NS_SESSION` & `NS_INDEX` across hosts for 100k+ fleets:** The historical runs above split `NS_SESSION` across 4 ranges (`0..4`, `4..8`, `8..c`, `c..`) and `NS_INDEX` across 2 tag ranges (`"".."O"`, `"O"..+inf`) on 5 brokers, raising 100k-client ramp throughput from `5,315 conn/s` to **`23,775 conn/s`** with `0` errors. Subsequent `v0.32.0` ClientID hash sharding (`protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges`, see [`mqtt-metadata.md`](../plan/mqtt-metadata.md#6-clientid-hash-sharding-range-placement--overload-resilience)) replaces the old 6-range (3-host) and 10-range (5-host) tag-split layouts with **8 ranges** (3 hosts) / **12 ranges** (5 hosts) assigning exactly 1 `NS_SESSION` range and 1 `NS_INDEX` range per PS host; fresh B8–B11 measurements on the 8/12-range topology will be recorded separately once re-run.
+- **Shard `NS_SESSION` & `NS_INDEX` across hosts for 100k+ fleets:** The historical runs above split `NS_SESSION` across 4 ranges (`0..4`, `4..8`, `8..c`, `c..`) and `NS_INDEX` across 2 tag ranges (`"".."O"`, `"O"..+inf`) on 5 brokers, raising 100k-client ramp throughput from `5,315 conn/s` to **`23,775 conn/s`** with `0` errors. Subsequent `v0.32.0` ClientID hash sharding (`protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges`, see [`mqtt-metadata.md`](../plan/mqtt-metadata.md#6-clientid-hash-sharding-range-placement--overload-resilience)) replaces the old 6-range (3-host) and 10-range (5-host) tag-split layouts with **8 ranges** (3 hosts) / **12 ranges** (5 hosts) assigning exactly 1 `NS_SESSION` range and 1 `NS_INDEX` range per PS host; fresh 12-range B8–B11 measurements are recorded in §2D below (B8 `39,900 conn/s`, B11 `10,000/10,000` with `0` errors).
 - **Size `mysql_max_connections` against MySQL server `max_connections`:** Even though `protocol-mqtt` has zero `sqlx` dependency, `BrokerRegistry::now_ms()` / `is_incarnation_alive()` and `broker_sub_route` still use `broker-core`'s MySQL pool. On 5+ brokers against MySQL's default `max_connections = 151`, default `mysql_max_connections = 32` (`5 × 32 = 160 > 151`) triggers MySQL `1040: Too many connections` (`CONNACK 0x88`); setting `mysql_max_connections = 20` (`5 × 20 = 100`) or raising MySQL's `max_connections` completely eliminates `0x88` rejections.
 - **Client/driver kernel tuning for 100k–200k+ concurrent connections (`en6.cloud`):** Set `ulimit -n 524288`, `net.ipv4.ip_local_port_range="1025 65534"` (~64.5k ephemeral ports × 5 broker IPs = ~322k unique 4-tuples), `net.core.somaxconn=65535`, `net.ipv4.tcp_max_syn_backlog=65535`, `net.ipv4.tcp_tw_reuse=1`, and `ERL_MAX_PORTS=524288` for `emqtt_bench`.
 - **ExtentNode `JournalS3` max single-record batch size (`1,052,640` B):** Single MQTT QoS 1/2 payloads exceeding ~1 MiB are rejected by `JournalS3`'s extent-node journal even when `max_message_bytes` is larger; payloads between `512 KiB` (`INFLIGHT_CHUNK_BYTES`) and `1 MiB` (e.g., B7's `768 KiB`) fit cleanly in `JournalS3` while still exercising multi-chunk `NS_SESSION` inflight storage.

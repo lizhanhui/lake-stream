@@ -529,7 +529,10 @@ where
         }
     };
     if lease_res.purge_generation.is_some() {
-        rt.will_coord.notify_purge();
+        rt.will_coord.notify_purge(&client_id);
+    }
+    if lease_res.cancelled_will {
+        rt.will_coord.notify_cleanup(&client_id);
     }
     // Also remove any local zombie left by a missed remote kick.
     rt.active_sessions.if_current(&client_id, socket, || {

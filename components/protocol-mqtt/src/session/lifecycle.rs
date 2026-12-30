@@ -117,8 +117,10 @@ pub(super) async fn acquire_session_lease(
 }
 
 async fn abort_staging(rt: &MqttRuntime, client_id: &str, id: Uuid) {
-    if let Err(e) = rt.store.abort_will(client_id, id).await {
-        warn!("failed to abort Will reservation {id}; reaper will retry: {e}");
+    match rt.store.abort_will(client_id, id).await {
+        Ok(true) => rt.will_coord.notify_cleanup(client_id),
+        Ok(false) => {}
+        Err(e) => warn!("failed to abort Will reservation {id}; reaper will retry: {e}"),
     }
 }
 
@@ -660,21 +662,28 @@ pub(super) async fn cleanup_disconnect(
         };
         match close_result {
             Ok(DisconnectOutcome::Updated {
-                ready_will_id: Some(id),
+                ready_will_id,
+                purge_enqueued,
+                cleanup_will,
+                waiting_due_at_ms,
+                session_expires_at_ms,
             }) => {
-                rt.will_coord.notify_purge();
-                if let Err(e) = rt.will_coord.dispatch(client_id, id).await {
+                rt.will_coord.record_disconnect_hints(
+                    client_id,
+                    purge_enqueued,
+                    cleanup_will,
+                    waiting_due_at_ms,
+                    session_expires_at_ms,
+                );
+                if let Some(id) = ready_will_id
+                    && let Err(e) = rt.will_coord.dispatch(client_id, id).await
+                {
                     warn!("Will {id} dispatch deferred to sweeper: {e}");
+                    rt.will_coord.notify_ready(client_id);
                 }
                 return;
             }
-            Ok(DisconnectOutcome::Updated {
-                ready_will_id: None,
-            }) => {
-                rt.will_coord.notify_purge();
-                return;
-            }
-            Ok(_) => return,
+            Ok(DisconnectOutcome::Superseded) => return,
             Err(e) => {
                 warn!("MQTT close failed; scheduling retry: {e}");
                 if rt.will_coord.retry_close(&close).await {

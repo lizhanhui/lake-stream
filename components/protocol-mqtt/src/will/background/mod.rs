@@ -1,48 +1,60 @@
-//! Background discovery and maintenance for MQTT Wills. Neither a discovery scan nor an
-//! expiry event grants permission to publish or to delete a Will.
+//! Background discovery and maintenance for MQTT Wills, session expiry, and generation purge.
+//! Neither a discovery scan nor an expiry event grants permission to publish or to delete a Will.
 //!
-//! The normal controller runs one page per work state and session GC every
-//! 250 ms, and checks connected owners every second. It may be Kafka-only
-//! or redirect-only. Other serving MQTT brokers therefore also scan, staggered
-//! by broker ID, every 1 s (work and GC) and 2 s (owners). These are discovery
-//! intervals, not guarantees about backend latency or a multi-page backlog.
-//! Overlap is safe: KV Will decisions fence lifecycle transitions and KV claims fence dispatch.
+//! Hot-path transitions emit shard-targeted local signals ([`ShardSignal`] bitmasks for `Ready`,
+//! `Cleanup`, and `Purge`; [`DeadlineSignal`] earliest-deadline trackers for `Waiting` and session
+//! `Expiry`), coalescing bursts into 1 targeted `Scan::Range` RPC per dirty/due shard. Longer
+//! periodic fallback sweeps provide crash/failover safety across all 30 shards even when the
+//! cluster controller is Kafka-only or redirect-only. Overlap is safe: KV Will decisions fence
+//! lifecycle transitions and KV claims fence dispatch.
 
 mod audit;
 mod gc;
 mod owners;
+mod signals;
 mod work;
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use log::warn;
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{self, MissedTickBehavior};
 use uuid::Uuid;
 
+use self::signals::{DeadlineSignal, ShardSignal};
 use super::{WillCoordinator, WorkState};
+use crate::client_hash::INDEX_SHARD_COUNT;
 use crate::store::PendingClose;
 
 const PAGE: u32 = 256;
 const TICK: Duration = Duration::from_millis(250);
 const WORKERS_PER_STATE: usize = 4;
 const ORPHAN_GRACE: Duration = Duration::from_secs(1);
-/// Shards swept per periodic background tick (30 shards / 5 = full cycle every 1.5 s on controller).
-/// Explicit notifications (`Ready`, `Purge`) and one-shot test helpers sweep all shards immediately.
-const TIMER_SHARDS_PER_TICK: usize = 5;
-/// Concurrent shard scans per background loop on periodic timer ticks (keeps aggregate background
-/// scan load low even on small single-PS or 2-vCPU CI clusters).
+/// Shards swept per periodic fallback tick (30 shards / 6 = 5 ticks per full cycle).
+const TIMER_SHARDS_PER_TICK: usize = 6;
+/// Concurrent shard scans per background loop on periodic fallback ticks.
 const TIMER_SCAN_CONCURRENCY: usize = 2;
+/// Burst-coalescing window for event-triggered `Cleanup` sweeps.
+const CLEANUP_COALESCE_WINDOW: Duration = Duration::from_millis(25);
+/// Burst-coalescing window for event-triggered `Purge` sweeps.
+const PURGE_COALESCE_WINDOW: Duration = Duration::from_millis(50);
+/// Fast local retry interval in `reconcile_owners` when continuing a multi-page dead owner or
+/// recovering from a partial-shard scan error.
+const OWNER_FAST_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 type CloseRequest = (PendingClose, oneshot::Sender<bool>);
 
 #[derive(Default)]
 pub(super) struct Background {
     closes: OnceLock<mpsc::Sender<CloseRequest>>,
-    ready: Notify,
-    purge: Notify,
+    ready: ShardSignal,
+    cleanup: ShardSignal,
+    staging: ShardSignal,
+    purge: ShardSignal,
+    waiting: DeadlineSignal,
+    expiry: DeadlineSignal,
     #[cfg(feature = "fault-injection")]
     pub(super) fail_after_cleanup: std::sync::atomic::AtomicUsize,
 }
@@ -70,21 +82,24 @@ struct Cadence {
 }
 
 impl Cadence {
-    const WORK: Self = Self {
-        primary: 1,
-        fallback: 4,
+    /// Periodic crash-recovery fallback for `Ready`, `Waiting`, `Staging`, and `Expiry`:
+    /// 1.5 s on controller (full 30-shard cycle in 7.5 s), 2.5 s on non-controller peers
+    /// (full 30-shard cycle in 12.5 s even when the controller is Kafka-only or redirect-only).
+    const WORK_FALLBACK: Self = Self {
+        primary: 6,
+        fallback: 10,
     };
-    const CLEANUP: Self = Self {
-        primary: 2,
-        fallback: 8,
+    /// Periodic crash-recovery fallback for `Cleanup` and `Purge`:
+    /// 2 s on controller (full 30-shard cycle in 10 s), 3 s on non-controller peers (15 s).
+    const CLEANUP_FALLBACK: Self = Self {
+        primary: 8,
+        fallback: 12,
     };
-    const STAGING: Self = Self {
-        primary: 4,
-        fallback: 16,
-    };
+    /// Periodic owner reconciliation fallback (dead brokers also fire immediately via
+    /// `BrokerRegistry::subscribe_expired()`): 3 s on controller, 6 s on peers.
     const OWNERS: Self = Self {
-        primary: 4,
-        fallback: 8,
+        primary: 12,
+        fallback: 24,
     };
     const METRICS: Self = Self {
         primary: 40,
@@ -154,6 +169,16 @@ fn retry_delay_ms(retries: u32, id: Uuid) -> u64 {
     base + (id.as_u128() as u64 % (base / 4))
 }
 
+/// Build the rotating fallback slice of `count` shards starting at `*next_shard`, advancing it.
+pub(super) fn next_fallback_shards(next_shard: &mut u8, count: usize) -> Vec<u8> {
+    let total = INDEX_SHARD_COUNT as usize;
+    let take = count.min(total);
+    let start = (*next_shard as usize) % total;
+    let shards: Vec<u8> = (0..take).map(|i| ((start + i) % total) as u8).collect();
+    *next_shard = ((start + take) % total) as u8;
+    shards
+}
+
 impl WillCoordinator {
     fn serves_wills(&self) -> bool {
         self.ctx.kv.is_some()
@@ -165,8 +190,46 @@ impl WillCoordinator {
                 .is_none_or(str::is_empty)
     }
 
-    pub fn notify_purge(&self) {
-        self.background.purge.notify_one();
+    pub fn notify_ready(&self, client_id: &str) {
+        self.background.ready.mark_client(client_id);
+    }
+
+    pub fn notify_cleanup(&self, client_id: &str) {
+        self.background.cleanup.mark_client(client_id);
+    }
+
+    pub fn notify_purge(&self, client_id: &str) {
+        self.background.purge.mark_client(client_id);
+    }
+
+    pub fn arm_waiting_will(&self, client_id: &str, due_at_ms: u64) {
+        self.background.waiting.arm_client(client_id, due_at_ms);
+    }
+
+    pub fn arm_session_expiry(&self, client_id: &str, expires_at_ms: u64) {
+        self.background.expiry.arm_client(client_id, expires_at_ms);
+    }
+
+    pub(crate) fn record_disconnect_hints(
+        &self,
+        client_id: &str,
+        purge_enqueued: bool,
+        cleanup_will: bool,
+        waiting_due_at_ms: Option<u64>,
+        session_expires_at_ms: Option<u64>,
+    ) {
+        if purge_enqueued {
+            self.notify_purge(client_id);
+        }
+        if cleanup_will {
+            self.notify_cleanup(client_id);
+        }
+        if let Some(due_ms) = waiting_due_at_ms {
+            self.arm_waiting_will(client_id, due_ms);
+        }
+        if let Some(exp_ms) = session_expires_at_ms {
+            self.arm_session_expiry(client_id, exp_ms);
+        }
     }
 
     pub fn spawn_background(
@@ -233,8 +296,12 @@ mod tests {
     fn serving_brokers_make_progress_without_an_mqtt_controller() {
         // Broker 1 is Kafka-only or redirect-only; neither 2 nor 3 receives
         // controller status, but each still gets an independent bounded turn.
-        for (cadence, period) in [(Cadence::WORK, 4), (Cadence::OWNERS, 8)] {
-            for first in 0..16 {
+        for (cadence, period) in [
+            (Cadence::WORK_FALLBACK, 10),
+            (Cadence::CLEANUP_FALLBACK, 12),
+            (Cadence::OWNERS, 24),
+        ] {
+            for first in 0..period {
                 let ticks = first..first + period;
                 for id in [2, 3] {
                     assert_eq!(
@@ -249,7 +316,12 @@ mod tests {
                 );
             }
         }
-        assert!((0..16).all(|t| Cadence::WORK.due(t, true, 2)));
+        assert_eq!(
+            (0..24)
+                .filter(|&t| Cadence::WORK_FALLBACK.due(t, true, 2))
+                .count(),
+            4
+        );
     }
 
     #[test]
