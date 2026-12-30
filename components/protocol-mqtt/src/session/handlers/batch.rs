@@ -22,7 +22,6 @@ use bytes::{Bytes, BytesMut};
 use common::types::StreamId;
 use log::warn;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::codec::{
@@ -32,7 +31,6 @@ use crate::store::{
     InflightOutWrite, InflightStep, MAX_TOPIC_BYTES, Qos2BatchOutcome, Qos2InBatch, Qos2InCommit,
     Qos2Stage,
 };
-use crate::sub_trie::SessionDelivery;
 
 use super::super::lifecycle::{record_cursor_advance, unix_now_ms};
 use super::super::{MqttRuntime, SessionState};
@@ -47,7 +45,6 @@ pub(in crate::session) async fn handle_inbound_batch<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery_tx: &mpsc::Sender<SessionDelivery>,
     packets: &mut VecDeque<Packet>,
 ) -> InboundAction {
     while !packets.is_empty() {
@@ -55,21 +52,29 @@ pub(in crate::session) async fn handle_inbound_batch<W: AsyncWrite + Unpin>(
             return InboundAction::CloseAbrupt;
         }
         if state.session_expiry_secs > 0 && packets.len() >= 2 {
-            if let Some(action) =
-                try_handle_qos2_in_batch(rt, state, writer, delivery_tx, packets).await
+            if is_qos2_batch_head(state, packets)
+                && let Some(action) =
+                    Box::pin(try_handle_qos2_in_batch(rt, state, writer, packets)).await
             {
                 if !matches!(action, InboundAction::Continue) {
                     return action;
                 }
                 continue;
             }
-            if let Some(action) = try_handle_outbound_ack_batch(rt, state, packets).await {
+            if matches!(
+                packets.front(),
+                Some(Packet::PubAck(_) | Packet::PubComp(_))
+            ) && let Some(action) =
+                Box::pin(try_handle_outbound_ack_batch(rt, state, packets)).await
+            {
                 if !matches!(action, InboundAction::Continue) {
                     return action;
                 }
                 continue;
             }
-            if let Some(action) = try_handle_outbound_pubrec_batch(rt, state, writer, packets).await
+            if matches!(packets.front(), Some(Packet::PubRec(_)))
+                && let Some(action) =
+                    Box::pin(try_handle_outbound_pubrec_batch(rt, state, writer, packets)).await
             {
                 if !matches!(action, InboundAction::Continue) {
                     return action;
@@ -80,7 +85,7 @@ pub(in crate::session) async fn handle_inbound_batch<W: AsyncWrite + Unpin>(
         let Some(pkt) = packets.pop_front() else {
             break;
         };
-        let action = handle_inbound_packet(rt, state, writer, delivery_tx, pkt).await;
+        let action = handle_inbound_packet(rt, state, writer, pkt).await;
         if !matches!(action, InboundAction::Continue) {
             return action;
         }
@@ -103,7 +108,6 @@ async fn try_handle_qos2_in_batch<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery_tx: &mpsc::Sender<SessionDelivery>,
     packets: &mut VecDeque<Packet>,
 ) -> Option<InboundAction> {
     if !is_qos2_batch_head(state, packets) {
@@ -232,16 +236,12 @@ async fn try_handle_qos2_in_batch<W: AsyncWrite + Unpin>(
         Ok(Qos2BatchOutcome::Committed(rev)) => rev,
         Ok(Qos2BatchOutcome::EpochMismatch) => return Some(InboundAction::CloseAbrupt),
         Ok(Qos2BatchOutcome::ConditionConflict) => {
-            return Some(
-                fallback_sequential(rt, state, writer, delivery_tx, pubrels, publishes).await,
-            );
+            return Some(fallback_sequential(rt, state, writer, pubrels, publishes).await);
         }
         Err(e) => {
             warn!("mqtt batched QoS 2 delete/reserve failed (falling back): {e}");
             if !pubrels.is_empty() {
-                return Some(
-                    fallback_sequential(rt, state, writer, delivery_tx, pubrels, publishes).await,
-                );
+                return Some(fallback_sequential(rt, state, writer, pubrels, publishes).await);
             }
             if state.version == ProtocolVersion::V311 {
                 return Some(InboundAction::CloseAbrupt);
@@ -585,20 +585,17 @@ async fn fallback_sequential<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery_tx: &mpsc::Sender<SessionDelivery>,
     pubrels: Vec<(AckPacket, u64)>,
     publishes: Vec<PreparedQos2Publish>,
 ) -> InboundAction {
     for (a, _) in pubrels {
-        let action = handle_inbound_packet(rt, state, writer, delivery_tx, Packet::PubRel(a)).await;
+        let action = handle_inbound_packet(rt, state, writer, Packet::PubRel(a)).await;
         if !matches!(action, InboundAction::Continue) {
             return action;
         }
     }
     for prep in publishes {
-        let action =
-            handle_inbound_packet(rt, state, writer, delivery_tx, Packet::Publish(prep.packet))
-                .await;
+        let action = handle_inbound_packet(rt, state, writer, Packet::Publish(prep.packet)).await;
         if !matches!(action, InboundAction::Continue) {
             return action;
         }

@@ -7,14 +7,13 @@ use broker_core::security::{AclOperation, AclResource, AuditEvent, AuditOutcome,
 use common::types::StreamId;
 use log::warn;
 use tokio::io::AsyncWrite;
-use tokio::sync::mpsc;
 
 use crate::codec::{
     Packet, ProtocolVersion, QoS, SubAckPacket, SubscribePacket, UnsubAckPacket, UnsubscribePacket,
     reason,
 };
 use crate::store::{DurableSub, MAX_SHARE_GROUP_BYTES, MAX_TOPIC_BYTES, SubscribeBatch};
-use crate::sub_trie::{LocalSubscriber, SessionDelivery};
+use crate::sub_trie::LocalSubscriber;
 
 use super::super::lifecycle::unix_now_ms;
 use super::super::{MqttRuntime, RetainedStreamJob, SessionState, retained_delivery};
@@ -24,7 +23,6 @@ pub(super) async fn handle_subscribe<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery_tx: &mpsc::Sender<SessionDelivery>,
     pkt: SubscribePacket,
 ) -> Result<InboundAction, std::io::Error> {
     rt.ctx
@@ -197,7 +195,7 @@ pub(super) async fn handle_subscribe<W: AsyncWrite + Unpin>(
             no_local: f.no_local,
             retain_as_published: f.retain_as_published,
             sub_id: pkt.subscription_identifier,
-            tx: delivery_tx.clone(),
+            tx: state.ensure_delivery_tx(),
         };
         let Some(subscribed) =
             rt.active_sessions
@@ -368,7 +366,7 @@ pub(super) async fn handle_subscribe<W: AsyncWrite + Unpin>(
     // Stream multi-item / multi-page wildcard retained scans through the bounded per-connection
     // retained worker with end-to-end backpressure.
     for job in retained_stream_jobs {
-        if state.ensure_retained_jobs_tx().send(job).await.is_err() {
+        if !state.enqueue_retained_job(job).await {
             return Ok(InboundAction::CloseAbrupt);
         }
     }

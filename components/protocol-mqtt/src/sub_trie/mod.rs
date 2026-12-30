@@ -1,6 +1,8 @@
 //! Tier 1 node-local subscription trie (`LocalSubTrie`) and refcount bridge to Tier 2
 //! (`ClusterSubRouter` + `BrokerMesh` + MySQL `broker_sub_route`).
 
+mod delivery;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +12,7 @@ use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
+use bytes::{Bytes, BytesMut};
 use common::types::StreamId;
 use log::warn;
 use parking_lot::RwLock;
@@ -19,27 +22,10 @@ use tokio::task::JoinHandle;
 use crate::codec::{
     Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, encode_packet_with_policy,
 };
-use bytes::{Bytes, BytesMut};
+
+pub use self::delivery::{SessionDelivery, SharedPublication};
 
 const RELIABLE_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Outbound delivery pushed to one local `SessionActor`.
-#[derive(Debug, Clone)]
-pub struct SessionDelivery {
-    pub topic: String,
-    pub payload: Bytes,
-    pub meta: MqttRecordMetadata,
-    pub granted_qos: QoS,
-    pub retain_as_published: bool,
-    pub sub_ids: Vec<u32>,
-    pub stream_origin: Option<(StreamId, u64)>,
-    pub share_group: Option<(String, String)>,
-    pub publisher_client_id: Option<String>,
-    /// Optional pre-encoded MQTT v5 QoS 0 `PUBLISH` frame shared zero-copy across
-    /// high-fanout local subscribers (used when `retain == false`, `sub_ids.is_empty()`,
-    /// and no outbound topic alias applies).
-    pub preencoded_v5_qos0: Option<Bytes>,
-}
 
 /// One local client subscription entry inside [`LocalSubTrie`].
 #[derive(Clone)]
@@ -692,13 +678,22 @@ impl LocalSubTrie {
         if maps.is_empty() {
             return;
         }
-        // Single-node fast path (zero HashMap allocation, zero client_id clones, shared pre-encoded
-        // QoS 0 frame across all matching subscribers).
+        // Single-node fast path (zero HashMap allocation, zero client_id clones, one shared
+        // `Arc<SharedPublication>` across all matching subscribers).
         if maps.len() == 1 {
             let map = maps[0];
             let preencoded = (msg_qos == QoS::AtMostOnce && map.len() >= 4)
                 .then(|| preencode_v5_qos0(topic, &payload, meta))
                 .flatten();
+            let shared = Arc::new(SharedPublication {
+                topic: topic.to_string(),
+                payload,
+                meta: meta.clone(),
+                stream_origin: None,
+                share_group: None,
+                publisher_client_id: publisher_client_id.map(str::to_string),
+                preencoded_v5_qos0: preencoded,
+            });
             for sub in map.values() {
                 if sub.no_local
                     && publisher_client_id.is_some_and(|pub_cid| pub_cid == sub.client_id)
@@ -706,20 +701,12 @@ impl LocalSubTrie {
                     continue;
                 }
                 let granted_qos = sub.max_qos.min_qos(msg_qos);
-                let delivery = SessionDelivery {
-                    topic: topic.to_string(),
-                    payload: payload.clone(),
-                    meta: meta.clone(),
+                let delivery = SessionDelivery::from_sub_id(
+                    Arc::clone(&shared),
                     granted_qos,
-                    retain_as_published: sub.retain_as_published,
-                    sub_ids: sub.sub_id.into_iter().collect(),
-                    stream_origin: None,
-                    share_group: None,
-                    publisher_client_id: publisher_client_id.map(str::to_string),
-                    preencoded_v5_qos0: (granted_qos == QoS::AtMostOnce)
-                        .then(|| preencoded.clone())
-                        .flatten(),
-                };
+                    sub.retain_as_published,
+                    sub.sub_id,
+                );
                 let _ = sub.tx.try_send(delivery);
             }
             return;
@@ -734,6 +721,15 @@ impl LocalSubTrie {
         let preencoded = (msg_qos == QoS::AtMostOnce && matched.len() >= 4)
             .then(|| preencode_v5_qos0(topic, &payload, meta))
             .flatten();
+        let shared = Arc::new(SharedPublication {
+            topic: topic.to_string(),
+            payload,
+            meta: meta.clone(),
+            stream_origin: None,
+            share_group: None,
+            publisher_client_id: publisher_client_id.map(str::to_string),
+            preencoded_v5_qos0: preencoded,
+        });
         for (_, m) in matched {
             if m.all_no_local
                 && publisher_client_id.is_some_and(|pub_cid| pub_cid == m.sub.client_id)
@@ -741,20 +737,12 @@ impl LocalSubTrie {
                 continue;
             }
             let granted_qos = m.max_qos.min_qos(msg_qos);
-            let delivery = SessionDelivery {
-                topic: topic.to_string(),
-                payload: payload.clone(),
-                meta: meta.clone(),
+            let delivery = SessionDelivery::from_sub_ids(
+                Arc::clone(&shared),
                 granted_qos,
-                retain_as_published: m.retain_as_published,
-                sub_ids: m.sub_ids,
-                stream_origin: None,
-                share_group: None,
-                publisher_client_id: publisher_client_id.map(str::to_string),
-                preencoded_v5_qos0: (granted_qos == QoS::AtMostOnce)
-                    .then(|| preencoded.clone())
-                    .flatten(),
-            };
+                m.retain_as_published,
+                m.sub_ids,
+            );
             let _ = m.sub.tx.try_send(delivery);
         }
     }
@@ -780,6 +768,15 @@ impl LocalSubTrie {
         let preencoded = (matched.len() >= 4)
             .then(|| preencode_v5_qos0(topic, &payload, meta))
             .flatten();
+        let shared = Arc::new(SharedPublication {
+            topic: topic.to_string(),
+            payload,
+            meta: meta.clone(),
+            stream_origin,
+            share_group: None,
+            publisher_client_id: publisher_client_id.map(str::to_string),
+            preencoded_v5_qos0: preencoded,
+        });
         let mut all_delivered = true;
         let mut backpressured = Vec::new();
 
@@ -790,20 +787,12 @@ impl LocalSubTrie {
                 continue;
             }
             let granted = m.max_qos.min_qos(msg_qos);
-            let delivery = SessionDelivery {
-                topic: topic.to_string(),
-                payload: payload.clone(),
-                meta: meta.clone(),
-                granted_qos: granted,
-                retain_as_published: m.retain_as_published,
-                sub_ids: m.sub_ids,
-                stream_origin,
-                share_group: None,
-                publisher_client_id: publisher_client_id.map(str::to_string),
-                preencoded_v5_qos0: (granted == QoS::AtMostOnce)
-                    .then(|| preencoded.clone())
-                    .flatten(),
-            };
+            let delivery = SessionDelivery::from_sub_ids(
+                Arc::clone(&shared),
+                granted,
+                m.retain_as_published,
+                m.sub_ids,
+            );
             match m.sub.tx.try_send(delivery) {
                 Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(d)) => {
@@ -879,20 +868,23 @@ impl LocalSubTrie {
         };
 
         let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
+        let shared = Arc::new(SharedPublication {
+            topic: topic.to_string(),
+            payload,
+            meta: meta.clone(),
+            stream_origin,
+            share_group: Some((share_group.to_string(), filter.to_string())),
+            publisher_client_id: meta.publisher_client_id.clone(),
+            preencoded_v5_qos0: None,
+        });
         for chosen in candidates {
             let granted = chosen.max_qos.min_qos(msg_qos);
-            let delivery = SessionDelivery {
-                topic: topic.to_string(),
-                payload: payload.clone(),
-                meta: meta.clone(),
-                granted_qos: granted,
-                retain_as_published: chosen.retain_as_published,
-                sub_ids: chosen.sub_id.into_iter().collect(),
-                stream_origin,
-                share_group: Some((share_group.to_string(), filter.to_string())),
-                publisher_client_id: meta.publisher_client_id.clone(),
-                preencoded_v5_qos0: None,
-            };
+            let delivery = SessionDelivery::from_sub_id(
+                Arc::clone(&shared),
+                granted,
+                chosen.retain_as_published,
+                chosen.sub_id,
+            );
             if granted == QoS::AtMostOnce {
                 if chosen.tx.try_send(delivery).is_ok() {
                     return;

@@ -648,6 +648,8 @@ where
         outbound_topic_aliases,
         known_filters: HashMap::new(),
         deferred_outbound: VecDeque::new(),
+        delivery_tx: None,
+        delivery_rx: None,
         qos0_tx: None,
         qos0_worker: None,
         retained_jobs_tx: None,

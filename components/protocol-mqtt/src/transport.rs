@@ -263,10 +263,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsMqttStream<S> {
         inner.write_all(resp.as_bytes()).await?;
         inner.flush().await?;
 
+        if hdr_buf.is_empty() && hdr_buf.capacity() > 4096 {
+            hdr_buf = BytesMut::with_capacity(256);
+        }
         Ok(Self {
             inner,
             raw_in: hdr_buf,
-            decoded_in: BytesMut::with_capacity(4096),
+            decoded_in: BytesMut::with_capacity(256),
             pending_out: BytesMut::new(),
             eof: false,
             in_fragmented_binary: false,
@@ -277,6 +280,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsMqttStream<S> {
     fn decode_incoming_frames(&mut self) -> io::Result<()> {
         loop {
             if self.raw_in.len() < 2 {
+                if self.raw_in.is_empty() && self.raw_in.capacity() > 4096 {
+                    self.raw_in = BytesMut::with_capacity(256);
+                }
                 return Ok(());
             }
             let b0 = self.raw_in[0];
@@ -405,6 +411,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsMqttStream<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
+        if self.pending_out.capacity() > 4096 {
+            self.pending_out = BytesMut::new();
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -424,6 +433,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsMqttStream<S> {
                 let to_copy = buf.remaining().min(self.decoded_in.len());
                 let slice = self.decoded_in.split_to(to_copy);
                 buf.put_slice(&slice);
+                if self.decoded_in.is_empty() && self.decoded_in.capacity() > 4096 {
+                    self.decoded_in = BytesMut::with_capacity(256);
+                }
                 return Poll::Ready(Ok(()));
             }
             if self.eof {
