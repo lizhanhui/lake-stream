@@ -11,6 +11,7 @@ use broker_kv::{
 use bytes::{BufMut, Bytes, BytesMut};
 use uuid::Uuid;
 
+use crate::client_hash::client_bucket_key_bytes;
 use crate::index_store::NS_INDEX;
 use crate::retained::{
     MAX_WAL_FRAME_BYTES, NS_NORMAL, estimate_retained_put_wal_bytes, estimate_single_put_wal_bytes,
@@ -36,7 +37,7 @@ pub fn parse_row_key(row: &[u8]) -> Option<Uuid> {
 }
 
 fn keys(table: TableId, client: &str, id: Uuid) -> [Key; 2] {
-    let partition = Bytes::copy_from_slice(client.as_bytes());
+    let partition = client_bucket_key_bytes(client);
     b"bp".map(|kind| {
         let mut row = BytesMut::with_capacity(17);
         row.put_u8(kind);

@@ -8,12 +8,17 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time;
 
+use crate::client_hash::INDEX_SHARD_COUNT;
+use crate::index_store::SHARD_SCAN_CONCURRENCY;
+use crate::session_store::WillDecision;
+use crate::store::{DisconnectOutcome, PendingClose};
+
 use super::super::{ABORTED_TOMBSTONE_GRACE_MS, WillCoordinator, WillWork, WorkState};
 use super::{
     Cadence, CloseRequest, PAGE, Schedule, WORKERS_PER_STATE, WakePage, join_worker, retry_delay_ms,
 };
-use crate::session_store::WillDecision;
-use crate::store::{DisconnectOutcome, PendingClose};
+
+const RETRY_CLOSE_WORKERS: usize = 32;
 
 impl WillCoordinator {
     /// Return true once the worker confirms a commit or a superseding lease.
@@ -45,49 +50,62 @@ impl WillCoordinator {
     }
 
     pub(super) async fn retry_closes(self: Arc<Self>, mut requests: mpsc::Receiver<CloseRequest>) {
-        // This worker runs on every MQTT broker, not only on the controller.
+        // Bounded concurrent retry workers run on every MQTT broker so synchronized
+        // socket teardown bursts do not serialize behind a single task.
+        let mut workers = JoinSet::new();
         while let Some((close, ack)) = requests.recv().await {
-            self.ctx
-                .metrics
-                .mqtt_will_close_retries_total
-                .fetch_add(1, Ordering::Relaxed);
-            let result = self.store.disconnect_session(&close).await;
-            if matches!(
-                result,
-                Ok(DisconnectOutcome::Updated {
-                    ready_will_id: Some(_)
-                })
-            ) {
-                self.background.ready.notify_one();
+            if workers.len() >= RETRY_CLOSE_WORKERS {
+                join_worker(&mut workers).await;
             }
-            if let Err(e) = &result {
-                warn!("retrying MQTT session close: {e}");
-            }
-            // Ready work is durable. Do not block other close decisions on
-            // publication, or start a second dispatcher during shutdown.
-            let _ = ack.send(result.is_ok());
+            let me = self.clone();
+            workers.spawn(async move {
+                me.ctx
+                    .metrics
+                    .mqtt_will_close_retries_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let result = me.store.disconnect_session(&close).await;
+                if matches!(
+                    result,
+                    Ok(DisconnectOutcome::Updated {
+                        ready_will_id: Some(_)
+                    })
+                ) {
+                    me.background.ready.notify_one();
+                }
+                if let Err(e) = &result {
+                    warn!("retrying MQTT session close: {e}");
+                }
+                // Ready work is durable. Do not block other close decisions on
+                // publication, or start a second dispatcher during shutdown.
+                let _ = ack.send(result.is_ok());
+            });
+        }
+        while !workers.is_empty() {
+            join_worker(&mut workers).await;
         }
     }
 
     pub(super) async fn sweep_loop(self: Arc<Self>, state: WorkState) {
         let mut schedule = Schedule::new(Cadence::WORK);
-        let mut page = WakePage::default();
+        let mut pages = vec![WakePage::default(); INDEX_SHARD_COUNT as usize];
+        let mut next_shard: u8 = 0;
         loop {
             tokio::select! {
                 _ = schedule.wait(&self) => {}
                 _ = self.background.ready.notified(), if state == WorkState::Ready => {}
             }
             if !self.ctx.registry.is_registered_alive() {
-                page = WakePage::default();
+                pages.fill_with(WakePage::default);
+                next_shard = 0;
                 continue;
             }
-            if let Err(e) = self.sweep_page(state, &mut page).await {
+            if let Err(e) = self.sweep_shards(state, &mut pages, &mut next_shard).await {
                 warn!("MQTT Will {state:?} discovery failed: {e}");
             }
         }
     }
 
-    /// Run a bounded pass without relying on an expiry event or timer tick.
+    /// Run a bounded pass across all shards without relying on an expiry event or timer tick.
     pub async fn sweep_due_wills(self: &Arc<Self>) {
         if !self.serves_wills() {
             return;
@@ -98,29 +116,68 @@ impl WillCoordinator {
             WorkState::Ready,
             WorkState::Cleanup,
         ] {
-            if let Err(e) = self.sweep_page(state, &mut WakePage::default()).await {
+            let mut pages = vec![WakePage::default(); INDEX_SHARD_COUNT as usize];
+            let mut next_shard = 0u8;
+            if let Err(e) = self.sweep_shards(state, &mut pages, &mut next_shard).await {
                 warn!("MQTT Will {state:?} discovery failed: {e}");
             }
         }
     }
 
-    async fn sweep_page(
+    async fn sweep_shards(
         self: &Arc<Self>,
         state: WorkState,
-        page: &mut WakePage,
+        pages: &mut [WakePage],
+        next_shard: &mut u8,
     ) -> Result<(), BrokerError> {
         let now = self.store.will_now_ms().await?;
-        if page.after.is_none() {
-            page.cutoff = now;
+        let total_shards = INDEX_SHARD_COUNT as usize;
+        let start = (*next_shard as usize) % total_shards;
+        let mut visited = 0usize;
+        let mut collected: Vec<WillWork> = Vec::new();
+
+        while visited < total_shards && collected.len() < PAGE as usize {
+            let remaining = (PAGE as usize) - collected.len();
+            let wave_len = (total_shards - visited).min(SHARD_SCAN_CONCURRENCY);
+            let per_shard_limit = (remaining.div_ceil(wave_len).max(16).min(remaining)) as u32;
+
+            let mut wave_set = JoinSet::new();
+            for offset in 0..wave_len {
+                let shard = ((start + visited + offset) % total_shards) as u8;
+                let page = &mut pages[shard as usize];
+                if page.after.is_none() {
+                    page.cutoff = now;
+                }
+                let cutoff = page.cutoff;
+                let after = page.after;
+                let store = self.store.clone();
+                wave_set.spawn(async move {
+                    let res = store
+                        .list_will_work_in_shard(shard, state, cutoff, after, per_shard_limit)
+                        .await;
+                    (shard, res)
+                });
+            }
+            visited += wave_len;
+
+            while let Some(joined) = wave_set.join_next().await {
+                match joined {
+                    Ok((shard, Ok(page))) => {
+                        pages[shard as usize].after = page.next;
+                        collected.extend(page.rows);
+                    }
+                    Ok((shard, Err(e))) => {
+                        // Preserve this shard's cursor and continue sweeping healthy shards.
+                        warn!("MQTT Will {state:?} shard {shard:02x} discovery failed: {e}");
+                    }
+                    Err(e) => warn!("MQTT Will {state:?} shard scan task failed: {e}"),
+                }
+            }
         }
-        let rows = self
-            .store
-            .list_will_work(state, page.cutoff, page.after, PAGE)
-            .await?;
-        page.after = rows.next;
+        *next_shard = ((start + visited) % total_shards) as u8;
 
         let mut workers = JoinSet::new();
-        for work in rows.rows {
+        for work in collected {
             if !self.ctx.registry.is_registered_alive() {
                 break;
             }

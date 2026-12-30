@@ -1184,7 +1184,12 @@ async fn local_will_recovers_ambiguous_append_and_both_cleanup_boundaries() {
     .await
     .unwrap();
     assert_eq!(
-        store.load_will_work(id).await.unwrap().unwrap().state,
+        store
+            .load_will_work(client_id, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
         WorkState::Cleanup
     );
     coord.arm_fail_after_cleanup(0);

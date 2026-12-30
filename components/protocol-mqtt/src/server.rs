@@ -18,7 +18,10 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::index_store::IndexStore;
 use crate::retained::RetainedStore;
-use crate::session::{ActiveSessions, MqttRuntime, serve_mqtt_connection, serve_mqtt_stream};
+use crate::session::{
+    ActiveSessions, DEFAULT_CLOSE_CONCURRENCY, MqttRuntime, serve_mqtt_connection,
+    serve_mqtt_stream,
+};
 use crate::session_store::SessionStore;
 use crate::store::MqttStateStore;
 use crate::sub_trie::LocalSubTrie;
@@ -161,6 +164,7 @@ impl MqttServer {
             wills: wills.clone(),
             will_coord: will_coord.clone(),
             active_sessions,
+            close_semaphore: Arc::new(Semaphore::new(DEFAULT_CLOSE_CONCURRENCY)),
         });
 
         info!(

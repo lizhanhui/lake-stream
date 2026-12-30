@@ -64,7 +64,7 @@ pub(super) async fn acquire_session_lease(
             .reserve_will(client_id, id, will.delay_secs)
             .await?;
         if let Err(e) = rt.wills.stage(client_id, id, &will).await {
-            abort_staging(rt, id).await;
+            abort_staging(rt, client_id, id).await;
             return Err(e);
         }
         (Some((id, will.delay_secs)), Some(deadline))
@@ -87,7 +87,7 @@ pub(super) async fn acquire_session_lease(
         Ok(result) => result,
         Err(e) => {
             if let Some((id, _)) = staged {
-                abort_staging(rt, id).await;
+                abort_staging(rt, client_id, id).await;
             }
             return Err(e);
         }
@@ -116,8 +116,8 @@ pub(super) async fn acquire_session_lease(
     Ok(outcome)
 }
 
-async fn abort_staging(rt: &MqttRuntime, id: Uuid) {
-    if let Err(e) = rt.store.abort_will(id).await {
+async fn abort_staging(rt: &MqttRuntime, client_id: &str, id: Uuid) {
+    if let Err(e) = rt.store.abort_will(client_id, id).await {
         warn!("failed to abort Will reservation {id}; reaper will retry: {e}");
     }
 }
@@ -649,10 +649,16 @@ pub(super) async fn cleanup_disconnect(
         decision,
         cursors,
     };
+    // Unregister locally BEFORE acquiring a close semaphore permit so live deliveries stop
+    // immediately even when thousands of sockets drop simultaneously.
     rt.active_sessions
         .unregister(client_id, close.lease.socket(), &rt.local_subs);
     loop {
-        match rt.store.disconnect_session(&close).await {
+        let close_result = {
+            let _permit = rt.close_semaphore.acquire().await;
+            rt.store.disconnect_session(&close).await
+        };
+        match close_result {
             Ok(DisconnectOutcome::Updated {
                 ready_will_id: Some(id),
             }) => {

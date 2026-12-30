@@ -1,9 +1,9 @@
 //! Multi-host distributed MQTT benchmark driver (M6a + M6b + M6c, zero-SQL `protocol-mqtt`).
 //!
 //! Subcommands:
-//!   1. `bootstrap` — bootstraps a 6-range `TableId(1)` map covering `NS 1..=6` on PM,
-//!      registers the 3 PS hosts, and assigns 2 ranges per PS (`1,4 -> PS1`, `2,5 -> PS2`,
-//!      `3,6 -> PS3`).
+//!   1. `bootstrap` — bootstraps a balanced `TableId(1)` map covering `NS 1..=6` on PM
+//!      via `protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges` (1 `NS_SESSION` +
+//!      1 `NS_INDEX` range per PS host; 8 ranges for 3 hosts, 12 ranges for 5 hosts).
 //!   2. `run` — executes end-to-end distributed MQTT benchmarks (B1–B7) over real TCP across
 //!      all configured `lake-broker` MQTT endpoints and scrapes Prometheus `/metrics`.
 
@@ -17,19 +17,16 @@ use bytes::{Bytes, BytesMut};
 use clap::{Parser, Subcommand};
 use hdrhistogram::Histogram;
 use partition_api::{
-    PartitionId, PartitionKey, RangePartition, TableId,
-    control::{Change, Command, PartitionSpec, PmControlRequest, PmReply, PmRequest, Server},
+    TableId,
+    control::{Change, Command, PmControlRequest, PmReply, PmRequest, Server},
     fb_codec::pm as pm_codec,
 };
+use protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion,
     PublishPacket, PublishProperties, QoS, SubscribeFilter, SubscribePacket, UnsubscribePacket,
     WillMessage, encode_packet_with_policy, reason, write_packet,
 };
-use protocol_mqtt::index_store::{NS_INDEX, NS_SHARE_CURSOR};
-use protocol_mqtt::retained::NS_NORMAL;
-use protocol_mqtt::session_store::NS_SESSION;
-use protocol_mqtt::will::NS_WILL;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use uuid::Uuid;
@@ -251,103 +248,10 @@ async fn main() {
                 .collect();
             assert!(!parsed_servers.is_empty(), "expected at least 1 server");
 
-            let spec =
-                |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| PartitionSpec {
-                    range: RangePartition {
-                        id: PartitionId(id),
-                        table: TableId(1),
-                        lower,
-                        upper,
-                    },
-                    generation: Uuid::new_v4(),
-                    binding: binding_template.replace("{id}", &id.to_string()),
-                    managed_failover: true,
-                };
-            let partitions: Vec<PartitionSpec> = if parsed_servers.len() == 5 {
-                // 10 ranges covering NS 1..=6 balanced evenly across 5 hosts (2 ranges/host),
-                // sharding both NS_SESSION (4 ranges) and NS_INDEX (2 ranges) across hosts:
-                //   R1  (s0): -inf .. (NS_NORMAL, "m")
-                //   R2  (s1): (NS_NORMAL, "m") .. (NS_WILL, "")
-                //   R3  (s2): (NS_WILL, "") .. (NS_SESSION, "")
-                //   R4  (s3): (NS_SESSION, "") .. (NS_SESSION, "4")
-                //   R5  (s4): (NS_SESSION, "4") .. (NS_SESSION, "8")
-                //   R6  (s0): (NS_SESSION, "8") .. (NS_SESSION, "c")
-                //   R7  (s1): (NS_SESSION, "c") .. (NS_SHARE_CURSOR, "")
-                //   R8  (s2): (NS_SHARE_CURSOR, "") .. (NS_INDEX, "")
-                //   R9  (s3): (NS_INDEX, "") .. (NS_INDEX, "O")       [C/E/G index keys]
-                //   R10 (s4): (NS_INDEX, "O") .. +inf                 [O/P/T/W index keys]
-                vec![
-                    spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
-                    spec(
-                        2,
-                        Some(PartitionKey::new(NS_NORMAL, "m")),
-                        Some(PartitionKey::new(NS_WILL, "")),
-                    ),
-                    spec(
-                        3,
-                        Some(PartitionKey::new(NS_WILL, "")),
-                        Some(PartitionKey::new(NS_SESSION, "")),
-                    ),
-                    spec(
-                        4,
-                        Some(PartitionKey::new(NS_SESSION, "")),
-                        Some(PartitionKey::new(NS_SESSION, "4")),
-                    ),
-                    spec(
-                        5,
-                        Some(PartitionKey::new(NS_SESSION, "4")),
-                        Some(PartitionKey::new(NS_SESSION, "8")),
-                    ),
-                    spec(
-                        6,
-                        Some(PartitionKey::new(NS_SESSION, "8")),
-                        Some(PartitionKey::new(NS_SESSION, "c")),
-                    ),
-                    spec(
-                        7,
-                        Some(PartitionKey::new(NS_SESSION, "c")),
-                        Some(PartitionKey::new(NS_SHARE_CURSOR, "")),
-                    ),
-                    spec(
-                        8,
-                        Some(PartitionKey::new(NS_SHARE_CURSOR, "")),
-                        Some(PartitionKey::new(NS_INDEX, "")),
-                    ),
-                    spec(
-                        9,
-                        Some(PartitionKey::new(NS_INDEX, "")),
-                        Some(PartitionKey::new(NS_INDEX, "O")),
-                    ),
-                    spec(10, Some(PartitionKey::new(NS_INDEX, "O")), None),
-                ]
-            } else {
-                // 6 ranges covering NS 1..=6 balanced round-robin across servers (default 3 hosts):
-                vec![
-                    spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
-                    spec(
-                        2,
-                        Some(PartitionKey::new(NS_NORMAL, "m")),
-                        Some(PartitionKey::new(NS_SESSION, "")),
-                    ),
-                    spec(
-                        3,
-                        Some(PartitionKey::new(NS_SESSION, "")),
-                        Some(PartitionKey::new(NS_SESSION, "55")),
-                    ),
-                    spec(
-                        4,
-                        Some(PartitionKey::new(NS_SESSION, "55")),
-                        Some(PartitionKey::new(NS_SESSION, "aa")),
-                    ),
-                    spec(
-                        5,
-                        Some(PartitionKey::new(NS_SESSION, "aa")),
-                        Some(PartitionKey::new(NS_INDEX, "")),
-                    ),
-                    spec(6, Some(PartitionKey::new(NS_INDEX, "")), None),
-                ]
-            };
-            let n_ranges = partitions.len();
+            let plan =
+                build_mqtt_bootstrap_ranges(parsed_servers.len(), TableId(1), &binding_template);
+            let n_ranges = plan.len();
+            let partitions = plan.iter().map(|(spec, _)| spec.clone()).collect();
             pm_exec(
                 &pm_addr,
                 &managers,
@@ -361,14 +265,13 @@ async fn main() {
             for srv in &parsed_servers {
                 pm_exec(&pm_addr, &managers, Change::Register(srv.clone())).await;
             }
-            for idx in 0..n_ranges {
-                let pid = (idx + 1) as u64;
-                let srv = &parsed_servers[idx % parsed_servers.len()];
+            for (spec, host_slot) in &plan {
+                let srv = &parsed_servers[*host_slot];
                 pm_exec(
                     &pm_addr,
                     &managers,
                     Change::Assign {
-                        partition: PartitionId(pid),
+                        partition: spec.range.id,
                         expected_epoch: 0,
                         server_id: srv.id,
                         incarnation: srv.incarnation,
@@ -1338,8 +1241,9 @@ async fn run_scale_suite(cfg: ScaleSuiteConfig<'_>) {
         handles.push(tokio::spawn(async move {
             let permit = sem.clone().acquire_owned().await.unwrap();
             let addr = addrs_c[i % addrs_c.len()];
-            // Leading hex nibble distributes ClientIDs evenly across NS_SESSION ranges (0..4, 4..8, 8..c, c..).
-            let cid = format!("{:x}-scale-{i:06}", i % 16);
+            // ClientIDs are hash-sharded deterministically by `protocol_mqtt::client_hash` across
+            // both `NS_SESSION` (256 buckets) and `NS_INDEX` (30 logical shards).
+            let cid = format!("scale-{i:06}");
             let st = Instant::now();
             let res: Result<TcpStream, String> = async {
                 let mut stream =

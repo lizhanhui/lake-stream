@@ -86,7 +86,7 @@ impl UnifiedBrokerNode {
         let id = lease
             .active_will_id
             .expect("CONNACK requires a Will reference");
-        let work = store.load_will_work(id).await.unwrap().unwrap();
+        let work = store.load_will_work(client_id, id).await.unwrap().unwrap();
         assert_eq!(work.client_id, client_id);
         assert_eq!(work.session_epoch, Some(lease.session_epoch));
         assert_eq!(work.state, WorkState::Armed);
@@ -123,7 +123,7 @@ impl UnifiedBrokerNode {
     pub(crate) async fn wait_will_removed(&self, client_id: &str, id: Uuid) {
         let store = self.mqtt.state_store();
         tokio::time::timeout(Duration::from_secs(20), async {
-            while store.load_will_work(id).await.unwrap().is_some() {
+            while store.load_will_work(client_id, id).await.unwrap().is_some() {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
@@ -329,7 +329,8 @@ impl UnifiedTestCluster {
             ]
         };
         if kv == TestKv::SplitWills {
-            let split = PartitionKey::new(NS_WILL, "m");
+            // NS_WILL keys carry a 2-byte lowercase hex bucket prefix ("00".."ff"), so "8" splits 50/50.
+            let split = PartitionKey::new(NS_WILL, "8");
             partitions.last_mut().unwrap().range.upper = Some(split.clone());
             partitions.push(spec(4, Some(split), None));
         }

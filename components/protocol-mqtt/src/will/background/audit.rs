@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use super::super::{ABORTED_TOMBSTONE_GRACE_MS, NS_WILL, WillCoordinator, parse_row_key};
 use super::{Cadence, ORPHAN_GRACE, Schedule};
+use crate::client_hash::parse_client_bucket_key;
 use crate::session_store::{
     NS_SESSION, PurgeMarker, SessionRoot, SessionRowKey, WillDecision,
     parse_session_partition_client_id, parse_session_row_key,
@@ -25,18 +26,23 @@ impl WillCoordinator {
         let mut schedule = Schedule::new(Cadence::METRICS);
         loop {
             schedule.wait(&self).await;
-            let active_owners: HashSet<(i32, u64)> = self
-                .store
-                .list_connected_owners(None, 1024)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .collect();
-            if let Err(e) =
-                broker_core::cluster::gc_incarnation_deaths_except(&self.ctx.store, &active_owners)
+            match self.store.list_connected_owners(None, 1024).await {
+                Ok(owners) => {
+                    let active_owners: HashSet<(i32, u64)> = owners.into_iter().collect();
+                    if let Err(e) = broker_core::cluster::gc_incarnation_deaths_except(
+                        &self.ctx.store,
+                        &active_owners,
+                    )
                     .await
-            {
-                warn!("failed to collect old broker death records: {e}");
+                    {
+                        warn!("failed to collect old broker death records: {e}");
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        "skipping broker death GC because cross-shard owner discovery failed: {e}"
+                    );
+                }
             }
             let Ok(now) = self.store.will_now_ms().await else {
                 warn!("failed to sample MQTT Will clock");
@@ -260,7 +266,7 @@ impl WillCoordinator {
                             continue;
                         }
                         stalls = 0;
-                        if let Ok(client_id) = std::str::from_utf8(&key.partition.key)
+                        if let Some(client_id) = parse_client_bucket_key(&key.partition.key)
                             && let Some(id) = parse_row_key(&key.row)
                         {
                             candidates.insert((client_id.to_owned(), id));
@@ -307,9 +313,12 @@ impl WillCoordinator {
         if candidates.is_empty() {
             return Ok(());
         }
-        // One batched primary-key multi_get against NS_INDEX `b"W"` (zero SQL).
-        let ids: Vec<Uuid> = candidates.iter().map(|(_, id)| *id).collect();
-        let known = self.store.index_store().existing_will_ids(&ids).await?;
+        // One batched primary-key multi_get against NS_INDEX `shard || b"W"` (zero SQL).
+        let items: Vec<(String, Uuid)> = candidates
+            .iter()
+            .map(|(cid, id)| (cid.clone(), *id))
+            .collect();
+        let known = self.store.index_store().existing_will_ids(&items).await?;
         candidates.retain(|(_, id)| !known.contains(id));
         if candidates.is_empty() {
             return Ok(());
@@ -321,7 +330,7 @@ impl WillCoordinator {
             }
             // Never delete on an unavailable database, a missing work row
             // with a live session reference, or a lost cleanup race.
-            if self.store.load_will_work(id).await?.is_some() {
+            if self.store.load_will_work(&client, id).await?.is_some() {
                 continue;
             }
             if self
@@ -504,5 +513,14 @@ mod tests {
             }
         }
         assert_eq!(remaining, keys[1..]);
+    }
+
+    #[test]
+    fn will_audit_extracts_client_id_from_bucket_prefixed_partition_key() {
+        let cid = "device-000042";
+        let pk = crate::client_hash::client_bucket_key_bytes(cid);
+        assert_eq!(parse_client_bucket_key(&pk), Some(cid));
+        // Raw unprefixed keys must not be accepted as valid prefixed NS_WILL keys.
+        assert_eq!(parse_client_bucket_key(cid.as_bytes()), None);
     }
 }

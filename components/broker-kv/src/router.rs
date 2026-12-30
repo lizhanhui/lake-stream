@@ -22,6 +22,9 @@ use uuid::Uuid;
 
 const POOL_LANES: usize = 4;
 const MUX_WRITE_QUEUE_CAP: usize = 512;
+const MAX_OVERLOADED_RETRIES: u32 = 12;
+const OVERLOADED_BACKOFF_BASE_MS: u64 = 5;
+const OVERLOADED_BACKOFF_CAP_MS: u64 = 100;
 
 /// Lock-free partition client routing telemetry snapshot (no raw topic labels).
 #[derive(Debug, Clone, Copy, Default)]
@@ -31,6 +34,7 @@ pub struct RouterMetricsSnapshot {
     pub pm_map_refreshes_total: u64,
     pub retries_total: u64,
     pub stale_route_retries_total: u64,
+    pub overloaded_retries_total: u64,
     pub unknown_outcome_total: u64,
     pub unavailable_total: u64,
     pub scan_pages_total: u64,
@@ -44,6 +48,7 @@ pub(crate) struct RouterMetrics {
     pm_map_refreshes_total: AtomicU64,
     retries_total: AtomicU64,
     stale_route_retries_total: AtomicU64,
+    overloaded_retries_total: AtomicU64,
     unknown_outcome_total: AtomicU64,
     unavailable_total: AtomicU64,
     scan_pages_total: AtomicU64,
@@ -58,6 +63,7 @@ impl RouterMetrics {
             pm_map_refreshes_total: self.pm_map_refreshes_total.load(Ordering::Relaxed),
             retries_total: self.retries_total.load(Ordering::Relaxed),
             stale_route_retries_total: self.stale_route_retries_total.load(Ordering::Relaxed),
+            overloaded_retries_total: self.overloaded_retries_total.load(Ordering::Relaxed),
             unknown_outcome_total: self.unknown_outcome_total.load(Ordering::Relaxed),
             unavailable_total: self.unavailable_total.load(Ordering::Relaxed),
             scan_pages_total: self.scan_pages_total.load(Ordering::Relaxed),
@@ -505,14 +511,44 @@ impl Router {
         let run = async {
             let mut map = self.map.read().await.clone();
             let mut uncertain = false;
-            for attempt in 0..2 {
+            let mut route_retries = 0u32;
+            let mut overloaded_retries = 0u32;
+            loop {
                 let res = if matches!(op, Operation::Scan { .. }) {
                     self.scan_page(&map, &op, after, deadline).await
                 } else {
                     self.attempt(&map, &op, deadline).await
                 };
                 match res {
-                    Err(Error::UnknownOutcome { .. }) if attempt == 0 => {
+                    // `PartitionServer::dispatch` rejects `Overloaded` strictly pre-mutation via
+                    // `try_acquire()`, so retrying with bounded jittered backoff within `deadline`
+                    // is safe for reads, scans, and writes alike.
+                    Err(e @ Error::Overloaded { .. }) => {
+                        let rem = deadline.saturating_sub(now_ms()?);
+                        if overloaded_retries < MAX_OVERLOADED_RETRIES && rem > 2 {
+                            let cap = (OVERLOADED_BACKOFF_BASE_MS << overloaded_retries.min(5))
+                                .min(OVERLOADED_BACKOFF_CAP_MS);
+                            let half = (cap / 2).max(1);
+                            let jitter = (Uuid::new_v4().as_u128() as u64) % (half + 1);
+                            let delay_ms = (half + jitter).min(rem.saturating_sub(1));
+                            overloaded_retries += 1;
+                            self.metrics.retries_total.fetch_add(1, Ordering::Relaxed);
+                            self.metrics
+                                .overloaded_retries_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        if uncertain {
+                            self.metrics
+                                .unknown_outcome_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return UnknownOutcomeSnafu.fail();
+                        }
+                        return Err(e);
+                    }
+                    Err(Error::UnknownOutcome { .. }) if route_retries == 0 => {
+                        route_retries += 1;
                         self.metrics.retries_total.fetch_add(1, Ordering::Relaxed);
                         self.metrics
                             .unknown_outcome_total
@@ -524,7 +560,8 @@ impl Router {
                         | Error::Unavailable { .. }
                         | Error::Closed { .. }
                         | Error::WrongPartition { .. },
-                    ) if attempt == 0 => {
+                    ) if route_retries == 0 => {
+                        route_retries += 1;
                         self.metrics.retries_total.fetch_add(1, Ordering::Relaxed);
                         self.metrics
                             .stale_route_retries_total
@@ -552,7 +589,6 @@ impl Router {
                     other => return other,
                 }
             }
-            UnavailableSnafu.fail()
         };
         timeout(Duration::from_millis(self.timeout_ms), run)
             .await
@@ -768,5 +804,118 @@ mod tests {
         assert_eq!(rec.value.as_ref(), b"reconnected-ok");
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         server_task.await.unwrap();
+    }
+
+    struct FlakyOverloadDispatcher {
+        remaining_overloads: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl Dispatch for FlakyOverloadDispatcher {
+        async fn dispatch(&self, req: Request) -> Result<Response> {
+            if self
+                .remaining_overloads
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                return OverloadedSnafu.fail();
+            }
+            match req.op {
+                Operation::Write { .. } => Ok(Response::Revision(42)),
+                Operation::Get(_) => Ok(Response::Record(Some(Record {
+                    value: (&b"after-retry"[..]).into(),
+                    revision: 42,
+                    expires_at_ms: None,
+                }))),
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn router_retries_transient_overloaded_with_backoff_and_bounds_sustained_overload() {
+        let auth = Auth::new(Uuid::new_v4().simple().to_string()).unwrap();
+        let range = RangePartition {
+            id: PartitionId(1),
+            table: TableId(1),
+            lower: None,
+            upper: None,
+        };
+        let server = Server {
+            id: 1,
+            incarnation: Uuid::new_v4(),
+            endpoint: "127.0.0.1:1".into(),
+        };
+        let assignment = Assignment {
+            range: range.clone(),
+            generation: Uuid::new_v4(),
+            server_id: 1,
+            incarnation: server.incarnation,
+            epoch: 1,
+        };
+        let mut map = PartitionMap {
+            revision: 1,
+            ..Default::default()
+        };
+        map.tables.insert(
+            1,
+            vec![PartitionSpec {
+                range,
+                generation: assignment.generation,
+                binding: "file:///tmp/unused".into(),
+                managed_failover: false,
+            }],
+        );
+        map.servers.insert(1, server.clone());
+        map.routes.insert(1, assignment);
+
+        let dispatcher = Arc::new(FlakyOverloadDispatcher {
+            remaining_overloads: AtomicUsize::new(3),
+        });
+        let client = PartitionClient::routed(
+            Managers {
+                cluster: "test".into(),
+                endpoints: vec!["127.0.0.1:1".into()],
+            },
+            map.clone(),
+            Some((server.clone(), dispatcher.clone())),
+            auth.clone(),
+            2_000,
+        )
+        .unwrap();
+
+        let key = Key::new(TableId(1), 6, "00Cclient", "p");
+        assert_eq!(
+            client
+                .put(Uuid::new_v4(), key.clone(), (&b"v1"[..]).into())
+                .await
+                .unwrap(),
+            42
+        );
+        dispatcher.remaining_overloads.store(2, Ordering::SeqCst);
+        let rec = client.get(&key).await.unwrap().unwrap();
+        assert_eq!(rec.value.as_ref(), b"after-retry");
+        let snap = client.router_metrics().unwrap();
+        assert_eq!(snap.overloaded_retries_total, 5);
+
+        // Sustained overload beyond MAX_OVERLOADED_RETRIES / deadline surfaces Overloaded.
+        let always_busy = Arc::new(FlakyOverloadDispatcher {
+            remaining_overloads: AtomicUsize::new(100),
+        });
+        let tight_client = PartitionClient::routed(
+            Managers {
+                cluster: "test".into(),
+                endpoints: vec!["127.0.0.1:1".into()],
+            },
+            map,
+            Some((server, always_busy)),
+            auth,
+            120,
+        )
+        .unwrap();
+        assert!(matches!(
+            tight_client.get(&key).await,
+            Err(Error::Overloaded { .. } | Error::Deadline { .. })
+        ));
     }
 }
