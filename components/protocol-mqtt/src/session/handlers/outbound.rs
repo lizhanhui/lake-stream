@@ -1,5 +1,6 @@
 //! Outbound delivery emission, Topic Alias resolution, and durable inflight persistence.
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use bytes::BytesMut;
@@ -11,7 +12,7 @@ use crate::codec::{
     Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS, encode_packet_with_policy,
 };
 use crate::store::{InflightOut, InflightOutWrite, InflightRecordRef, InflightStep};
-use crate::sub_trie::SessionDelivery;
+use crate::sub_trie::{SessionDelivery, SharedPublication};
 
 use super::super::lifecycle::{record_cursor_advance, unix_now_ms};
 use super::super::{MqttRuntime, OutboundInflightEntry, SessionState};
@@ -50,19 +51,28 @@ pub(super) fn resolve_inflight_record_ref(
     })
 }
 
+fn unwrap_or_clone_publication(publication: Arc<SharedPublication>) -> SharedPublication {
+    match Arc::try_unwrap(publication) {
+        Ok(p) => p,
+        Err(arc) => (*arc).clone(),
+    }
+}
+
 pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery: SessionDelivery,
+    mut delivery: SessionDelivery,
 ) -> Result<(), std::io::Error> {
-    let is_shared = delivery.share_group.is_some();
+    let pub_ref = &delivery.publication;
+    let is_shared = pub_ref.share_group.is_some();
+    let stream_origin = pub_ref.stream_origin;
     // MQTT 5.0 §4.8.2: Non-shared and Shared subscriptions matching the same message are
     // independent deliveries. Only deduplicate non-shared deliveries against the client's
     // non-shared `delivered_offsets` window so a shared delivery is never suppressed by (or
     // pollutes) an overlapping non-shared subscription on the same stream.
     if !is_shared
-        && let Some((sid, off)) = delivery.stream_origin
+        && let Some((sid, off)) = stream_origin
         && !state
             .delivered_offsets
             .entry(sid)
@@ -72,15 +82,15 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         return Ok(());
     }
 
-    let retain_flag = delivery.retain_as_published && delivery.meta.retain;
+    let retain_flag = delivery.retain_as_published && pub_ref.meta.retain;
 
     // Fast path for high-fanout QoS 0 broadcasts: write the shared pre-encoded MQTT v5 PUBLISH
     // frame directly with zero per-subscriber encoding or BytesMut allocation.
-    if let Some(raw) = delivery.preencoded_v5_qos0.as_ref()
+    if let Some(raw) = pub_ref.preencoded_v5_qos0.as_ref()
         && state.version == ProtocolVersion::V5
         && delivery.granted_qos == QoS::AtMostOnce
         && !retain_flag
-        && delivery.sub_ids.is_empty()
+        && !delivery.has_sub_ids()
         && state.outbound_topic_aliases.is_none()
         && state.request_problem_information
     {
@@ -88,32 +98,34 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
             .peer_max_packet_size
             .is_some_and(|max| raw.len() > max as usize)
         {
-            if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+            if !is_shared && let Some((sid, off)) = stream_origin {
                 record_cursor_advance(rt, state, sid, off + 1).await;
             }
             return Ok(());
         }
         writer.write_all(raw).await?;
         writer.flush().await?;
-        if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+        if !is_shared && let Some((sid, off)) = stream_origin {
             record_cursor_advance(rt, state, sid, off + 1).await;
         }
         return Ok(());
     }
 
     let now_ms = unix_now_ms();
-    let Some(mut props) = PublishProperties::from_record_metadata(&delivery.meta, now_ms) else {
+    let Some(mut props) = PublishProperties::from_record_metadata(&pub_ref.meta, now_ms) else {
         return Ok(());
     };
-    props.subscription_identifiers = delivery.sub_ids.clone();
+    let sub_ids = delivery.take_sub_ids();
+    props.subscription_identifiers = sub_ids.clone();
+    let pub_ref = &delivery.publication;
 
     // Outbound Server-to-Client Topic Alias resolution (§3.3.2.3.4): prepare before send and
     // commit ONLY if the packet is actually sent (not discarded by Maximum Packet Size).
     let (wire_topic, wire_alias, alias_is_new) =
         if let Some(ref aliases) = state.outbound_topic_aliases {
-            aliases.prepare(&delivery.topic)
+            aliases.prepare(&pub_ref.topic)
         } else {
-            (delivery.topic.clone(), None, false)
+            (pub_ref.topic.clone(), None, false)
         };
     props.topic_alias = wire_alias;
 
@@ -129,13 +141,13 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         retain: retain_flag,
         topic: wire_topic,
         packet_id: candidate_pkt_id,
-        payload: delivery.payload.clone(),
+        payload: pub_ref.payload.clone(),
         properties: props,
     });
 
     // [MQTT-3.1.2-24] / [MQTT-3.1.2-25]: Check Maximum Packet Size BEFORE persisting inflight.
     // If oversized, discard without sending and treat delivery as completed (advance cursor).
-    let mut wire = BytesMut::with_capacity(delivery.topic.len() + delivery.payload.len() + 32);
+    let mut wire = BytesMut::with_capacity(pub_ref.topic.len() + pub_ref.payload.len() + 32);
     if encode_packet_with_policy(
         state.version,
         &pkt,
@@ -145,7 +157,7 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     )
     .is_err()
     {
-        if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+        if !is_shared && let Some((sid, off)) = stream_origin {
             record_cursor_advance(rt, state, sid, off + 1).await;
         }
         return Ok(());
@@ -155,35 +167,36 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
     // BEFORE flushing PUBLISH to TCP so a fast disconnect/failover after receipt never loses
     // the original Packet Identifier or sends on a superseded session lease.
     if let Some(pid) = candidate_pkt_id {
+        let owned = unwrap_or_clone_publication(delivery.publication);
         let inf = InflightOut {
             step: InflightStep::PublishSent,
             qos: delivery.granted_qos as u8,
             retain: retain_flag,
             stream_id: (!is_shared)
-                .then(|| delivery.stream_origin.map(|(s, _)| s))
+                .then(|| stream_origin.map(|(s, _)| s))
                 .flatten(),
-            offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
-            topic: delivery.topic.clone(),
-            metadata: delivery.meta,
-            sub_ids: delivery.sub_ids,
-            payload: delivery.payload,
+            offset: stream_origin.map(|(_, o)| o).unwrap_or(0),
+            topic: owned.topic,
+            metadata: owned.meta,
+            sub_ids,
+            payload: owned.payload,
         };
-        let persisted_chunks = if state.session_expiry_secs > 0 || delivery.share_group.is_some() {
-            let record_ref = resolve_inflight_record_ref(
-                delivery.granted_qos,
-                inf.payload.len(),
-                delivery.stream_origin,
-            );
+        let persisted_chunks = if state.session_expiry_secs > 0 || owned.share_group.is_some() {
+            let record_ref =
+                resolve_inflight_record_ref(delivery.granted_qos, inf.payload.len(), stream_origin);
             let write = InflightOutWrite {
                 packet_id: pid,
                 inflight: &inf,
                 record_ref,
                 known_chunks: None,
             };
-            match rt
-                .store
-                .upsert_inflight_out(&state.client_id, state.generation, state.lease_rev, &write)
-                .await
+            match Box::pin(rt.store.upsert_inflight_out(
+                &state.client_id,
+                state.generation,
+                state.lease_rev,
+                &write,
+            ))
+            .await
             {
                 Ok(Some(chunks)) => Some(chunks),
                 Ok(None) => {
@@ -206,11 +219,9 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         writer.write_all(&wire).await?;
         writer.flush().await?;
         if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
-            aliases.commit(&delivery.topic, alias, alias_is_new);
+            aliases.commit(&inf.topic, alias, alias_is_new);
         }
-        if let (Some((group, filter)), Some((sid, off))) =
-            (delivery.share_group, delivery.stream_origin)
-        {
+        if let (Some((group, filter)), Some((sid, off))) = (owned.share_group, stream_origin) {
             state
                 .inflight_share_meta
                 .insert(pid, (group, filter, sid, off));
@@ -227,9 +238,9 @@ pub(in crate::session) async fn send_outbound_delivery<W: AsyncWrite + Unpin>(
         writer.write_all(&wire).await?;
         writer.flush().await?;
         if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
-            aliases.commit(&delivery.topic, alias, alias_is_new);
+            aliases.commit(&delivery.publication.topic, alias, alias_is_new);
         }
-        if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+        if !is_shared && let Some((sid, off)) = stream_origin {
             record_cursor_advance(rt, state, sid, off + 1).await;
         }
     }
@@ -271,10 +282,12 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
     let mut cursor_advances: Vec<(StreamId, u64)> = Vec::new();
     let mut sent_count = 0u64;
 
-    for delivery in deliveries {
-        let is_shared = delivery.share_group.is_some();
+    for mut delivery in deliveries {
+        let pub_ref = &delivery.publication;
+        let is_shared = pub_ref.share_group.is_some();
+        let stream_origin = pub_ref.stream_origin;
         if !is_shared
-            && let Some((sid, off)) = delivery.stream_origin
+            && let Some((sid, off)) = stream_origin
             && !state
                 .delivered_offsets
                 .entry(sid)
@@ -284,13 +297,13 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
             continue;
         }
 
-        let retain_flag = delivery.retain_as_published && delivery.meta.retain;
+        let retain_flag = delivery.retain_as_published && pub_ref.meta.retain;
 
-        if let Some(raw) = delivery.preencoded_v5_qos0.as_ref()
+        if let Some(raw) = pub_ref.preencoded_v5_qos0.as_ref()
             && state.version == ProtocolVersion::V5
             && delivery.granted_qos == QoS::AtMostOnce
             && !retain_flag
-            && delivery.sub_ids.is_empty()
+            && !delivery.has_sub_ids()
             && state.outbound_topic_aliases.is_none()
             && state.request_problem_information
         {
@@ -300,23 +313,24 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
             {
                 wire.extend_from_slice(raw);
             }
-            if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+            if !is_shared && let Some((sid, off)) = stream_origin {
                 cursor_advances.push((sid, off + 1));
             }
             continue;
         }
 
-        let Some(mut props) = PublishProperties::from_record_metadata(&delivery.meta, now_ms)
-        else {
+        let Some(mut props) = PublishProperties::from_record_metadata(&pub_ref.meta, now_ms) else {
             continue;
         };
-        props.subscription_identifiers = delivery.sub_ids.clone();
+        let sub_ids = delivery.take_sub_ids();
+        props.subscription_identifiers = sub_ids.clone();
+        let pub_ref = &delivery.publication;
 
         let (wire_topic, wire_alias, alias_is_new) =
             if let Some(ref aliases) = state.outbound_topic_aliases {
-                aliases.prepare(&delivery.topic)
+                aliases.prepare(&pub_ref.topic)
             } else {
-                (delivery.topic.clone(), None, false)
+                (pub_ref.topic.clone(), None, false)
             };
         props.topic_alias = wire_alias;
 
@@ -339,7 +353,7 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
             retain: retain_flag,
             topic: wire_topic,
             packet_id: candidate_pkt_id,
-            payload: delivery.payload.clone(),
+            payload: pub_ref.payload.clone(),
             properties: props,
         });
 
@@ -352,30 +366,31 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
         )
         .is_err()
         {
-            if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+            if !is_shared && let Some((sid, off)) = stream_origin {
                 cursor_advances.push((sid, off + 1));
             }
             continue;
         }
 
         if let (Some(aliases), Some(alias)) = (&mut state.outbound_topic_aliases, wire_alias) {
-            aliases.commit(&delivery.topic, alias, alias_is_new);
+            aliases.commit(&pub_ref.topic, alias, alias_is_new);
         }
 
         sent_count += 1;
         if let Some(pid) = candidate_pkt_id {
+            let owned = unwrap_or_clone_publication(delivery.publication);
             let inf = InflightOut {
                 step: InflightStep::PublishSent,
                 qos: delivery.granted_qos as u8,
                 retain: retain_flag,
                 stream_id: (!is_shared)
-                    .then(|| delivery.stream_origin.map(|(s, _)| s))
+                    .then(|| stream_origin.map(|(s, _)| s))
                     .flatten(),
-                offset: delivery.stream_origin.map(|(_, o)| o).unwrap_or(0),
-                topic: delivery.topic,
-                metadata: delivery.meta,
-                sub_ids: delivery.sub_ids,
-                payload: delivery.payload,
+                offset: stream_origin.map(|(_, o)| o).unwrap_or(0),
+                topic: owned.topic,
+                metadata: owned.meta,
+                sub_ids,
+                payload: owned.payload,
             };
             let persist = state.session_expiry_secs > 0 || is_shared;
             let record_ref = persist
@@ -383,11 +398,11 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
                     resolve_inflight_record_ref(
                         delivery.granted_qos,
                         inf.payload.len(),
-                        delivery.stream_origin,
+                        stream_origin,
                     )
                 })
                 .flatten();
-            let share_meta = match (delivery.share_group, delivery.stream_origin) {
+            let share_meta = match (owned.share_group, stream_origin) {
                 (Some((group, filter)), Some((sid, off))) => Some((group, filter, sid, off)),
                 _ => None,
             };
@@ -400,7 +415,7 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
                 share_meta,
                 persist,
             });
-        } else if !is_shared && let Some((sid, off)) = delivery.stream_origin {
+        } else if !is_shared && let Some((sid, off)) = stream_origin {
             cursor_advances.push((sid, off + 1));
         }
     }
@@ -418,15 +433,13 @@ pub(in crate::session) async fn send_outbound_deliveries<W: AsyncWrite + Unpin>(
 
     // Persist durable inflight batch BEFORE flushing PUBLISH frames to TCP (Figure 4.2 / 4.3).
     let persisted_results: Option<Vec<u32>> = if !to_persist.is_empty() {
-        match rt
-            .store
-            .upsert_inflight_out_batch(
-                &state.client_id,
-                state.generation,
-                state.lease_rev,
-                &to_persist,
-            )
-            .await
+        match Box::pin(rt.store.upsert_inflight_out_batch(
+            &state.client_id,
+            state.generation,
+            state.lease_rev,
+            &to_persist,
+        ))
+        .await
         {
             Ok(Some(chunks)) => Some(chunks),
             Ok(None) => {

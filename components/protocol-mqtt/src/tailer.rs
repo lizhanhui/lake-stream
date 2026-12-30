@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 
 use crate::codec::QoS;
 use crate::session::ActiveSessions;
-use crate::sub_trie::{LocalSubTrie, SessionDelivery};
+use crate::sub_trie::{LocalSubTrie, SessionDelivery, SharedPublication};
 
 const OFFSET_WINDOW_MAX_SPARSE: usize = 16_384;
 const STREAM_WORKER_QUEUE_CAP: usize = 2048;
@@ -476,18 +476,21 @@ pub async fn replay_stream_for_session(
                     }
                     let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::ExactlyOnce);
                     let pub_cid = meta.publisher_client_id.clone();
-                    let delivery = SessionDelivery {
+                    let shared = Arc::new(SharedPublication {
                         topic,
                         payload,
                         meta,
-                        granted_qos: max_qos.min_qos(msg_qos),
-                        retain_as_published,
-                        sub_ids: sub_ids.to_vec(),
                         stream_origin: Some((stream_id, abs_offset)),
                         share_group: None,
                         publisher_client_id: pub_cid,
                         preencoded_v5_qos0: None,
-                    };
+                    });
+                    let delivery = SessionDelivery::from_sub_ids(
+                        shared,
+                        max_qos.min_qos(msg_qos),
+                        retain_as_published,
+                        sub_ids.to_vec(),
+                    );
                     if tx.send(delivery).await.is_err() {
                         return cursor;
                     }

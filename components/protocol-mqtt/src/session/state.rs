@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
 
 use broker_core::errors::BrokerError;
 use broker_core::publish::MqttPublishInput;
@@ -19,12 +21,16 @@ use uuid::Uuid;
 use crate::codec::{ProtocolVersion, QoS};
 use crate::retained::{ResolvedRetained, RetainedScanStream};
 use crate::store::{DurableSub, InflightOut, SocketId};
-use crate::sub_trie::SessionDelivery;
+use crate::sub_trie::{SessionDelivery, SharedPublication};
 use crate::tailer::StreamOffsetWindow;
 
 use super::{
-    MAX_OUTBOUND_TOPIC_ALIAS_CAP, MqttRuntime, RETAINED_DELIVERY_CAP, RETAINED_STREAM_JOBS_CAP,
+    DELIVERY_CHANNEL_CAP, MAX_OUTBOUND_TOPIC_ALIAS_CAP, MqttRuntime, RETAINED_DELIVERY_CAP,
+    RETAINED_STREAM_JOBS_CAP,
 };
+
+const QOS0_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const RETAINED_WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) struct Qos0ForwardJob {
     pub(super) topic: String,
@@ -78,18 +84,22 @@ pub(super) fn retained_delivery(
     }
     let msg_qos = QoS::from_u8(metadata.qos).unwrap_or(QoS::AtMostOnce);
     metadata.retain = true;
-    Some(SessionDelivery {
+    let publisher_client_id = metadata.publisher_client_id.clone();
+    let shared = Arc::new(SharedPublication {
         topic: item.topic,
         payload: item.payload,
-        publisher_client_id: metadata.publisher_client_id.clone(),
         meta: metadata,
-        granted_qos: granted_qos.min_qos(msg_qos),
-        retain_as_published: true,
-        sub_ids: sub_ids.to_vec(),
         stream_origin: None,
         share_group: None,
+        publisher_client_id,
         preencoded_v5_qos0: None,
-    })
+    });
+    Some(SessionDelivery::from_sub_ids(
+        shared,
+        granted_qos.min_qos(msg_qos),
+        true,
+        sub_ids.to_vec(),
+    ))
 }
 
 /// Per-connection bounded LRU allocator for Server-to-Client Topic Aliases (§3.3.2.3.4).
@@ -194,85 +204,220 @@ pub(super) struct SessionState {
     pub(super) known_filters: HashMap<String, DurableSub>,
     /// Queued retained or deferred deliveries waiting for outbound send quota.
     pub(super) deferred_outbound: VecDeque<SessionDelivery>,
-    /// Ordered per-session QoS 0 forward queue (lazily spawned on first QoS 0 publish so idle
-    /// connections pay zero background task/channel memory).
+    /// Lazily initialized outbound delivery channel (allocated only once the connection
+    /// installs or restores at least one subscription).
+    pub(super) delivery_tx: Option<mpsc::Sender<SessionDelivery>>,
+    pub(super) delivery_rx: Option<mpsc::Receiver<SessionDelivery>>,
+    /// Ordered per-session QoS 0 forward queue (lazily spawned on first QoS 0 publish and
+    /// automatically retired after idle timeout so periodic telemetry clients release RAM).
     pub(super) qos0_tx: Option<mpsc::Sender<Qos0ForwardJob>>,
     pub(super) qos0_worker: Option<JoinHandle<()>>,
     /// Bounded queue feeding the per-connection paginated retained-message streamer (lazily
-    /// spawned on first wildcard retained subscribe).
+    /// spawned on first wildcard retained subscribe and automatically retired when idle).
     pub(super) retained_jobs_tx: Option<mpsc::Sender<RetainedStreamJob>>,
-    pub(super) retained_rx: Option<mpsc::Receiver<Result<SessionDelivery, BrokerError>>>,
+    pub(super) retained_rx: Option<mpsc::Receiver<Result<SessionDelivery, Box<BrokerError>>>>,
     pub(super) retained_worker: Option<JoinHandle<()>>,
 }
 
-impl SessionState {
-    pub(super) fn ensure_qos0_tx(&mut self, rt: &MqttRuntime) -> &mpsc::Sender<Qos0ForwardJob> {
-        if self.qos0_tx.is_none() {
-            let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
-            let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
-            let qos0_rt = rt.clone();
-            let handle = tokio::spawn(async move {
-                while let Some(job) = qos0_rx.recv().await {
-                    if !qos0_rt.ctx.registry.is_registered_alive() {
-                        break;
-                    }
-                    let input = MqttPublishInput {
-                        topic: job.topic,
-                        payload: job.payload,
-                        meta: job.meta,
+async fn run_qos0_job(rt: &MqttRuntime, job: Qos0ForwardJob) -> bool {
+    if !rt.ctx.registry.is_registered_alive() {
+        return false;
+    }
+    let input = MqttPublishInput {
+        topic: job.topic,
+        payload: job.payload,
+        meta: job.meta,
+    };
+    if let Err(e) = rt.ctx.publish_router.publish_mqtt(input).await {
+        warn!("mqtt QoS 0 pipelined publish failed: {e}");
+    }
+    true
+}
+
+async fn run_retained_job(
+    mut job: RetainedStreamJob,
+    retained_tx: &mpsc::Sender<Result<SessionDelivery, Box<BrokerError>>>,
+) -> bool {
+    loop {
+        match job.stream.next_page().await {
+            Ok(Some(items)) => {
+                for item in items {
+                    let Some(delivery) = retained_delivery(
+                        item,
+                        job.granted_qos,
+                        &job.sub_ids,
+                        job.no_local_client.as_deref(),
+                    ) else {
+                        continue;
                     };
-                    if let Err(e) = qos0_rt.ctx.publish_router.publish_mqtt(input).await {
-                        warn!("mqtt QoS 0 pipelined publish failed: {e}");
+                    if retained_tx.send(Ok(delivery)).await.is_err() {
+                        return false;
                     }
                 }
-            });
-            self.qos0_tx = Some(qos0_tx);
-            self.qos0_worker = Some(handle);
+            }
+            Ok(None) => return true,
+            Err(e) => {
+                let _ = retained_tx.send(Err(Box::new(e))).await;
+                return false;
+            }
         }
-        self.qos0_tx.as_ref().expect("qos0_tx initialized")
+    }
+}
+
+impl SessionState {
+    pub(super) fn ensure_delivery_tx(&mut self) -> mpsc::Sender<SessionDelivery> {
+        if self.delivery_tx.is_none() {
+            let (tx, rx) = mpsc::channel::<SessionDelivery>(DELIVERY_CHANNEL_CAP);
+            self.delivery_tx = Some(tx);
+            self.delivery_rx = Some(rx);
+        }
+        self.delivery_tx
+            .as_ref()
+            .expect("delivery_tx initialized")
+            .clone()
     }
 
-    pub(super) fn ensure_retained_jobs_tx(&mut self) -> &mpsc::Sender<RetainedStreamJob> {
-        if self.retained_jobs_tx.is_none() {
-            let (retained_jobs_tx, mut retained_jobs_rx) =
-                mpsc::channel::<RetainedStreamJob>(RETAINED_STREAM_JOBS_CAP);
-            let (retained_tx, retained_rx) =
-                mpsc::channel::<Result<SessionDelivery, BrokerError>>(RETAINED_DELIVERY_CAP);
-            let handle = tokio::spawn(async move {
-                while let Some(mut job) = retained_jobs_rx.recv().await {
-                    loop {
-                        match job.stream.next_page().await {
-                            Ok(Some(items)) => {
-                                for item in items {
-                                    let Some(delivery) = retained_delivery(
-                                        item,
-                                        job.granted_qos,
-                                        &job.sub_ids,
-                                        job.no_local_client.as_deref(),
-                                    ) else {
-                                        continue;
-                                    };
-                                    if retained_tx.send(Ok(delivery)).await.is_err() {
-                                        return;
-                                    }
-                                }
+    fn spawn_qos0_worker(&mut self, rt: &MqttRuntime) {
+        let qos0_cap = rt.ctx.config.mqtt_qos0_max_in_flight.max(16);
+        let (qos0_tx, mut qos0_rx) = mpsc::channel::<Qos0ForwardJob>(qos0_cap);
+        let qos0_rt = rt.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(QOS0_WORKER_IDLE_TIMEOUT, qos0_rx.recv()).await {
+                    Ok(Some(job)) => {
+                        if !run_qos0_job(&qos0_rt, job).await {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        qos0_rx.close();
+                        while let Some(job) = qos0_rx.recv().await {
+                            if !run_qos0_job(&qos0_rt, job).await {
+                                break;
                             }
-                            Ok(None) => break,
-                            Err(e) => {
-                                let _ = retained_tx.send(Err(e)).await;
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        self.qos0_tx = Some(qos0_tx);
+        self.qos0_worker = Some(handle);
+    }
+
+    /// Enqueue a QoS 0 forward job while preserving per-connection publish order across
+    /// idle worker retirements.
+    pub(super) async fn enqueue_qos0(&mut self, rt: &MqttRuntime, job: Qos0ForwardJob) -> bool {
+        if let Some(tx) = self.qos0_tx.as_ref() {
+            match tx.send(job).await {
+                Ok(()) => return true,
+                Err(mpsc::error::SendError(returned)) => {
+                    return Box::pin(self.respawn_and_send_qos0(rt, returned)).await;
+                }
+            }
+        }
+        Box::pin(self.respawn_and_send_qos0(rt, job)).await
+    }
+
+    async fn respawn_and_send_qos0(&mut self, rt: &MqttRuntime, job: Qos0ForwardJob) -> bool {
+        self.qos0_tx = None;
+        // Join the retiring worker before spawning a replacement so any racing job
+        // drained on close finishes strictly before `job` (MQTT §4.6 ordering).
+        if let Some(old_worker) = self.qos0_worker.take() {
+            let _ = old_worker.await;
+        }
+        self.spawn_qos0_worker(rt);
+        self.qos0_tx
+            .as_ref()
+            .expect("qos0_tx initialized")
+            .send(job)
+            .await
+            .is_ok()
+    }
+
+    fn spawn_retained_worker(&mut self) {
+        let (retained_jobs_tx, mut retained_jobs_rx) =
+            mpsc::channel::<RetainedStreamJob>(RETAINED_STREAM_JOBS_CAP);
+        let (retained_tx, retained_rx) =
+            mpsc::channel::<Result<SessionDelivery, Box<BrokerError>>>(RETAINED_DELIVERY_CAP);
+        let handle = tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(RETAINED_WORKER_IDLE_TIMEOUT, retained_jobs_rx.recv())
+                    .await
+                {
+                    Ok(Some(job)) => {
+                        if !run_retained_job(job, &retained_tx).await {
+                            return;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(_) => {
+                        if retained_tx.capacity() < RETAINED_DELIVERY_CAP {
+                            continue;
+                        }
+                        retained_jobs_rx.close();
+                        while let Some(job) = retained_jobs_rx.recv().await {
+                            if !run_retained_job(job, &retained_tx).await {
                                 return;
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+        self.retained_jobs_tx = Some(retained_jobs_tx);
+        self.retained_rx = Some(retained_rx);
+        self.retained_worker = Some(handle);
+    }
+
+    pub(super) async fn enqueue_retained_job(&mut self, mut job: RetainedStreamJob) -> bool {
+        if let Some(tx) = self.retained_jobs_tx.as_ref() {
+            match tx.send(job).await {
+                Ok(()) => return true,
+                Err(mpsc::error::SendError(returned)) => {
+                    job = returned;
+                    self.retained_jobs_tx = None;
+                    if let Some(old_worker) = self.retained_worker.take() {
+                        let _ = old_worker.await;
+                    }
+                    if let Some(mut old_rx) = self.retained_rx.take() {
+                        while let Ok(item) = old_rx.try_recv() {
+                            match item {
+                                Ok(delivery) => self.deferred_outbound.push_back(delivery),
+                                Err(_) => return false,
                             }
                         }
                     }
                 }
-            });
-            self.retained_jobs_tx = Some(retained_jobs_tx);
-            self.retained_rx = Some(retained_rx);
-            self.retained_worker = Some(handle);
+            }
         }
+        self.spawn_retained_worker();
         self.retained_jobs_tx
             .as_ref()
             .expect("retained_jobs_tx initialized")
+            .send(job)
+            .await
+            .is_ok()
+    }
+
+    /// Release closed idle worker handles and channel senders so jemalloc can reclaim blocks
+    /// even when a client sends no further packets after its worker retires.
+    pub(super) fn reap_idle_workers(&mut self) {
+        if self.qos0_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+            self.qos0_tx = None;
+            self.qos0_worker = None;
+        }
+        if self.retained_rx.is_none()
+            && self
+                .retained_jobs_tx
+                .as_ref()
+                .is_some_and(|tx| tx.is_closed())
+        {
+            self.retained_jobs_tx = None;
+            self.retained_worker = None;
+        }
     }
 
     pub(super) fn alloc_packet_id(&mut self) -> u16 {

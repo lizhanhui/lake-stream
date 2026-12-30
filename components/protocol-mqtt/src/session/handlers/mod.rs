@@ -11,7 +11,6 @@ use broker_core::security::AuthExchangeStep;
 use bytes::Bytes;
 use log::warn;
 use tokio::io::AsyncWrite;
-use tokio::sync::mpsc;
 
 use crate::codec::{
     AckPacket, AuthPacket, DisconnectPacket, Packet, ProtocolVersion, reason,
@@ -20,7 +19,6 @@ use crate::codec::{
 use crate::store::{
     CloseDecision, InflightOutWrite, InflightStep, Qos2DeleteOutcome, ShareCursorUpdate,
 };
-use crate::sub_trie::SessionDelivery;
 
 use super::lifecycle::{record_cursor_advance, unix_now_ms};
 use super::{MqttRuntime, SessionState};
@@ -87,7 +85,6 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery_tx: &mpsc::Sender<SessionDelivery>,
     pkt: Packet,
 ) -> InboundAction {
     match pkt {
@@ -118,7 +115,7 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
                 },
             }
         }
-        Packet::Auth(a) => handle_reauth(rt, state, writer, a).await,
+        Packet::Auth(a) => Box::pin(handle_reauth(rt, state, writer, a)).await,
         Packet::Publish(p) => handle_inbound_publish(rt, state, writer, p).await,
         Packet::PubAck(a) => {
             if !complete_outbound_ack(rt, state, a.packet_id).await {
@@ -135,13 +132,13 @@ pub(super) async fn handle_inbound_packet<W: AsyncWrite + Unpin>(
             InboundAction::Continue
         }
         Packet::Subscribe(sub_pkt) => {
-            match handle_subscribe(rt, state, writer, delivery_tx, sub_pkt).await {
+            match Box::pin(handle_subscribe(rt, state, writer, sub_pkt)).await {
                 Ok(action) => action,
                 Err(_) => InboundAction::CloseAbrupt,
             }
         }
         Packet::Unsubscribe(unsub_pkt) => {
-            match handle_unsubscribe(rt, state, writer, unsub_pkt).await {
+            match Box::pin(handle_unsubscribe(rt, state, writer, unsub_pkt)).await {
                 Ok(action) => action,
                 Err(_) => InboundAction::CloseAbrupt,
             }
@@ -182,10 +179,13 @@ async fn handle_pubrec<W: AsyncWrite + Unpin>(
                 record_ref: None,
                 known_chunks: entry.persisted_chunks,
             };
-            match rt
-                .store
-                .upsert_inflight_out(&state.client_id, state.generation, state.lease_rev, &write)
-                .await
+            match Box::pin(rt.store.upsert_inflight_out(
+                &state.client_id,
+                state.generation,
+                state.lease_rev,
+                &write,
+            ))
+            .await
             {
                 Ok(Some(chunks)) => entry.persisted_chunks = Some(chunks),
                 Ok(None) => return InboundAction::CloseAbrupt,
@@ -221,16 +221,14 @@ async fn handle_pubrel<W: AsyncWrite + Unpin>(
         removed.is_some()
     } else {
         let expected_rev = removed.and_then(|slot| slot.kv_rev);
-        match rt
-            .store
-            .delete_qos2_in(
-                &state.client_id,
-                state.generation,
-                state.lease_rev,
-                a.packet_id,
-                expected_rev,
-            )
-            .await
+        match Box::pin(rt.store.delete_qos2_in(
+            &state.client_id,
+            state.generation,
+            state.lease_rev,
+            a.packet_id,
+            expected_rev,
+        ))
+        .await
         {
             Ok(Qos2DeleteOutcome::Deleted) => true,
             Ok(Qos2DeleteOutcome::NotFound) | Err(_) => false,
@@ -369,16 +367,14 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
     };
     state.replenish_outbound_quota(1);
     if state.session_expiry_secs > 0 || is_shared {
-        match rt
-            .store
-            .delete_inflight_out(
-                &state.client_id,
-                state.generation,
-                state.lease_rev,
-                packet_id,
-                entry.persisted_chunks,
-            )
-            .await
+        match Box::pin(rt.store.delete_inflight_out(
+            &state.client_id,
+            state.generation,
+            state.lease_rev,
+            packet_id,
+            entry.persisted_chunks,
+        ))
+        .await
         {
             Ok(true) => {}
             Ok(false) => return false,
@@ -401,10 +397,13 @@ async fn complete_outbound_ack(rt: &MqttRuntime, state: &mut SessionState, packe
             ack_offset: off + 1,
             updated_at_ms: now_ms,
         };
-        match rt
-            .store
-            .upsert_share_cursor(&state.client_id, state.generation, state.lease_rev, &update)
-            .await
+        match Box::pin(rt.store.upsert_share_cursor(
+            &state.client_id,
+            state.generation,
+            state.lease_rev,
+            &update,
+        ))
+        .await
         {
             Ok(false) => return false,
             Ok(true) => {}

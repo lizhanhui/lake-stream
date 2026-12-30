@@ -162,7 +162,7 @@ impl Drop for OfflineReplay {
 
 pub(super) async fn next_delivery(
     replay: &mut Option<OfflineReplay>,
-    live: &mut mpsc::Receiver<SessionDelivery>,
+    live: &mut Option<mpsc::Receiver<SessionDelivery>>,
 ) -> Option<SessionDelivery> {
     if let Some(active) = replay {
         if let Some(delivery) = active.rx.recv().await {
@@ -170,12 +170,15 @@ pub(super) async fn next_delivery(
         }
         *replay = None;
     }
-    live.recv().await
+    match live.as_mut() {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub(super) fn try_next_delivery(
     replay: &mut Option<OfflineReplay>,
-    live: &mut mpsc::Receiver<SessionDelivery>,
+    live: &mut Option<mpsc::Receiver<SessionDelivery>>,
 ) -> Option<SessionDelivery> {
     if let Some(active) = replay {
         match active.rx.try_recv() {
@@ -184,14 +187,13 @@ pub(super) fn try_next_delivery(
             Err(mpsc::error::TryRecvError::Empty) => return None,
         }
     }
-    live.try_recv().ok()
+    live.as_mut().and_then(|rx| rx.try_recv().ok())
 }
 
 pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>(
     rt: &MqttRuntime,
     state: &mut SessionState,
     writer: &mut W,
-    delivery_tx: &mpsc::Sender<SessionDelivery>,
     disconnected_at_ms: u64,
 ) -> Result<Option<OfflineReplay>, BrokerError> {
     for (sid, ack_offset) in rt
@@ -346,6 +348,7 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
         .list_subscriptions(&state.client_id, state.generation)
         .await?;
     let mut catchup_tasks = Vec::new();
+    let delivery_tx = (!subs.is_empty()).then(|| state.ensure_delivery_tx());
     for (filter_str, dsub) in subs {
         state.known_filters.insert(filter_str.clone(), dsub);
         let sub = LocalSubscriber {
@@ -355,7 +358,10 @@ pub(super) async fn restore_persistent_session<W: tokio::io::AsyncWrite + Unpin>
             no_local: dsub.no_local,
             retain_as_published: dsub.retain_as_published,
             sub_id: dsub.sub_id,
-            tx: delivery_tx.clone(),
+            tx: delivery_tx
+                .as_ref()
+                .expect("delivery_tx initialized for non-empty subs")
+                .clone(),
         };
         rt.active_sessions
             .if_current(&state.client_id, state.socket, || {
@@ -597,16 +603,14 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
 
     // MQTT-013: Lock `broker_mqtt_session` and verify `session_epoch` inside the cursor upsert
     // transaction; on epoch mismatch, drop pending cursors without mutating the newer session.
-    match rt
-        .store
-        .upsert_cursors_monotonic(
-            &state.client_id,
-            state.generation,
-            state.lease_rev,
-            &batch,
-            now_ms,
-        )
-        .await
+    match Box::pin(rt.store.upsert_cursors_monotonic(
+        &state.client_id,
+        state.generation,
+        state.lease_rev,
+        &batch,
+        now_ms,
+    ))
+    .await
     {
         Ok(true) => {
             for (sid, ack_offset) in batch {
@@ -676,7 +680,7 @@ pub(super) async fn cleanup_disconnect(
                     session_expires_at_ms,
                 );
                 if let Some(id) = ready_will_id
-                    && let Err(e) = rt.will_coord.dispatch(client_id, id).await
+                    && let Err(e) = Box::pin(rt.will_coord.dispatch(client_id, id)).await
                 {
                     warn!("Will {id} dispatch deferred to sweeper: {e}");
                     rt.will_coord.notify_ready(client_id);
@@ -709,28 +713,30 @@ pub(super) fn unix_now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
     use crate::session::DELIVERY_CHANNEL_CAP;
+    use crate::sub_trie::SharedPublication;
 
     fn message(offset: u64) -> SessionDelivery {
-        SessionDelivery {
+        let shared = Arc::new(SharedPublication {
             topic: "offline".into(),
             payload: Default::default(),
             meta: Default::default(),
-            granted_qos: QoS::AtLeastOnce,
-            retain_as_published: false,
-            sub_ids: vec![],
             stream_origin: Some((StreamId(1), offset)),
             share_group: None,
             publisher_client_id: None,
             preencoded_v5_qos0: None,
-        }
+        });
+        SessionDelivery::from_sub_id(shared, QoS::AtLeastOnce, false, None)
     }
 
     #[tokio::test]
     async fn replay_exceeding_channel_capacity_precedes_live_delivery() {
         let count = DELIVERY_CHANNEL_CAP as u64 + 1;
-        let (live_tx, mut live_rx) = mpsc::channel(1);
+        let (live_tx, live_rx) = mpsc::channel(1);
+        let mut live_rx = Some(live_rx);
         live_tx.send(message(count)).await.unwrap();
         let mut replay = Some(OfflineReplay::start(|tx| async move {
             for off in 0..count {
@@ -740,7 +746,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             for off in 0..=count {
                 let next = next_delivery(&mut replay, &mut live_rx).await.unwrap();
-                assert_eq!(next.stream_origin, Some((StreamId(1), off)));
+                assert_eq!(next.publication.stream_origin, Some((StreamId(1), off)));
             }
         })
         .await

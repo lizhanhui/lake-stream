@@ -10,17 +10,20 @@ use super::*;
 async fn fencing_drops_stalled_handler_before_it_can_start_a_retained_write() {
     let (started, fence) = oneshot::channel();
     let (resume, stalled) = oneshot::channel();
-    let handler = async {
-        started.send(()).unwrap();
-        stalled.await.unwrap();
-        panic!("handler resumed after fencing");
+    let decision = {
+        let handler = async {
+            started.send(()).unwrap();
+            stalled.await.unwrap();
+            panic!("handler resumed after fencing");
+        };
+        tokio::pin!(handler);
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            serve_until_fenced(handler.as_mut(), async { fence.await.unwrap() }),
+        )
+        .await
+        .expect("fence must not wait for the blocked handler")
     };
-    let decision = tokio::time::timeout(
-        Duration::from_secs(1),
-        serve_until_fenced(handler, async { fence.await.unwrap() }),
-    )
-    .await
-    .expect("fence must not wait for the blocked handler");
     assert_eq!(decision, None);
     assert!(resume.send(()).is_err());
 }
@@ -55,11 +58,59 @@ fn retained_replay_only_filters_matching_no_local_client() {
     assert!(retained_delivery(item.clone(), QoS::AtLeastOnce, &[], Some("owner")).is_none());
     for excluded in [None, Some("another")] {
         let result = retained_delivery(item.clone(), QoS::AtLeastOnce, &[7], excluded).unwrap();
-        assert_eq!(result.publisher_client_id.as_deref(), Some("owner"));
+        assert_eq!(
+            result.publication.publisher_client_id.as_deref(),
+            Some("owner")
+        );
         assert_eq!(result.granted_qos, QoS::AtLeastOnce);
-        assert_eq!(result.sub_ids, vec![7]);
-        assert!(result.meta.retain);
+        assert_eq!(result.sub_ids_vec(), vec![7]);
+        assert!(result.publication.meta.retain);
     }
+}
+
+#[test]
+fn session_delivery_envelope_stays_compact_for_mpsc_blocks() {
+    use std::mem::size_of;
+
+    use crate::sub_trie::SharedPublication;
+
+    assert!(
+        size_of::<SessionDelivery>() <= 32,
+        "SessionDelivery regressed to {} B",
+        size_of::<SessionDelivery>()
+    );
+    assert!(
+        size_of::<MqttFrameReader>() <= 64,
+        "MqttFrameReader regressed to {} B",
+        size_of::<MqttFrameReader>()
+    );
+
+    let shared = Arc::new(SharedPublication {
+        topic: "a/b".into(),
+        payload: Bytes::new(),
+        meta: MqttRecordMetadata::default(),
+        stream_origin: None,
+        share_group: None,
+        publisher_client_id: None,
+        preencoded_v5_qos0: None,
+    });
+    let empty = SessionDelivery::from_sub_id(Arc::clone(&shared), QoS::AtMostOnce, false, None);
+    assert!(!empty.has_sub_ids());
+    assert!(empty.sub_ids_vec().is_empty());
+
+    let mut one =
+        SessionDelivery::from_sub_id(Arc::clone(&shared), QoS::AtLeastOnce, true, Some(42));
+    assert!(one.has_sub_ids());
+    assert_eq!(one.sub_ids_vec(), vec![42]);
+    assert_eq!(one.take_sub_ids(), vec![42]);
+    assert!(!one.has_sub_ids());
+
+    let mut many =
+        SessionDelivery::from_sub_ids(Arc::clone(&shared), QoS::ExactlyOnce, false, vec![1, 2, 3]);
+    assert!(many.has_sub_ids());
+    assert_eq!(many.sub_ids_vec(), vec![1, 2, 3]);
+    assert_eq!(many.take_sub_ids(), vec![1, 2, 3]);
+    assert!(!many.has_sub_ids());
 }
 
 #[test]

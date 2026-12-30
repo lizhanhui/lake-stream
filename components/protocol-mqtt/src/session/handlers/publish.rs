@@ -149,17 +149,13 @@ pub(super) async fn handle_inbound_publish<W: AsyncWrite + Unpin>(
     }
 
     if !rt.ctx.security.authorizer.is_allow_all()
-        && !rt
-            .ctx
-            .security
-            .authorizer
-            .authorize(
-                &state.principal,
-                AclOperation::Write,
-                &AclResource::mqtt_topic(&p.topic),
-            )
-            .await
-            .is_allowed()
+        && !Box::pin(rt.ctx.security.authorizer.authorize(
+            &state.principal,
+            AclOperation::Write,
+            &AclResource::mqtt_topic(&p.topic),
+        ))
+        .await
+        .is_allowed()
     {
         let event = AuditEvent {
             timestamp_ms: AuditEvent::now_ms(),
@@ -208,8 +204,8 @@ pub(super) async fn handle_inbound_publish<W: AsyncWrite + Unpin>(
 
     match p.qos {
         QoS::AtMostOnce => handle_qos0_publish(rt, state, p, meta).await,
-        QoS::AtLeastOnce => handle_qos1_publish(rt, state, writer, p, meta).await,
-        QoS::ExactlyOnce => handle_qos2_publish(rt, state, writer, p, meta, now_ms).await,
+        QoS::AtLeastOnce => Box::pin(handle_qos1_publish(rt, state, writer, p, meta)).await,
+        QoS::ExactlyOnce => Box::pin(handle_qos2_publish(rt, state, writer, p, meta, now_ms)).await,
     }
 }
 
@@ -220,41 +216,49 @@ async fn handle_qos0_publish(
     meta: MqttRecordMetadata,
 ) -> InboundAction {
     if p.retain {
-        // Execute retained QoS 0 publishes inline so per-connection ordering is
-        // strictly preserved across QoS 0 and subsequent QoS 0/1/2 retained writes.
-        let topic_for_ret = p.topic.clone();
-        let payload_for_ret = p.payload.clone();
-        let meta_for_ret = meta.clone();
-        let input = MqttPublishInput {
-            topic: p.topic,
-            payload: p.payload,
-            meta,
-        };
-        match rt.ctx.publish_router.publish_mqtt(input).await {
-            Ok(_) => {
-                // The route may finish after registration expired.
-                if !rt.ctx.registry.is_registered_alive() {
-                    return InboundAction::CloseAbrupt;
-                }
-                if let Err(e) = rt
-                    .retained
-                    .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
-                    .await
-                {
-                    warn!("mqtt QoS 0 retained put failed on '{topic_for_ret}': {e}");
-                }
+        return Box::pin(handle_qos0_retained_publish(rt, p, meta)).await;
+    }
+    let job = Qos0ForwardJob {
+        topic: p.topic,
+        payload: p.payload,
+        meta,
+    };
+    if !state.enqueue_qos0(rt, job).await {
+        return InboundAction::CloseAbrupt;
+    }
+    InboundAction::Continue
+}
+
+async fn handle_qos0_retained_publish(
+    rt: &MqttRuntime,
+    p: PublishPacket,
+    meta: MqttRecordMetadata,
+) -> InboundAction {
+    // Execute retained QoS 0 publishes inline so per-connection ordering is
+    // strictly preserved across QoS 0 and subsequent QoS 0/1/2 retained writes.
+    let topic_for_ret = p.topic.clone();
+    let payload_for_ret = p.payload.clone();
+    let meta_for_ret = meta.clone();
+    let input = MqttPublishInput {
+        topic: p.topic,
+        payload: p.payload,
+        meta,
+    };
+    match rt.ctx.publish_router.publish_mqtt(input).await {
+        Ok(_) => {
+            // The route may finish after registration expired.
+            if !rt.ctx.registry.is_registered_alive() {
+                return InboundAction::CloseAbrupt;
             }
-            Err(e) => warn!("mqtt QoS 0 retained publish failed: {e}"),
+            if let Err(e) = rt
+                .retained
+                .put_or_delete(&topic_for_ret, payload_for_ret, meta_for_ret)
+                .await
+            {
+                warn!("mqtt QoS 0 retained put failed on '{topic_for_ret}': {e}");
+            }
         }
-    } else {
-        let job = Qos0ForwardJob {
-            topic: p.topic,
-            payload: p.payload,
-            meta,
-        };
-        if state.ensure_qos0_tx(rt).send(job).await.is_err() {
-            return InboundAction::CloseAbrupt;
-        }
+        Err(e) => warn!("mqtt QoS 0 retained publish failed: {e}"),
     }
     InboundAction::Continue
 }

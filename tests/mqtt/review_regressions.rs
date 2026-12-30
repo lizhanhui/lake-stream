@@ -713,7 +713,7 @@ async fn full_delivery_channel_applies_qos1_backpressure_without_drop() {
     tokio::time::timeout(Duration::from_secs(5), async {
         while got.len() < 5 {
             if let Some(d) = rx.recv().await {
-                got.push(d.payload);
+                got.push(d.publication.payload.clone());
             }
         }
     })
