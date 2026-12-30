@@ -1,8 +1,8 @@
 # Distributed Zero-SQL MQTT Broker — Performance & Profiling Report
 
-**Complete · 2026-12-30 UTC+8 · `v0.32.0` (`opt/mqtt-metadata-sharding`).** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`), a 6-host Tencent Cloud VPC + COS cluster (`mgr.cloud`, `en1..en6.cloud`), and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
+**Complete · 2026-12-30 UTC+8 · `v0.32.0` (`opt/mqtt-memory-usage`).** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`), a 6-host Tencent Cloud VPC + COS cluster (`mgr.cloud`, `en1..en6.cloud`), and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
 
-[Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling-kafka-throughput.md)
+[Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Per-connection memory plan](../plan/opt-mqtt-memory.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling-kafka-throughput.md)
 
 ## 1. Test Topologies
 
@@ -494,6 +494,86 @@ fallback loops across all 5 brokers.*
 | **W5:** 4 MiB chunked outbound QoS 1 inflight (8 × 512 KiB) | write 88.18 / restore 59.39 ms | write 83.15 / restore 66.89 ms | — | — | Cross-broker redelivery + `PUBACK` |
 
 Background purge rows deleted: `1000`.
+
+---
+
+## 2F. Per-Connection Memory Optimization Pass Results (2026-12-30, 6-Host Cloud VPC + COS, 12 Ranges)
+
+Re-measured on the identical 6-host Tencent Cloud VPC + COS topology and 12-range ClientID
+hash-sharded layout as §2E after commit `36a0471d` (Phase 1 P0.1–P0.5 + P1.1–P1.2 of
+[`opt-mqtt-memory.md`](../plan/opt-mqtt-memory.md)): boxing cold/heavy async boundaries
+(`WillCoordinator::dispatch`, `establish_connection`, `cleanup_disconnect`,
+`restore_persistent_session`, and KV-backed handlers), pinning `serve` by reference in
+`serve_until_fenced`, destructuring `EstablishedConnection`, lazily initializing the per-session
+delivery channel, compacting `SessionDelivery` to `24 B` with `Arc<SharedPublication>`, retiring
+idle `qos0_worker` (15 s) and `retained_worker` (5 s), and bounding idle `WsMqttStream` buffers.
+RF=3, `StorageClass::S3`, `HostConfig::concurrency = 2048`, `mysql_max_connections = 20`.
+
+### Release Type-Size Reduction (`rustc 1.101.0`, `-Zprint-type-sizes`)
+
+| Structure / Async Future | §2E Before | §2F After (`36a0471d`) | Reduction |
+| --- | ---: | ---: | ---: |
+| Spawned TCP task (`server.rs:362`) | 33,072 B (`36 KiB` jemalloc, auto-boxed) | **5,400 B** (`6 KiB` jemalloc, inline) | **-83.7% (`6.1×`)** |
+| `serve_mqtt_stream<TcpStream>` | 32,800 B | **5,128 B** | **-84.4% (`6.4×`)** |
+| `serve_mqtt_stream<TlsStream>` | 33,984 B | **6,312 B** | **-81.4% (`5.4×`)** |
+| `serve_mqtt_stream<WsMqttStream<TlsStream>>` | 34,080 B | **6,416 B** | **-81.2% (`5.3×`)** |
+| `serve_until_fenced` | 28,096 B | **368 B** | **-98.7% (`76×`)** |
+| Main `serve` loop (`session/mod.rs`) | 13,872 B | **3,304 B** | **-76.2% (`4.2×`)** |
+| `SessionDelivery` | 368 B | **24 B** | **-93.5% (`15.3×`)** |
+| `Block<SessionDelivery>` (32-slot MPSC block) | 11,808 B (`12 KiB` jemalloc) | **800 B** (lazy: **0 B** if unsubscribed) | **-93.2% (`14.8×`)** |
+| `Block<Result<SessionDelivery, Box<BrokerError>>>` | 11,808 B (`12 KiB` jemalloc) | **800 B** (retires when idle) | **-93.2% (`14.8×`)** |
+
+### `emqx/emqtt-bench 0.6.4`: 200,000 Concurrent Live MQTT v5 Connections
+
+Executed from `en6.cloud` with `ulimit -n 524288`, `ERL_MAX_PORTS=524288`,
+`net.ipv4.ip_local_port_range="1025 65534"`, `-V 5 -c 200000 -R 8000 -k 300 -l true --shortids`:
+
+- **Result:** **`200,000 / 200,000`** live connections established in **`1m 22s`** with **`0`
+  connect errors** (`40,000` connections per broker).
+- **Idle broker baseline (`0` connections, post-`/readyz`):** `42,180–43,820 KiB`
+  (`~42 MiB`/broker, `47–59` FDs, CPU `2.5–2.9%`).
+
+| Broker Host | Open FDs | §2E RSS (RSS/conn) | §2F RSS (RSS/conn) | Incremental RSS/conn `(40k − 0)` | §2F CPU (`ps %CPU`) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `en1.cloud` | 40,060 | 1,881,360 KiB (`47.0 KiB`) | **457,940 KiB (`11.4 KiB`)** | **10.37 KiB** | 42.1% *(§2E: 48.2%)* |
+| `en2.cloud` | 40,067 | 1,880,152 KiB (`47.0 KiB`) | **458,816 KiB (`11.5 KiB`)** | **10.37 KiB** | 40.8% *(§2E: 43.7%)* |
+| `en3.cloud` | 40,055 | 1,879,084 KiB (`47.0 KiB`) | **457,540 KiB (`11.4 KiB`)** | **10.36 KiB** | 40.6% *(§2E: 44.6%)* |
+| `en4.cloud` | 40,056 | 1,877,920 KiB (`47.0 KiB`) | **455,128 KiB (`11.4 KiB`)** | **10.32 KiB** | 41.3% *(§2E: 44.0%)* |
+| `en5.cloud` | 40,054 | 1,881,320 KiB (`47.0 KiB`) | **459,624 KiB (`11.5 KiB`)** | **10.41 KiB** | 41.4% *(§2E: 45.3%)* |
+
+Per-broker RSS dropped from **`1.79 GiB` to `447 MiB`** (**`-75.6%`**, **`4.11×` lower memory**,
+saving **`~6.8 GiB`** across the 5 brokers at 200k connections), with uniform **`11.4–11.5 KiB`**
+total RSS/connection (**`10.32–10.41 KiB`** true incremental RSS/connection) and lower CPU across
+all 5 brokers (`40.6–42.1%` vs. `43.7–48.2%`).
+
+### High-Connection-Scale Suite (`B8–B11`: 100,000 Live Subscribed Clients, RF=3 `S3`)
+
+12-range hashed layout, `HostConfig::concurrency = 2048`, `sql_index_sync_errors_total = 0`,
+`epoch_mismatches_total = 0`, `unknown_outcomes_total = 0`, `corrupt_records_total = 0`,
+`purge_backlog = 0`, `stale_cursor_restarts_total = 0`, and `reconciled_drift_total = 0` across
+all 5 brokers:
+
+| Workload | §2E | §2F (`36a0471d`) | Δ | §2F p50 / p95 / p99 / max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B8:** 100,000-client `CONNECT` + 2 `SUBSCRIBE` ramp | 40,110.0 conn/s | **41,612.2 conn/s** | **+3.7%** | **11.05 / 20.40 / 38.27** / 1091.58 |
+| **B9a:** `PINGREQ` under 100k live conns (1,000 sampled) | 8,869.6 ops/s | **9,377.7 ops/s** | **+5.7%** | 0.17 / 0.26 / 0.65 / 1.41 |
+| **B9b:** 32w Persistent QoS 1 under 100k conns (10 s) | 82,217.6 ops/s | 74,882.4 ops/s* | -8.9% | **0.34 / 0.55 / 0.61** / 210.56 |
+| **B10a:** `1 -> 100,000` broadcast (3 × 128 B) | 587,390.9 deliv/s | 570,571.0 deliv/s | -2.9% | 175.23 / 175.62 / 175.62 / 175.62 |
+| **B10b:** 100-shard targeted fan-out (100k subs) | 603,891.0 deliv/s | 560,959.8 deliv/s | -7.1% | 178.30 / 178.30 / 178.30 / 178.30 |
+| **B11:** 10,000-client cross-broker reconnect wave | 20,850.8 ops/s | 20,814.4 ops/s | -0.2% | **20.99 / 99.20 / 117.38 / 133.12** |
+
+*\*B9b completed `748,876` ops with `4` errors (`0.0005%`) while improving median/p99 latency (`0.34 / 0.61 ms` vs. `0.36 / 0.62 ms`).*
+
+- B10a per-broadcast latencies: `175.60 / 175.18 / 174.95 ms`
+  (`569,486 / 570,835 / 571,605` deliveries/s; `100,000/100,000` each, `0` errors).
+- B11: `10,000 / 10,000` reconnects, `0` errors, `takeovers_total = [1, 0, 0, 0, 0]` (`1`),
+  `cas_conflicts_total = [706, 573, 969, 1003, 1033]` (`4,284`),
+  `stale_cursor_restarts_total = [0, 0, 0, 0, 0]` (`0`),
+  `reconciled_drift_total = [0, 0, 0, 0, 0]` (`0`).
+- Resource snapshots (5 brokers):
+  - Post-100k ephemeral (`B8–B11`): **`464,344–479,928 KiB`** (`453–469 MiB`, **`-56%`** vs. §2E `1,057,056–1,094,588 KiB`).
+  - `emqtt-bench` 100k subscribers peak (`20k`/broker, 1 sub each, after B8–B11 + 200k C1): **`655,848–772,044 KiB`** (`640–754 MiB`, **`-48%`** vs. §2E `1,334,428–1,390,384 KiB`).
+  - Post-`emqtt-bench` 1,000 QoS 1 publishers (`256 B`, steady `100,000 pub/s`, `0` connect errors): **`480,684–527,820 KiB`**, FDs `89–101`/broker.
 
 ---
 
