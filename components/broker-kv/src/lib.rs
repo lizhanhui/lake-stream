@@ -1,4 +1,4 @@
-//! Internal broker client. Local engines and routed dispatchers share the operation contract.
+//! Internal broker client. Routed dispatchers and direct in-process test engines share the operation contract.
 mod managers;
 mod router;
 pub use managers::Managers;
@@ -13,7 +13,8 @@ pub struct PartitionClient {
 }
 
 impl PartitionClient {
-    pub fn local(dispatcher: Arc<dyn Partition>) -> Self {
+    /// Wrap a single in-process [`Partition`] directly for unit tests and low-level storage probes.
+    pub fn direct(dispatcher: Arc<dyn Partition>) -> Self {
         Self {
             dispatcher,
             router_metrics: None,

@@ -35,7 +35,7 @@ async fn mem_store() -> Arc<SessionStore> {
         upper: None,
     };
     let ps = Arc::new(PartitionStore::from_db(db, range).await.unwrap());
-    SessionStore::new(PartitionClient::local(ps), TABLE)
+    SessionStore::new(PartitionClient::direct(ps), TABLE)
 }
 
 #[test]

@@ -9,7 +9,7 @@ mod tests;
 
 use partition_api::*;
 pub use storage::{
-    DEFAULT_RECEIPT_TTL_MS, LocalConfig, MIN_RECEIPT_TTL_MS, ManagedOpen, OpenMode, WalStorageClass,
+    DEFAULT_RECEIPT_TTL_MS, MIN_RECEIPT_TTL_MS, ManagedOpen, OpenMode, RangeConfig, WalStorageClass,
 };
 pub use store::{PartitionStore, ShardMetricsSnapshot};
 

@@ -202,13 +202,13 @@ async fn interrupt_claim(s: &mut Store, ps: &Arc<PartitionStore>, q: &Queue, ste
         remaining: AtomicU64::new(step),
         committed: Notify::new(),
     });
-    s.kv = PartitionClient::local(fault.clone());
+    s.kv = PartitionClient::direct(fault.clone());
     let input = all();
     tokio::select! {
         _=fault.committed.notified()=>(),
         result=s.claim(q,&input,1,None)=>panic!("missed commit {step}: {result:?}"),
     }
-    s.kv = PartitionClient::local(ps.clone());
+    s.kv = PartitionClient::direct(ps.clone());
 }
 #[tokio::test]
 async fn restart_after_each_transfer_write_and_early_destination_delete() {
@@ -276,12 +276,12 @@ async fn topology_interruption_converges_at_each_decision_boundary() {
             remaining: AtomicU64::new(step),
             committed: Notify::new(),
         });
-        s.kv = PartitionClient::local(fault.clone());
+        s.kv = PartitionClient::direct(fault.clone());
         tokio::select! {
             _=fault.committed.notified()=>(),
             r=attach(&s,&a,"b",1)=>panic!("missed commit {step}: {r:?}"),
         }
-        s.kv = PartitionClient::local(ps.clone());
+        s.kv = PartitionClient::direct(ps.clone());
         s.sweep().await.unwrap();
         assert_eq!(s.current(&a).await.unwrap().target, Some(b.id));
         assert_eq!(
@@ -332,12 +332,12 @@ async fn abort_after_racing_attribute_write_does_not_strand_an_outbox() {
         remaining: AtomicU64::new(1),
         committed: Notify::new(),
     });
-    s.kv = PartitionClient::local(fault.clone());
+    s.kv = PartitionClient::direct(fault.clone());
     tokio::select! {
         _=fault.committed.notified()=>(),
         r=attach(&s,&a,"b",3)=>panic!("expected graph intent: {r:?}"),
     }
-    s.kv = PartitionClient::local(ps.clone());
+    s.kv = PartitionClient::direct(ps.clone());
     set(&s, &a, json!({"VisibilityTimeout":"123"}))
         .await
         .unwrap();
@@ -468,7 +468,7 @@ async fn interrupted_routed_create_is_recovered_without_exposing_an_unbound_sour
             remaining: AtomicU64::new(step),
             committed: Notify::new(),
         });
-        s.kv = PartitionClient::local(fault.clone());
+        s.kv = PartitionClient::direct(fault.clone());
         let mut spec = Spec::default();
         spec.apply(&[("RedrivePolicy".into(), route("b", 2))].into())
             .unwrap();
@@ -476,7 +476,7 @@ async fn interrupted_routed_create_is_recovered_without_exposing_an_unbound_sour
             _=fault.committed.notified()=>(),
             _=s.create(ACCOUNT,"a",spec.clone())=>panic!("missed create commit {step}"),
         }
-        s.kv = PartitionClient::local(ps.clone());
+        s.kv = PartitionClient::direct(ps.clone());
         if let Ok(a) = s.resolve(ACCOUNT, "a").await {
             assert_eq!(s.current(&a).await.unwrap().target, Some(b.id));
         }

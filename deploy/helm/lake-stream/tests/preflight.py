@@ -26,8 +26,6 @@ def validate(sm, pm, en, broker):
             raise ValueError("each EN needs durable object storage")
     endpoints = set()
     for config in broker:
-        if "local_kv" in config:
-            raise ValueError("remove obsolete [local_kv]; use shared PM-managed [partition]")
         if config.get("cluster_id", "").strip() != cluster:
             raise ValueError("each broker cluster_id must match the PM cluster")
         partition = config.get("partition", {})

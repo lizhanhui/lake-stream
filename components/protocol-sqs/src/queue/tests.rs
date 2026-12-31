@@ -86,7 +86,7 @@ async fn open() -> (Store, Arc<AtomicU64>, Arc<PartitionStore>) {
     let now = Arc::new(AtomicU64::new(2_000_000_000));
     let time = now.clone();
     let store = Store::new(
-        PartitionClient::local(ps.clone()),
+        PartitionClient::direct(ps.clone()),
         Arc::new(Log::default()),
         TableId(20),
         "test",
@@ -135,7 +135,7 @@ async fn sweep_finishes_each_interrupted_create_and_delete_step() {
             remaining: AtomicU64::new(step),
             committed: Notify::new(),
         });
-        s.kv = PartitionClient::local(fault.clone());
+        s.kv = PartitionClient::direct(fault.clone());
         tokio::select! {
             _ = fault.committed.notified() => (),
             _ = async {
@@ -143,7 +143,7 @@ async fn sweep_finishes_each_interrupted_create_and_delete_step() {
                 s.delete_queue(&q).await.unwrap();
             } => panic!("did not interrupt commit {step}"),
         }
-        s.kv = PartitionClient::local(ps.clone());
+        s.kv = PartitionClient::direct(ps.clone());
         for _ in 0..4 {
             s.sweep().await.unwrap();
         }

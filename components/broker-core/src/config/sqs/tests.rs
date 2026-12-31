@@ -118,7 +118,7 @@ fn broker_toml_rejects_obsolete_fields_and_static_ownership() {
         "mode = 'open'",
         "managers = { cluster = 'example', endpoints = ['127.0.0.1:7903'] }",
         "[partition.host]\nlisten = '127.0.0.1:7904'",
-        "[local_kv]\nmode = 'open'",
+        "[unknown_section]\nmode = 'open'",
     ] {
         assert!(
             toml::from_str::<BrokerConfig>(&format!("{BASE}{removed}\n")).is_err(),

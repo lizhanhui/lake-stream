@@ -29,8 +29,7 @@ pub struct ManagedOpen {
     pub pre_fenced: Option<WalFenceEvidence>,
 }
 
-#[derive(Clone, Copy, Deserialize, Debug)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug)]
 pub enum OpenMode {
     Create,
     Open,
@@ -65,14 +64,10 @@ pub const DEFAULT_RECEIPT_TTL_MS: u64 = 3_600_000;
 /// Minimum allowed production receipt retention TTL (60 seconds).
 pub const MIN_RECEIPT_TTL_MS: u64 = 60_000;
 
-fn default_receipt_ttl_ms() -> u64 {
-    DEFAULT_RECEIPT_TTL_MS
-}
-
-/// Single-owner settings. The configured object prefix belongs to one range only.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LocalConfig {
+/// Internal range opening parameters resolved from PM specs and `HostConfig`.
+/// Never deserialized from broker TOML.
+#[derive(Clone)]
+pub struct RangeConfig {
     pub mode: OpenMode,
     pub object_store_url: String,
     pub generation: String,
@@ -80,10 +75,8 @@ pub struct LocalConfig {
     pub replication_factor: u8,
     pub max_in_flight: usize,
     pub keepalive_ms: u64,
-    #[serde(default)]
     pub storage_class: WalStorageClass,
     /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
-    #[serde(default = "default_receipt_ttl_ms")]
     pub receipt_ttl_ms: u64,
 }
 
@@ -99,7 +92,7 @@ struct Binding {
     stream_id: u32,
 }
 
-impl LocalConfig {
+impl RangeConfig {
     pub fn effective_receipt_ttl_ms(&self) -> Result<u64> {
         let ttl = if self.receipt_ttl_ms == 0 {
             DEFAULT_RECEIPT_TTL_MS
@@ -154,7 +147,7 @@ impl LocalConfig {
 impl PartitionStore {
     /// The caller must isolate prior owners before either provisioning or reopening.
     pub async fn start(
-        config: &LocalConfig,
+        config: &RangeConfig,
         cluster: &str,
         client: Arc<ClusterClient>,
     ) -> Result<Self> {
@@ -164,7 +157,7 @@ impl PartitionStore {
     /// Validate existing range binding and execute the durable SM compare-and-advance
     /// WAL fence BEFORE `Db::build`, returning typed proof for PM checkpointing.
     pub(crate) async fn fence_wal(
-        config: &LocalConfig,
+        config: &RangeConfig,
         cluster: &str,
         client: Arc<ClusterClient>,
         writer_token: u64,
@@ -220,7 +213,7 @@ impl PartitionStore {
     }
 
     pub(crate) async fn load(
-        config: &LocalConfig,
+        config: &RangeConfig,
         cluster: &str,
         client: Arc<ClusterClient>,
         recover: bool,
@@ -496,7 +489,7 @@ impl PartitionStore {
     }
 }
 
-fn parse_and_resolve_store(config: &LocalConfig) -> Result<(Arc<dyn ObjectStore>, Path)> {
+fn parse_and_resolve_store(config: &RangeConfig) -> Result<(Arc<dyn ObjectStore>, Path)> {
     let url = url::Url::parse(&config.object_store_url)
         .map_err(|_| invalid("invalid object store URL"))?;
     if !matches!(url.scheme(), "file" | "s3" | "gs" | "az")
@@ -531,7 +524,7 @@ fn parse_and_resolve_store(config: &LocalConfig) -> Result<(Arc<dyn ObjectStore>
 
 async fn verify_stream(
     client: &ClusterClient,
-    config: &LocalConfig,
+    config: &RangeConfig,
     stream: StreamId,
 ) -> Result<()> {
     match client.describe_stream_by_name(&config.stream_name()).await {
@@ -547,7 +540,7 @@ async fn verify_stream(
 async fn read_and_validate_binding(
     store: &Arc<dyn ObjectStore>,
     root: &Path,
-    config: &LocalConfig,
+    config: &RangeConfig,
     cluster: &str,
 ) -> Result<Binding> {
     let marker = read_binding(store, &root.clone().join("provisioning.json")).await?;
@@ -614,7 +607,7 @@ mod tests {
             lower: None,
             upper: None,
         };
-        let config = LocalConfig {
+        let config = RangeConfig {
             mode: OpenMode::Open,
             object_store_url: Url::from_directory_path(dir.path()).unwrap().to_string(),
             generation: Uuid::new_v4().to_string(),

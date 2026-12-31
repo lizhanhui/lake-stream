@@ -550,17 +550,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn obsolete_local_kv_and_partition_host_are_rejected() {
+    fn unknown_broker_and_partition_sections_are_rejected() {
         for bad in [
             r#"
-            [local_kv]
+            [unknown_kv]
             mode = "open"
-            object_store_url = "file:///data/kv/shard-0"
-            generation = "031e68b6-5fcd-4489-b1f0-7da08bc6a1c1"
-            range = { id = 17, table = 11 }
-            replication_factor = 3
-            max_in_flight = 1
-            keepalive_ms = 5000
             "#,
             r#"
             [partition]
@@ -579,7 +573,7 @@ mod tests {
         ] {
             assert!(
                 toml::from_str::<BrokerConfig>(bad).is_err(),
-                "accepted obsolete config: {bad}"
+                "accepted invalid config: {bad}"
             );
         }
     }

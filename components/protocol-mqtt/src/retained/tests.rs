@@ -763,7 +763,7 @@ async fn failed_mid_stream_page_propagates_error_instead_of_partial_results() {
         upper: None,
     })
     .await;
-    let client = PartitionClient::local(Arc::new(FailSecondScan {
+    let client = PartitionClient::direct(Arc::new(FailSecondScan {
         inner,
         scans: AtomicUsize::new(0),
     }));

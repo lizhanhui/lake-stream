@@ -345,7 +345,7 @@ async fn mixed_groups_are_rejected_and_receipts_are_group_local() {
 #[tokio::test]
 async fn missing_manifest_never_creates_on_open() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = LocalConfig {
+    let cfg = RangeConfig {
         mode: OpenMode::Open,
         object_store_url: url::Url::from_directory_path(dir.path())
             .unwrap()
@@ -775,8 +775,8 @@ async fn receipt_ttl_expires_and_allows_conflict_guard_to_protect_newer_writes()
         Err(Error::Conflict { index: 0, .. })
     ));
 
-    // Validate LocalConfig receipt_ttl_ms defaults and minimum bounds.
-    let mut cfg = LocalConfig {
+    // Validate RangeConfig receipt_ttl_ms defaults and minimum bounds.
+    let mut cfg = RangeConfig {
         mode: OpenMode::Create,
         object_store_url: "memory:///test".into(),
         generation: Uuid::new_v4().to_string(),

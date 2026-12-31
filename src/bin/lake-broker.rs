@@ -174,16 +174,16 @@ mod tests {
             "",
         ] {
             parse_config(&format!("{mode}\n{valid}")).unwrap();
-            for obsolete in [
+            for invalid in [
                 "",
-                "[local_kv]",
-                &format!("{valid}\n[local_kv]"),
+                "[unknown_section]",
+                &format!("{valid}\n[unknown_section]"),
                 &format!("{valid}\n[partition.host]\nlisten = '127.0.0.1:7921'"),
                 "[partition]\nmanagers={cluster='old',endpoints=['pm:7900']}\nrpc_key_env='KEY'\ntimeout_ms=1000",
             ] {
                 assert!(
-                    parse_config(&format!("{mode}\n{obsolete}")).is_err(),
-                    "{mode} accepted {obsolete}"
+                    parse_config(&format!("{mode}\n{invalid}")).is_err(),
+                    "{mode} accepted {invalid}"
                 );
             }
         }
