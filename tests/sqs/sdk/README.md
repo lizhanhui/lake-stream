@@ -47,8 +47,7 @@ cargo test --locked -p protocol-sqs --lib live_clock_preflight -- --ignored
 
 For the journaled TLS cluster, use Linux with synchronized time, the JSON Boto3
 pin, strace, OpenSSL, Docker with mysql:8.4 and permission to enter a network namespace.
-The runner builds before isolation, starts a disposable MySQL server with networking disabled and runs the binaries in its loopback-only namespace. No external database is used. The three-listener test uses identical queue/topic names, checks both directions of isolation before and after fenced reopen, then drains a parked receive. Recovery includes a full cluster shutdown
-past the PS receipt window and a fenced reassignment, not just a frontend restart.
+The runner builds before isolation, starts a disposable MySQL server with networking disabled and runs the binaries in its loopback-only namespace. No external database is used. PM declares `[[tables]]` for SQS (table 20) and MQTT (table 1), and every broker enrolls its embedded PS automatically via flat `[partition]`. The three-listener test uses identical queue/topic names, checks both directions of isolation before and after same-endpoint fenced restart with unchanged broker TOML, then drains a parked receive. Recovery includes a full cluster shutdown past the PS receipt window and automatic PM-fenced recovery on restart, not just a frontend restart.
 Concurrent FIFO sends are checked against publication sequence. An outstanding
 receive attempt and its original handles, group blocking and queue-wide send
 deduplication must survive that restart. The DLQ case reads one previously moved

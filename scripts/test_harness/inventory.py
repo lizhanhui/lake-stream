@@ -84,7 +84,10 @@ class HostSpec:
     broker_id: int = 0
     kafka_port: int = 9092
     broker_mesh_port: int = 9093
+    broker_ps_port: int = 7921
     broker_health_port: int = 9812
+    pm_port: int = 7900
+    pm_raft_port: int = 7911
     worker_cores: tuple[int, ...] = ()
     cpu_pin: str = ""
     max_memory_bytes: int = 0
@@ -114,6 +117,14 @@ class HostSpec:
     @property
     def kafka_addr(self) -> str:
         return f"{self.advertise_ip}:{self.kafka_port}"
+
+    @property
+    def pm_addr(self) -> str:
+        return f"{self.advertise_ip}:{self.pm_port}"
+
+    @property
+    def pm_raft_addr(self) -> str:
+        return f"{self.advertise_ip}:{self.pm_raft_port}"
 
     def has_role(self, role: str) -> bool:
         return role in self.roles
@@ -239,6 +250,10 @@ class ClusterInventory:
             return [sms[0].sm_addr]
         return [h.sm_addr for h in sms]
 
+    def pm_addrs(self) -> list[str]:
+        sms = self.stream_managers()
+        return [sms[0].pm_addr] if sms else []
+
     def resolve_credentials(
         self,
         env: Mapping[str, str] | None = None,
@@ -325,7 +340,10 @@ class ClusterInventory:
                 ("en_metrics_port", h.en_metrics_port),
                 ("kafka_port", h.kafka_port),
                 ("broker_mesh_port", h.broker_mesh_port),
+                ("broker_ps_port", h.broker_ps_port),
                 ("broker_health_port", h.broker_health_port),
+                ("pm_port", h.pm_port),
+                ("pm_raft_port", h.pm_raft_port),
             ):
                 if not (0 <= port_val <= 65535):
                     raise InventoryError(
@@ -501,7 +519,10 @@ def parse_inventory_dict(
                 broker_id=broker_id,
                 kafka_port=int(entry.get("kafka_port", 9092)),
                 broker_mesh_port=int(entry.get("broker_mesh_port", 9093)),
+                broker_ps_port=int(entry.get("broker_ps_port", 7921)),
                 broker_health_port=int(entry.get("broker_health_port", 9812)),
+                pm_port=int(entry.get("pm_port", 7900)),
+                pm_raft_port=int(entry.get("pm_raft_port", 7911)),
                 worker_cores=tuple(int(c) for c in entry.get("worker_cores", [])),
                 cpu_pin=str(entry.get("cpu_pin", "")),
                 max_memory_bytes=int(entry.get("max_memory_bytes", 0)),

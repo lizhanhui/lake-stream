@@ -266,7 +266,7 @@ raft_bootstrap = {}
 "#,
                     p.pm[index],
                     self.managers.cluster,
-                    fresh && index == 0
+                    fresh && index == 0,
                 ),
             )
         };
@@ -292,6 +292,9 @@ rpc_addr = "{}"
                 peer[i],
                 rpc[i]
             ));
+        }
+        if kind == "pm" {
+            cfg.push_str(&self.pm_tables_toml());
         }
         cfg
     }
@@ -397,12 +400,17 @@ journal_direct_io = false
             self.start_member(Member::Sm(i), fresh);
         }
         timeout(STARTUP, async {
-            while self.managers.directory().await.is_err() {
+            while !self
+                .managers
+                .directory()
+                .await
+                .is_ok_and(|d| d.map.tables.contains_key(&TABLE.0) && d.map.tables.contains_key(&1))
+            {
                 sleep(POLL).await;
             }
         })
         .await
-        .expect("PM election");
+        .expect("PM election and managed table bootstrap");
         for i in 0..3 {
             self.start_member(Member::En(i), fresh);
         }
@@ -452,16 +460,25 @@ journal_direct_io = false
             .await
             .expect("sealed WAL is not readable after journal replay");
         }
-        let server = self.prepare_host(fresh).await;
-        let host = Self::host_config(&server);
-        self.start_broker(0, &host, fresh).await;
+        if fresh && self.single {
+            self.reject_weak_owner().await;
+        }
+        let before_mqtt_epoch = self
+            .managers
+            .directory()
+            .await
+            .unwrap()
+            .map
+            .routes
+            .get(&MQTT_RANGE.0)
+            .map_or(0, |a| a.epoch);
+        self.start_broker(0, fresh).await;
         // SQS readiness does not wait for the independent MQTT assignment.
         timeout(STARTUP, async {
             while !self.managers.directory().await.is_ok_and(|d| {
-                d.map
-                    .routes
-                    .get(&MQTT_RANGE.0)
-                    .is_some_and(|a| a.incarnation == server.incarnation)
+                d.map.routes.get(&MQTT_RANGE.0).is_some_and(|a| {
+                    a.epoch > before_mqtt_epoch && d.map.enrolled.contains_key(&a.server_id)
+                })
             }) {
                 sleep(POLL).await;
             }
@@ -472,16 +489,16 @@ journal_direct_io = false
             if fresh {
                 self.reject_bad_peer().await;
             }
-            self.start_broker(1, "", false).await;
+            self.start_broker(1, false).await;
         }
     }
 
-    async fn start_broker(&mut self, index: usize, host: &str, provision: bool) {
+    async fn start_broker(&mut self, index: usize, provision: bool) {
         let mut broker = self.spawn(
             Path::new(BROKER),
             &format!("sqs-{index}"),
             &["--config"],
-            self.broker_config(index, host, provision),
+            self.broker_config(index, provision),
         );
         wait_ready(&mut broker, self.ports.health[index]).await;
         self.processes.insert(Member::Broker(index), broker);
@@ -489,7 +506,7 @@ journal_direct_io = false
 
     pub(super) async fn restart_frontend(&mut self) {
         self.kill(Member::Broker(1)).await;
-        self.start_broker(1, "", false).await;
+        self.start_broker(1, false).await;
     }
 
     async fn kill(&mut self, member: Member) {
@@ -596,7 +613,7 @@ def expect(codes, operation, *args, **kwargs):
 }
 
 // Bootstrap and fencing are operator commands, not PS Publish requests.
-async fn execute(managers: &Managers, change: Change) {
+pub(super) async fn try_execute(managers: &Managers, change: Change) -> PmReply {
     let directory = managers.directory().await.unwrap();
     let command = PmCommand {
         term: directory.term,
@@ -609,7 +626,7 @@ async fn execute(managers: &Managers, change: Change) {
         request: PmRequest::Execute(command),
     };
     let encoded = encode_control_request(&request);
-    let reply = timeout(Duration::from_secs(10), async {
+    timeout(Duration::from_secs(10), async {
         let mut stream = TcpStream::connect(&managers.endpoints[0]).await.unwrap();
         stream.write_u32(encoded.len() as u32).await.unwrap();
         stream.write_all(&encoded).await.unwrap();
@@ -620,11 +637,7 @@ async fn execute(managers: &Managers, change: Change) {
         decode_control_reply(&data).unwrap()
     })
     .await
-    .expect("PM command timed out");
-    assert!(
-        matches!(reply, PmReply::Outcome(Ok(_))),
-        "PM command rejected: {reply:?}"
-    );
+    .expect("PM command timed out")
 }
 
 async fn wait_ready(child: &mut Child, addr: SocketAddr) {

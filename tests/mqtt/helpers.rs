@@ -9,8 +9,8 @@ use broker_core::partition::PartitionConfig;
 use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::config::{
-    ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
-    RaftPeerConfig, StreamManagerConfig,
+    ExtentNodeConfig, FailoverConfig, ObjectStorageConfig, PartitionBound, PartitionRangeConfig,
+    PartitionTableConfig, PartitionWalClass, StreamManagerConfig,
 };
 use common::types::StorageClass;
 use extent_node::ExtentNode;
@@ -29,7 +29,6 @@ use protocol_mqtt::will::{NS_WILL, WillPair, WillStep, WorkState};
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::support;
@@ -152,7 +151,7 @@ pub(crate) struct UnifiedTestCluster {
     pub(crate) sm: StreamManager,
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) pm: Arc<PartitionManager>,
-    pub(crate) pm_serve_task: JoinHandle<()>,
+    pub(crate) pm_handle: Option<support::DisposablePm>,
     pub(crate) pm_addr: String,
     pub(crate) ps_servers: Vec<Server>,
     pub(crate) brokers: Vec<Option<UnifiedBrokerNode>>,
@@ -163,7 +162,6 @@ pub(crate) struct UnifiedTestCluster {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TestKv {
-    Local,
     Routed,
     SplitWills,
     /// Broker 2 cannot admit retained messages but must recover them for peers.
@@ -197,7 +195,6 @@ impl UnifiedTestCluster {
         security: Option<Arc<broker_core::security::SecurityServices>>,
         kv: TestKv,
     ) -> Self {
-        assert!(kv != TestKv::Local || num_brokers == 1);
         assert!(!matches!(kv, TestKv::SplitWills | TestKv::RetainDisabledPeer) || num_brokers >= 2);
         support::init_logging("warn");
         ensure_test_ps_rpc_key();
@@ -255,59 +252,68 @@ impl UnifiedTestCluster {
         }
         support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
-        // Start in-process PartitionManager (Raft backend in TempDir).
-        let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pm_addr = pm_listener.local_addr().unwrap().to_string();
-        let pm_cfg = PartitionManagerConfig {
-            listen: pm_addr.clone(),
-            cluster: TEST_CLUSTER_ID.into(),
-            metadata_backend: MetadataBackendKind::Raft,
-            raft_bootstrap: true,
-            raft: RaftConfig {
-                raft_node_id: 1,
-                raft_data_dir: tmp_dir.path().join("pm").to_string_lossy().into_owned(),
-                raft_peers: vec![RaftPeerConfig {
-                    node_id: 1,
-                    raft_addr: "127.0.0.1:0".into(),
-                    rpc_addr: String::new(),
-                }],
-                ..Default::default()
-            },
+        // Single-broker clusters exercise PM-owned managed table layout creation
+        // and automatic placement end-to-end; multi-broker clusters retain
+        // deterministic per-range initial owners for local/remote and move tests.
+        let managed_single = num_brokers == 1;
+        let managed_tables = if managed_single {
+            let split = PartitionBound {
+                namespace: NS_NORMAL,
+                key: b"m".to_vec(),
+            };
+            vec![PartitionTableConfig {
+                id: 1,
+                base_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+                storage_class: PartitionWalClass::JournalS3,
+                replication_factor: 2,
+                ranges: vec![
+                    PartitionRangeConfig {
+                        id: 1,
+                        lower: None,
+                        upper: Some(split.clone()),
+                    },
+                    PartitionRangeConfig {
+                        id: 2,
+                        lower: Some(split),
+                        upper: None,
+                    },
+                ],
+            }]
+        } else {
+            Vec::new()
+        };
+        let failover = FailoverConfig {
+            enabled: managed_single,
+            reconcile_interval_ms: 100,
+            heartbeat_timeout_ms: 1_500,
+            grant_expiry_wait_ms: 5_500,
             ..Default::default()
         };
-        let pm = Arc::new(PartitionManager::start(pm_cfg).await.expect("start PM"));
-        let pm_task_clone = pm.clone();
-        let pm_serve_task = tokio::spawn(async move {
-            let _ = partition_manager::serve(pm_listener, pm_task_clone).await;
-        });
-        let pm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while pm.view().await.is_err() {
-            assert!(
-                tokio::time::Instant::now() < pm_deadline,
-                "PM Raft leader election timed out"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let pm_handle =
+            support::DisposablePm::start_managed(TEST_CLUSTER_ID, failover, managed_tables).await;
+        let pm = pm_handle.pm.clone();
+        let pm_addr = pm_handle.addr.clone();
 
-        // Bootstrap multi-range retained Object Table (TableId(1)) and register PS per broker.
         let table = TableId(1);
-        let spec = |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| {
-            let dir = kv_dir.join(format!("range-{id}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            PartitionSpec {
-                range: RangePartition {
-                    id: PartitionId(id),
-                    table,
-                    lower,
-                    upper,
-                },
-                generation: Uuid::new_v4(),
-                binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
-                managed_failover: true,
-            }
-        };
-        let mut partitions = if num_brokers >= 2 {
-            vec![
+        let initial_assignments: Vec<(u64, usize)> = if managed_single {
+            vec![(1, 0), (2, 0)]
+        } else {
+            let spec = |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| {
+                let dir = kv_dir.join(format!("range-{id}"));
+                std::fs::create_dir_all(&dir).unwrap();
+                PartitionSpec {
+                    range: RangePartition {
+                        id: PartitionId(id),
+                        table,
+                        lower,
+                        upper,
+                    },
+                    generation: Uuid::new_v4(),
+                    binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
+                    managed_failover: true,
+                }
+            };
+            let mut partitions = vec![
                 spec(1, None, Some(PartitionKey::new(NS_NORMAL, "factory/"))),
                 spec(
                     2,
@@ -315,26 +321,18 @@ impl UnifiedTestCluster {
                     Some(PartitionKey::new(NS_NORMAL, "ret/")),
                 ),
                 spec(3, Some(PartitionKey::new(NS_NORMAL, "ret/")), None),
-            ]
-        } else {
-            vec![
-                spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
-                spec(2, Some(PartitionKey::new(NS_NORMAL, "m")), None),
-            ]
-        };
-        if kv == TestKv::SplitWills {
-            // NS_WILL keys carry a 2-byte lowercase hex bucket prefix ("00".."ff"), so "8" splits 50/50.
-            let split = PartitionKey::new(NS_WILL, "8");
-            partitions.last_mut().unwrap().range.upper = Some(split.clone());
-            partitions.push(spec(4, Some(split), None));
-        }
-        Self::pm_exec(&pm, Change::Bootstrap { table, partitions }).await;
-
-        let initial_assignments: Vec<(u64, usize)> = match kv {
-            TestKv::Local => vec![(1, 0), (2, 0)],
-            TestKv::SplitWills => vec![(1, 0), (2, 1), (3, 0), (4, 1)],
-            TestKv::Routed if num_brokers == 1 => vec![(1, 0), (2, 0)],
-            TestKv::Routed | TestKv::RetainDisabledPeer => vec![(1, 0), (2, 1), (3, 0)],
+            ];
+            if kv == TestKv::SplitWills {
+                // NS_WILL keys carry a 2-byte lowercase hex bucket prefix ("00".."ff"), so "8" splits 50/50.
+                let split = PartitionKey::new(NS_WILL, "8");
+                partitions.last_mut().unwrap().range.upper = Some(split.clone());
+                partitions.push(spec(4, Some(split), None));
+            }
+            Self::pm_exec(&pm, Change::Bootstrap { table, partitions }).await;
+            match kv {
+                TestKv::SplitWills => vec![(1, 0), (2, 1), (3, 0), (4, 1)],
+                TestKv::Routed | TestKv::RetainDisabledPeer => vec![(1, 0), (2, 1), (3, 0)],
+            }
         };
 
         let mut contexts = Vec::with_capacity(num_brokers);
@@ -388,19 +386,22 @@ impl UnifiedTestCluster {
             contexts.push((ctx, kafka_listener, mqtt_listener));
         }
 
-        // Assign each initial range to an enrolled broker PS.
-        for &(pid, b_idx) in &initial_assignments {
-            let srv = &ps_servers[b_idx];
-            Self::pm_exec(
-                &pm,
-                Change::Assign {
-                    partition: PartitionId(pid),
-                    expected_epoch: 0,
-                    server_id: srv.id,
-                    incarnation: srv.incarnation,
-                },
-            )
-            .await;
+        // Assign initial ranges explicitly for multi-broker tests; single-broker
+        // clusters rely on PM's automatic managed placement.
+        if !managed_single {
+            for &(pid, b_idx) in &initial_assignments {
+                let srv = &ps_servers[b_idx];
+                Self::pm_exec(
+                    &pm,
+                    Change::Assign {
+                        partition: PartitionId(pid),
+                        expected_epoch: 0,
+                        server_id: srv.id,
+                        incarnation: srv.incarnation,
+                    },
+                )
+                .await;
+            }
         }
         for (idx, (ctx, _, _)) in contexts.iter().enumerate() {
             support::wait_for_initial_grants(ctx, idx, &initial_assignments).await;
@@ -425,7 +426,7 @@ impl UnifiedTestCluster {
             sm,
             ens,
             pm,
-            pm_serve_task,
+            pm_handle: Some(pm_handle),
             pm_addr,
             ps_servers,
             brokers,
@@ -477,7 +478,7 @@ impl UnifiedTestCluster {
         assert_eq!(route.incarnation, owner.incarnation);
     }
 
-    pub(crate) fn client_partition_config(&self) -> PartitionConfig {
+    pub(crate) fn partition_config(&self) -> PartitionConfig {
         PartitionConfig {
             manager_addrs: vec![self.pm_addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
@@ -491,12 +492,17 @@ impl UnifiedTestCluster {
         self.brokers[idx].as_ref().expect("broker stopped")
     }
 
+    pub(crate) async fn stop_pm(&mut self) {
+        if let Some(pm) = self.pm_handle.take() {
+            pm.stop().await;
+        }
+    }
+
     pub(crate) async fn stop(mut self) {
         for b in self.brokers.drain(..).flatten() {
             b.stop().await;
         }
-        self.pm_serve_task.abort();
-        let _ = self.pm.stop().await;
+        self.stop_pm().await;
         for en in self.ens.drain(..) {
             en.stop().await;
         }

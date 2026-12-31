@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use broker_core::cluster::BROKER_STATE_DEAD;
 use broker_core::config::BrokerConfig;
+use broker_kv::control::{Change, PmReply, Rejection};
 use client::ClusterClient;
 use common::errors::StorageError;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
@@ -17,62 +18,79 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use sqlx::MySqlPool;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use self::kafka_wire::{RawKafkaClient, encode_kafka_batch};
-use super::{BROKER, Cluster, Member, POLL, RANGE, STARTUP};
+use super::{BROKER, Cluster, Member, POLL, RANGE, STARTUP, TABLE, try_execute};
 
 #[path = "../support/kafka_wire.rs"]
 mod kafka_wire;
 
 impl Cluster {
-    pub(super) async fn reject_weak_owner(&self, host: &str) {
-        // A remote SQS listener must not be able to provision an RF2 queue
-        // through an owner with no local SQS endpoint.
-        let before = self.managers.directory().await.unwrap();
-        assert_eq!(before.pending.len(), 1);
-        let pending = &before.pending[&RANGE.0];
-        assert!(pending.session.is_none());
-        let mut config: toml::Table = toml::from_str(&self.broker_config(0, host, false)).unwrap();
+    pub(super) async fn reject_weak_owner(&self) {
+        // An RF2 broker without SQS must never receive or provision the RF3 SQS range
+        // via either automatic PM placement or an explicit operator Assign.
+        let mut config: toml::Table = toml::from_str(&self.broker_config(1, false)).unwrap();
         config.remove("sqs");
-        // MQTT startup needs table coverage, intentionally absent until this probe ends.
         config["mqtt_port"] = 0.into();
-        config["partition"]["host"]["replication_factor"] = 2.into();
+        config["partition"]["replication_factor"] = 2.into();
         let weak = toml::to_string(&config).unwrap();
         let mut child = self
             .command(Path::new(BROKER), "weak-owner", &["--config"], weak)
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // An empty directory alone could just mean the supervisor hasn't run yet.
-        let failure = format!("partition load {} failed:", pending.operation);
-        let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
-        timeout(STARTUP, async {
-            while let Some(line) = logs.next_line().await.unwrap() {
-                if line.contains(&failure) && line.contains("JournalS3") {
-                    return;
+        let weak_server = timeout(STARTUP, async {
+            loop {
+                if let Ok(dir) = self.managers.directory().await
+                    && let Some(server) = dir.map.servers.values().next().cloned()
+                {
+                    return server;
                 }
+                sleep(POLL).await;
             }
-            panic!("weak owner exited without rejecting the SQS assignment");
         })
         .await
-        .expect("no SQS durability rejection from weak owner");
+        .expect("weak owner did not enroll with PM");
+        // Wait across multiple PM reconcile ticks: PM must refuse automatic placement onto RF2.
+        sleep(Duration::from_millis(500)).await;
+        let before = self.managers.directory().await.unwrap();
+        assert!(before.map.routes.is_empty());
+        assert!(before.pending.is_empty());
+
+        // PM's committed WAL profile check also rejects an explicit Assign to the RF2 PS.
+        let reply = try_execute(
+            &self.managers,
+            Change::Assign {
+                partition: RANGE,
+                expected_epoch: 0,
+                server_id: weak_server.id,
+                incarnation: weak_server.incarnation,
+            },
+        )
+        .await;
+        assert!(
+            matches!(reply, PmReply::Outcome(Err(Rejection::InvalidServer))),
+            "expected PM profile rejection for weak owner, got {reply:?}"
+        );
         child.kill().await.unwrap();
+        let _ = child.wait().await;
 
         let directory = self.managers.directory().await.unwrap();
         assert!(directory.map.routes.is_empty());
+        assert!(directory.pending.is_empty());
         assert_eq!(directory.map.revision, before.map.revision);
-        assert_eq!(directory.pending, before.pending);
         assert!(
             fs::read_dir(self.root.path().join("range"))
                 .unwrap()
                 .next()
                 .is_none()
         );
-        let wal = format!("partition-{}-{}", RANGE.0, pending.assignment.generation);
+        let spec = &directory.map.tables[&TABLE.0][0];
+        let wal = format!("partition-{}-{}", RANGE.0, spec.generation);
         let client = ClusterClient::new(self.ports.sm.map(|a| a.to_string()).to_vec());
         let result = client.describe_stream_by_name(&wal).await;
         assert!(
@@ -86,7 +104,7 @@ impl Cluster {
         // admission and SQL membership before the real peer reuses its ports.
         let config = format!(
             "mqtt_tls_cert_path = 'missing.pem'\nmqtt_tls_key_path = 'key.pem'\n{}",
-            self.broker_config(1, "", false)
+            self.broker_config(1, false)
         );
         let mut child = self.spawn(Path::new(BROKER), "bad-peer", &["--config"], config);
         assert!(
@@ -96,7 +114,7 @@ impl Cluster {
                 .unwrap()
                 .success()
         );
-        let config: BrokerConfig = toml::from_str(&self.broker_config(1, "", false)).unwrap();
+        let config: BrokerConfig = toml::from_str(&self.broker_config(1, false)).unwrap();
         let pool = MySqlPool::connect(&config.mysql_url()).await.unwrap();
         let state: u8 = sqlx::query_scalar("SELECT state FROM broker_node WHERE broker_id = 2")
             .fetch_one(&pool)

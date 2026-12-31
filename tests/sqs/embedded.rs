@@ -1,32 +1,69 @@
-use broker_kv::control::{Change, PartitionSpec, Server};
-use broker_kv::{RangePartition, TableId};
-use uuid::Uuid;
+use common::config::{PartitionRangeConfig, PartitionTableConfig, PartitionWalClass};
 
-use super::{Cluster, MQTT_RANGE, RANGE, TABLE, execute};
+use super::{Cluster, MQTT_RANGE, RANGE, TABLE};
 
 impl Cluster {
-    pub(super) fn host_config(server: &Server) -> String {
+    pub(crate) fn pm_tables(&self) -> Vec<PartitionTableConfig> {
+        vec![
+            PartitionTableConfig {
+                id: TABLE.0,
+                base_url: self.objects("range"),
+                storage_class: PartitionWalClass::JournalS3,
+                replication_factor: 3,
+                ranges: vec![PartitionRangeConfig {
+                    id: RANGE.0,
+                    lower: None,
+                    upper: None,
+                }],
+            },
+            PartitionTableConfig {
+                id: 1,
+                base_url: self.objects("mqtt"),
+                storage_class: PartitionWalClass::JournalS3,
+                replication_factor: 3,
+                ranges: vec![PartitionRangeConfig {
+                    id: MQTT_RANGE.0,
+                    lower: None,
+                    upper: None,
+                }],
+            },
+        ]
+    }
+
+    pub(super) fn pm_tables_toml(&self) -> String {
         format!(
             r#"
-[partition.host]
-listen = "{}"
-replication_factor = 3
-max_in_flight = 1
-keepalive_ms = 1000
-concurrency = 16
-l0_flush_interval_secs = 0
+[failover]
+enabled = true
+reconcile_interval_ms = 100
+heartbeat_timeout_ms = 1200
+grant_expiry_wait_ms = 5500
+
+[[tables]]
+id = {sqs_table}
+base_url = "{range_url}"
 storage_class = "journal_s3"
-receipt_ttl_ms = 60000
-[partition.host.server]
-id = {}
-incarnation = "{}"
-endpoint = "{}"
+replication_factor = 3
+[[tables.ranges]]
+id = {sqs_range}
+
+[[tables]]
+id = 1
+base_url = "{mqtt_url}"
+storage_class = "journal_s3"
+replication_factor = 3
+[[tables.ranges]]
+id = {mqtt_range}
 "#,
-            server.endpoint, server.id, server.incarnation, server.endpoint
+            sqs_table = TABLE.0,
+            range_url = self.objects("range"),
+            sqs_range = RANGE.0,
+            mqtt_url = self.objects("mqtt"),
+            mqtt_range = MQTT_RANGE.0,
         )
     }
 
-    pub(super) fn broker_config(&self, index: usize, host: &str, provision: bool) -> String {
+    pub(super) fn broker_config(&self, index: usize, provision: bool) -> String {
         let ports = &self.ports;
         format!(
             r#"
@@ -45,12 +82,17 @@ kafka_port = {kafka}
 default_replication_factor = 3
 default_storage_class = 2
 [partition]
+manager_addrs = {pm:?}
+port = {ps}
 rpc_key_env = "TEST_PS_KEY"
 timeout_ms = 5000
-[partition.managers]
-cluster = "{cluster}"
-endpoints = {pm:?}
-{host}
+replication_factor = 3
+max_in_flight = 1
+keepalive_ms = 1000
+concurrency = 16
+l0_flush_interval_secs = 0
+storage_class = "journal_s3"
+receipt_ttl_ms = 60000
 [sqs]
 provision = {provision}
 enable_fifo = true
@@ -75,6 +117,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             cluster = self.managers.cluster,
             sm = ports.sm.map(|a| a.to_string()),
             pm = self.managers.endpoints,
+            ps = ports.ps[index].port(),
             id = index + 1,
             health = ports.health[index].port(),
             mqtt = ports.mqtt[index].port(),
@@ -82,69 +125,5 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             sqs = ports.brokers[index],
             origin = self.origin,
         )
-    }
-    pub(crate) async fn prepare_host(&self, fresh: bool) -> Server {
-        let i = usize::from(!fresh);
-        let server = Server {
-            id: (i + 1) as u64,
-            incarnation: Uuid::new_v4(),
-            endpoint: self.ports.ps[i].to_string(),
-        };
-        let pm = &self.managers;
-        execute(pm, Change::Register(server.clone())).await;
-        for (table, id, binding) in [(TABLE, RANGE, "range"), (TableId(1), MQTT_RANGE, "mqtt")] {
-            if fresh {
-                let range = RangePartition {
-                    id,
-                    table,
-                    lower: None,
-                    upper: None,
-                };
-                let spec = PartitionSpec {
-                    range,
-                    generation: Uuid::new_v4(),
-                    binding: self.objects(binding),
-                    managed_failover: false,
-                };
-                let bootstrap = Change::Bootstrap {
-                    table,
-                    partitions: vec![spec],
-                };
-                execute(pm, bootstrap).await;
-
-                let assign = Change::Assign {
-                    partition: id,
-                    expected_epoch: 0,
-                    server_id: server.id,
-                    incarnation: server.incarnation,
-                };
-                execute(pm, assign).await;
-                if self.single && id == RANGE {
-                    // The RF2 owner could legitimately claim MQTT. Assign it only
-                    // after the weak process has been reaped.
-                    self.reject_weak_owner(&Self::host_config(&server)).await;
-                }
-            } else {
-                let prev = pm.directory().await.unwrap().map.routes[&id.0].epoch;
-                let move_range = Change::BeginMove {
-                    partition: id,
-                    expected_epoch: prev,
-                    target: server.id,
-                    incarnation: server.incarnation,
-                };
-                execute(pm, move_range).await;
-                let operation = pm.directory().await.unwrap().transfers[&id.0].operation;
-                let fence = Change::ConfirmIsolation {
-                    partition: id,
-                    operation,
-                    source_epoch: prev,
-                    wal_evidence: "Previous owning broker killed and reaped before restart".into(),
-                    manifest_evidence:
-                        "Exclusive fixture-owned object directory; previous owner reaped".into(),
-                };
-                execute(pm, fence).await;
-            }
-        }
-        server
     }
 }

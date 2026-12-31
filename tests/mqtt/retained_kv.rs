@@ -588,7 +588,7 @@ async fn routed_will_survives_range_move_without_resurrecting_retained_value() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn local_will_recovers_ambiguous_append_and_both_cleanup_boundaries() {
-    let cluster = UnifiedTestCluster::start_with_kv(1, vec![100, 10], None, TestKv::Local).await;
+    let cluster = UnifiedTestCluster::start(1, vec![100, 10]).await;
     let broker = cluster.broker(0);
     assert!(broker.ctx.kv.router_metrics().is_some());
     let client_id = "reuse";
