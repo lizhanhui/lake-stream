@@ -106,15 +106,40 @@ A fresh, ready, non-draining PS must match the registered endpoint, incarnation 
 WAL profile and have free capacity. Otherwise the range stays unassigned; inspect
 `failover_metrics().blocked_partitions`. PM grants no serving route until `Ready`. Before
 `Claim` an unsuccessful assignment can be retargeted. After `Claim` even the first loader
-requires writer fencing on failure. This is PM metadata provisioning only: automatic PS
-enrollment and initial storage creation by the broker are separate migration steps.
+requires writer fencing on failure.
+
+## Automatic enrollment and restart
+
+Configure an embedded host as in the [broker guide](../broker-kv/README.md#distributed-mode).
+The cluster-scoped `Enroll` RPC supplies a per-boot incarnation, a separate session, the PS endpoint
+and the predecessor observed there (zero on first use). The first observed catalog revision is
+part of the boot identity, independent of the revision retried on each RPC. PM allocates
+strictly increasing IDs.
+The broker reads back the exact identity after an uncertain reply. A retry cannot evict a different
+successor. Manual registrations are not eligible for automatic replacement.
+
+Keep the same endpoint and layout on restart. PM waits for heartbeat expiry, including a full
+observation window on a new leader. For an unseen registration the window starts when the
+leader first observes it, not after a second timeout. A heartbeat restarts the window.
+Retirement and withdrawal of published routes are atomic.
+PM removes the inactive registration but preserves writer identities in pending assignments or
+transfers. The new process is eligible only after a fresh compatible heartbeat. Even on a sole
+host, PM waits the full post-withdrawal grant plus margin, then requires a higher writer token,
+a recorded WAL fence, the recovery floor and manifest/compactor evidence before publishing.
+If provisioning was interrupted or the durable prefix cannot be verified, keep the range offline.
+Rebinding an address is not proof that the previous storage writer is isolated.
+
+When a PS changes address, the next enrollment also collects expired automatic registrations
+that no route, pending assignment or transfer references. PM retains the highest collected
+enrollment revision. A delayed boot that originally saw a vacant address before that revision
+must fail closed, even if the address is vacant again. Start a fresh boot in that case.
 
 ## Control protocol
 
 One length-prefixed FlatBuffers request and response per TCP connection (unsigned 32-bit big-endian
 length, schema in [`partition.fbs`](../partition-api/flatbuffers/partition.fbs)). The [request and reply types](src/lib.rs) and [command types](../partition-api/src/control.rs) are internal.
 `View` returns the controller term and full catalog for reconciliation; `Map` returns the current
-layout and only published routes. Send any of the five control operations to any healthy PM
+layout and only published routes. Send control operations to any healthy PM
 `listen` address. Followers transparently forward requests to the leader. They never serve local
 catalog reads. Leadership changes can briefly return `Unavailable`; retry after election, keeping
 the command identity intact. Alternate control endpoints cover unreachable ingress nodes.
@@ -133,12 +158,12 @@ receive a five-second ingress budget; deadlines over ten seconds ahead are rejec
 allow up to 750 ms per endpoint within a two-second lookup budget. A retry does not grant more
 serving time. A timed-out command might have committed; do not assume rollback.
 Brokers use `Directory` to read the term, map and provisional assignments for the named PM cluster.
-`Publish` accepts a matching cluster and `Claim`, `Release` or `Ready`. Both use the same leader checks
+`Publish` accepts a matching cluster and `Claim`, `RecordWalFence`, `Release` or `Ready`. Both use the same leader checks
 as administrative requests. See [broker configuration](../broker-kv/README.md).
 
 1. `Bootstrap` installs a table's complete ordered half-open range cover with explicit storage
    generations and unique binding prefixes. Missing outer infinities, gaps and overlaps fail.
-2. `Register` records the PS ID, boot incarnation and endpoint. A new boot cannot replace a PS yet.
+2. `Register` is for explicitly administered PS identities. Embedded managed hosts use `Enroll` instead.
 3. `Assign` reserves an unassigned range for that incarnation at expected epoch zero. The request
    UUID identifies the pending operation. This does not publish a serving route.
 4. After external isolation and loading, `Ready` must match operation, incarnation, server and
@@ -150,7 +175,10 @@ leader can enumerate pending operations in `View` and complete them without allo
 
 M2.1 bounds commands at 512 KiB and the serialized catalog (including retry receipts) at 2 MiB.
 Both backends rewrite the catalog as a unit. This is for static maps, not high-rate heartbeats.
-There is no receipt GC, online resharding or backend migration.
+PM drops a registration receipt on retirement. It keeps range command receipts through
+publication until a new assignment, move, failover or retarget supersedes that operation.
+Older retries then fail the revision check. This does not discard the range's writer token,
+recovery floor or durable transfer evidence. No online resharding or backend migration.
 
 ## Controlled handoff
 

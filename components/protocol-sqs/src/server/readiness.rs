@@ -71,12 +71,12 @@ async fn check_dependencies(
         .await
         .map_err(|_| "PM unavailable")?
         .map;
-    if let Some(host) = &partition.host {
+    if let Some(server) = broker.partition_identity() {
         let active = broker.hosted_status();
-        if map.servers.get(&host.server.id) != Some(&host.server)
+        if map.servers.get(&server.id) != Some(server)
             || map.routes.values().any(|a| {
-                a.server_id == host.server.id
-                    && (a.incarnation != host.server.incarnation
+                a.server_id == server.id
+                    && (a.incarnation != server.incarnation
                         || !active.contains(&(a.range.id.0, a.epoch)))
             })
         {

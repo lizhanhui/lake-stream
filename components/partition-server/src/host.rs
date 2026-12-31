@@ -38,8 +38,11 @@ fn default_receipt_ttl_ms() -> u64 {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostConfig {
+    /// Unassigned until the embedded broker enrolls this boot with PM.
+    #[serde(default)]
     pub server: Server,
     pub listen: String,
+    #[serde(default)]
     pub partitions: Vec<HostedRange>,
     pub replication_factor: u8,
     pub max_in_flight: usize,
@@ -145,8 +148,18 @@ impl HostConfig {
         {
             return StaleRouteSnafu.fail();
         }
+        let profile = map.profiles.get(&a.range.table.0);
+        if profile.is_some_and(|p| {
+            p.storage_class != self.storage_class.as_storage_class().as_u8()
+                || p.replication_factor != self.replication_factor
+                || !spec.managed_failover
+        }) {
+            return Err(invalid("PS does not match the committed WAL profile"));
+        }
         let mode = if a.epoch > 1 {
             OpenMode::Open
+        } else if a.epoch == 1 && profile.is_some() {
+            OpenMode::Create
         } else {
             self.partitions
                 .iter()
@@ -200,6 +213,9 @@ impl HostConfig {
         client: Arc<ClusterClient>,
         managed: Option<crate::ManagedOpen>,
     ) -> Result<Loaded> {
+        if map.profiles.contains_key(&a.range.table.0) && managed.is_none() {
+            return Err(invalid("configured tables require a managed writer claim"));
+        }
         let cfg = self.resolve_local_config(map, &a)?;
         let (store, recovery) =
             PartitionStore::load(&cfg, cluster, client, a.epoch > 1, managed).await?;
@@ -635,6 +651,7 @@ mod tests {
         // Even a matching reply from PM must not revive an expired grant.
         let session = Uuid::new_v4();
         let directory = Directory {
+            heartbeat_timeout_ms: 3000,
             term: 2,
             map: PartitionMap {
                 routes: BTreeMap::from([(1, req.assignment.clone())]),

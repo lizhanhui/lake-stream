@@ -1,5 +1,8 @@
 use crate::{
-    control::{Change, Command, Directory, PmControlRequest, PmReply, PmRequest, Rejection},
+    control::{
+        Change, Command, Directory, Enrollment, PmControlRequest, PmReply, PmRequest, Rejection,
+        Server,
+    },
     fb_codec::pm,
     *,
 };
@@ -8,7 +11,7 @@ use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
+    time::{sleep, timeout},
 };
 use uuid::Uuid;
 
@@ -19,7 +22,88 @@ pub struct Managers {
     pub endpoints: Vec<String>,
 }
 
+#[cfg(test)]
+mod tests;
+
 impl Managers {
+    async fn await_directory(&self) -> Result<Directory> {
+        loop {
+            match self.directory().await {
+                Err(Error::Unavailable { .. }) => sleep(Duration::from_millis(100)).await,
+                result => return result,
+            }
+        }
+    }
+
+    /// Create once per process boot. Keep this intent, even if enrollment times out.
+    pub async fn prepare_enrollment(&self, endpoint: String, session: Uuid) -> Result<Enrollment> {
+        let directory = timeout(Duration::from_secs(30), self.await_directory())
+            .await
+            .map_err(|_| UnavailableSnafu.build())??;
+        let previous_id = directory
+            .map
+            .servers
+            .values()
+            .find(|s| s.endpoint == endpoint)
+            .map_or(0, |s| s.id);
+        Ok(Enrollment {
+            endpoint,
+            session,
+            incarnation: Uuid::new_v4(),
+            previous_id,
+            observed_revision: directory.map.revision,
+        })
+    }
+
+    /// Resolve a possibly committed boot through authoritative directory readback.
+    pub async fn enroll(&self, boot: &Enrollment) -> Result<(Server, Directory)> {
+        let mut directory = timeout(Duration::from_secs(30), self.await_directory())
+            .await
+            .map_err(|_| UnavailableSnafu.build())??;
+        let budget =
+            Duration::from_millis(directory.heartbeat_timeout_ms) + Duration::from_secs(30);
+        let registration = async {
+            loop {
+                let owner = directory
+                    .map
+                    .servers
+                    .values()
+                    .find(|s| s.endpoint == boot.endpoint);
+                if let Some(server) = owner
+                    && server.incarnation == boot.incarnation
+                    && directory.map.enrolled.get(&server.id) == Some(&boot.session)
+                {
+                    return Ok((server.clone(), directory));
+                }
+                // A concurrent boot won the endpoint. Never rebase this boot on the winner.
+                if owner.map_or(0, |s| s.id) != boot.previous_id {
+                    return StaleRouteSnafu.fail();
+                }
+                let request = PmRequest::Enroll {
+                    cluster: self.cluster.clone(),
+                    term: directory.term,
+                    expected_revision: directory.map.revision,
+                    boot: boot.clone(),
+                };
+                match self.call(request).await {
+                    Ok(PmReply::Outcome(Ok(_))) => {}
+                    Ok(PmReply::Outcome(Err(
+                        Rejection::Busy | Rejection::StaleTerm | Rejection::StaleRevision,
+                    )))
+                    | Err(Error::Unavailable { .. }) => sleep(Duration::from_millis(100)).await,
+                    Ok(PmReply::Outcome(Err(Rejection::InvalidServer))) => {
+                        return Err(invalid("invalid PS endpoint or registration"));
+                    }
+                    _ => return StaleRouteSnafu.fail(),
+                }
+                directory = self.await_directory().await?;
+            }
+        };
+        timeout(budget, registration)
+            .await
+            .map_err(|_| UnavailableSnafu.build())?
+    }
+
     async fn call(&self, request: PmRequest) -> Result<PmReply> {
         if self.endpoints.is_empty() || self.endpoints.len() > 16 || self.cluster.is_empty() {
             return Err(invalid("invalid PM endpoints or cluster"));

@@ -1,6 +1,6 @@
 use flatbuffers::{FlatBufferBuilder, ForwardsUOffset, Vector, WIPOffset};
 
-use crate::control::{PartitionSpec, Recovery, Server, TableProfile, WalFenceEvidence};
+use crate::control::{Enrollment, PartitionSpec, Recovery, Server, TableProfile, WalFenceEvidence};
 use crate::fb::lake_stream::partition as fb;
 use crate::fb_codec::{decode_range, decode_uuid, encode_range, encode_uuid};
 use crate::{Result, invalid};
@@ -29,6 +29,39 @@ pub(super) fn decode_server(s: fb::ServerInfo<'_>) -> Result<Server> {
             .endpoint()
             .ok_or_else(|| invalid("missing ServerInfo.endpoint"))?
             .to_owned(),
+    })
+}
+
+pub(super) fn encode_enrollment<'a>(
+    fbb: &mut FlatBufferBuilder<'a>,
+    boot: &Enrollment,
+) -> WIPOffset<fb::Enrollment<'a>> {
+    let args = fb::EnrollmentArgs {
+        endpoint: Some(fbb.create_string(&boot.endpoint)),
+        incarnation: Some(encode_uuid(fbb, &boot.incarnation)),
+        session: Some(encode_uuid(fbb, &boot.session)),
+        previous_id: boot.previous_id,
+        observed_revision: boot.observed_revision,
+    };
+    fb::Enrollment::create(fbb, &args)
+}
+
+pub(super) fn decode_enrollment(boot: Option<fb::Enrollment<'_>>) -> Result<Enrollment> {
+    let boot = boot.ok_or_else(|| invalid("missing Enrollment"))?;
+    let endpoint = boot
+        .endpoint()
+        .ok_or_else(|| invalid("missing Enrollment.endpoint"))?;
+    let incarnation = decode_uuid(boot.incarnation())?;
+    let session = decode_uuid(boot.session())?;
+    if endpoint.trim().is_empty() || incarnation.is_nil() || session.is_nil() {
+        return Err(invalid("invalid Enrollment boot identity"));
+    }
+    Ok(Enrollment {
+        endpoint: endpoint.to_owned(),
+        incarnation,
+        session,
+        previous_id: boot.previous_id(),
+        observed_revision: boot.observed_revision(),
     })
 }
 

@@ -4,6 +4,8 @@
 
 **Safety contract:** A lost heartbeat triggers recovery, not ownership. Withdraw the route, expire old reads, fence the WAL, conditionally claim SlateDB metadata, replay, then publish exactly one owner. If any step lacks proof, keep the range unavailable and report why. No operator confirmation is needed on the proven automatic path.
 
+**Same-endpoint restart:** A new broker boot enrolls a fresh identity after the predecessor's heartbeat expires and the current leader has observed its full grace period. PM withdraws the predecessor's routes and retains its writer claims for ordinary failover. The replacement is not an owner until its own session claims, fences and publishes the recovered range. See [automatic enrollment](../../components/partition-manager/README.md#automatic-enrollment-and-restart).
+
 ## Automatic Failover Eligibility Criteria
 
 Automatic PS failover runs **only when all criteria below hold simultaneously**. If any precondition is unmet, Partition Manager fails closed, leaves the range unavailable without synthesizing isolation evidence, records the exact blocked reason in `FailoverMetrics::blocked_partitions`, and waits for either conditions to clear or explicit manual recovery via [`lsctl partition failover`](../lsctl.md#6-partition-alias-part).

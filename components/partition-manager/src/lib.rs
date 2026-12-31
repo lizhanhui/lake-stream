@@ -11,6 +11,7 @@ use router::PmRequestRouter;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
+use tokio::sync::RwLock;
 mod wire;
 pub use common::config::{
     FailoverConfig, MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig,
@@ -22,7 +23,7 @@ pub use errors::*;
 pub use model::*;
 pub use raft::Peer;
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct View {
@@ -39,6 +40,7 @@ pub(crate) struct Local {
     cluster: String,
     backend: Backend,
     heartbeat_timeout: Duration,
+    registration_gate: RwLock<()>,
     liveness: Arc<controller::LivenessTracker>,
 }
 
@@ -149,6 +151,7 @@ impl PartitionManager {
         let metrics = Arc::new(controller::FailoverMetrics::default());
         let local = Arc::new(Local {
             backend,
+            registration_gate: RwLock::new(()),
             heartbeat_timeout: Duration::from_millis(config.failover.heartbeat_timeout_ms.max(100)),
             cluster,
             peer,
@@ -206,7 +209,9 @@ impl Local {
     pub async fn execute(&self, cmd: Command) -> Result<Outcome> {
         let target = match cmd.change {
             // Only the leader reconciler may commit a configured layout.
-            Change::BootstrapManaged { .. } => return Ok(Err(Rejection::InvalidRequest)),
+            Change::BootstrapManaged { .. } | Change::Enroll { .. } => {
+                return Ok(Err(Rejection::InvalidRequest));
+            }
             Change::Assign {
                 partition,
                 server_id,
@@ -287,6 +292,7 @@ impl Local {
                 let view = self.view().await?;
                 let c = view.catalog;
                 Ok(Reply::Directory(Directory {
+                    heartbeat_timeout_ms: self.heartbeat_timeout.as_millis() as u64,
                     term: view.term,
                     map: c.map,
                     pending: c.pending,
@@ -308,11 +314,17 @@ impl Local {
             {
                 self.execute(command).await.map(Reply::Outcome)
             }
+            Request::Enroll {
+                cluster,
+                term,
+                expected_revision,
+                boot,
+            } if cluster == self.cluster => self
+                .enroll(term, expected_revision, boot)
+                .await
+                .map(Reply::Outcome),
             Request::Heartbeat { cluster, report } if cluster == self.cluster => {
-                let view = self.view().await?;
-                self.liveness
-                    .record_heartbeat(view.term, report, Instant::now());
-                Ok(Reply::HeartbeatAck { term: view.term })
+                self.heartbeat(report).await
             }
             _ => Ok(Reply::Unavailable),
         }

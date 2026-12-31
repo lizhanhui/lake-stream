@@ -22,6 +22,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use broker_kv::control::Server as PartitionIdentity;
 use client::ClusterClient;
 use log::{debug, warn};
 use parking_lot::Mutex;
@@ -236,6 +237,12 @@ impl BrokerContext {
         *ctx.bg_tasks.lock() = tasks;
 
         Ok(ctx)
+    }
+
+    pub fn partition_identity(&self) -> Option<&PartitionIdentity> {
+        self.partition_runtime
+            .as_ref()
+            .and_then(PartitionRuntime::identity)
     }
 
     pub fn hosted_status(&self) -> Vec<(u64, u64)> {
