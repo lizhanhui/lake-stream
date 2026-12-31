@@ -7,9 +7,35 @@ an enforcing network plugin. This is a bounded qualification setup, not an HA or
 AWS compatibility guarantee. Run commands below from the repository root.
 
 The endpoint serves **same-account Standard queues** (JSON; optional Query/XML via
-`enableQuery`). FIFO, dead-letter routing, move tasks, policies and cross-account
-access are unavailable. A Standard message group is a fairness hint, not an
-ordering or deduplication guarantee. Consumers must tolerate redelivery.
+`enableQuery`). FIFO is an independent opt-in. Dead-letter routing, move tasks,
+policies and cross-account access are unavailable. A Standard message group is a
+fairness hint, not an ordering or deduplication guarantee. Consumers must tolerate
+redelivery for both queue types.
+
+### FIFO qualification
+
+Set `enableFifo: true` (standalone: `enable_fifo = true` in `[sqs]`) consistently
+on all serving replicas. Use a fresh qualification table and the same P6-capable
+build on all workers. The switch gates client access, not maintenance. Do not
+roll back to a writer that does not understand FIFO records.
+
+- Create a name ending in `.fifo` (80 characters total maximum) with
+  `FifoQueue=true`. Queue type cannot change. Only queue-wide deduplication and
+  per-queue throughput are supported; high-throughput FIFO is not.
+- Every send needs a group ID. Supply a deduplication ID or enable
+  `ContentBasedDeduplication=true` for a SHA-256 hash of body bytes only.
+  An explicit ID takes precedence. A matching ID anywhere in the queue returns
+  the original send result for five minutes, even after delete or purge.
+  Do not set per-message delay. Queue delay changes affect unreceived messages only.
+- Delivery order follows successful publication within each group. A receive can
+  return a contiguous window from a group; a live head blocks later members.
+  Retry a lost receive with the same `ReceiveRequestAttemptId` and options within
+  five minutes. An unchanged live lease gets the same handle and a visibility
+  reset, not another receive count. A changed, expired, deleted or purged lease
+  invalidates the retry. Neither retry window is extended by replay.
+- Delayed-count queries inspect at most 1,024 never-received records; the
+  approximate count can understate a large backlog. Use the SDK FIFO gate
+  before admitting traffic. This is not an exactly-once processing guarantee.
 
 Use Linux with synchronized time. Test read-only `adjtimex` inside the actual
 container; a blocked syscall, unsynchronized kernel, reported error above 250 ms

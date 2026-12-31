@@ -224,11 +224,14 @@ impl Store {
                         purged: None,
                         floor: 0,
                     };
-                    self.commit(&[
+                    let mut initial = vec![
                         put(qk, &guard, None)?,
                         put(group.key(keys::row(1, b'H')), &Header::default(), None)?,
-                    ])
-                    .await?;
+                    ];
+                    if guard.spec.fifo {
+                        initial.push(put(group.key(b"S"), &0u128, None)?);
+                    }
+                    self.commit(&initial).await?;
                 }
                 self.guard(&n.queue(dir, name)?).await?;
                 updated.phase = Phase::Active;

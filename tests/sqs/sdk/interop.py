@@ -243,6 +243,61 @@ def standard(a, b, public):
                 assert sent["MD5OfMessageAttributes"] == attribute_md5(attrs)
 
 
+def fifo(a, b, public):
+    name = "lake-sdk-" + uuid4().hex + ".fifo"
+    config = {"FifoQueue": "true", "ContentBasedDeduplication": "true",
+              "DeduplicationScope": "queue", "FifoThroughputLimit": "perQueue"}
+    with rejected("InvalidAttributeValue"):
+        a.create_queue(QueueName=name)
+    with rejected("InvalidAttributeValue"):
+        a.create_queue(QueueName=name[:-5], Attributes=config)
+    with queue(a, public, name, Attributes=config) as (_, url):
+        assert b.get_queue_url(QueueName=name)["QueueUrl"] == url
+        assert b.list_queues(QueueNamePrefix=name)["QueueUrls"] == [url]
+        attrs = a.get_queue_attributes(QueueUrl=url, AttributeNames=["All"])["Attributes"]
+        assert all(attrs[k] == v for k, v in config.items())
+        with rejected("MissingParameter"):
+            a.send_message(QueueUrl=url, MessageBody=BODY)
+        with rejected("InvalidParameterValue"):
+            a.send_message(QueueUrl=url, MessageBody=BODY, MessageGroupId="g", DelaySeconds=0)
+        sent = a.send_message(QueueUrl=url, MessageBody=BODY, MessageGroupId="g")
+        duplicate = b.send_message(QueueUrl=url, MessageBody=BODY, MessageGroupId="other")
+        assert duplicate["MessageId"] == sent["MessageId"]
+        assert duplicate["SequenceNumber"] == sent["SequenceNumber"]
+        entries = [dict(Id=str(i), MessageBody=str(i), MessageGroupId="g",
+                        MessageDeduplicationId=f"dedup-{i}") for i in range(1, 4)]
+        result = b.send_message_batch(QueueUrl=url, Entries=entries + [entries[0] | {"Id": "dup"}])
+        assert not result.get("Failed")
+        results = result["Successful"]
+        assert [x["Id"] for x in results] == ["1", "2", "3", "dup"]
+        assert results[0]["MessageId"] == results[-1]["MessageId"]
+        seq = [int(x["SequenceNumber"]) for x in [sent, *results[:3]]]
+        assert seq == sorted(set(seq))
+        request = dict(QueueUrl=url, ReceiveRequestAttemptId="attempt/1", VisibilityTimeout=30,
+                       MaxNumberOfMessages=3, AttributeNames=["All"])
+        first = a.receive_message(**request)["Messages"]
+        assert [m["Body"] for m in first] == [BODY, "1", "2"]
+        assert [int(m["Attributes"]["SequenceNumber"]) for m in first] == seq[:3]
+        assert first[0]["Attributes"]["MessageDeduplicationId"] == hashlib.sha256(BODY.encode()).hexdigest()
+        assert first[1]["Attributes"]["MessageDeduplicationId"] == "dedup-1"
+        assert b.receive_message(**request)["Messages"] == first
+        assert not b.receive_message(QueueUrl=url).get("Messages")
+        b.delete_message(QueueUrl=url, ReceiptHandle=first[1]["ReceiptHandle"])
+        with rejected("InvalidParameterValue"):
+            a.receive_message(**request)
+        a.change_message_visibility(QueueUrl=url, ReceiptHandle=first[2]["ReceiptHandle"], VisibilityTimeout=0)
+        assert not a.receive_message(QueueUrl=url).get("Messages")
+        b.delete_message(QueueUrl=url, ReceiptHandle=first[0]["ReceiptHandle"])
+        rest = b.receive_message(QueueUrl=url, MaxNumberOfMessages=10)["Messages"]
+        assert [m["Body"] for m in rest] == ["2", "3"]
+        a.purge_queue(QueueUrl=url)
+        again = b.send_message(QueueUrl=url, MessageBody=BODY, MessageGroupId="g")
+        assert again["MessageId"] == sent["MessageId"]
+        assert not a.receive_message(QueueUrl=url).get("Messages")
+        new = a.send_message(QueueUrl=url, MessageBody=BODY, MessageGroupId="g", MessageDeduplicationId="next")
+        assert int(new["SequenceNumber"]) > seq[-1]
+
+
 def isolation(a, b, public):
     other = client(b.meta.endpoint_url, other=True)
     with queue(a, public) as (name, url):
@@ -273,7 +328,7 @@ def pagination(a, b, public):
 
 
 if __name__ == "__main__":
-    gates = {gate.__name__: gate for gate in (smoke, standard, isolation, pagination)}
+    gates = {gate.__name__: gate for gate in (smoke, standard, fifo, isolation, pagination)}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gate", choices=gates)
     parser.add_argument("--no-retry", action="store_true")

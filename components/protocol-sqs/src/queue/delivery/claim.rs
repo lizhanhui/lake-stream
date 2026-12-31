@@ -1,0 +1,308 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use super::{
+    Decision, Guard, Message, Queue, Receipt, Replay, State, Store, check, fifo, message, position,
+    replay, retry,
+};
+use crate::{Error, Result, attributes, server};
+
+#[derive(Serialize, Deserialize)]
+struct Attempt {
+    generation: u64,
+    fingerprint: [u8; 32],
+    visibility: u64,
+    leases: Vec<Lease>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Lease {
+    id: Uuid,
+    nonce: Uuid,
+    version: u64,
+    handle: String,
+}
+
+fn fingerprint(input: &Value, max: usize, visibility: Option<u64>) -> [u8; 32] {
+    // Queue incarnation and attempt ID already scope the key. Hash only the
+    // modeled receive options, independent of JSON field order or wire codec.
+    let options = (
+        max,
+        visibility,
+        &input["WaitTimeSeconds"],
+        &input["AttributeNames"],
+        &input["MessageSystemAttributeNames"],
+        &input["MessageAttributeNames"],
+    );
+    Sha256::digest(serde_json::to_vec(&options).expect("JSON options")).into()
+}
+
+impl Message {
+    fn render(self, input: &Value, data: &Value, handle: String) -> Value {
+        let mut system = BTreeMap::from([
+            ("SenderId".into(), self.sender),
+            ("SentTimestamp".into(), self.sent.to_string()),
+            ("ApproximateReceiveCount".into(), self.count.to_string()),
+            (
+                "ApproximateFirstReceiveTimestamp".into(),
+                self.first.to_string(),
+            ),
+        ]);
+        if let Some(fifo) = self.fifo {
+            system.insert("SequenceNumber".into(), fifo.sequence.to_string());
+            system.insert("MessageDeduplicationId".into(), fifo.dedup);
+        }
+        let mut item = attributes::received(input, data, system);
+        item["MessageId"] = json!(self.id);
+        item["ReceiptHandle"] = json!(handle);
+        item
+    }
+
+    fn charge(&self, budget: usize) -> usize {
+        budget + self.pointer.length * 8 + 65536
+    }
+}
+
+impl Store {
+    async fn read_claim(&self, q: &Queue, m: &Message, budget: usize) -> Result<Value> {
+        server::reserve_response(budget)?;
+        self.log
+            .read(q.stream, q.id, q.generation, m.id, &m.pointer)
+            .await
+            .inspect_err(|_| {
+                self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
+            })
+    }
+
+    async fn replay_attempt(
+        &self,
+        mut d: Decision<'_>,
+        guard: &Guard,
+        input: &Value,
+        attempt: &Attempt,
+    ) -> Result<Vec<Value>> {
+        let mut selected = Vec::new();
+        let mut budget = 0;
+        for lease in &attempt.leases {
+            let v = self
+                .get::<Message>(message(d.q, d.g, lease.id))
+                .await?
+                .ok_or(Error::InvalidParameterValue)?;
+            let m = v.value;
+            if m.id != lease.id
+                || m.nonce != lease.nonce
+                || m.fifo
+                    .as_ref()
+                    .is_none_or(|f| f.lease_version != lease.version)
+            {
+                return Err(Error::InvalidParameterValue);
+            }
+            budget = m.charge(budget);
+            let data = self.read_claim(d.q, &m, budget).await?;
+            selected.push((m, v.rev, data, lease.handle.clone()));
+        }
+        let now = self.now()?;
+        let mut earliest = u64::MAX;
+        let mut out = Vec::new();
+        for (mut m, rev, data, handle) in selected {
+            if m.sent <= guard.cutoff(now) {
+                return Err(Error::InvalidParameterValue);
+            }
+            match m.state {
+                State::Leased(until) if until > now && attempt.visibility > 0 => {
+                    let deadline = (now + attempt.visibility * 1000).min(m.start + 43_200_000);
+                    earliest = earliest.min(deadline);
+                    if deadline != until {
+                        d.remove(&m, rev)?;
+                        m.state = State::Leased(deadline);
+                        d.insert(&m, Some(rev))?;
+                    }
+                }
+                State::Ready(_) if attempt.visibility == 0 => (),
+                _ => return Err(Error::InvalidParameterValue),
+            }
+            out.push(m.render(input, &data, handle));
+        }
+        // H fences concurrent deletes and visibility changes even when a
+        // same-millisecond retry leaves every deadline unchanged.
+        d.finish(self).await?;
+        if self.now()? >= earliest {
+            return Err(Error::ServiceUnavailable);
+        }
+        Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn claim(
+        &self,
+        q: &Queue,
+        input: &Value,
+        max: usize,
+        visibility: Option<u64>,
+    ) -> Result<Vec<Value>> {
+        Ok(self
+            .poll_claim(q, input, max, visibility, true)
+            .await?
+            .expect("final check"))
+    }
+
+    // None means park again. An empty successful response, including a
+    // replayed empty attempt, must never be mistaken for another poll.
+    pub(crate) async fn poll_claim(
+        &self,
+        q: &Queue,
+        input: &Value,
+        max: usize,
+        visibility: Option<u64>,
+        final_check: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        let key = input
+            .get("ReceiveRequestAttemptId")
+            .map(attributes::valid_id)
+            .transpose()?
+            .map(|id| replay::key(q, b'a', id));
+        if key.is_some() && !q.fifo() {
+            return Err(Error::InvalidParameterValue);
+        }
+        let fingerprint = key.as_ref().map(|_| fingerprint(input, max, visibility));
+        retry(|| async {
+            self.drain(q, 32).await?;
+            let guard = self.guard(q).await?;
+            if guard.value.generation != q.generation {
+                return Ok(Some(Vec::new()));
+            }
+            let mut d = self.decision(q, &guard).await?;
+            let old = if let Some(key) = &key {
+                let old = self.get::<Replay<Attempt>>(key.clone()).await?;
+                if let Some(record) = &old
+                    && record.value.expires > self.now()?
+                {
+                    let attempt = &record.value.result;
+                    if attempt.generation != d.g || Some(attempt.fingerprint) != fingerprint {
+                        return Err(Error::InvalidParameterValue);
+                    }
+                    d.ops.push(check(key.clone(), record.rev));
+                    return self
+                        .replay_attempt(d, &guard.value, input, attempt)
+                        .await
+                        .map(Some);
+                }
+                old
+            } else {
+                None
+            };
+            let visibility = visibility.unwrap_or(guard.value.spec.visibility);
+            let max = max.min(self.max_in_flight.saturating_sub(d.h.value.leased as usize));
+            let candidates = if max == 0 {
+                if !q.fifo() {
+                    return Err(Error::OverLimit);
+                }
+                Vec::new()
+            } else if q.fifo() {
+                self.fifo_candidates(q, &guard.value, max).await?
+            } else {
+                self.candidates(q, d.g, max).await?
+            };
+            let mut selected = Vec::new();
+            let mut budget = 0;
+            for (k, rev, id) in candidates {
+                let record = self.required::<Message>(message(q, d.g, id)).await?;
+                let m = record.value;
+                let expected = match &m.fifo {
+                    Some(meta) if q.fifo() => fifo::membership(d.g, &m, meta.sequence),
+                    None if !q.fifo() => position(d.g, &m),
+                    _ => return Err(Error::ServiceUnavailable),
+                };
+                if record.rev != rev
+                    || m.id != id
+                    || !matches!(m.state, State::Ready(_))
+                    || expected != k.row
+                    || m.sent <= guard.value.cutoff(self.now()?)
+                {
+                    return Err(Error::Conflict);
+                }
+                let bytes = m.charge(budget);
+                if !selected.is_empty() && bytes > 24 * 1024 * 1024 {
+                    break;
+                }
+                budget = bytes;
+                let data = self.read_claim(q, &m, budget).await?;
+                selected.push((m, rev, data));
+            }
+            if selected.is_empty() {
+                if !final_check {
+                    return Ok(None);
+                }
+                if key.is_none() {
+                    return Ok(Some(Vec::new()));
+                }
+            }
+            let mut out = Vec::new();
+            let mut leases = Vec::new();
+            let now = self.now()?;
+            let deadline = now + visibility * 1000;
+            for (mut m, rev, data) in selected {
+                if m.sent <= guard.value.cutoff(now) {
+                    return Err(Error::Conflict);
+                }
+                d.remove(&m, rev)?;
+                m.nonce = Uuid::new_v4();
+                m.count += 1;
+                m.start = now;
+                if m.count == 1 {
+                    m.first = now;
+                }
+                m.state = if visibility == 0 {
+                    State::Ready(d.h.value.next())
+                } else {
+                    State::Leased(deadline)
+                };
+                d.insert(&m, Some(rev))?;
+                let receipt = Receipt {
+                    generation: d.g,
+                    id: m.id,
+                    count: m.count,
+                    nonce: m.nonce,
+                };
+                let handle = self
+                    .tokens
+                    .receipt
+                    .issue(&q.group.partition.key, &receipt)?;
+                if key.is_some() {
+                    let version = m
+                        .fifo
+                        .as_ref()
+                        .ok_or(Error::ServiceUnavailable)?
+                        .lease_version;
+                    leases.push(Lease {
+                        id: m.id,
+                        nonce: m.nonce,
+                        version,
+                        handle: handle.clone(),
+                    });
+                }
+                out.push(m.render(input, &data, handle));
+            }
+            if let (Some(key), Some(fingerprint)) = (&key, fingerprint) {
+                let attempt = Attempt {
+                    generation: d.g,
+                    fingerprint,
+                    visibility,
+                    leases,
+                };
+                d.remember(key.clone(), old, attempt, now)?;
+            }
+            d.finish(self).await?;
+            if visibility > 0 && self.now()? >= deadline {
+                return Err(Error::ServiceUnavailable);
+            }
+            Ok(Some(out))
+        })
+        .await
+    }
+}

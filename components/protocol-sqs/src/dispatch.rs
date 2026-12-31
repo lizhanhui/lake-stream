@@ -113,6 +113,10 @@ fn valid_name(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
 }
+fn valid_queue_name(name: &str) -> bool {
+    name.len() <= 80 && valid_name(name.strip_suffix(".fifo").unwrap_or(name))
+}
+
 fn address<'a>(
     origin: &str,
     account: &str,
@@ -219,7 +223,14 @@ impl SqsContext {
                 .map(|_| string(input, "QueueNamePrefix"))
                 .transpose()?
                 .unwrap_or("");
-            if !prefix.is_empty() && !valid_name(prefix) {
+            if !prefix.is_empty()
+                && !valid_name(prefix)
+                && !(self.config.enable_fifo
+                    && prefix.len() <= 80
+                    && prefix.split_once('.').is_some_and(|(base, suffix)| {
+                        valid_name(base) && "fifo".starts_with(suffix)
+                    }))
+            {
                 return Err(Error::InvalidParameterValue);
             }
             let max = number(input, "MaxResults", 1, 1000)?.map(|v| v as usize);
@@ -231,7 +242,8 @@ impl SqsContext {
             let (names, next) = self
                 .store
                 .list(account, &id.principal, prefix, max, token, |name| {
-                    id.allows(action, Some(name))
+                    (self.config.enable_fifo || !name.ends_with(".fifo"))
+                        && id.allows(action, Some(name))
                 })
                 .await?;
             let mut response = json!({"QueueUrls":names.iter().map(|s|url(s)).collect::<Vec<_>>()});
@@ -245,10 +257,11 @@ impl SqsContext {
         } else {
             address(origin, account, path, input, xml)?
         };
-        if name.ends_with(".fifo") {
+        let fifo = name.ends_with(".fifo");
+        if fifo && !self.config.enable_fifo {
             return Err(Error::UnsupportedOperation);
         }
-        if !valid_name(name) {
+        if !valid_queue_name(name) {
             return Err(Error::InvalidParameterValue);
         }
         if input
@@ -263,10 +276,20 @@ impl SqsContext {
         server::authorized_scope(&arn);
         let permit = self.active(id)?;
         if action == "CreateQueue" {
-            let mut spec = Spec::default();
-            if input.get("Attributes").is_some() {
-                spec.apply(&settings::strings(input, "Attributes")?)?
+            let mut attrs = if input.get("Attributes").is_some() {
+                settings::strings(input, "Attributes")?
+            } else {
+                settings::Strings::new()
+            };
+            let requested = attrs.remove("FifoQueue");
+            if fifo && requested.as_deref() != Some("true") || !fifo && requested.is_some() {
+                return Err(Error::InvalidAttributeValue);
             }
+            let mut spec = Spec {
+                fifo,
+                ..Spec::default()
+            };
+            spec.apply(&attrs)?;
             if input.get("tags").is_some() {
                 spec.tag(settings::strings(input, "tags")?)?
             }
@@ -295,7 +318,7 @@ impl SqsContext {
         Ok(Value::Null)
     }
     async fn receive(&self, q: &Queue, input: &Value, id: &Identity) -> Result<Value> {
-        attributes::validate_selectors(input)?;
+        attributes::validate_selectors(input, q.fifo())?;
         let max = number(input, "MaxNumberOfMessages", 1, 10)?.unwrap_or(1) as usize;
         let initial = {
             let _permit = self.active(id)?;
@@ -318,20 +341,20 @@ impl SqsContext {
                 }
                 initial_check = false;
                 let _permit = self.active(id)?;
-                let guard = self.store.current(q).await?;
-                if guard.generation != q.generation {
-                    return Ok(json!({}));
-                }
-                match self.store.claim(q, input, max, visibility).await {
-                    Err(Error::OverLimit) if wait > 0 => (),
-                    Err(e) => return Err(e),
-                    Ok(messages) if !messages.is_empty() => {
-                        return Ok(json!({"Messages":messages}));
+                match self
+                    .store
+                    .poll_claim(q, input, max, visibility, now >= deadline)
+                    .await
+                {
+                    Err(Error::OverLimit) if wait > 0 => {
+                        if now >= deadline {
+                            return Ok(json!({}));
+                        }
                     }
-                    Ok(_) => (),
-                }
-                if Instant::now() >= deadline {
-                    return Ok(json!({}));
+                    Err(e) => return Err(e),
+                    Ok(Some(messages)) if messages.is_empty() => return Ok(json!({})),
+                    Ok(Some(messages)) => return Ok(json!({"Messages":messages})),
+                    Ok(None) => (),
                 }
             }
             let _account_park = id
@@ -401,7 +424,7 @@ impl SqsContext {
             }
             shape(action, entry, true)?;
             if action == "SendMessage" {
-                bytes += attributes::validate(entry).unwrap_or(0)
+                bytes += attributes::validate(entry, q.fifo()).unwrap_or(0)
             }
         }
         if bytes > 1048576 {

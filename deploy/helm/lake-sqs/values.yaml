@@ -1,6 +1,7 @@
 # Nothing is installed until both flags are explicitly set to true.
 enabled: false
 enableQuery: false
+enableFifo: false
 acknowledgeNoSse: false
 image: lake-stream:0.32.0
 replicas: 2

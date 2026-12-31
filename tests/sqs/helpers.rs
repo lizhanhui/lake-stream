@@ -344,6 +344,7 @@ endpoint = "{}"
         format!(
             r#"{}
 [sqs]
+enable_fifo = true
 listen = "{}"
 origin = "{}"
 region = "us-east-1"
@@ -619,16 +620,18 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
     }
 
     pub(super) async fn sdk_smoke(&self) {
-        let status = timeout(
-            STARTUP,
-            self.sdk()
-                .args(["tests/sqs/sdk/interop.py", "standard", "--no-retry"])
-                .status(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(status.success());
+        for gate in ["standard", "fifo"] {
+            let status = timeout(
+                STARTUP,
+                self.sdk()
+                    .args(["tests/sqs/sdk/interop.py", gate, "--no-retry"])
+                    .status(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(status.success(), "SDK gate: {gate}");
+        }
     }
 
     pub(super) async fn python(&self, script: &str, scenario: &str) -> String {

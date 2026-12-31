@@ -48,6 +48,7 @@ data:
     max_live_bytes = {{ .Values.maxLiveBytes | int64 }}
     development_http = false
     enable_query = {{ .Values.enableQuery }}
+    enable_fifo = {{ .Values.enableFifo }}
     tls_cert = "/etc/lake/tls/tls.crt"
     tls_key = "/etc/lake/tls/tls.key"
     acknowledge_no_sse = {{ .Values.acknowledgeNoSse }}

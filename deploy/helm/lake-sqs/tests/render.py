@@ -35,6 +35,14 @@ class RenderTest(unittest.TestCase):
             config = next(d["data"] for d in docs if d["kind"] == "ConfigMap")
             self.assertEqual(tomllib.loads(config["lake-sqs.toml"])["sqs"]["enable_query"], enabled)
 
+    def test_fifo_is_independently_switchable_and_off_by_default(self):
+        for overrides in ({}, {"enableFifo": True}, {"enableFifo": True, "enableQuery": True}):
+            docs = yaml.safe_load_all(helm("template", ENABLED | overrides))
+            data = next(d["data"] for d in docs if d["kind"] == "ConfigMap")
+            sqs = tomllib.loads(data["lake-sqs.toml"])["sqs"]
+            self.assertEqual(sqs["enable_fifo"], overrides.get("enableFifo", False))
+            self.assertEqual(sqs["enable_query"], overrides.get("enableQuery", False))
+
     def test_queue_limits(self):
         limits = {"maxInFlight": 37, "maxLiveBytes": 17_179_869_185}
         docs = yaml.safe_load_all(helm("template", ENABLED | limits))

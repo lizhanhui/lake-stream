@@ -13,21 +13,34 @@ const MAX_USER_ATTRIBUTES: usize = 100;
 const MAX_TRACE_BYTES: usize = 1024;
 const SYSTEM_SELECTORS: [&str; 2] = ["MessageSystemAttributeNames", "AttributeNames"];
 
+pub(crate) fn valid_id(value: &Value) -> Result<&str> {
+    value
+        .as_str()
+        .filter(|text| {
+            (1..=128).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_graphic())
+        })
+        .ok_or(Error::InvalidParameterValue)
+}
+
 /// Decoded size for both the queue limit and the aggregate SendMessageBatch limit.
-pub(crate) fn validate(input: &Value) -> Result<usize> {
+pub(crate) fn validate(input: &Value, fifo: bool) -> Result<usize> {
     let body = input.get("MessageBody").ok_or(Error::MissingParameter)?;
     let body = body.as_str().ok_or(Error::InvalidParameterValue)?;
     if body.is_empty() || !valid_text(body) {
         return Err(Error::InvalidMessageContents);
     }
-    if input.get("MessageDeduplicationId").is_some() {
+    if fifo && input.get("DelaySeconds").is_some()
+        || !fifo && input.get("MessageDeduplicationId").is_some()
+    {
         return Err(Error::InvalidParameterValue);
     }
+    if let Some(id) = input.get("MessageDeduplicationId") {
+        valid_id(id)?;
+    }
     if let Some(group) = input.get("MessageGroupId") {
-        let group = group.as_str().ok_or(Error::InvalidParameterValue)?;
-        if !(1..=128).contains(&group.len()) || !group.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(Error::InvalidParameterValue);
-        }
+        valid_id(group)?;
+    } else if fifo {
+        return Err(Error::MissingParameter);
     }
     if let Some(system) = input.get("MessageSystemAttributes") {
         let system = system.as_object().ok_or(Error::InvalidParameterValue)?;
@@ -195,9 +208,12 @@ fn valid_trace(header: &str) -> bool {
     fields.contains_key("Root")
 }
 
-pub(crate) fn validate_selectors(input: &Value) -> Result<()> {
-    if input.get("ReceiveRequestAttemptId").is_some() {
-        return Err(Error::InvalidParameterValue);
+pub(crate) fn validate_selectors(input: &Value, fifo: bool) -> Result<()> {
+    if let Some(id) = input.get("ReceiveRequestAttemptId") {
+        if !fifo {
+            return Err(Error::InvalidParameterValue);
+        }
+        valid_id(id)?;
     }
     for key in [
         "MessageAttributeNames",

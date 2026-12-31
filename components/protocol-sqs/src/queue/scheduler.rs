@@ -63,17 +63,30 @@ impl Store {
         let names = names.as_array().ok_or(Error::InvalidParameterValue)?;
         let guard = self.current(q).await?;
         let s = guard.spec;
-        let h = self
+        let mut h = self
             .required::<Header>(q.group.key(row(guard.generation, b'H')))
             .await?
             .value;
-        let all = json!({
+        if s.fifo && s.delay != 0 {
+            h.delayed = self
+                .fifo_delayed(q, guard.generation, s.delay)
+                .await?
+                .min(h.ready);
+            h.ready -= h.delayed;
+        }
+        let mut all = json!({
             "VisibilityTimeout":s.visibility.to_string(),"DelaySeconds":s.delay.to_string(),"ReceiveMessageWaitTimeSeconds":s.wait.to_string(),
             "MaximumMessageSize":s.maximum.to_string(),"MessageRetentionPeriod":s.retention.to_string(),"QueueArn":arn,
             "CreatedTimestamp":(guard.created/1000).to_string(),"LastModifiedTimestamp":(guard.modified/1000).to_string(),
             "ApproximateNumberOfMessages":h.ready.to_string(),"ApproximateNumberOfMessagesDelayed":h.delayed.to_string(),
             "ApproximateNumberOfMessagesNotVisible":h.leased.to_string(),"SqsManagedSseEnabled":"false"
         });
+        if s.fifo {
+            all["FifoQueue"] = json!("true");
+            all["ContentBasedDeduplication"] = json!(s.content_dedup.to_string());
+            all["DeduplicationScope"] = json!("queue");
+            all["FifoThroughputLimit"] = json!("perQueue");
+        }
         let mut out = json!({});
         for name in names {
             let key = name.as_str().ok_or(Error::InvalidAttributeName)?;
@@ -139,7 +152,10 @@ impl Store {
         {
             return Err(Error::ServiceUnavailable);
         }
-        let rows = self.rows(&g, b"g", None, 64).await?;
+        let mut rows = self.rows(&g, b"g", None, 64).await?;
+        if rows.is_empty() && guard.value.spec.fifo {
+            rows = self.rows(&g, b"f", None, 64).await?;
+        }
         if !rows.is_empty() {
             let mut ops = vec![check(g.key(b"Q"), guard.rev)];
             ops.extend(rows.into_iter().map(|(k, v)| delete(k, v.revision)));
@@ -163,6 +179,9 @@ impl Store {
                 let q = n.value.queue(dir, name)?;
                 self.log.verify(&self.stream_name(q.id), q.stream).await?;
                 self.retired_generation(&q).await?;
+                if q.fifo() {
+                    self.expire_replays(&q).await?;
+                }
                 self.drain(&q, 16).await
             }
             Phase::Tombstone(_) => Ok(()),

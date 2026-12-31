@@ -1,5 +1,13 @@
 use super::*;
 
+fn validate(input: &Value) -> Result<usize> {
+    super::validate(input, false)
+}
+
+fn validate_selectors(input: &Value) -> Result<()> {
+    super::validate_selectors(input, false)
+}
+
 const TRACE: &str = "Root=1-67891233-abcdef012345678912345678;Parent=53995c3f42cd8ad8;Sampled=1";
 
 fn message() -> Value {
