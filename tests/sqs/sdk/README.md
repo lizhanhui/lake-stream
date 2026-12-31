@@ -108,24 +108,67 @@ for sdk in java js cli; do
 done
 ```
 
-## Throughput and recovery workload
+## P9: capacity matrix
+
+The Cargo launcher uses the same pinned Boto3 client as the SDK gates. It cannot stop
+processes, move ranges or change infrastructure. Preview the cost **before** connecting:
 
 ```sh
 export LAKE_SQS_PYTHON="$tmp/json/bin/python"
-cargo bench --bench sqs_cluster -- --queues 1 --clients 32 --calls 500 --batch 10 --size 1024
+cargo bench --locked --bench sqs_cluster -- --matrix --dry-run
+# Single bounded case against the disposable endpoint configured above:
+cargo bench --locked --bench sqs_cluster -- --queues 1 --clients 32 --calls 500 --batch 10 --size 1024
+# Only after sizing the cluster and reviewing the dry run:
+cargo bench --locked --bench sqs_cluster -- --matrix --confirm-sized
 ```
 
-The Rust launcher uses the same boto3 client as the gates. `--calls` counts send calls total and
-must cover every queue. Size the deployment first; compare 1 vs 1,000 queues, 1/32/256 workers,
-1/10 entries, 1,024/65,536/1,048,576 decoded bytes per message. Ten 1 MiB messages cannot share a
-batch. Repeat with `--scenario park` (empty 20 s polls), `short` (1 s leases), `noisy` (one quiet
-group call per 20 sends, requires Standard fairness) and `timers` (delayed sends). Use
-`--pause SECONDS` between write and read phases for externally controlled cold-cache, restart
-or range-move tests; this runner never kills processes or changes infrastructure.
+The default matrix has 30 Standard cases: 1 vs 1,000 queues, 1/32/256 competing workers,
+1/10 entries and 1,024/65,536/1,048,576 decoded bytes per message. The aggregate limit
+excludes 10 × 1 MiB; the Standard SDK gate checks oversized batch rejection. Five more
+hot-queue cases use 32 workers: `park` (empty 20 s polls), `wake` (publish while polls are
+outstanding), `short` (1 s leases), `noisy` (one quiet Standard group call per 20 sends)
+and `timers` (1 s delayed sends). Select individual cases with `--scenario` and the sizing
+options instead of `--matrix`. `--calls` counts total send calls per case, not per worker.
+Use `--pause SECONDS` for a manual intervention after sends, except in wake mode.
 
-JSON reports end-to-end completed messages/s including parks and pauses, client CPU time,
-logical payload bytes per SDK operation, SDK call error rate, and p50/95/99 milliseconds by phase.
-Dwell is measured from send acknowledgement to receive, including time behind other producers.
-The run fails on SDK errors, partial batches, checksum mismatches or unreconciled accepted IDs.
-It does not infer storage state after ambiguous errors. Collect server resource and recovery
-metrics independently; a passing client run is not distributed failure qualification.
+At 1,000 calls/case this creates **15,020 unique queues** over the run and sends
+10,689,536,000 payload bytes before RF3, WAL, indexes or retries. Budget lifetime queue
+reservations, idle streams, extent and journal capacity, object storage and deletion lag.
+Dry-run JSON shows logical payload size per case, not a physical storage estimate.
+Use distinct broker ingress endpoints for cross-replica measurements. Repeat with
+`--no-retry` for diagnostics and with the isolated Query interpreter for that profile.
+
+Each JSON report includes completed messages/s (including parks and pauses), client CPU,
+logical payload bytes per SDK operation, final SDK error rate, retries on returned responses,
+and p50/95/99 milliseconds. Dwell starts at send acknowledgement, wake at send start.
+Timer lag is client-observed receipt time minus server SentTimestamp and delay; it includes
+backlog, retries and clock error. Keep clocks synchronized and collect broker metrics alongside
+these samples. The gate requires exactly one matching delivery and delete per accepted ID,
+including queue, entry-specific body and MD5 checks. Unexpected duplicates, partial batches,
+SDK errors, early timers and missing IDs fail the case. Because a stale delete can return
+success, a delete must complete within the visibility budget measured conservatively from
+receive start. Short mode also checks for residual deliveries after the lease and clock guard.
+An empty poll, an approximate counter or teardown alone never proves removal or expiry.
+
+## P9: isolated failure qualification
+
+Use the Linux prerequisites and PM build above. This test runs without an external endpoint:
+
+```sh
+unshare --net sh -ec 'ip link set lo up; cargo test --offline --locked --features fault-injection --test sqs_interop -- --ignored --exact distributed_sqs_qualification --nocapture'
+```
+
+The first two ten-entry batches stay outstanding while the fixture restarts both brokers,
+loses and restores PM quorum, kills the queue's active EN primary, then loses SM quorum.
+Both outages must withdraw readiness on both brokers and return ServiceUnavailable. SM
+loss can terminate the WAL writer; the test stops the cluster and reopens the persisted
+range on a fenced replacement PS at a higher epoch. It checks a flushed object against the
+original bytes on a fourth EN with an empty journal and drains the original SDK ledger with
+retries off. Object storage here uses the fixture's filesystem backend, not a cloud bucket.
+
+Additional probes skew the SDK signing clock in both directions, delay a receive reply
+past its lease and verify that its stale delete cannot invalidate the replacement lease.
+Small workload samples exercise the three sizes, parks, wakes, fairness, timers and short
+leases with normal receive retries. These are correctness checks, not a sustainable load
+or a promotion decision. Run the companion distributed test too for past-TTL, FIFO and DLQ
+recovery. Neither test modifies the host clock or any externally provisioned cluster.

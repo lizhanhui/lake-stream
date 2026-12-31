@@ -4,8 +4,8 @@
 
 Replace cloud block-based disk storage with object storage (S3-compatible) to reduce cost while serving **both append-only streaming logs and ordered distributed key-value state** from a single shared storage tier. Object storage has low IOPS and higher latency, so a replicated in-memory / local-journal Extent Layer serves hot data. Following the [WAS (Windows Azure Storage)](papers/windows-azure-storage.pdf) two-layer design:
 
-- The **Stream Layer** (`StreamManager` + `ExtentNode`) employs seal-and-new to achieve consistency, availability, and partition tolerance through separation of concerns, backing Kafka/MQTT message streams as well as private WAL streams.
-- The **Partition Layer** (`PartitionManager` + `PartitionServer` + `slatedb-wal` + `broker-kv`) layers ordered, group-atomic LSM key-value ranges (SlateDB) directly over private LakeStream WAL streams and S3 SSTs/manifests, eliminating external KV infrastructure for stateful workloads such as MQTT retained messages.
+- The **Stream Layer** (`StreamManager` + `ExtentNode`) employs seal-and-new to achieve consistency, availability, and partition tolerance through separation of concerns, backing Kafka/MQTT message streams, private SQS payload logs and private WAL streams.
+- The **Partition Layer** (`PartitionManager` + `PartitionServer` + `slatedb-wal` + `broker-kv`) layers ordered, group-atomic LSM key-value ranges (SlateDB) directly over private LakeStream WAL streams and S3 SSTs/manifests, eliminating external KV infrastructure for stateful workloads such as MQTT retained messages and SQS delivery state.
 
 ## Core Abstractions
 
@@ -804,7 +804,7 @@ Above the LakeStream storage tier, `lake-broker` provides a **100% stateless mul
 
 ### Unified Routing Model
 
-All protocols publish and consume through a **protocol-independent hierarchical `/` topic space** supporting `+` (single-level) and `#` (multi-level tail) wildcards with `[MQTT-4.7.2-1]` `$`-prefix isolation (`components/broker-core/src/routing.rs` & `publish.rs`), using Kafka **`RecordBatch v2`** as the canonical partition entry format (`offset_span = 1` for MQTT, `lastOffsetDelta + 1` for Kafka):
+Kafka and MQTT publish and consume through a **protocol-independent hierarchical `/` topic space** supporting `+` (single-level) and `#` (multi-level tail) wildcards with `[MQTT-4.7.2-1]` `$`-prefix isolation (`components/broker-core/src/routing.rs` & `publish.rs`), using Kafka **`RecordBatch v2`** as the canonical partition entry format (`offset_span = 1` for MQTT, `lastOffsetDelta + 1` for Kafka):
 
 1. **1:1 Shared Stream Mapping (`is_default = 1`)**:
    - Creating a Kafka topic `home.room.23` provisions its LakeStream partition stream(s) `t/{topic_id}/p/{p}` and inserts a default binding `home/room/23 -> topic_id`.
@@ -825,19 +825,47 @@ All protocols publish and consume through a **protocol-independent hierarchical 
 
 See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md), [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md), and [docs/plan/partition-layer.md](plan/partition-layer.md) for the full protocol and implementation specifications.
 
+## Standalone SQS Endpoint (`lake-broker --sqs-only`)
+
+SQS shares the storage tier with Kafka and MQTT, **not their topic space or broker runtime**. An unmodified SQS SDK uses a regional HTTPS origin and SigV4 credentials. Any healthy replica can serve a returned queue URL. The standalone process starts neither `BrokerContext` nor a SQL client, catalog, mesh or Kafka/MQTT listener. A separate `lake-broker --partition-host-only` process hosts the assigned KV ranges. Both roles are opt-in.
+
+```text
+SQS SDK ── HTTPS / SigV4 ──► protocol-sqs replicas
+                               ├─ broker-kv ──┬─ route lookup ──► PM
+                               │              └─ KV operations ─► PS: directory and queue state
+                               │                                  └─ private WAL + SSTs/manifests
+                               └─ ClusterClient ──► private queue payload streams
+                                                    (RF3 JournalS3, not Kafka topics)
+```
+
+### Publication and delivery
+
+- **Directory:** One atomic KV group per cluster, region and account owns names, reservations and recoverable lifecycle intents. Creation binds a fresh queue UUID to a private stream and verifies its marker before publishing the queue. Recreating a name does not reuse its previous delivery state.
+- **Send:** Append the immutable payload first. Only a durable conditional write in the queue's KV group makes its pointer ready or delayed. An interrupted append can leave unreachable bytes; neither the stream tail nor a scan of payloads can reconstruct queue membership. Protect live payloads and the PS WAL replay floor from metadata and object expiration independently.
+- **Receive and delete:** Fetch and verify candidate payloads, then conditionally claim them before returning bodies and receipt handles. The queue generation fences purges; the lease generation and nonce fence redeliveries. A stale delete may succeed without removing the current delivery. Durable deadlines drive delayed visibility, redelivery and retention. Local notifications only shorten a poll; replicas recheck KV.
+- **Scaling:** Each queue incarnation has one independently routed group. Moving a range changes its serving PS, not the atomicity boundary. More brokers add HTTP capacity; distributing many queues across ranges does not eliminate contention on a single hot queue.
+
+Standard queues use JSON by default. Query/XML, FIFO group ordering and deduplication, and automatic dead-letter routing are separately enabled. A durable source outbox and destination evidence make dead-letter transfers recoverable without cross-group transactions. The optional Rust policy provider can restrict authenticated grants; it does not implement AWS resource policies. See the [compatibility contract](plan/protocol-sqs.md) and [standalone deployment runbook](../deploy/helm/lake-sqs/README.md).
+
+### Recovery and qualification
+
+Readiness depends on bounded clock error, SM availability and complete, probed PM routes. An unavailable dependency is not an empty queue. After a writer failure, fence the old PS before opening its range from the manifest and WAL on the replacement. Brokers can restart with empty caches; the durable queue state remains authoritative.
+
+[P9 qualification](../tests/sqs/sdk/README.md#p9-capacity-matrix) separates a provisioned-cluster capacity matrix from a disposable SQL-free failure test. The latter keeps the SDK's accepted IDs across broker and primary loss, quorum outages and a fenced range move. It verifies a flushed payload on a fresh EN and reconciles deliveries and deletes after restart. This establishes recovery evidence for that workload, not a throughput guarantee or a production capacity envelope.
+
 ## Ordered Distributed KV & Partition Layer (WAS Model)
 
 Inspired by the Windows Azure Storage (WAS) Partition Layer, Lake Stream layers an **ordered distributed KV engine** directly over its replicated Stream Layer and object storage so a single Lake Stream cluster serves both append-only message streams and mutable broker state:
 
 ```
-  lake-broker front ends (MQTT Retained, future M6/M7 state)
+  lake-broker front ends (MQTT state or standalone SQS)
        │
        ▼
   broker-kv (PartitionClient + cached map + full-duplex multiplexed TCP lanes)
        ├── lookup / refresh ──────────────► Partition Manager (:7900)
        │                                      └── MySQL/OB OR OpenRaft + RocksDB
        ▼ (direct local or zero-copy FlatBuffers + aws-lc-rs HMAC TCP RPC)
-  Partition Server (embedded in lake-broker)
+  Partition Server (embedded or --partition-host-only)
        ├── Range A (PartitionStore: SlateDB LSM + zero-linger group commit)
        └── Range B (PartitionStore: SlateDB LSM + zero-linger group commit)
               ├── private WAL stream (slatedb-wal) ──► ExtentNode(s) (JournalS3 / S3)
@@ -917,6 +945,9 @@ See [docs/plan/partition-layer.md](plan/partition-layer.md), [docs/plan/automati
 - `components/partition-api`, `components/partition-manager`, `components/partition-server`, `components/broker-kv`: Ordered tuple keys, pluggable MySQL / OpenRaft+RocksDB Partition Manager with transparent leader forwarding, controlled range handoff & `ConfirmIsolation`, `RangeBalancer`, zero-linger group-committing `PartitionStore` with lock-free durable reads and dirty-only periodic L0 flushes, and full-duplex multiplexed zero-copy FlatBuffers + `aws-lc-rs` HMAC-SHA256 RPCs.
 - MQTT retained migration (`components/protocol-mqtt/src/retained/mod.rs`): Replaced `broker_mqtt_retained` SQL storage with multi-range Partition KV, streaming wildcard delivery with `Receive Maximum` backpressure, conditional expired cleanup, durable QoS 2 / retained-Will intents, Prometheus observability, and 3-host cluster qualification/profiling ([docs/testing/profiling-kv.md](testing/profiling-kv.md)).
 
+### Phase 7: Standalone SQS
+- [SQS endpoint and qualification](#standalone-sqs-endpoint-lake-broker---sqs-only): SQL-free queue serving over private payload streams and Partition KV, with separate storage hosts and opt-in compatibility profiles.
+
 ## Key Design Decisions
 
 | Decision | Choice | Rationale |
@@ -935,11 +966,12 @@ See [docs/plan/partition-layer.md](plan/partition-layer.md), [docs/plan/automati
 | Autonomous lifecycle ordering | Local ~10 µs rollover + off-path `PendingSealBarrier` quorum gate + ACKed `UpdateExtentImmutable` / `UpdateExtentFlushed` / `ForwardFlushed` RPCs | Keeps append hot path untouched while guaranteeing every `Immutable`/`Flushed` MySQL row exists on a write quorum and enforces strict `Mutable → Immutable → Flushed` extent transitions while reserving `sealed` for epochs (`EpochSealed`, `epoch_sealed`, `SealRequired`; see [docs/plan/structural-simplication.md](plan/structural-simplication.md) and [docs/arch-comparison.md](arch-comparison.md)) |
 | Idempotent producer deduplication | Native Primary `ExtentNode` `ProducerStateTable` (5-batch ring + `EntrySequenceMeta` in FlatBuffers) + `Seal-and-New` MySQL/`RegisterExtent` handoff | Keeps `lake-broker` 100% stateless (zero VIP `Produce` forwarding or broker-failover seals), preserves 1-RTT pipelining and universal 16-byte arena/S3 framing, and adds zero steady-state latency overhead (see [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md)) |
 | Unified Kafka & MQTT broker | Shared `Arc<BrokerContext>`, `AdaptiveTrieGeneralization` (`ATG`), broker-aggregated `ClusterSubRouter` + `BrokerMesh`, zero-SQL Partition KV MQTT stores (`RetainedStore`, `WillStore`, `SessionStore`, `IndexStore` across `NS 1..=6`), and Kafka `mqtt.bindings` exchange forwarding | Enables zero-bridge bidirectional Kafka <-> MQTT delivery (`< 1 ms` cross-broker wakeup), bounds LakeStream stream density for millions of MQTT topics, eliminates all MQTT MySQL tables and external KV infrastructure, and scales wildcard Retained, ClientID takeover, Persistent Sessions, `$share` cursors, and crash Will recovery across brokers (see [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-metadata.md](plan/mqtt-metadata.md), [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md), and [docs/plan/partition-layer.md](plan/partition-layer.md)) |
+| SQS queue state | Private immutable payload stream plus one atomic KV group per queue incarnation | Conditional publication and receipt fencing let any broker serve the queue without a SQL catalog, shared topic routing or a second source of truth. |
 | Ordered Distributed KV (Partition Layer) | WAS-style independent `PartitionManager` (MySQL or OpenRaft+RocksDB) + embedded `PartitionServer` (SlateDB per range over `slatedb-wal` + S3) with zero-linger group commit, lock-free `DurabilityLevel::Remote` reads, dirty-only L0 flush, and zero-copy FlatBuffers + `aws-lc-rs` HMAC multiplexed RPCs | Serves both streaming and ordered transactional KV from one shared Lake Stream extent + S3 tier with zero warm PM round trips, single-group atomic CAS/receipts, controlled range handoff, and `165k+` 80/20 R/W ops/s across 3 hosts (see [docs/plan/partition-layer.md](plan/partition-layer.md) and [docs/testing/profiling-kv.md](testing/profiling-kv.md)) |
 
 ## Related Documentation & Reference Papers
 
-- **Design Plans (`docs/plan/`)**: [partition-layer.md](plan/partition-layer.md), [slatedb-wal.md](plan/slatedb-wal.md), [stream-manager-gate.md](plan/stream-manager-gate.md), [create-stream.md](plan/create-stream.md), [controller.md](plan/controller.md), [adaptive-capacity.md](plan/adaptive-capacity.md), [pipeline.md](plan/pipeline.md), [metadata.md](plan/metadata.md), [kafka-testing.md](plan/kafka-testing.md), [explicit-epoch-state-machine.md](plan/explicit-epoch-state-machine.md), [observability.md](plan/observability.md), [storage-class-journal-s3.md](plan/storage-class-journal-s3.md), [journal-proactive-reclaim.md](plan/journal-proactive-reclaim.md), [journal-s3-rpo.md](plan/journal-s3-rpo.md)
-- **Verification & Test Reports (`docs/testing/`)**: [profiling-kafka-throughput.md](testing/profiling-kafka-throughput.md) ([history](testing/profiling-history.md)), [profiling-kv.md](testing/profiling-kv.md), [profiling-mqtt.md](testing/profiling-mqtt.md), [sla.md](testing/sla.md) ([history](testing/sla-history.md)), [chaos-testing.md](testing/chaos-testing.md) ([history](testing/chaos-testing-history.md)), [stream-density.md](testing/stream-density.md)
+- **Design Plans (`docs/plan/`)**: [protocol-sqs.md](plan/protocol-sqs.md), [partition-layer.md](plan/partition-layer.md), [slatedb-wal.md](plan/slatedb-wal.md), [stream-manager-gate.md](plan/stream-manager-gate.md), [create-stream.md](plan/create-stream.md), [controller.md](plan/controller.md), [adaptive-capacity.md](plan/adaptive-capacity.md), [pipeline.md](plan/pipeline.md), [metadata.md](plan/metadata.md), [kafka-testing.md](plan/kafka-testing.md), [explicit-epoch-state-machine.md](plan/explicit-epoch-state-machine.md), [observability.md](plan/observability.md), [storage-class-journal-s3.md](plan/storage-class-journal-s3.md), [journal-proactive-reclaim.md](plan/journal-proactive-reclaim.md), [journal-s3-rpo.md](plan/journal-s3-rpo.md)
+- **Verification & Test Reports (`docs/testing/`)**: [profiling-kafka-throughput.md](testing/profiling-kafka-throughput.md) ([history](testing/profiling-history.md)), [profiling-kv.md](testing/profiling-kv.md), [profiling-sqs.md](testing/profiling-sqs.md), [profiling-mqtt.md](testing/profiling-mqtt.md), [sla.md](testing/sla.md) ([history](testing/sla-history.md)), [chaos-testing.md](testing/chaos-testing.md) ([history](testing/chaos-testing-history.md)), [stream-density.md](testing/stream-density.md)
 - **Reference Papers (`docs/papers/`)**: [windows-azure-storage.pdf](papers/windows-azure-storage.pdf) ([slides](papers/windows-azure-storage.pptx)), [fast23-li-qiang_more.pdf](papers/fast23-li-qiang_more.pdf), [fast21-pan.pdf](papers/fast21-pan.pdf), [TheTailAtScale.pdf](papers/TheTailAtScale.pdf), [memory-direct-reclaim-latency.pdf](papers/memory-direct-reclaim-latency.pdf), [memory-reclaim.pdf](papers/memory-reclaim.pdf)
 - **Historical Archive (`docs/archive/`)**: [failover-latency.md](archive/failover-latency.md) and archived issue reviews
