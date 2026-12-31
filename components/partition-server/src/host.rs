@@ -184,6 +184,14 @@ impl HostConfig {
         })
     }
 }
+async fn wait_stopped(stop: &mut watch::Receiver<bool>) {
+    while !*stop.borrow_and_update() {
+        if stop.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 impl PartitionServer {
     pub fn new(concurrency: usize) -> Result<Self> {
         if !(1..=4096).contains(&concurrency) {
@@ -372,11 +380,7 @@ impl PartitionServer {
             let mut jobs = JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = stop.changed() => {
-                        if *stop.borrow() {
-                            break;
-                        }
-                    }
+                    _ = wait_stopped(&mut stop) => break,
                     Some(_) = jobs.join_next() => {},
                     incoming = listener.accept(), if jobs.len() < 64 => {
                         let Ok((io, _)) = incoming else {
@@ -450,12 +454,7 @@ impl PartitionServer {
         while !self.slots.is_closed() && !*stop.borrow() {
             while in_flight.try_join_next().is_some() {}
             let req = tokio::select! {
-                _ = stop.changed() => {
-                    if *stop.borrow() {
-                        break;
-                    }
-                    continue;
-                }
+                _ = wait_stopped(&mut stop) => break,
                 received = timeout(Duration::from_secs(30), auth.receive_request(&mut reader)) => {
                     match received {
                         Ok(Ok(req)) => req,
@@ -695,6 +694,68 @@ mod tests {
                 .is_empty()
         );
         assert!(!host.contains(1));
+        host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listen_preserves_multi_chunk_frames_larger_than_reader_buffer() {
+        let range = RangePartition {
+            id: PartitionId(1),
+            table: TableId(1),
+            lower: None,
+            upper: None,
+        };
+        let store = crate::tests::open_range(range.clone()).await;
+        let assignment = Assignment {
+            range,
+            generation: Uuid::new_v4(),
+            incarnation: Uuid::new_v4(),
+            epoch: 1,
+            server_id: 1,
+        };
+        let host = Arc::new(PartitionServer::new(8).unwrap());
+        host.activate(
+            Loaded {
+                assignment: assignment.clone(),
+                store,
+                recovery: None,
+            },
+            Instant::now() + GRANT,
+        )
+        .await
+        .unwrap();
+        let auth = Auth::new(format!(
+            "{}{}",
+            Uuid::new_v4().simple(),
+            Uuid::new_v4().simple()
+        ))
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = host.listen(listener, auth.clone());
+
+        let mut io = TcpStream::connect(addr).await.unwrap();
+        let payload = bytes::Bytes::from(vec![b'z'; 128 * 1024]);
+        for i in 0..16u64 {
+            let req = Request {
+                exchange: Uuid::new_v4(),
+                assignment: assignment.clone(),
+                deadline_ms: now_ms().unwrap() + 5_000,
+                op: Operation::Write {
+                    id: Uuid::new_v4(),
+                    ops: vec![Mutation::put(
+                        Key::new(TableId(1), 1, format!("big/{i}"), "v"),
+                        payload.clone(),
+                    )],
+                },
+            };
+            auth.send_request(&mut io, &req).await.unwrap();
+            let reply = auth.receive_reply(&mut io).await.unwrap();
+            assert_eq!(reply.exchange, req.exchange);
+            assert!(matches!(reply.result, Ok(Response::Revision(_))));
+        }
+
+        server_task.abort();
         host.close().await.unwrap();
     }
 }
