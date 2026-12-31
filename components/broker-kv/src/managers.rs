@@ -6,7 +6,6 @@ use crate::{
     fb_codec::pm,
     *,
 };
-use serde::Deserialize;
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -15,8 +14,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone)]
 pub struct Managers {
     pub cluster: String,
     pub endpoints: Vec<String>,

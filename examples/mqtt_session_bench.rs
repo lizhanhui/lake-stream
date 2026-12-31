@@ -23,16 +23,13 @@ use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::config::{
-    ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
-    RaftPeerConfig, StreamManagerConfig,
+    ExtentNodeConfig, FailoverConfig, MetadataBackendKind, ObjectStorageConfig, PartitionBound,
+    PartitionManagerConfig, PartitionRangeConfig, PartitionTableConfig, PartitionWalClass,
+    RaftConfig, RaftPeerConfig, StreamManagerConfig,
 };
 use common::types::StorageClass;
 use extent_node::ExtentNode;
 use hdrhistogram::Histogram;
-use partition_api::{
-    PartitionId, PartitionKey, RangePartition, TableId,
-    control::{Change, Command, PartitionSpec, Rejection},
-};
 use partition_manager::PartitionManager;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
@@ -225,6 +222,46 @@ async fn main() {
 
     let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pm_addr = pm_listener.local_addr().unwrap().to_string();
+    let session_start = PartitionBound {
+        namespace: NS_SESSION,
+        key: Vec::new(),
+    };
+    let session_mid = PartitionBound {
+        namespace: NS_SESSION,
+        key: b"8".to_vec(),
+    };
+    let index_start = PartitionBound {
+        namespace: NS_INDEX,
+        key: Vec::new(),
+    };
+    let table = PartitionTableConfig {
+        id: 1,
+        base_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+        storage_class: PartitionWalClass::JournalS3,
+        replication_factor: 2,
+        ranges: vec![
+            PartitionRangeConfig {
+                id: 1,
+                lower: None,
+                upper: Some(session_start.clone()),
+            },
+            PartitionRangeConfig {
+                id: 2,
+                lower: Some(session_start),
+                upper: Some(session_mid.clone()),
+            },
+            PartitionRangeConfig {
+                id: 3,
+                lower: Some(session_mid),
+                upper: Some(index_start.clone()),
+            },
+            PartitionRangeConfig {
+                id: 4,
+                lower: Some(index_start),
+                upper: None,
+            },
+        ],
+    };
     let pm = Arc::new(
         PartitionManager::start(PartitionManagerConfig {
             listen: pm_addr.clone(),
@@ -241,6 +278,14 @@ async fn main() {
                 }],
                 ..Default::default()
             },
+            failover: FailoverConfig {
+                enabled: true,
+                reconcile_interval_ms: 100,
+                heartbeat_timeout_ms: 1_500,
+                grant_expiry_wait_ms: 5_500,
+                ..Default::default()
+            },
+            tables: vec![table],
             ..Default::default()
         })
         .await
@@ -252,64 +297,13 @@ async fn main() {
             let _ = partition_manager::serve(pm_listener, pm_c).await;
         })
     };
-    while pm.view().await.is_err() {
+    while !pm
+        .view()
+        .await
+        .is_ok_and(|v| v.catalog.map.tables.contains_key(&1))
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let pm_exec = |change: Change| {
-        let pm = pm.clone();
-        async move {
-            let v = pm.view().await.unwrap();
-            let res = pm
-                .execute(Command {
-                    term: v.term,
-                    request: Uuid::new_v4(),
-                    expected_revision: v.catalog.map.revision,
-                    change,
-                })
-                .await
-                .unwrap();
-            assert!(res.is_ok(), "PM command failed: {res:?}");
-        }
-    };
-
-    let spec = |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| {
-        let dir = kv_dir.join(format!("range-{id}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        PartitionSpec {
-            range: RangePartition {
-                id: PartitionId(id),
-                table: TableId(1),
-                lower,
-                upper,
-            },
-            generation: Uuid::new_v4(),
-            binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
-            managed_failover: true,
-        }
-    };
-    // 4 ranges spanning NS 1..=6 split across 2 brokers:
-    //   R1 (B1): -inf .. (NS_SESSION, "")      (NS_NORMAL, NS_SYSTEM, NS_WILL)
-    //   R2 (B2): (NS_SESSION, "") .. (NS_SESSION, "8")
-    //   R3 (B1): (NS_SESSION, "8") .. (NS_INDEX, "")  (upper NS_SESSION + NS_SHARE_CURSOR)
-    //   R4 (B2): (NS_INDEX, "") .. +inf        (NS_INDEX)
-    pm_exec(Change::Bootstrap {
-        table: TableId(1),
-        partitions: vec![
-            spec(1, None, Some(PartitionKey::new(NS_SESSION, ""))),
-            spec(
-                2,
-                Some(PartitionKey::new(NS_SESSION, "")),
-                Some(PartitionKey::new(NS_SESSION, "8")),
-            ),
-            spec(
-                3,
-                Some(PartitionKey::new(NS_SESSION, "8")),
-                Some(PartitionKey::new(NS_INDEX, "")),
-            ),
-            spec(4, Some(PartitionKey::new(NS_INDEX, "")), None),
-        ],
-    })
-    .await;
 
     let mut brokers = Vec::new();
     for idx in 0..2 {
@@ -355,37 +349,12 @@ async fn main() {
         .unwrap();
         brokers.push((ctx, mqtt_l));
     }
-    let assignments = [(1, 0), (2, 1), (3, 0), (4, 1)];
-    for (pid, s_idx) in assignments {
-        let server = brokers[s_idx].0.partition_identity();
-        loop {
-            let view = pm.view().await.unwrap();
-            match pm
-                .execute(Command {
-                    term: view.term,
-                    request: Uuid::new_v4(),
-                    expected_revision: view.catalog.map.revision,
-                    change: Change::Assign {
-                        partition: PartitionId(pid),
-                        expected_epoch: 0,
-                        server_id: server.id,
-                        incarnation: server.incarnation,
-                    },
-                })
-                .await
-                .unwrap()
-            {
-                Ok(_) => break,
-                Err(Rejection::StaleRevision) => continue,
-                Err(err) => panic!("PM assign rejected: {err:?}"),
-            }
-        }
-    }
     tokio::time::timeout(Duration::from_secs(30), async {
-        while !assignments
-            .iter()
-            .all(|&(id, idx)| brokers[idx].0.hosted_status().contains(&(id, 1)))
-        {
+        loop {
+            let total: usize = brokers.iter().map(|(c, _)| c.hosted_status().len()).sum();
+            if total == 4 {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })

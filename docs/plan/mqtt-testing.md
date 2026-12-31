@@ -130,7 +130,8 @@ DISCONNECT `0x80` (Unspecified error); MQTT 3.1.1 clients see the connection clo
 This differs from MQTT 5 reusing an active packet identifier without DUP (`0x91`).
 
 Pause the publisher's retry loop. Preserve the ClientID, packet identifier, session
-epoch and application message ID. Check `broker_mqtt_qos2_in` and reconcile the
+epoch and application message ID. Inspect the `NS_SESSION` QoS 2 inbound marker
+(`b"g" || gen || b"Q" || packet_id` in KV `NS_SESSION = 4`) and reconcile the
 original publication externally against the destination stream and downstream
 records **before** resetting the session. A zero offset or a reservation alone
 does not establish absence. Do not delete the marker or blindly republish. Once

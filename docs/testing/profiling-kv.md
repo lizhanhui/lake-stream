@@ -8,6 +8,8 @@
 
 ### A. 3-Host Cluster (`examples/kv_cluster_bench.rs`)
 
+> *Note:* `examples/kv_cluster_bench.rs` is a low-level standalone storage micro-benchmark harness. Production clusters always run `PartitionServer` embedded inside `lake-broker` via flat `[partition]` and PM-managed `[[tables]]` with automatic enrollment.
+
 | Role | Host | IP | Specs | Services |
 | --- | --- | --- | --- | --- |
 | Node 1 + Driver | `tx1` (`VM-132-135-tencentos`) | `9.134.132.135` | 16 vCPU, Xeon Platinum 8255C | SM (Raft 1), EN (`az-1`), PM (Raft 1), PS 1 (Ranges `1, 4`), bench driver |

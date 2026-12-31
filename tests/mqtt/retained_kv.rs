@@ -361,9 +361,12 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
             .is_none()
     );
 
-    // 6. Live Partition Transfer: move Range 2 (`factory/..ret/`) from Broker 2 -> Broker 1!
-    let next_epoch = cluster.begin_move(2, 0).await;
-    cluster.wait_partition_epoch(&b1.ctx, 2, next_epoch).await;
+    // 6. Live Partition Transfer: move Range 2 (`factory/..ret/`) to the peer broker!
+    let range2_target = 1 - cluster.owner_idx(2).await;
+    let next_epoch = cluster.begin_move(2, range2_target).await;
+    cluster
+        .wait_partition_epoch(&cluster.broker(range2_target).ctx, 2, next_epoch)
+        .await;
 
     // Both Broker 1 and Broker 2 must see all pre-move retained data AND accept post-move writes!
     assert_eq!(
@@ -565,8 +568,11 @@ async fn routed_will_survives_range_move_without_resurrecting_retained_value() {
             .unwrap()
             .is_empty()
     );
-    let next_epoch = cluster.begin_move(4, 0).await;
-    cluster.wait_partition_epoch(&b1.ctx, 4, next_epoch).await;
+    let range4_target = 1 - cluster.owner_idx(4).await;
+    let next_epoch = cluster.begin_move(4, range4_target).await;
+    cluster
+        .wait_partition_epoch(&cluster.broker(range4_target).ctx, 4, next_epoch)
+        .await;
     coord.arm_fail_after_route(0);
     b2.mqtt.will_coordinator().arm_fail_after_route(0);
     b2.wait_will_removed(client_id, id).await;

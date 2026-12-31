@@ -360,7 +360,13 @@ async fn main() {
                     .await
                     .expect("claim partition");
                 let loaded = host_cfg
-                    .load(&d.map, a.clone(), &cli.cluster, cluster_client.clone())
+                    .load_managed(
+                        &d.map,
+                        a.clone(),
+                        &cli.cluster,
+                        cluster_client.clone(),
+                        None,
+                    )
                     .await
                     .expect("load partition store");
                 managers

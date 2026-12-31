@@ -634,19 +634,11 @@ cargo run --release --locked --example mqtt_session_bench
 
 ### 3-Host Cluster Benchmark
 
-1. Deploy `extent-node` and `lake-broker` to `tx2.dev` and `tx3.dev`; inject `MYSQL_PASSWORD`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` via environment variables (never hardcode credentials).
-2. Start MySQL, `stream-manager` (`:9800`), and `partition-manager` (`:7900`) on `tx.dev`.
+1. Deploy `extent-node` and `lake-broker` to `tx2.dev` and `tx3.dev`; inject `MYSQL_PASSWORD`, `LAKE_PS_RPC_KEY`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` via environment variables (never hardcode credentials).
+2. Start MySQL, `stream-manager` (`:9800`), and `partition-manager` (`:7900`) on `tx.dev`, declaring the shared `[[tables]]` layout for MQTT `TableId(1)` (`NS 1..=6`, `storage_class = "journal_s3"` or `"s3"`, `replication_factor = 3`) in `partition-manager.toml` with `failover.enabled = true`.
 3. Start one `extent-node` per host (`az-1`/`az-2`/`az-3`), each pointing `s3_endpoint` at its own local Silo S3.
-4. Bootstrap the 6-range `TableId(1)` (`NS 1..=6`) on `partition-manager`:
-   ```sh
-   mqtt_cluster_bench bootstrap \
-     --pm-addr 9.134.132.135:7900 \
-     --cluster mqtt-bench-3node \
-     --servers "1=<INC1>=9.134.132.135:7901,2=<INC2>=9.134.135.80:7902,3=<INC3>=21.6.29.178:7903" \
-     --binding-template "s3://lake-stream-test/mqtt-bench-<RUN_ID>/r-{id}"
-   ```
-5. Start `lake-broker` (with embedded PS hosting Ranges `1,4` on `tx1`, `2,5` on `tx2`, `3,6` on `tx3`, `storage_class = "journal_s3"` or `"s3"`, `replication_factor = 3`) on all 3 hosts and wait for `:9812/readyz`.
-6. Execute the benchmark driver:
+4. Start `lake-broker` on all 3 hosts with flat `[partition]` (`manager_addrs`, `port`, `rpc_key_env = "LAKE_PS_RPC_KEY"`, `storage_class`, `replication_factor = 3`, `concurrency = 2048`). Each broker automatically enrolls its embedded PS with PM, receives its assigned ranges, and exposes `:9812/readyz`. *(Historical runs recorded above used the pre-cutover `mqtt_cluster_bench bootstrap` manual-registration path.)*
+5. Execute the benchmark driver:
    ```sh
    mqtt_cluster_bench run \
      --brokers "9.134.132.135:1883,9.134.135.80:1883,21.6.29.178:1883" \
