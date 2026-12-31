@@ -333,7 +333,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        let client = PartitionClient::local(ps);
+        let client = PartitionClient::direct(ps);
         MqttStateStore::new(
             SessionStore::new(client.clone(), TableId(1)),
             IndexStore::new(client, TableId(1)),

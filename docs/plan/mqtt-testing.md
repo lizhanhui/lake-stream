@@ -82,7 +82,7 @@ describe earlier CI runs, not a pass for the new writer.
    share a topic group; guard storage scales with distinct topics, including deleted topics.
 3. Configure the mandatory PM-managed [`[partition]` runtime](../../components/broker-kv/README.md)
    on every broker (a single-broker setup uses a single-voter PM with the exact same distributed
-   path; obsolete `[local_kv]` and `[partition.host]` are rejected). Verify matching cluster
+   path). Verify matching cluster
    identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and complete
    uninterrupted coverage of **all 6 namespaces `NS 1..=6`** (`covers_mqtt_objects`:
    `NS_NORMAL = 1`, `NS_SYSTEM = 2`, `NS_WILL = 3`, `NS_SESSION = 4`, `NS_SHARE_CURSOR = 5`,

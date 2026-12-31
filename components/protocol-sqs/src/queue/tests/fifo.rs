@@ -271,13 +271,13 @@ async fn lost_claim_reply_recovers_identical_receipt_and_expiry_rejects_reuse() 
         remaining: AtomicU64::new(1),
         committed: Notify::new(),
     });
-    s.kv = PartitionClient::local(fault.clone());
+    s.kv = PartitionClient::direct(fault.clone());
     let input = json!({"ReceiveRequestAttemptId":"response-lost", "AttributeNames":["All"]});
     tokio::select! {
         _ = fault.committed.notified() => (),
         _ = s.claim(&q,&input,1,Some(10)) => panic!("missing interruption"),
     }
-    s.kv = PartitionClient::local(ps.clone());
+    s.kv = PartitionClient::direct(ps.clone());
     let first = s.claim(&q, &input, 1, Some(10)).await.unwrap();
     assert_eq!(first[0]["Attributes"]["ApproximateReceiveCount"], "1");
     assert_eq!(s.claim(&q, &input, 1, Some(10)).await.unwrap(), first);

@@ -2,8 +2,8 @@
 
 Every `lake-broker` runs a mandatory embedded Partition Server (PS) and a routed
 `PartitionClient` (`BrokerContext::kv`), independent of enabled Kafka, MQTT, or
-SQS listeners. There is no `[local_kv]` mode, client-only mode, public KV API, or
-local-data import. See the [partition layer plan](../../docs/plan/partition-layer.md).
+SQS listeners. There is no client-only mode, public KV API, or local-data import.
+See the [partition layer plan](../../docs/plan/partition-layer.md).
 
 ## Broker configuration
 
@@ -56,7 +56,7 @@ as a new predecessor.
 The broker prebinds its PS port, establishes SQL membership and the stream client, enrolls with PM,
 starts authenticated RPC and the supervisor, and announces placement readiness before any protocol
 listener waits on tables. The supervisor loads initial assignments and transfers asynchronously, at
-most two at a time. Obsolete `[local_kv]`, `[partition.host]`, hosted range lists, and open modes
+most two at a time. Static hosted range lists, open modes, and unknown TOML sections
 are rejected before side effects. A new range needs an exclusive claim and an empty generation
 prefix; a subsequent assignment must recover existing, fenced storage. See
 [endpoint replacement](../partition-manager/README.md#automatic-enrollment-and-restart).
@@ -72,7 +72,7 @@ ambiguous remote write gets at most one retry with the same operation UUID; `Unk
 retried with that UUID and input. `Overloaded`, `Deadline`, and `Unavailable` are errors, not
 missing data. An unreachable owner cannot be replaced by a replica.
 
-Low-level `PartitionStore` and `PartitionClient::local` remain internal test/storage primitives only
+Low-level `PartitionStore` and `PartitionClient::direct` remain internal test/storage primitives only
 and are not exposed as a broker startup mode.
 
 ## Contract

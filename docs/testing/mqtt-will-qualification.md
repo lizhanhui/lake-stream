@@ -30,9 +30,9 @@ the final run passed all 60 steps of that seed.
   with debug information disabled, `CXXFLAGS=-O0`, `RUST_LOG=warn`. No CPU
   pinning, TLS or authentication. These are not optimized release builds.
 - Broker ID 1, 500 ms heartbeat, 3 s TTL, MQTT max packet 16 MiB and retained
-  messages enabled. Both sides use `[local_kv]` in create mode, range 17,
+  messages enabled. Both sides used an isolated single-range store (range 17,
   table 1, storage class `s3`, replication factor 2, `max_in_flight=2`,
-  `keepalive_ms=86400000`. The SQL writer already uses KV for retained values.
+  `keepalive_ms=86400000`). The SQL writer already uses KV for retained values.
   Manager tick 500 ms, leadership lease 3 s, extent heartbeat 500 ms, flush
   interval 600 s. This is not a routed `[partition]` benchmark.
 - A Python 3.12 asyncio driver subscribes a fresh QoS 0 observer to `burst/#`

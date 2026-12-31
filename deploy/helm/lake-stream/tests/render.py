@@ -130,7 +130,6 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(cfg["partition"]["manager_addrs"], ["pm1:7900", "pm2:7900"])
         self.assertEqual(container["envFrom"], [{"secretRef": {"name": "ps-object-store"}}])
         self.assertNotIn("host", cfg["partition"])
-        self.assertNotIn("local_kv", cfg)
         self.assertNotIn("provision", cfg)
         sqs = cfg["sqs"]
         self.assertFalse(sqs["provision"])

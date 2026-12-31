@@ -1,5 +1,5 @@
 use crate::{
-    DEFAULT_RECEIPT_TTL_MS, LocalConfig, OpenMode, PartitionStore, ShardMetricsSnapshot,
+    DEFAULT_RECEIPT_TTL_MS, OpenMode, PartitionStore, RangeConfig, ShardMetricsSnapshot,
     WalStorageClass,
 };
 use partition_api::{
@@ -124,7 +124,7 @@ pub struct Loaded {
 }
 
 impl HostConfig {
-    fn resolve_local_config(&self, map: &PartitionMap, a: &Assignment) -> Result<LocalConfig> {
+    fn resolve_range_config(&self, map: &PartitionMap, a: &Assignment) -> Result<RangeConfig> {
         let spec = map
             .tables
             .get(&a.range.table.0)
@@ -154,7 +154,7 @@ impl HostConfig {
             1 => OpenMode::Create,
             _ => OpenMode::Open,
         };
-        Ok(LocalConfig {
+        Ok(RangeConfig {
             mode,
             object_store_url: spec.binding.clone(),
             generation: a.generation.to_string(),
@@ -178,7 +178,7 @@ impl HostConfig {
         writer_token: u64,
         recovery_floor: u64,
     ) -> Result<partition_api::control::WalFenceEvidence> {
-        let cfg = self.resolve_local_config(map, a)?;
+        let cfg = self.resolve_range_config(map, a)?;
         PartitionStore::fence_wal(&cfg, cluster, client, writer_token, recovery_floor).await
     }
 
@@ -203,7 +203,7 @@ impl HostConfig {
         if map.profiles.contains_key(&a.range.table.0) && managed.is_none() {
             return Err(invalid("configured tables require a managed writer claim"));
         }
-        let cfg = self.resolve_local_config(map, &a)?;
+        let cfg = self.resolve_range_config(map, &a)?;
         let (store, recovery) =
             PartitionStore::load(&cfg, cluster, client, a.epoch > 1, managed).await?;
         Ok(Loaded {

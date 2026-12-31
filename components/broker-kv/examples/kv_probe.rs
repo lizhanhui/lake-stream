@@ -4,7 +4,7 @@ use broker_kv::{
 };
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{Epoch, NodeState};
-use partition_server::{LocalConfig, OpenMode, PartitionStore};
+use partition_server::{OpenMode, PartitionStore, RangeConfig};
 use std::{
     env, fs,
     path::PathBuf,
@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         fs::write(dir.join("generation"), Uuid::new_v4().to_string())?;
     }
     let generation = fs::read_to_string(dir.join("generation"))?;
-    let cfg = LocalConfig {
+    let cfg = RangeConfig {
         mode: if recover {
             OpenMode::Open
         } else {
@@ -102,7 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
     let store = Arc::new(PartitionStore::start(&cfg, "kv-test", client.clone()).await?);
-    let db = PartitionClient::local(store.clone());
+    let db = PartitionClient::direct(store.clone());
     let key = Key::new(TableId(11), 1, "key/1", "value");
     if !recover {
         let stream = client.describe_stream_by_name(&name).await?;

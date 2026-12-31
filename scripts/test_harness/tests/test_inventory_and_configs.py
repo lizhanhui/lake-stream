@@ -192,7 +192,6 @@ class InventoryAndConfigTests(unittest.TestCase):
                 "timeout_ms": 5000,
             },
         )
-        self.assertNotIn("local_kv", parsed_br)
         self.assertNotIn("host", parsed_br["partition"])
         self.assertNotIn("mysql_password", parsed_br)
 

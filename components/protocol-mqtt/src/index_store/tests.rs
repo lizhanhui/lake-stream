@@ -39,7 +39,7 @@ async fn mem_index() -> Arc<IndexStore> {
         .await
         .unwrap(),
     );
-    IndexStore::new(PartitionClient::local(ps), TABLE)
+    IndexStore::new(PartitionClient::direct(ps), TABLE)
 }
 
 #[tokio::test]

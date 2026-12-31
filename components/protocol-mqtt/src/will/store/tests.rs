@@ -273,7 +273,7 @@ async fn lost_stage_claim_and_cleanup_replies_replay_identical_requests() {
     }
 
     let db = open().await;
-    let client = PartitionClient::local(Arc::new(LoseFirstReply {
+    let client = PartitionClient::direct(Arc::new(LoseFirstReply {
         db: db.clone(),
         pending: Mutex::default(),
     }));
@@ -304,7 +304,7 @@ async fn lost_stage_claim_and_cleanup_replies_replay_identical_requests() {
 #[tokio::test]
 async fn receipts_cas_and_cleanup_preserve_other_generations() {
     let db = open().await;
-    let store = WillStore::new(PartitionClient::local(db.clone()), TABLE);
+    let store = WillStore::new(PartitionClient::direct(db.clone()), TABLE);
     let (id, other) = (Uuid::new_v4(), Uuid::new_v4());
     let mut w = will();
     let batch = store.stage_batch(CLIENT, id, &w).unwrap();
