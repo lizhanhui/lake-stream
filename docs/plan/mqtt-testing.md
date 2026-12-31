@@ -80,17 +80,18 @@ describe earlier CI runs, not a pass for the new writer.
    replacement. Older writers can replace a broker without recording the death time. Do not
    reuse an old retained table without generation guards. `r` values and persistent `v` guards
    share a topic group; guard storage scales with distinct topics, including deleted topics.
-3. Provision exactly one [KV backend](../../components/broker-kv/README.md). Use `[partition]`
-   for a cluster and `[local_kv]` only for one externally isolated broker. Verify matching
-   cluster identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and
-   complete uninterrupted coverage of **all 6 namespaces `NS 1..=6`** (`covers_mqtt_objects`:
+3. Configure the mandatory PM-managed [`[partition]` runtime](../../components/broker-kv/README.md)
+   on every broker (a single-broker setup uses a single-voter PM with the exact same distributed
+   path; obsolete `[local_kv]` and `[partition.host]` are rejected). Verify matching cluster
+   identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and complete
+   uninterrupted coverage of **all 6 namespaces `NS 1..=6`** (`covers_mqtt_objects`:
    `NS_NORMAL = 1`, `NS_SYSTEM = 2`, `NS_WILL = 3`, `NS_SESSION = 4`, `NS_SHARE_CURSOR = 5`,
    `NS_INDEX = 6`) on **every serving broker**. Even with `mqtt_retain_available = false`, a
-   broker must finish retained Wills accepted by other brokers. Verify actual routes are
-   serving, not merely assigned. Keep the same table on restart. Configure
-   `HostConfig::concurrency >= 512` on Partition Servers hosting `NS_SESSION` / `NS_INDEX` for
-   bursty Will/session traffic. A redirect-only listener may omit KV; keep at least one MQTT
-   broker serving with KV to run recovery.
+   broker must finish retained Wills accepted by other brokers. Keep the same `[[tables]]` layout
+   on restart. Configure `partition.concurrency >= 512` on brokers hosting `NS_SESSION` /
+   `NS_INDEX` for bursty Will/session traffic. A redirect-only listener still runs the shared
+   `[partition]` runtime but does not require an MQTT table; keep at least one MQTT broker serving
+   with table coverage to run recovery.
 
    A serving MQTT controller checks work every 250 ms and owners every second. Other serving
    MQTT brokers with KV stagger work checks at one second and owner checks at two seconds,

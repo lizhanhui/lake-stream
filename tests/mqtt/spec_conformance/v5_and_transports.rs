@@ -227,7 +227,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
         mqtt_max_session_expiry_secs: Some(120),
         mqtt_max_qos: 1,
         mqtt_retain_available: false,
-        partition: cluster.client_partition_config(),
+        partition: cluster.partition_config(),
         mqtt_wildcard_sub_available: true,
         mqtt_sub_id_available: false,
         mqtt_shared_sub_available: false,
@@ -449,7 +449,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
         mqtt_retained_table_id: 99,
         mqtt_server_reference: Some("broker-2.example.com:1883".into()),
-        partition: cluster.client_partition_config(),
+        partition: cluster.partition_config(),
         ..Default::default()
     };
     let b3_ctx = BrokerContext::start(
@@ -515,7 +515,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
             mqtt_retain_available: false,
             mqtt_retained_table_id: 99,
             stream_manager_addrs: vec![cluster.sm_addr.clone()],
-            partition: cluster.client_partition_config(),
+            partition: cluster.partition_config(),
             ..Default::default()
         },
         BoundBrokerPorts {
@@ -692,7 +692,7 @@ async fn mqtt_tls_mtls_websocket_and_wss_transports() {
         mesh_port: 0,
         health_port: 0,
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
-        partition: cluster.client_partition_config(),
+        partition: cluster.partition_config(),
         ..Default::default()
     };
     assert!(cfg.mqtt_tls_active());

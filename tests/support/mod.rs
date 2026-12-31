@@ -7,9 +7,13 @@ use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::partition::PartitionConfig;
-use common::config::{MetadataBackendKind, PartitionManagerConfig, RaftConfig, RaftPeerConfig};
+use common::config::{
+    FailoverConfig, MetadataBackendKind, PartitionManagerConfig, PartitionTableConfig, RaftConfig,
+    RaftPeerConfig,
+};
 use partition_api::control::{Change, Command, Rejection};
 use partition_manager::PartitionManager;
+use partition_server::WalStorageClass;
 use stream_manager::metadata::MetadataStore;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -65,10 +69,19 @@ pub struct DisposablePm {
 
 impl DisposablePm {
     pub async fn start(cluster: &str) -> Self {
+        Self::start_managed(cluster, FailoverConfig::default(), Vec::new()).await
+    }
+
+    pub async fn start_managed(
+        cluster: &str,
+        failover: FailoverConfig,
+        tables: Vec<PartitionTableConfig>,
+    ) -> Self {
         ensure_test_ps_rpc_key();
         let tmp = tempfile::tempdir().expect("create PM tempdir");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind PM");
         let addr = listener.local_addr().unwrap().to_string();
+        let expected_tables: Vec<u32> = tables.iter().map(|t| t.id).collect();
         let cfg = PartitionManagerConfig {
             listen: addr.clone(),
             cluster: cluster.to_owned(),
@@ -84,6 +97,8 @@ impl DisposablePm {
                 }],
                 ..Default::default()
             },
+            failover,
+            tables,
             ..Default::default()
         };
         let pm = Arc::new(PartitionManager::start(cfg).await.expect("start PM"));
@@ -99,19 +114,70 @@ impl DisposablePm {
             );
             sleep(Duration::from_millis(50)).await;
         }
-        Self {
+        let instance = Self {
             pm,
             addr,
             serve_task,
             _tmp: tmp,
+        };
+        for table in expected_tables {
+            instance.wait_table_bootstrapped(table).await;
+        }
+        instance
+    }
+
+    pub async fn wait_table_bootstrapped(&self, table: u32) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(view) = self.pm.view().await
+                && view.catalog.map.tables.contains_key(&table)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PM did not bootstrap managed table {table}: {:?}",
+                self.pm.failover_metrics()
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    pub async fn wait_table_routes(&self, table: u32, expected_ranges: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(view) = self.pm.view().await
+                && let Some(specs) = view.catalog.map.tables.get(&table)
+                && specs.len() == expected_ranges
+                && specs
+                    .iter()
+                    .all(|s| view.catalog.map.routes.contains_key(&s.range.id.0))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PM did not publish {expected_ranges} route(s) for table {table}: {:?}",
+                self.pm.failover_metrics()
+            );
+            sleep(Duration::from_millis(50)).await;
         }
     }
 
     pub fn partition_config(&self, replication_factor: u8) -> PartitionConfig {
+        self.partition_config_with_class(replication_factor, WalStorageClass::JournalS3)
+    }
+
+    pub fn partition_config_with_class(
+        &self,
+        replication_factor: u8,
+        storage_class: WalStorageClass,
+    ) -> PartitionConfig {
         PartitionConfig {
             manager_addrs: vec![self.addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             replication_factor,
+            storage_class,
             ..Default::default()
         }
     }

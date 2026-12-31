@@ -789,12 +789,12 @@ Brokers without a bound Kafka listener register `kafka_port = 0`. They remain li
                     │                     private queues
   ───────────────── BrokerContext ───────────────────────
     SQL membership, catalog, mesh    shared ClusterClient
-    PartitionRuntime: routed KV + optional embedded PS
+    PartitionRuntime: routed KV + mandatory embedded PS
                          │
       PM assignments · stream managers · journaled ENs/S3
 ~~~
 
-All partition servers run inside brokers. A broker with `[partition.host]` serves its assigned ranges; other brokers can route to it with `[partition]` alone. Hosting couples range availability to broker restarts. Provision separate MQTT (default 1) and SQS (default 20) tables with unique range IDs, generations and storage prefixes. A single `[local_kv]` range cannot serve both. See the [configuration example](../conf/lake-broker.toml) and [bootstrap and fencing procedure](../deploy/helm/lake-stream/SQS.md).
+Every `lake-broker` runs an embedded Partition Server (PS) and a routed `PartitionClient` via a required flat `[partition]` block (`manager_addrs`, `port`, `rpc_key_env`), independent of enabled Kafka, MQTT, or SQS listeners (zero client listeners is valid). Having a PS does not imply owning a range: each broker enrolls its bound `(advertise_host, partition.port)` automatically with PartitionManager (PM), and the elected PM leader bootstraps declared `[[tables]]` layouts and assigns ownership—including on a single-voter PM + one-broker deployment using the exact same distributed path. Provision separate MQTT (default 1) and SQS (default 20) tables with unique range IDs, generations, and shared durable prefixes; obsolete `[local_kv]` and `[partition.host]` blocks are rejected. See the [configuration example](../conf/lake-broker.toml), [broker KV guide](../components/broker-kv/README.md), and [bootstrap and fencing procedure](../deploy/helm/lake-stream/SQS.md).
 
 ### Unified Routing Model
 

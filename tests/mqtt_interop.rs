@@ -32,16 +32,11 @@ use broker_core::security::{
 };
 use broker_core::{BrokerContext, BrokerStartOptions};
 use common::config::{
-    ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
-    RaftPeerConfig, StreamManagerConfig,
+    ExtentNodeConfig, FailoverConfig, ObjectStorageConfig, PartitionBound, PartitionRangeConfig,
+    PartitionTableConfig, PartitionWalClass, StreamManagerConfig,
 };
 use common::types::StorageClass;
 use extent_node::ExtentNode;
-use partition_api::{
-    PartitionId, PartitionKey, RangePartition, TableId,
-    control::{Change, PartitionSpec},
-};
-use partition_manager::PartitionManager;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::retained::NS_NORMAL;
@@ -50,7 +45,6 @@ use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
-use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const INTEROP_PS_RPC_KEY_ENV: &str = "LAKE_MQTT_INTEROP_PS_KEY";
@@ -124,8 +118,7 @@ impl InteropBrokerNode {
 pub(crate) struct InteropCluster {
     pub(crate) sm: StreamManager,
     pub(crate) ens: Vec<ExtentNode>,
-    pub(crate) pm: Arc<PartitionManager>,
-    pub(crate) pm_serve_task: JoinHandle<()>,
+    pub(crate) pm: support::DisposablePm,
     pub(crate) brokers: Vec<InteropBrokerNode>,
     pub(crate) _tmp_dir: TempDir,
 }
@@ -199,71 +192,37 @@ impl InteropCluster {
         }
         support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
 
-        let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pm_addr = pm_listener.local_addr().unwrap().to_string();
-        let pm = Arc::new(
-            PartitionManager::start(PartitionManagerConfig {
-                listen: pm_addr.clone(),
-                cluster: INTEROP_CLUSTER_ID.into(),
-                metadata_backend: MetadataBackendKind::Raft,
-                raft_bootstrap: true,
-                raft: RaftConfig {
-                    raft_node_id: 1,
-                    raft_data_dir: tmp_dir.path().join("pm").to_string_lossy().into_owned(),
-                    raft_peers: vec![RaftPeerConfig {
-                        node_id: 1,
-                        raft_addr: "127.0.0.1:0".into(),
-                        rpc_addr: String::new(),
-                    }],
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .expect("start interop PM"),
-        );
-        let pm_serve_task = {
-            let pm_c = pm.clone();
-            tokio::spawn(async move {
-                let _ = partition_manager::serve(pm_listener, pm_c).await;
-            })
+        let split = PartitionBound {
+            namespace: NS_NORMAL,
+            key: b"m".to_vec(),
         };
-        let pm_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while pm.view().await.is_err() {
-            assert!(
-                tokio::time::Instant::now() < pm_deadline,
-                "interop PM Raft leader election timed out"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-
-        let table = TableId(1);
-        let spec = |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| {
-            let dir = kv_dir.join(format!("range-{id}"));
-            std::fs::create_dir_all(&dir).unwrap();
-            PartitionSpec {
-                range: RangePartition {
-                    id: PartitionId(id),
-                    table,
-                    lower,
-                    upper,
+        let table = PartitionTableConfig {
+            id: 1,
+            base_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+            storage_class: PartitionWalClass::JournalS3,
+            replication_factor: 2,
+            ranges: vec![
+                PartitionRangeConfig {
+                    id: 1,
+                    lower: None,
+                    upper: Some(split.clone()),
                 },
-                generation: Uuid::new_v4(),
-                binding: url::Url::from_directory_path(&dir).unwrap().to_string(),
-                managed_failover: true,
-            }
+                PartitionRangeConfig {
+                    id: 2,
+                    lower: Some(split),
+                    upper: None,
+                },
+            ],
         };
-        support::pm_exec(
-            &pm,
-            Change::Bootstrap {
-                table,
-                partitions: vec![
-                    spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
-                    spec(2, Some(PartitionKey::new(NS_NORMAL, "m")), None),
-                ],
-            },
-        )
-        .await;
+        let failover = FailoverConfig {
+            enabled: true,
+            reconcile_interval_ms: 100,
+            heartbeat_timeout_ms: 1_500,
+            grant_expiry_wait_ms: 5_500,
+            ..Default::default()
+        };
+        let pm =
+            support::DisposablePm::start_managed(INTEROP_CLUSTER_ID, failover, vec![table]).await;
 
         let mut contexts = Vec::with_capacity(num_brokers);
         for idx in 0..num_brokers {
@@ -291,7 +250,7 @@ impl InteropCluster {
                 default_storage_class: StorageClass::Memory.as_u8(),
                 atg_generalize_thresholds: vec![100, 10],
                 partition: PartitionConfig {
-                    manager_addrs: vec![pm_addr.clone()],
+                    manager_addrs: vec![pm.addr.clone()],
                     rpc_key_env: INTEROP_PS_RPC_KEY_ENV.into(),
                     timeout_ms: 5_000,
                     replication_factor: 2,
@@ -314,20 +273,21 @@ impl InteropCluster {
             contexts.push((ctx, kafka_listener, mqtt_listener));
         }
 
-        let assignments = [(1, 0), (2, usize::from(num_brokers >= 2))];
-        for (pid, owner) in assignments {
-            let server = contexts[owner].0.partition_identity();
-            let change = Change::Assign {
-                partition: PartitionId(pid),
-                expected_epoch: 0,
-                server_id: server.id,
-                incarnation: server.incarnation,
-            };
-            support::pm_exec(&pm, change).await;
-        }
-        for (idx, (ctx, _, _)) in contexts.iter().enumerate() {
-            support::wait_for_initial_grants(ctx, idx, &assignments).await;
-        }
+        pm.wait_table_routes(1, 2).await;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let total: usize = contexts
+                    .iter()
+                    .map(|(c, _, _)| c.hosted_status().len())
+                    .sum();
+                if total == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("interop brokers did not activate initial serving grants");
 
         let mut brokers = Vec::with_capacity(num_brokers);
         for (ctx, kafka_listener, mqtt_listener) in contexts {
@@ -347,7 +307,6 @@ impl InteropCluster {
             sm,
             ens,
             pm,
-            pm_serve_task,
             brokers,
             _tmp_dir: tmp_dir,
         }
@@ -361,8 +320,7 @@ impl InteropCluster {
         for b in self.brokers.drain(..) {
             b.stop().await;
         }
-        self.pm_serve_task.abort();
-        let _ = self.pm.stop().await;
+        self.pm.stop().await;
         for en in self.ens.drain(..) {
             en.stop().await;
         }

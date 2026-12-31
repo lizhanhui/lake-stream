@@ -483,7 +483,7 @@ class ProfilingSuite(SuiteRunner):
 
     @classmethod
     def required_bins(cls) -> tuple[str, ...]:
-        return ("stream-manager", "extent-node", "lake-broker", "lsctl")
+        return ("stream-manager", "partition-manager", "extent-node", "lake-broker", "lsctl")
 
     @classmethod
     def required_benches(cls) -> tuple[tuple[str | None, str], ...]:

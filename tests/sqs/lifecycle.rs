@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::config::{MetadataBackendKind, PartitionManagerConfig, RaftConfig, RaftPeerConfig};
+use common::config::{
+    FailoverConfig, MetadataBackendKind, PartitionManagerConfig, RaftConfig, RaftPeerConfig,
+};
 use partition_manager::PartitionManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -9,8 +11,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::helpers::Cluster;
 
-// Exercise the same operator RPCs as the distributed run without needing an
-// external PM binary, a journal-capable kernel or a Python environment.
+// Exercise PM-owned layout reconciliation without needing an external PM binary,
+// a journal-capable kernel, or a Python environment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raft_directory_does_not_publish_an_unopened_sqs_range() {
     let mut cluster = Cluster::new("https://127.0.0.1:9324".into());
@@ -33,30 +35,33 @@ async fn raft_directory_does_not_publish_an_unopened_sqs_range() {
             }],
             ..Default::default()
         },
+        failover: FailoverConfig {
+            enabled: true,
+            reconcile_interval_ms: 100,
+            ..Default::default()
+        },
+        tables: cluster.pm_tables(),
         ..Default::default()
     };
     let pm = Arc::new(PartitionManager::start(config).await.unwrap());
     let task = tokio::spawn(partition_manager::serve(listener, pm.clone()));
-    timeout(Duration::from_secs(15), async {
-        while cluster.managers.directory().await.is_err() {
+    let directory = timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(dir) = cluster.managers.directory().await
+                && dir.map.tables.contains_key(&20)
+                && dir.map.tables.contains_key(&1)
+            {
+                return dir;
+            }
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("single-voter PM election");
-    let server = cluster.prepare_host(true).await;
-    let directory = cluster.managers.directory().await.unwrap();
-    assert_eq!(directory.map.servers[&server.id], server);
+    .expect("single-voter PM election and managed table bootstrap");
     assert_eq!(directory.map.tables[&20].len(), 1);
-    assert_eq!(
-        directory.pending[&2].assignment.range,
-        directory.map.tables[&1][0].range
-    );
-    let pending = &directory.pending[&1];
-    assert_eq!(pending.assignment.range, directory.map.tables[&20][0].range);
-    assert_eq!(pending.assignment.incarnation, server.incarnation);
-    assert!(pending.session.is_none());
+    assert_eq!(directory.map.tables[&1].len(), 1);
     assert!(directory.map.routes.is_empty());
+    assert!(directory.pending.is_empty());
     task.abort();
     pm.stop().await.unwrap();
 }

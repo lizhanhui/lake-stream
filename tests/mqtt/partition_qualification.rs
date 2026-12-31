@@ -408,8 +408,7 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
     );
 
     // 2. Stop PM -> warm route continues during valid GRANT, then fails closed after GRANT expires!
-    cluster.pm_serve_task.abort();
-    let _ = cluster.pm.stop().await;
+    cluster.stop_pm().await;
 
     assert!(
         pub_qos1_retained(&mut cli, 500, "ret/during-grant", "ok")

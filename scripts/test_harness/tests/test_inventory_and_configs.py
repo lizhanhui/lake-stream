@@ -17,6 +17,7 @@ from test_harness.cluster import (
     nodes_meet_liveness,
     render_extent_node_toml,
     render_lake_broker_toml,
+    render_partition_manager_toml,
     render_stream_manager_toml,
 )
 from test_harness.suites.sla import SLA_SCENARIOS
@@ -170,11 +171,29 @@ class InventoryAndConfigTests(unittest.TestCase):
         self.assertNotIn("aws_access_key_id", en_toml.lower())
         self.assertNotIn("aws_secret_access_key", en_toml.lower())
 
+        pm_toml = render_partition_manager_toml(inv.stream_managers()[0], "/data/pm-raft")
+        parsed_pm = tomllib.loads(pm_toml)
+        self.assertEqual(parsed_pm["metadata_backend"], "raft")
+        self.assertEqual(parsed_pm["cluster"], "lake-stream-harness")
+        self.assertTrue(parsed_pm["raft_bootstrap"])
+
         br_toml = render_lake_broker_toml(
             inv, inv.brokers()[0], "mysql", profile, "ls_db_a1"
         )
         parsed_br = tomllib.loads(br_toml)
         self.assertEqual(parsed_br["broker_id"], 1)
+        self.assertEqual(parsed_br["cluster_id"], parsed_pm["cluster"])
+        self.assertEqual(
+            parsed_br["partition"],
+            {
+                "manager_addrs": inv.pm_addrs(),
+                "port": 7921,
+                "rpc_key_env": "LAKE_PS_RPC_KEY",
+                "timeout_ms": 5000,
+            },
+        )
+        self.assertNotIn("local_kv", parsed_br)
+        self.assertNotIn("host", parsed_br["partition"])
         self.assertNotIn("mysql_password", parsed_br)
 
     def test_journal_s3_extent_node_toml_sets_ring_and_disables_time_flush(self) -> None:
