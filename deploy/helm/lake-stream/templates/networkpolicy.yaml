@@ -222,6 +222,7 @@ spec:
     - Ingress
     - Egress
   ingress:
+    {{- if .Values.broker.kafkaPort }}
     # Kafka client traffic + peer broker pod-to-pod group forwarding
     - ports:
         - protocol: TCP
@@ -236,12 +237,17 @@ spec:
             {{- toYaml .Values.networkPolicy.clientNamespaceSelector | nindent 12 }}
         {{- end }}
       {{- end }}
+    {{- end }}
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: lake-broker
-      ports: [{ protocol: TCP, port: {{ .Values.broker.meshPort }} }]
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.meshPort }}
+        - protocol: TCP
+          port: {{ .Values.broker.partition.port }}
     {{- if .Values.broker.mqttPort }}
     - from:
         - podSelector:
@@ -279,14 +285,23 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    {{- if or .Values.broker.mqttPort .Values.broker.sqs.enabled }}
-    # PM control and authenticated partition RPC on owning brokers.
-    {{- range $role, $port := dict "pm" 7900 "ps" 7921 }}
+    # External PM control for every embedded PS.
     - to:
         - podSelector:
-            matchLabels: { lake-sqs-storage: {{ $role | quote }} }
-      ports: [{ protocol: TCP, port: {{ $port }} }]
-    {{- end }}
+            matchLabels: { lake-storage: pm }
+      ports: [{ protocol: TCP, port: 7900 }]
+    {{- if .Values.networkPolicy.s3Cidrs }}
+    # PS checkpoints and manifests, restricted to configured object storage.
+    - to:
+        {{- range .Values.networkPolicy.s3Cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        {{- range .Values.networkPolicy.s3Ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
     {{- end }}
     # RPC to StreamManager
     - to:
@@ -296,7 +311,7 @@ spec:
               app.kubernetes.io/component: stream-manager
         {{- if .Values.broker.smHosts }}
         - podSelector:
-            matchLabels: { lake-sqs-storage: sm }
+            matchLabels: { lake-storage: sm }
         {{- end }}
       ports:
         - protocol: TCP
@@ -309,12 +324,12 @@ spec:
               app.kubernetes.io/component: extent-node
         {{- if .Values.broker.smHosts }}
         - podSelector:
-            matchLabels: { lake-sqs-storage: en }
+            matchLabels: { lake-storage: en }
         {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.extentNode.port }}
-    # Peer lake-broker pod-to-pod group coordinator forwarding
+    # Broker peers: PS RPC, mesh and optional Kafka forwarding.
     - to:
         - podSelector:
             matchLabels:
@@ -322,9 +337,13 @@ spec:
               app.kubernetes.io/component: lake-broker
       ports:
         - protocol: TCP
-          port: {{ .Values.broker.kafkaPort }}
+          port: {{ .Values.broker.partition.port }}
         - protocol: TCP
           port: {{ .Values.broker.meshPort }}
+        {{- if .Values.broker.kafkaPort }}
+        - protocol: TCP
+          port: {{ .Values.broker.kafkaPort }}
+        {{- end }}
     # External MySQL metadata store
     - ports:
         - protocol: TCP

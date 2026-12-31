@@ -1,9 +1,9 @@
 use std::fs;
 use std::io;
 
-use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::errors::BrokerError;
+use broker_core::{BrokerContext, BrokerStartOptions};
 use clap::Parser;
 use lake_stream::telemetry;
 use protocol_kafka::KafkaServer;
@@ -26,7 +26,7 @@ fn parse_config(text: &str) -> io::Result<BrokerConfig> {
     // TOML errors may echo raw lines containing credentials.
     let config: BrokerConfig = toml::from_str(text)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid broker TOML"))?;
-    config.validate_sqs()?;
+    config.validate()?;
     Ok(config)
 }
 
@@ -34,7 +34,11 @@ fn parse_config(text: &str) -> io::Result<BrokerConfig> {
 async fn main() -> Result<(), BrokerError> {
     let config = match Args::parse().config {
         Some(path) => parse_config(&fs::read_to_string(path)?)?,
-        None => BrokerConfig::default(),
+        None => {
+            let config = BrokerConfig::default();
+            config.validate()?;
+            config
+        }
     };
     telemetry::init_telemetry(
         "lake-broker",
@@ -47,7 +51,9 @@ async fn main() -> Result<(), BrokerError> {
 }
 
 async fn run(config: BrokerConfig) -> Result<(), BrokerError> {
+    config.validate()?;
     log::info!("lake-broker starting with config: {:?}", config);
+    let ps = TcpListener::bind(config.partition.bind_addr(&config.bind_ip)).await?;
     let kafka = if config.kafka_port > 0 {
         Some(TcpListener::bind(config.kafka_bind_addr()).await?)
     } else {
@@ -72,7 +78,11 @@ async fn run(config: BrokerConfig) -> Result<(), BrokerError> {
         mqtt_port: config.mqtt_port,
         mesh_port: 0,
     };
-    let ctx = BrokerContext::start(config, ports).await?;
+    let options = BrokerStartOptions {
+        security: None,
+        ps_listener: Some(ps),
+    };
+    let ctx = BrokerContext::start_with_options(config, ports, options).await?;
     let mut kafka_server = None;
     let mut mqtt_server = None;
     let mut sqs_server = None;
@@ -93,6 +103,7 @@ async fn run(config: BrokerConfig) -> Result<(), BrokerError> {
     }
     .await;
     log::info!("shutting down lake-broker...");
+    ctx.begin_drain();
     tokio::join!(
         async {
             if let Some(server) = sqs_server {
@@ -149,6 +160,32 @@ mod tests {
             assert!(
                 Args::try_parse_from(["lake-broker", role, "--config", "broker.toml"]).is_err()
             );
+        }
+    }
+
+    #[test]
+    fn every_protocol_combination_requires_the_shared_partition_runtime() {
+        let valid =
+            "[partition]\nmanager_addrs = ['127.0.0.1:7900']\nport = 7921\nrpc_key_env = 'KEY'\n";
+        for mode in [
+            "kafka_port = 0\nmqtt_port = 0",
+            "mqtt_port = 0",
+            "kafka_port = 0",
+            "",
+        ] {
+            parse_config(&format!("{mode}\n{valid}")).unwrap();
+            for obsolete in [
+                "",
+                "[local_kv]",
+                &format!("{valid}\n[local_kv]"),
+                &format!("{valid}\n[partition.host]\nlisten = '127.0.0.1:7921'"),
+                "[partition]\nmanagers={cluster='old',endpoints=['pm:7900']}\nrpc_key_env='KEY'\ntimeout_ms=1000",
+            ] {
+                assert!(
+                    parse_config(&format!("{mode}\n{obsolete}")).is_err(),
+                    "{mode} accepted {obsolete}"
+                );
+            }
         }
     }
 

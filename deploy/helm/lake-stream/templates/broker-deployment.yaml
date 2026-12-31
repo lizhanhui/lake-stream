@@ -72,8 +72,12 @@ spec:
             capabilities:
               drop: ["ALL"]
           ports:
+            - name: ps
+              containerPort: {{ .Values.broker.partition.port }}
+            {{- if .Values.broker.kafkaPort }}
             - name: kafka
               containerPort: {{ .Values.broker.kafkaPort }}
+            {{- end }}
             - name: mesh
               containerPort: {{ .Values.broker.meshPort }}
             {{- if .Values.broker.mqttPort }}
@@ -88,6 +92,10 @@ spec:
             - name: health
               containerPort: {{ .Values.broker.healthPort }}
             {{- end }}
+          {{- with .Values.broker.partition.storageSecret }}
+          envFrom:
+            - secretRef: { name: {{ . | quote }} }
+          {{- end }}
           env:
             - name: POD_IP
               valueFrom:
@@ -98,11 +106,9 @@ spec:
                 secretKeyRef:
                   name: {{ include "lake-stream.mysqlSecretName" . }}
                   key: {{ .Values.mysql.existingSecretPasswordKey }}
-            {{- if or .Values.broker.mqttPort $sqs.enabled }}
             - name: LAKE_PS_RPC_KEY
               valueFrom:
                 secretKeyRef: { name: {{ .Values.broker.partition.rpcSecret | quote }}, key: key }
-            {{- end }}
             {{- if $sqs.enabled }}
             - name: LAKE_SQS_RECEIPT_KEY
               valueFrom:
@@ -174,6 +180,7 @@ spec:
           configMap:
             name: {{ .Release.Name }}-broker-entrypoint
             defaultMode: 0755
+{{- if or .Values.broker.kafkaPort .Values.broker.mqttPort $sqs.enabled }}
 ---
 apiVersion: v1
 kind: Service
@@ -188,9 +195,11 @@ spec:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/component: lake-broker
   ports:
+    {{- if .Values.broker.kafkaPort }}
     - name: kafka
       port: {{ .Values.broker.kafkaPort }}
       targetPort: kafka
+    {{- end }}
     {{- if .Values.broker.mqttPort }}
     - name: mqtt
       port: {{ .Values.broker.mqttPort }}
@@ -201,6 +210,7 @@ spec:
       port: {{ $sqs.port }}
       targetPort: sqs
     {{- end }}
+{{- end }}
 {{- if gt (int .Values.broker.healthPort) 0 }}
 ---
 apiVersion: v1

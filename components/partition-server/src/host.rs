@@ -20,7 +20,7 @@ use std::{
 use tokio::{
     io::{AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -352,6 +352,28 @@ impl PartitionServer {
         }
         retire
     }
+    /// Synchronously stop accepting new RPC/local dispatches.
+    pub fn stop_admission(&self) {
+        self.slots.close();
+    }
+    /// Synchronously stop accepting new RPC/local dispatches and withdraw all
+    /// currently hosted grants so the caller can drain and close each writer.
+    pub fn retire_all(&self) -> Vec<Retiring> {
+        self.slots.close();
+        let entries = std::mem::take(&mut *self.stores.write().unwrap());
+        let mut retire = Vec::with_capacity(entries.len());
+        let now = Instant::now();
+        for host in entries.into_values() {
+            *host.until.write().unwrap() = now;
+            retire.push(Retiring(host));
+        }
+        if !retire.is_empty() {
+            self.metrics
+                .ownership_retirements_total
+                .fetch_add(retire.len() as u64, Ordering::Relaxed);
+        }
+        retire
+    }
     pub async fn close(&self) -> Result<()> {
         self.slots.close();
         let entries = std::mem::take(&mut *self.stores.write().unwrap());
@@ -365,24 +387,50 @@ impl PartitionServer {
         result
     }
     pub fn listen(self: &Arc<Self>, listener: TcpListener, auth: Auth) -> JoinHandle<()> {
+        let (_tx, rx) = watch::channel(false);
+        self.listen_with_stop(listener, auth, rx)
+    }
+    pub fn listen_with_stop(
+        self: &Arc<Self>,
+        listener: TcpListener,
+        auth: Auth,
+        mut stop: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
         let host = self.clone();
         tokio::spawn(async move {
             let mut jobs = JoinSet::new();
             loop {
                 tokio::select! {
+                    _ = stop.changed() => {
+                        if *stop.borrow() {
+                            break;
+                        }
+                    }
                     Some(_) = jobs.join_next() => {},
                     incoming = listener.accept(), if jobs.len() < 64 => {
                         let Ok((io, _)) = incoming else {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             continue;
                         };
-                        jobs.spawn(host.clone().handle(io, auth.clone()));
+                        jobs.spawn(host.clone().handle(io, auth.clone(), stop.clone()));
                     }
                 }
             }
+            drop(listener);
+            let _ = timeout(Duration::from_secs(2), async {
+                while jobs.join_next().await.is_some() {}
+            })
+            .await;
+            jobs.abort_all();
+            while jobs.join_next().await.is_some() {}
         })
     }
-    async fn handle(self: Arc<Self>, io: TcpStream, auth: Auth) -> Result<()> {
+    async fn handle(
+        self: Arc<Self>,
+        io: TcpStream,
+        auth: Auth,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<()> {
         struct TaskGuard<'a>(&'a AtomicU64);
         impl Drop for TaskGuard<'_> {
             fn drop(&mut self) {
@@ -428,17 +476,26 @@ impl PartitionServer {
 
         let mut in_flight = JoinSet::new();
         let mut res = Ok(());
-        while !self.slots.is_closed() {
+        while !self.slots.is_closed() && !*stop.borrow() {
             while in_flight.try_join_next().is_some() {}
-            let req =
-                match timeout(Duration::from_secs(30), auth.receive_request(&mut reader)).await {
-                    Ok(Ok(req)) => req,
-                    Ok(Err(e)) => {
-                        res = Err(e);
+            let req = tokio::select! {
+                _ = stop.changed() => {
+                    if *stop.borrow() {
                         break;
                     }
-                    Err(_) => break,
-                };
+                    continue;
+                }
+                received = timeout(Duration::from_secs(30), auth.receive_request(&mut reader)) => {
+                    match received {
+                        Ok(Ok(req)) => req,
+                        Ok(Err(e)) => {
+                            res = Err(e);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
             // Fast path: inline point `Get` reads directly on the connection reader task
             // (eliminating per-read task spawn + cross-thread futex wakeups).
             if matches!(req.op, Operation::Get(_)) {

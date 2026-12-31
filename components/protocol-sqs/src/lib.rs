@@ -122,11 +122,10 @@ impl SqsContext {
         provider: Arc<dyn PolicyProvider>,
     ) -> Result<Arc<Self>> {
         let config = broker.config.sqs.clone().ok_or(Error::InvalidAddress)?;
-        let kv = broker.kv.clone().ok_or(Error::ServiceUnavailable)?;
         Self::new_with_provider(
             broker.config.cluster_id.clone(),
             config,
-            kv,
+            broker.kv.clone(),
             broker.log_manager.cluster_client().clone(),
             provider,
         )

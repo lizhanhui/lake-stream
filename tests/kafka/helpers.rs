@@ -23,6 +23,7 @@ use crate::support;
 
 pub(crate) struct TestCluster {
     pub(crate) sm: StreamManager,
+    pub(crate) pm: support::DisposablePm,
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) brokers: Vec<Option<KafkaServer>>,
     pub(crate) mysql_url: String,
@@ -46,6 +47,7 @@ impl TestCluster {
         let sm = StreamManager::start(sm_cfg).await;
         let sm_addr = sm.addr().to_string();
         let _leader = support::poll_leader(&meta, Duration::from_secs(10)).await;
+        let pm = support::DisposablePm::start("lake-stream-cluster").await;
 
         let mut ens = Vec::new();
         for idx in 1..=2 {
@@ -72,6 +74,7 @@ impl TestCluster {
                 bind_ip: "127.0.0.1".into(),
                 advertise_host: Some("127.0.0.1".into()),
                 kafka_port: 0,
+                mqtt_port: 0,
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 heartbeat_interval_ms: 500,
@@ -80,6 +83,7 @@ impl TestCluster {
                 default_cache_extents: cache_extents,
                 default_storage_class: StorageClass::Memory.as_u8(), // StorageClass::Memory for fast hermetic tests
                 group_initial_rebalance_delay_ms: 30,
+                partition: pm.partition_config(2),
                 ..Default::default()
             };
             let server = KafkaServer::start(b_cfg)
@@ -95,10 +99,27 @@ impl TestCluster {
 
         Self {
             sm,
+            pm,
             ens,
             brokers,
             mysql_url,
             sm_addr,
+        }
+    }
+
+    pub(crate) fn broker_config(&self, broker_id: i32, replication_factor: u8) -> BrokerConfig {
+        BrokerConfig {
+            broker_id,
+            bind_ip: "127.0.0.1".into(),
+            advertise_host: Some("127.0.0.1".into()),
+            kafka_port: 0,
+            mqtt_port: 0,
+            health_port: 0,
+            stream_manager_addrs: vec![self.sm_addr.clone()],
+            default_storage_class: StorageClass::Memory.as_u8(),
+            default_replication_factor: replication_factor,
+            partition: self.pm.partition_config(replication_factor),
+            ..Default::default()
         }
     }
 
@@ -123,6 +144,7 @@ impl TestCluster {
         for server in self.brokers.drain(..).flatten() {
             server.stop().await;
         }
+        self.pm.stop().await;
         for en in self.ens.drain(..) {
             en.stop().await;
         }

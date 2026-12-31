@@ -1,6 +1,5 @@
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
-use common::types::StorageClass;
 use kafka_protocol::messages::metadata_request::MetadataRequestTopic;
 use kafka_protocol::messages::{
     ApiKey, BrokerId, FindCoordinatorRequest, FindCoordinatorResponse, MetadataRequest,
@@ -16,18 +15,7 @@ use crate::helpers::{RawKafkaClient, TestCluster};
 #[serial]
 async fn kafka_discovery_skips_a_live_lower_id_peer_without_a_listener() {
     let cluster = TestCluster::start(0, 0).await;
-    let config = BrokerConfig {
-        broker_id: 1,
-        bind_ip: "127.0.0.1".into(),
-        advertise_host: Some("127.0.0.1".into()),
-        kafka_port: 0,
-        mqtt_port: 0,
-        health_port: 0,
-        stream_manager_addrs: vec![cluster.sm_addr.clone()],
-        default_storage_class: StorageClass::Memory.as_u8(),
-        default_replication_factor: 2,
-        ..Default::default()
-    };
+    let config = cluster.broker_config(1, 2);
     let peer = BrokerContext::start(config.clone(), BoundBrokerPorts::default())
         .await
         .unwrap();
@@ -36,6 +24,24 @@ async fn kafka_discovery_skips_a_live_lower_id_peer_without_a_listener() {
         ..config
     };
     let kafka = KafkaServer::start(kafka_config).await.unwrap();
+    let directory = kafka
+        .context()
+        .partition_managers()
+        .directory()
+        .await
+        .unwrap();
+    assert_eq!(directory.map.enrolled.len(), 2);
+    assert_ne!(
+        peer.partition_identity().id,
+        kafka.context().partition_identity().id
+    );
+    for ctx in [peer.as_ref(), kafka.context().as_ref()] {
+        let server = ctx.partition_identity();
+        assert_eq!(directory.map.servers.get(&server.id), Some(server));
+        assert!(directory.map.enrolled.contains_key(&server.id));
+        assert!(ctx.hosted_status().is_empty());
+    }
+
     let live = kafka.context().registry.refresh_now().await.unwrap();
     assert!(
         live.iter()

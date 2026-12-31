@@ -4,8 +4,11 @@
 {{- fail "broker.sqs.enabled requires broker.enabled" }}
 {{- end }}
 {{- if $broker.enabled }}
-{{- $ports := list (int $broker.kafkaPort) (int $broker.meshPort) (int $broker.healthPort) (int $broker.mqttPort) | compact }}
-{{- $mysqlSecret := include "lake-stream.mysqlSecretName" . }}
+{{- $ports := list (int $broker.kafkaPort) (int $broker.meshPort) (int $broker.healthPort) (int $broker.mqttPort) (int $broker.partition.port) | compact }}
+{{- $secrets := list $broker.partition.rpcSecret (include "lake-stream.mysqlSecretName" .) }}
+{{- with $broker.partition.storageSecret }}
+{{- $secrets = append $secrets . }}
+{{- end }}
 {{- if $sqs.enabled }}
 {{- if not $broker.healthPort }}
 {{- fail "SQS requires broker.healthPort for /readyz/sqs" }}
@@ -14,7 +17,7 @@
 {{- if not $sqs.acknowledgeNoSse }}
 {{- fail "SQS-managed encryption is unavailable; review storage encryption and set acknowledgeNoSse=true" }}
 {{- end }}
-{{- $secrets := list $sqs.tlsSecret $broker.partition.rpcSecret $mysqlSecret $sqs.receiptSecret $sqs.paginationSecret }}
+{{- $secrets = concat $secrets (list $sqs.tlsSecret $sqs.receiptSecret $sqs.paginationSecret) }}
 {{- with $sqs.previousReceiptSecret }}
 {{- $secrets = append $secrets . }}
 {{- end }}
@@ -24,9 +27,9 @@
 {{- range $sqs.identities }}
 {{- $secrets = append $secrets .secret }}
 {{- end }}
-{{- if ne (len $secrets) (len (uniq $secrets)) }}
-{{- fail "Use distinct Secrets for MySQL, TLS, PS RPC, receipts, pagination and each identity" }}
 {{- end }}
+{{- if ne (len $secrets) (len (uniq $secrets)) }}
+{{- fail "Use distinct Secrets for MySQL, PS RPC, storage, TLS, receipts, pagination and each identity" }}
 {{- end }}
 {{- if ne (len $ports) (len (uniq $ports)) }}
 {{- fail "Broker TCP listener ports must be distinct" }}
@@ -52,8 +55,7 @@ data:
     escaped_pw="${MYSQL_PASSWORD//\\/\\\\}"
     escaped_pw="${escaped_pw//\"/\\\"}"
 
-    # Stateless Deployment behind a single shared VIP (Kubernetes Service or external NLB):
-    # - `advertise_host` registers this pod's internal IP in MySQL for pod-to-pod group forwarding.
+    # - `advertise_host` is the pod IP for peer forwarding and PM enrollment.
     # - `advertise_vip` is the sole endpoint returned to Kafka clients in Metadata / FindCoordinator.
 
     {
@@ -64,8 +66,10 @@ data:
     kafka_port = {{ $broker.kafkaPort | int }}
     mqtt_port = {{ $broker.mqttPort | int }}
     mesh_port = {{ $broker.meshPort | int }}
+    {{- if $broker.kafkaPort }}
     advertise_vip = {{ $broker.advertiseVip | default (printf "%s-broker.%s.svc.cluster.local" .Release.Name .Release.Namespace) | toJson }}
     advertise_vip_port = {{ $broker.advertiseVipPort | default $broker.kafkaPort | int64 }}
+    {{- end }}
     health_port = {{ $broker.healthPort | int64 }}
     stream_manager_addrs = {{ $sm | toJson }}
     mysql_host = {{ required "mysql.host is required" .Values.mysql.host | quote }}
@@ -87,7 +91,6 @@ data:
     EOF
       printf 'advertise_host = "%s"\n' "${POD_IP}"
       printf 'mysql_password = "%s"\n' "${escaped_pw}"
-    {{- if or $broker.mqttPort $sqs.enabled }}
     {{- $pm := list }}
     {{- range $broker.partition.pmHosts }}
     {{- $pm = append $pm (printf "%s:7900" .) }}
@@ -95,7 +98,8 @@ data:
       cat <<'EOF'
 
     [partition]
-    managers = { cluster = {{ $broker.clusterId | toJson }}, endpoints = {{ $pm | toJson }} }
+    manager_addrs = {{ $pm | toJson }}
+    port = {{ $broker.partition.port | int }}
     rpc_key_env = "LAKE_PS_RPC_KEY"
     timeout_ms = 5000
     {{- if $sqs.enabled }}
@@ -144,7 +148,6 @@ data:
     {{- end }}
     {{- end }}
     EOF
-    {{- end }}
     } > /tmp/lake-broker.toml
 
     exec /app/lake-broker --config /tmp/lake-broker.toml

@@ -6,12 +6,13 @@ use partition_api::control::{Change, PartitionSpec};
 use partition_api::{PartitionId, RangePartition, TableId};
 use partition_server::WalStorageClass;
 use serial_test::serial;
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 use super::fixtures::{
     PsBrokerConfig, start_en_pair, start_failover_pm, start_isolated_raft_sm, start_ps_broker,
 };
-use super::{bind_ps_server, pm_exec};
+use super::pm_exec;
 use crate::helpers::ensure_test_ps_rpc_key;
 use crate::support::wait_for_grants;
 
@@ -44,8 +45,8 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     )
     .await;
 
-    let (ps1, ps1_l) = bind_ps_server(1).await;
-    let (ps2, ps2_l) = bind_ps_server(2).await;
+    let ps1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ps2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     pm_exec(
         &pm,
         Change::Bootstrap {
@@ -64,10 +65,31 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
         },
     )
     .await;
-    pm_exec(&pm, Change::Register(ps1.clone())).await;
 
-    // Register PS-2 through `lsctl partition register-server`!
+    let ctx1 = start_ps_broker(PsBrokerConfig {
+        broker_id: 1,
+        ps_listener: ps1_l,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-a",
+    })
+    .await;
+    let ctx2 = start_ps_broker(PsBrokerConfig {
+        broker_id: 2,
+        ps_listener: ps2_l,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-b",
+    })
+    .await;
+    let ps1 = ctx1.partition_identity().clone();
+    let ps2 = ctx2.partition_identity().clone();
+
+    // Exercise `lsctl partition register-server` for an external standby registration!
     let lsctl = env!("CARGO_BIN_EXE_lsctl");
+    let standby_inc = Uuid::new_v4();
     let reg_out = tokio::process::Command::new(lsctl)
         .args([
             "--pm-addr",
@@ -76,10 +98,10 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
             "json",
             "partition",
             "register-server",
-            "2",
-            &ps2.endpoint,
+            "99",
+            "127.0.0.1:19999",
             "--incarnation",
-            &ps2.incarnation.to_string(),
+            &standby_inc.to_string(),
         ])
         .output()
         .await
@@ -101,33 +123,10 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     )
     .await;
 
-    let ctx1 = start_ps_broker(PsBrokerConfig {
-        broker_id: 1,
-        srv: ps1.clone(),
-        ps_listener: ps1_l,
-        sm_addr: &sm_addr,
-        pm_addr: &pm_addr,
-        wal_class: WalStorageClass::JournalS3,
-        domain: "az-a",
-    })
-    .await;
-    let ctx2 = start_ps_broker(PsBrokerConfig {
-        broker_id: 2,
-        srv: ps2.clone(),
-        ps_listener: ps2_l,
-        sm_addr: &sm_addr,
-        pm_addr: &pm_addr,
-        wal_class: WalStorageClass::JournalS3,
-        domain: "az-b",
-    })
-    .await;
-
     wait_for_grants(&ctx1, &[(1, 1)]).await;
     let k = Key::new(TableId(1), 1, "manual-key", "r");
     let rev1 = ctx1
         .kv
-        .as_ref()
-        .unwrap()
         .write_batch(
             Uuid::new_v4(),
             &[Mutation::put(k.clone(), "saved-before-crash")],
@@ -155,9 +154,13 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
         String::from_utf8_lossy(&status_out.stderr)
     );
     let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
-    assert_eq!(status_json["catalog"]["map"]["routes"]["1"]["server_id"], 1);
+    assert_eq!(
+        status_json["catalog"]["map"]["routes"]["1"]["server_id"],
+        ps1.id
+    );
 
     // Operator executes one-command manual failover to PS-2 with isolation evidence and --wait!
+    let target_id = ps2.id.to_string();
     let fo_out = tokio::process::Command::new(lsctl)
         .args([
             "--pm-addr",
@@ -168,7 +171,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
             "failover",
             "1",
             "--target",
-            "2",
+            &target_id,
             "--mode",
             "external",
             "--wal-evidence",
@@ -190,14 +193,14 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     );
     let fo_json: serde_json::Value = serde_json::from_slice(&fo_out.stdout).unwrap();
     assert_eq!(fo_json["action"], "failover-external");
-    assert_eq!(fo_json["target_server_id"], 2);
+    assert_eq!(fo_json["target_server_id"], ps2.id);
     assert_eq!(fo_json["target_epoch"], 2);
     assert_eq!(fo_json["waited_ready"], true);
 
     wait_for_grants(&ctx2, &[(1, 2)]).await;
 
     // Verify KV service is fully restored on PS-2 with 100% of acknowledged writes intact!
-    let kv2 = ctx2.kv.as_ref().unwrap();
+    let kv2 = &ctx2.kv;
     let got = kv2.get(&k).await.unwrap().unwrap();
     assert_eq!(got.value.as_ref(), b"saved-before-crash");
     assert_eq!(got.revision, rev1);

@@ -22,6 +22,7 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use broker_kv::Managers;
 use broker_kv::control::Server as PartitionIdentity;
 use client::ClusterClient;
 use log::{debug, warn};
@@ -58,7 +59,7 @@ pub struct BrokerStartOptions {
     pub ps_listener: Option<TcpListener>,
 }
 
-/// Shared runtime for one `lake-broker`, including optional embedded KV ranges.
+/// Shared runtime for one `lake-broker`, including its embedded Partition Server and routed KV client.
 ///
 /// Kafka and MQTT share the topic catalog, bindings and publish router. SQS
 /// uses the shared KV and stream clients, not the topic or SQL metadata path.
@@ -72,9 +73,9 @@ pub struct BrokerContext {
     pub bindings: Arc<BindingStore>,
     pub atg: Arc<AdaptiveTrieGeneralization>,
     pub log_manager: Arc<PartitionLogManager>,
-    /// Internal client; configured for a single local range or PM routing.
-    pub kv: Option<broker_kv::PartitionClient>,
-    partition_runtime: Option<PartitionRuntime>,
+    /// Routed KV client using local exact-owner dispatch or authenticated peer RPC.
+    pub kv: broker_kv::PartitionClient,
+    partition_runtime: PartitionRuntime,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,
     pub coordinator: Arc<GroupCoordinator>,
@@ -112,6 +113,12 @@ impl BrokerContext {
         // Warm up quanta's global hardware-counter calibration before serving traffic.
         let _ = quanta::Instant::now();
 
+        // Reject invalid configuration, missing RPC credentials, or unbindable PS port before
+        // connecting to MySQL or creating any SQL/PM side effects.
+        config.validate_runtime()?;
+        let prepared_ps = PartitionRuntime::prepare(&config, options.ps_listener).await?;
+        config.validate_runtime_ports(prepared_ps.port())?;
+
         let security = options
             .security
             .unwrap_or_else(|| SecurityServices::from_config(&config));
@@ -147,7 +154,13 @@ impl BrokerContext {
         };
         let registry = BrokerRegistry::start(store.clone(), registry_config).await?;
 
-        let mesh = BrokerMesh::start(mesh_listener, registry.clone())?;
+        let mesh = match BrokerMesh::start(mesh_listener, registry.clone()) {
+            Ok(mesh) => mesh,
+            Err(error) => {
+                registry.stop().await;
+                return Err(error);
+            }
+        };
         let bindings = Arc::new(BindingStore::new(store.clone()));
         let _ = bindings.reload().await;
 
@@ -166,17 +179,21 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
-        let partition_runtime =
-            match PartitionRuntime::start(&config, cluster_client.clone(), options.ps_listener)
-                .await
-            {
-                Ok(runtime) => runtime,
-                Err(source) => {
-                    mesh.stop().await;
-                    registry.stop().await;
-                    return Err(source.into());
-                }
-            };
+        let partition_runtime = match PartitionRuntime::start(
+            prepared_ps,
+            &config,
+            cluster_client.clone(),
+            registry.subscribe_fenced(),
+        )
+        .await
+        {
+            Ok(runtime) => runtime,
+            Err(source) => {
+                mesh.stop().await;
+                registry.stop().await;
+                return Err(source.into());
+            }
+        };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
         let publish_router = Arc::new(PublishRouter::new(
@@ -200,6 +217,7 @@ impl BrokerContext {
         hydrate_sub_routes(&store, &registry, &sub_router).await;
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let kv = partition_runtime.kv.clone();
         let ctx = Arc::new(Self {
             config: config.clone(),
             store,
@@ -210,7 +228,7 @@ impl BrokerContext {
             bindings,
             atg,
             log_manager,
-            kv: partition_runtime.as_ref().map(|runtime| runtime.kv.clone()),
+            kv,
             partition_runtime,
             sub_router,
             publish_router,
@@ -239,17 +257,21 @@ impl BrokerContext {
         Ok(ctx)
     }
 
-    pub fn partition_identity(&self) -> Option<&PartitionIdentity> {
-        self.partition_runtime
-            .as_ref()
-            .and_then(PartitionRuntime::identity)
+    pub fn partition_identity(&self) -> &PartitionIdentity {
+        self.partition_runtime.identity()
+    }
+
+    pub fn partition_managers(&self) -> &Managers {
+        self.partition_runtime.managers()
     }
 
     pub fn hosted_status(&self) -> Vec<(u64, u64)> {
-        self.partition_runtime
-            .as_ref()
-            .map(PartitionRuntime::hosted_status)
-            .unwrap_or_default()
+        self.partition_runtime.hosted_status()
+    }
+
+    /// Stop accepting new PS range placements before draining protocol listeners.
+    pub fn begin_drain(&self) {
+        self.partition_runtime.begin_drain();
     }
 
     pub fn register_sqs_health(&self, health: Arc<dyn ProtocolHealth>) -> io::Result<()> {
@@ -258,37 +280,34 @@ impl BrokerContext {
             .map_err(|_| io::Error::other("SQS already registered"))
     }
 
-    /// Snapshot embedded PartitionServer + per-shard metrics (if this broker hosts ranges).
-    pub fn partition_server_metrics(&self) -> Option<partition_server::ServerMetricsSnapshot> {
-        self.partition_runtime
-            .as_ref()
-            .and_then(PartitionRuntime::metrics_snapshot)
+    /// Snapshot embedded PartitionServer + per-shard metrics.
+    pub fn partition_server_metrics(&self) -> partition_server::ServerMetricsSnapshot {
+        self.partition_runtime.metrics_snapshot()
     }
 
     /// Render broker + partition client + embedded PartitionServer Prometheus metrics.
     pub fn render_prometheus(&self) -> String {
         let mut out = self.metrics.render_prometheus();
-        let router = self.kv.as_ref().and_then(|kv| kv.router_metrics());
+        let router = self.kv.router_metrics();
         let server = self.partition_server_metrics();
-        metrics::append_partition_prometheus(&mut out, router, server.as_ref());
+        metrics::append_partition_prometheus(&mut out, router, Some(&server));
         if let Some(sqs) = self.sqs_health.get() {
             out.push_str(&sqs.metrics());
         }
         out
     }
 
-    /// Gracefully stop background loops, coordinator sweepers, `BrokerMesh`, and deregister
-    /// this broker from MySQL.
+    /// Gracefully stop placement, background loops, coordinator sweepers, embedded PS ranges
+    /// and RPC, `BrokerMesh`, then deregister this broker from MySQL.
     pub async fn stop(&self) {
+        self.partition_runtime.begin_drain();
         let _ = self.shutdown_tx.send(true);
         let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.bg_tasks.lock());
         for h in tasks {
             let _ = h.await;
         }
         self.coordinator.stop().await;
-        if let Some(kv) = &self.partition_runtime
-            && let Err(e) = kv.close().await
-        {
+        if let Err(e) = self.partition_runtime.close().await {
             warn!("failed to close broker KV: {e}");
         }
         self.mesh.stop().await;

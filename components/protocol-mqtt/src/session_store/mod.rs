@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::retained::MAX_WAL_FRAME_BYTES;
 use crate::store::MAX_CLIENT_ID_BYTES;
-use crate::will::covers_mqtt_objects;
+use crate::will::{is_redirect_only, verify_mqtt_table_coverage};
 
 mod inflight;
 mod inflight_batch;
@@ -166,52 +166,12 @@ impl SessionStore {
     }
 
     pub async fn from_context(ctx: &BrokerContext) -> Result<Arc<Self>, BrokerError> {
-        let cfg = &ctx.config;
-        let table = TableId(cfg.mqtt_retained_table_id);
-        if cfg
-            .mqtt_server_reference
-            .as_ref()
-            .is_some_and(|s| !s.is_empty())
-        {
+        let table = TableId(ctx.config.mqtt_retained_table_id);
+        if is_redirect_only(&ctx.config) {
             return Ok(Self::disabled(table));
         }
-        let kv = ctx.kv.clone().ok_or_else(|| {
-            InvalidConfigSnafu {
-                message: "serving MQTT requires [partition] or [local_kv] for session state",
-            }
-            .build()
-        })?;
-        let covered = if let Some(local) = &cfg.local_kv {
-            covers_mqtt_objects(table, [&local.range])
-        } else if let Some(partition) = &cfg.partition {
-            let directory = partition.managers.directory().await?;
-            let ranges = directory
-                .map
-                .tables
-                .get(&table.0)
-                .into_iter()
-                .flatten()
-                .filter(|spec| {
-                    let id = &spec.range.id.0;
-                    directory.map.routes.contains_key(id)
-                        || directory.pending.contains_key(id)
-                        || directory.transfers.contains_key(id)
-                })
-                .map(|spec| &spec.range);
-            covers_mqtt_objects(table, ranges)
-        } else {
-            false
-        };
-        if !covered {
-            return InvalidConfigSnafu {
-                message: format!(
-                    "provision MQTT object table {} covering namespaces 1..={NS_SESSION}",
-                    table.0
-                ),
-            }
-            .fail();
-        }
-        Ok(Self::new(kv, table))
+        verify_mqtt_table_coverage(ctx).await?;
+        Ok(Self::new(ctx.kv.clone(), table))
     }
 
     pub fn table(&self) -> TableId {

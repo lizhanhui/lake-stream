@@ -181,13 +181,7 @@ pub(super) fn next_fallback_shards(next_shard: &mut u8, count: usize) -> Vec<u8>
 
 impl WillCoordinator {
     fn serves_wills(&self) -> bool {
-        self.ctx.kv.is_some()
-            && self
-                .ctx
-                .config
-                .mqtt_server_reference
-                .as_deref()
-                .is_none_or(str::is_empty)
+        !crate::will::is_redirect_only(&self.ctx.config)
     }
 
     pub fn notify_ready(&self, client_id: &str) {

@@ -35,7 +35,8 @@ def render(**broker):
     name = deploy["metadata"]["name"]
     pod = deploy["spec"]["template"]
     (container,) = pod["spec"]["containers"]
-    service, = [d["spec"] for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name]
+    services = [d["spec"] for d in docs if d["kind"] == "Service" and d["metadata"]["name"] == name]
+    service, = services or [None]
     policy, = [d["spec"] for d in docs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == name]
     entrypoint, = [d["data"]["entrypoint.sh"] for d in docs if d["kind"] == "ConfigMap"
                    and d["metadata"]["name"] == name + "-entrypoint"]
@@ -56,12 +57,40 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(cfg["mqtt_port"], 0)
         self.assertEqual(cfg["stream_manager_addrs"], ["release-name-stream-manager:9800"])
         self.assertNotIn("sqs", cfg)
-        self.assertNotIn("partition", cfg)
+        self.assertEqual(cfg["partition"]["port"], 7921)
         self.assertEqual([p["name"] for p in service["ports"]], ["kafka"])
         self.assertNotIn("LAKE_SQS", str(container["env"]))
-        self.assertNotIn("LAKE_PS", str(container["env"]))
+        self.assertIn("LAKE_PS_RPC_KEY", str(container["env"]))
         self.assertNotIn("secret", str(pod["spec"]["volumes"]))
         self.assertNotIn("lake-sqs", str(policy))
+
+    def test_partition_independent_of_listeners(self):
+        for kafka, mqtt, sqs in [(0, 0, False), (9092, 0, False), (0, 1883, False),
+                                 (0, 0, True), (9092, 1883, True)]:
+            with self.subTest(kafka=kafka, mqtt=mqtt, sqs=sqs):
+                values = {"kafkaPort": kafka, "mqttPort": mqtt, "sqs": SQS if sqs else {},
+                          "partition": {"port": 7950, "rpcSecret": "peer-key"}}
+                helm("lint", values)
+                cfg, _, container, service, policy = render(**values)
+                self.assertEqual(cfg["advertise_host"], "10.0.0.1")
+                self.assertEqual(cfg["partition"], {"manager_addrs": ["lake-pm:7900"], "port": 7950,
+                                                    "rpc_key_env": "LAKE_PS_RPC_KEY", "timeout_ms": 5000})
+                self.assertEqual(cfg["kafka_port"], kafka)
+                self.assertEqual("advertise_vip" in cfg, bool(kafka))
+                self.assertEqual("advertise_vip_port" in cfg, bool(kafka))
+                rpc, = [e for e in container["env"] if e["name"] == cfg["partition"]["rpc_key_env"]]
+                self.assertEqual(rpc["valueFrom"]["secretKeyRef"], {"name": "peer-key", "key": "key"})
+                ports = {kafka, mqtt, 9324 if sqs else 0} - {0}
+                self.assertEqual(service is not None, bool(ports))
+                if service:
+                    self.assertEqual({p["port"] for p in service["ports"]}, ports)
+                self.assertEqual({p["containerPort"] for p in container["ports"]}, ports | {7950, 9093, 9812})
+                for direction, key in [("ingress", "from"), ("egress", "to")]:
+                    rules = {p["port"]: rule.get(key) for rule in policy[direction] for p in rule["ports"]}
+                    self.assertNotIn(0, rules)
+                    self.assertEqual(9092 in rules, bool(kafka))
+                    self.assertEqual(rules[7950], [{"podSelector": policy["podSelector"]}])
+                self.assertEqual(rules[7900], [{"podSelector": {"matchLabels": {"lake-storage": "pm"}}}])
 
     def test_mqtt_without_sqs(self):
         cfg, _, container, service, policy = render(mqttPort=1883)
@@ -90,14 +119,16 @@ class RenderTest(unittest.TestCase):
     def test_shared_broker(self):
         values = {"sqs": SQS | {"port": 9443, "origin": "https://sqs.example.test:9443"},
                   "mqttPort": 1883, "clusterId": "test", "smHosts": ["sm1", "sm2"],
-                  "partition": {"pmHosts": ["pm1", "pm2"], "rpcSecret": "shared-rpc"}}
+                  "partition": {"pmHosts": ["pm1", "pm2"], "rpcSecret": "shared-rpc",
+                                "storageSecret": "ps-object-store"}}
         helm("lint", values)
         cfg, pod, container, service, policy = render(**values)
         self.assertEqual(cfg["cluster_id"], "test")
         self.assertEqual(cfg["stream_manager_addrs"], ["sm1:9800", "sm2:9800"])
         self.assertEqual(cfg["mysql_password"], 'a"b')
         self.assertEqual(cfg["advertise_host"], "10.0.0.1")
-        self.assertEqual(cfg["partition"]["managers"], {"cluster": "test", "endpoints": ["pm1:7900", "pm2:7900"]})
+        self.assertEqual(cfg["partition"]["manager_addrs"], ["pm1:7900", "pm2:7900"])
+        self.assertEqual(container["envFrom"], [{"secretRef": {"name": "ps-object-store"}}])
         self.assertNotIn("host", cfg["partition"])
         self.assertNotIn("local_kv", cfg)
         self.assertNotIn("provision", cfg)
@@ -159,6 +190,15 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(refs[sqs["previous_receipt_key_envs"][0]]["name"], "receipt-v1")
         self.assertEqual(refs[sqs["previous_pagination_key_envs"][0]]["name"], "page-v1")
 
+    def test_invalid_partition(self):
+        for override in [{"port": 0}, {"port": 9812}, {"port": 9092}, {"port": 9093}, {"pmHosts": []},
+                         {"rpcSecret": ""}, {"rpcSecret": "db"}, {"storageSecret": "lake-ps-rpc"},
+                         {"managers": {}}, {"host": {}}]:
+            with self.subTest(override=override):
+                helm("template", {"partition": override}, success=False)
+        helm("template", {"mqttPort": 7921}, success=False)
+        helm("template", {"sqs": SQS | {"port": 7921}}, success=False)
+
     def test_invalid(self):
         for override in [{"port": 0}, {"port": 9812}, {"port": 9092}, {"acknowledgeNoSse": False},
                          {"origin": "http://sqs.example.test"}, {"tlsSecret": ""}, {"identities": []},
@@ -190,17 +230,19 @@ class RenderTest(unittest.TestCase):
         from preflight import validate
 
         sm = {"metadata_backend": "raft", "metadata_retention_secs": 16 * 86400}
-        pm = {"metadata_backend": "raft"}
+        pm = {"metadata_backend": "raft", "cluster": "test"}
         nodes = [{"node_id": str(i), "journal_path": "/data/ring", "journal_max_batch_bytes": 2097152,
                   "object_store_url": "s3://example"} for i in range(3)]
-        host = {"listen": "0.0.0.0:7921", "storage_class": "journal_s3", "replication_factor": 3}
-        ps = {"advertise_host": "broker-1", "partition": {"host": host}}
+        host = {"port": 7921, "manager_addrs": ["pm:7900"], "rpc_key_env": "LAKE_PS_RPC_KEY"}
+        ps = {"advertise_host": "broker-1", "cluster_id": "test", "partition": host}
         validate([sm], [pm], nodes, [ps, ps | {"advertise_host": "broker-2"}])
         for change in ({"server": {}}, {"partitions": []}, {"mode": "create"},
+                       {"host": {}}, {"managers": {}}, {"port": 0}, {"rpc_key_env": ""}, {"manager_addrs": []},
                        {"listen": "0.0.0.0:0"}, {"storage_class": "memory"}, {"replication_factor": 2}):
             with self.subTest(change=change), self.assertRaises(ValueError):
-                validate([sm], [pm], nodes, [ps | {"partition": {"host": host | change}}])
+                validate([sm], [pm], nodes, [ps | {"partition": host | change}])
         for unsafe in [([sm], [pm], nodes, [ps, ps]),
+                       ([sm], [pm], nodes, [ps | {"cluster_id": "different"}]),
                        ([sm | {"metadata_retention_secs": 259200}], [pm], nodes, [ps]),
                        ([sm], [{}], nodes, [ps]), ([sm], [pm], nodes[:2], [ps]),
                        ([sm], [pm], nodes + [nodes[0] | {"node_id": "3", "journal_path": ""}], [ps]),
@@ -218,12 +260,13 @@ class RenderTest(unittest.TestCase):
         table, = pm["tables"]
         self.assertEqual(table["id"], 20)
         self.assertEqual(table["ranges"], [{"id": 2}])
-        ps = host["partition"]["host"]
+        ps = host["partition"]
         self.assertTrue({"server", "partitions", "mode"}.isdisjoint(ps))
         for key in ("storage_class", "replication_factor"):
             self.assertEqual(table[key], ps[key])
         validate([sm], [pm], [en | {"node_id": str(i)} for i in range(3)], [host])
-        self.assertEqual(host["cluster_id"], host["partition"]["managers"]["cluster"])
+        self.assertEqual(host["cluster_id"], pm["cluster"])
+        self.assertEqual(ps["manager_addrs"], ["10.1.0.20:7900"])
         self.assertIn("stream_manager_addrs", host)
         self.assertIn("mysql_host", host)
 

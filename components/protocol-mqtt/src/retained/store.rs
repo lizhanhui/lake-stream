@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use broker_core::BrokerContext;
-use broker_core::errors::{BrokerError, InternalSnafu, InvalidConfigSnafu, MessageTooLargeSnafu};
+use broker_core::errors::{BrokerError, InternalSnafu, MessageTooLargeSnafu};
 use broker_core::metrics::BrokerMetrics;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::TopicFilter;
@@ -46,23 +46,15 @@ impl RetainedStore {
 
     /// Construct a [`RetainedStore`] from [`BrokerContext`].
     ///
-    /// Fails fast with [`BrokerError::InvalidConfig`] when `mqtt_retain_available` is enabled on a
-    /// serving broker without a configured partition client (`[partition]` or `[local_kv]`).
-    pub fn from_context(ctx: &BrokerContext) -> Result<Arc<Self>, BrokerError> {
-        if ctx.config.mqtt_retain_available
-            && ctx.config.mqtt_server_reference.is_none()
-            && ctx.kv.is_none()
-        {
-            return InvalidConfigSnafu {
-                message: "mqtt_retain_available=true requires BrokerContext::kv ([partition] or [local_kv])",
-            }
-            .fail();
-        }
-        Ok(Arc::new(Self {
-            kv: ctx.kv.clone(),
+    /// Redirect-only listeners disable KV access; serving brokers always use the
+    /// shared routed [`BrokerContext::kv`] client.
+    pub fn from_context(ctx: &BrokerContext) -> Arc<Self> {
+        let kv = (!crate::will::is_redirect_only(&ctx.config)).then(|| ctx.kv.clone());
+        Arc::new(Self {
+            kv,
             config: RetainedConfig::from_broker_config(&ctx.config),
             metrics: Some(ctx.metrics.clone()),
-        }))
+        })
     }
 
     pub fn config(&self) -> RetainedConfig {

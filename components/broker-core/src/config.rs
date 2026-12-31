@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io;
 
 use common::config::detect_local_ip;
 use common::types::{ExtentPolicy, StorageClass, TimestampType};
@@ -6,6 +7,7 @@ use serde::Deserialize;
 
 pub mod sqs;
 use self::sqs::SqsConfig;
+use crate::partition::PartitionConfig;
 
 pub const DEFAULT_KAFKA_PORT: u16 = 9092;
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
@@ -44,14 +46,12 @@ pub struct BoundBrokerPorts {
 
 /// Configuration for a stateless `lake-broker` node (Kafka, MQTT and SQS).
 #[derive(Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct BrokerConfig {
     /// Enable the SQS listener when present.
     pub sqs: Option<SqsConfig>,
-    /// Optional distributed client and embedded partition server.
-    pub partition: Option<crate::partition::PartitionConfig>,
-    /// Isolated single-range development mode (mutually exclusive with partition).
-    pub local_kv: Option<partition_server::LocalConfig>,
+    /// Mandatory distributed KV client and embedded partition server.
+    pub partition: PartitionConfig,
     /// Positive integer broker ID (`0` = auto-allocate on startup).
     pub broker_id: i32,
     /// Logical cluster identifier advertised in Kafka `MetadataResponse`.
@@ -214,8 +214,7 @@ impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
             sqs: None,
-            local_kv: None,
-            partition: None,
+            partition: PartitionConfig::default(),
             broker_id: 0,
             cluster_id: "lake-stream-cluster".to_string(),
             bind_ip: "0.0.0.0".to_string(),
@@ -412,6 +411,73 @@ impl BrokerConfig {
             ..ExtentPolicy::default()
         }
     }
+
+    /// Validate full broker configuration (including required `[partition]` and optional `[sqs]`).
+    pub fn validate(&self) -> io::Result<()> {
+        self.validate_with_ps_port(self.partition.port, true)
+    }
+
+    /// Validate broker configuration for embedded runtime startup, where `partition.port == 0`
+    /// selects an ephemeral port or a pre-bound test listener.
+    pub(crate) fn validate_runtime(&self) -> io::Result<()> {
+        self.validate_with_ps_port(self.partition.port, false)
+    }
+
+    pub(crate) fn validate_runtime_ports(&self, ps_port: u16) -> io::Result<()> {
+        self.check_distinct_ports(ps_port, true)
+    }
+
+    fn validate_with_ps_port(&self, ps_port: u16, require_ps_port: bool) -> io::Result<()> {
+        let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidInput, message);
+        if self.cluster_id.trim().is_empty()
+            || self.stream_manager_addrs.is_empty()
+            || self
+                .stream_manager_addrs
+                .iter()
+                .any(|addr| addr.trim().is_empty())
+        {
+            return Err(invalid("cluster_id and stream_manager_addrs are required"));
+        }
+        self.partition.validate(require_ps_port)?;
+        self.check_distinct_ports(ps_port, require_ps_port)?;
+        if self.sqs.is_some() {
+            self.validate_sqs_only()?;
+        }
+        Ok(())
+    }
+
+    fn check_distinct_ports(&self, ps_port: u16, require_ps_port: bool) -> io::Result<()> {
+        let invalid = |message: &'static str| io::Error::new(io::ErrorKind::InvalidInput, message);
+        let mut ports = vec![
+            self.kafka_port,
+            self.mqtt_port,
+            self.mesh_port,
+            self.health_port,
+        ];
+        if self.mqtt_port > 0 {
+            if self.mqtt_tls_active() {
+                ports.push(self.mqtt_tls_port);
+            }
+            if self.mqtt_ws_active() {
+                ports.push(self.mqtt_ws_port);
+            }
+            if self.mqtt_wss_active() {
+                ports.push(self.mqtt_wss_port);
+            }
+        }
+        ports.retain(|port| *port != 0);
+        if require_ps_port || ps_port != 0 {
+            ports.push(ps_port);
+        }
+        if let Some(sqs) = &self.sqs {
+            ports.push(sqs.listen.port());
+        }
+        ports.sort_unstable();
+        if ports.contains(&0) || ports.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(invalid("listener ports must be distinct and nonzero"));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for BrokerConfig {
@@ -419,6 +485,14 @@ impl fmt::Debug for BrokerConfig {
         f.debug_struct("BrokerConfig")
             .field("broker_id", &self.broker_id)
             .field("sqs_listen", &self.sqs.as_ref().map(|sqs| sqs.listen))
+            .field("partition_port", &self.partition.port)
+            .field("partition_manager_addrs", &self.partition.manager_addrs)
+            .field("partition_rpc_key_env", &self.partition.rpc_key_env)
+            .field("partition_storage_class", &self.partition.storage_class)
+            .field(
+                "partition_replication_factor",
+                &self.partition.replication_factor,
+            )
             .field("cluster_id", &self.cluster_id)
             .field("bind_ip", &self.bind_ip)
             .field("advertise_host", &self.advertise_host)
@@ -476,26 +550,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_kv_requires_explicit_configuration() {
-        assert!(BrokerConfig::default().local_kv.is_none());
-        let cfg: BrokerConfig = toml::from_str(
+    fn obsolete_local_kv_and_partition_host_are_rejected() {
+        for bad in [
             r#"
             [local_kv]
             mode = "open"
             object_store_url = "file:///data/kv/shard-0"
             generation = "031e68b6-5fcd-4489-b1f0-7da08bc6a1c1"
-            range = { id = 17, table = 11, lower = { namespace = 1, key = [0, 255] } }
+            range = { id = 17, table = 11 }
             replication_factor = 3
             max_in_flight = 1
-            keepalive_ms = 86400000
-        "#,
-        )
-        .unwrap();
-        let kv = cfg.local_kv.unwrap();
-        assert!(matches!(kv.mode, partition_server::OpenMode::Open));
-        assert_eq!(kv.replication_factor, 3);
-        assert_eq!(kv.range.lower.unwrap().key.as_ref(), &[0, 255]);
-        assert!(kv.range.upper.is_none());
+            keepalive_ms = 5000
+            "#,
+            r#"
+            [partition]
+            manager_addrs = ["127.0.0.1:7900"]
+            port = 7921
+            rpc_key_env = "LAKE_PS_RPC_KEY"
+            [partition.host]
+            listen = "127.0.0.1:7921"
+            "#,
+            r#"
+            [partition]
+            managers = { cluster = "lake-stream-cluster", endpoints = ["127.0.0.1:7900"] }
+            port = 7921
+            rpc_key_env = "LAKE_PS_RPC_KEY"
+            "#,
+        ] {
+            assert!(
+                toml::from_str::<BrokerConfig>(bad).is_err(),
+                "accepted obsolete config: {bad}"
+            );
+        }
     }
 
     #[test]

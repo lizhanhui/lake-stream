@@ -14,16 +14,18 @@
       "properties": {
         "enabled": {"type": "boolean"},
         "clusterId": {"type": "string", "minLength": 1},
-        "kafkaPort": {"$ref": "#/definitions/port"},
+        "kafkaPort": {"$ref": "#/definitions/optionalPort"},
         "mqttPort": {"$ref": "#/definitions/optionalPort"},
         "meshPort": {"$ref": "#/definitions/port"},
         "healthPort": {"$ref": "#/definitions/optionalPort"},
         "smHosts": {"type": "array", "maxItems": 16, "items": {"$ref": "#/definitions/host"}},
         "partition": {
           "type": "object", "additionalProperties": false,
-          "required": ["pmHosts", "rpcSecret"],
+          "required": ["pmHosts", "port", "rpcSecret"],
           "properties": {
             "pmHosts": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/definitions/host"}},
+            "port": {"$ref": "#/definitions/port"},
+            "storageSecret": {"$ref": "#/definitions/secret"},
             "rpcSecret": {"$ref": "#/definitions/secret"}
           }
         },

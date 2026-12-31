@@ -105,28 +105,22 @@ atg_generalize_thresholds = [100, 10]
 atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB
 
-# Required for serving MQTT, even when mqtt_retain_available = false.
-# Cover namespaces 1, 2 and 3: any serving broker can recover retained Wills.
-# Configure shared partition storage or disable MQTT. See components/broker-kv/README.md
-# for provisioning and docs/plan/mqtt-testing.md for the fresh-schema cutover.
+# Required shared Partition Server + routed KV runtime for every lake-broker
+# (independent of enabled Kafka/MQTT/SQS listeners).
 #
-# Cluster: every broker must use the same provisioned table and cluster ID.
-# Set the named environment variable to the shared PS RPC key (>= 32 bytes).
-# [partition]
-# managers = { cluster = "lake-stream-cluster", endpoints = ["127.0.0.1:7900"] }
-# timeout_ms = 5000
-# rpc_key_env = "LAKE_PS_RPC_KEY"
-#
-# Embedded PS: enable the MQTT/SQS layouts you need in partition-manager.toml.
-# Advertise a unique, reachable broker host, not a shared VIP. PM assigns a new
-# identity on each boot. Keep this configuration unchanged across restarts.
-# [partition.host]
-# listen = "127.0.0.1:7910"
-# storage_class = "journal_s3"
-# replication_factor = 3
-# max_in_flight = 1
-# keepalive_ms = 5000
-# concurrency = 16
+# Every broker enrolls its bound PS endpoint automatically with PM using
+# cluster_id and advertise_host (never a shared VIP). Keep this configuration
+# unchanged across restarts; declare any needed MQTT/SQS layouts in
+# partition-manager.toml. Set the named environment variable to the shared
+# PS RPC key (>= 32 bytes).
+[partition]
+manager_addrs = ["127.0.0.1:7900"]
+port = 7921
+rpc_key_env = "LAKE_PS_RPC_KEY"
+timeout_ms = 5000
+# Defaults: storage_class = "journal_s3", replication_factor = 3,
+# max_in_flight = 1, keepalive_ms = 5000, concurrency = 64,
+# l0_flush_interval_secs = 300, failure_domain = "", capacity_ranges = 0.
 
 # SQS HTTPS (opt-in). Enable the shared [partition] above and this [sqs]
 # block, including its identities. MQTT and SQS need different tables (1, 20).

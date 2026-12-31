@@ -6,16 +6,14 @@ mod qos2_recovery;
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::TopicFilter;
-use broker_kv::Managers;
+use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::types::StorageClass;
-use partition_api::control::{Change, Server};
-use partition_server::HostConfig;
+use partition_api::control::Change;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
@@ -24,7 +22,6 @@ use protocol_mqtt::codec::{
 use protocol_mqtt::will::{WillStep, WorkState};
 use serial_test::serial;
 use tokio::net::TcpListener;
-use uuid::Uuid;
 
 use crate::helpers::{
     RawMqttClient, TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV, TestKv, UnifiedTestCluster, test_will,
@@ -404,14 +401,6 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
     // 7. Transfer to a freshly started Broker 3 (simulating restart / fresh incarnation) and verify
     //    reopened WAL + manifest preserve all retained records!
     let b3_ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let b3_ps_endpoint = b3_ps_listener.local_addr().unwrap().to_string();
-    let b3_server = Server {
-        id: 3,
-        incarnation: Uuid::new_v4(),
-        endpoint: b3_ps_endpoint.clone(),
-    };
-    UnifiedTestCluster::pm_exec(&cluster.pm, Change::Register(b3_server.clone())).await;
-
     let b3_mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b3_mqtt_port = b3_mqtt_listener.local_addr().unwrap().port();
     let b3_cfg = BrokerConfig {
@@ -428,27 +417,17 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
         broker_ttl_ms: 2_500,
         default_replication_factor: 2,
         default_storage_class: StorageClass::Memory.as_u8(),
-        partition: Some(PartitionConfig {
-            managers: Managers {
-                cluster: TEST_CLUSTER_ID.into(),
-                endpoints: vec![cluster.pm_addr.clone()],
-            },
+        partition: PartitionConfig {
+            manager_addrs: vec![cluster.pm_addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             timeout_ms: 5_000,
-            host: Some(HostConfig {
-                server: b3_server.clone(),
-                listen: b3_ps_endpoint,
-                replication_factor: 2,
-                max_in_flight: 1,
-                keepalive_ms: 5_000,
-                concurrency: 8,
-                l0_flush_interval_secs: 300,
-                storage_class: Default::default(),
-                failure_domain: String::new(),
-                capacity_ranges: 0,
-                receipt_ttl_ms: 0,
-            }),
-        }),
+            replication_factor: 2,
+            max_in_flight: 1,
+            keepalive_ms: 5_000,
+            concurrency: 8,
+            l0_flush_interval_secs: 300,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let b3_ctx = BrokerContext::start_with_options(
@@ -458,13 +437,14 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
             mqtt_port: b3_mqtt_port,
             mesh_port: 0,
         },
-        broker_core::BrokerStartOptions {
+        BrokerStartOptions {
             security: None,
             ps_listener: Some(b3_ps_listener),
         },
     )
     .await
     .unwrap();
+    let b3_server = b3_ctx.partition_identity().clone();
     let b3_mqtt = MqttServer::start_with_context(b3_mqtt_listener, b3_ctx.clone())
         .await
         .unwrap();
@@ -610,7 +590,7 @@ async fn routed_will_survives_range_move_without_resurrecting_retained_value() {
 async fn local_will_recovers_ambiguous_append_and_both_cleanup_boundaries() {
     let cluster = UnifiedTestCluster::start_with_kv(1, vec![100, 10], None, TestKv::Local).await;
     let broker = cluster.broker(0);
-    assert!(broker.ctx.kv.as_ref().unwrap().router_metrics().is_none());
+    assert!(broker.ctx.kv.router_metrics().is_some());
     let client_id = "reuse";
     let topic = "will/retry";
     let sid = broker
