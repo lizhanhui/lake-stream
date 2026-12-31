@@ -194,4 +194,16 @@ mod tests {
         let err = parse_config("[sqs]\nsecret = 'private-value'").unwrap_err();
         assert_eq!(err.to_string(), "invalid broker TOML");
     }
+
+    #[test]
+    fn shipped_broker_config_parses_and_validates() {
+        let cfg = parse_config(include_str!("../../conf/lake-broker.toml")).unwrap();
+        assert_eq!(cfg.cluster_id, "lake-stream-cluster");
+        assert_eq!(cfg.partition.manager_addrs, vec!["127.0.0.1:7900"]);
+        assert_eq!(cfg.partition.port, 7921);
+        assert_eq!(cfg.partition.rpc_key_env, "LAKE_PS_RPC_KEY");
+        assert_eq!(cfg.kafka_port, 9092);
+        assert_eq!(cfg.mqtt_port, 1883);
+        assert!(cfg.sqs.is_none());
+    }
 }
