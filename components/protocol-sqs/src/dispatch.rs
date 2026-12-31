@@ -8,7 +8,8 @@ use tokio::sync::{SemaphorePermit, watch};
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::auth::Identity;
-use crate::queue::{Queue, Spec, settings};
+use crate::queue::settings::{self, valid_name, valid_queue_name};
+use crate::queue::{Policies, Queue, Spec};
 use crate::{Error, Result, SqsContext, attributes, codec, now_ms, server};
 
 tokio::task_local! {
@@ -65,8 +66,8 @@ fn members(action: &str) -> Result<&'static [&'static str]> {
         "SendMessageBatch" | "ChangeMessageVisibilityBatch" | "DeleteMessageBatch" => {
             Ok(&["QueueUrl", "Entries"])
         }
-        "ListDeadLetterSourceQueues"
-        | "StartMessageMoveTask"
+        "ListDeadLetterSourceQueues" => Ok(&["QueueUrl", "MaxResults", "NextToken"]),
+        "StartMessageMoveTask"
         | "ListMessageMoveTasks"
         | "CancelMessageMoveTask"
         | "AddPermission"
@@ -107,16 +108,6 @@ fn number(input: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>> {
         })
         .transpose()
 }
-fn valid_name(name: &str) -> bool {
-    (1..=80).contains(&name.len())
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-}
-fn valid_queue_name(name: &str) -> bool {
-    name.len() <= 80 && valid_name(name.strip_suffix(".fifo").unwrap_or(name))
-}
-
 fn address<'a>(
     origin: &str,
     account: &str,
@@ -205,6 +196,9 @@ impl SqsContext {
         action: &str,
         input: &Value,
     ) -> Result<Value> {
+        if action == "ListDeadLetterSourceQueues" && !self.config.enable_dlq {
+            return Err(Error::UnsupportedOperation);
+        }
         let account = &id.account;
         let region = &self.config.region;
         let origin = &self.config.origin;
@@ -275,6 +269,30 @@ impl SqsContext {
         let arn = format!("arn:aws:sqs:{region}:{account}:{name}");
         server::authorized_scope(&arn);
         let permit = self.active(id)?;
+        if matches!(action, "CreateQueue" | "SetQueueAttributes")
+            && let Some(attrs) = input.get("Attributes")
+            && (attrs.get("RedrivePolicy").is_some() || attrs.get("RedriveAllowPolicy").is_some())
+        {
+            if !self.config.enable_dlq {
+                return Err(Error::UnsupportedOperation);
+            }
+            let mut policies = Policies::default();
+            policies.apply(&settings::strings(input, "Attributes")?)?;
+            policies.validate(
+                &format!("arn:aws:sqs:{region}:{account}:"),
+                name,
+                |peer, target| {
+                    id.allows(
+                        if target {
+                            "SendMessage"
+                        } else {
+                            "GetQueueAttributes"
+                        },
+                        Some(peer),
+                    )
+                },
+            )?;
+        }
         if action == "CreateQueue" {
             let mut attrs = if input.get("Attributes").is_some() {
                 settings::strings(input, "Attributes")?
@@ -298,6 +316,25 @@ impl SqsContext {
         }
         let q = self.store.resolve(account, name).await?;
         match action {
+            "ListDeadLetterSourceQueues" => {
+                let max = number(input, "MaxResults", 1, 1000)?.map(|n| n as usize);
+                let token = input
+                    .get("NextToken")
+                    .map(|_| string(input, "NextToken"))
+                    .transpose()?;
+                let (names, next) = self
+                    .store
+                    .sources(&q, &id.principal, max, token, |s| {
+                        id.allows(action, Some(s))
+                    })
+                    .await?;
+                let mut result =
+                    json!({"queueUrls":names.iter().map(|s|url(s)).collect::<Vec<_>>()});
+                if let Some(next) = next {
+                    result["NextToken"] = json!(next)
+                }
+                return Ok(result);
+            }
             "GetQueueUrl" => return Ok(json!({"QueueUrl":url(name)})),
             "DeleteQueue" => self.store.delete_queue(&q).await?,
             "GetQueueAttributes" => return self.store.attributes(&q, input, &arn).await,

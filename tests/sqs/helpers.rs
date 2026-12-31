@@ -345,6 +345,7 @@ endpoint = "{}"
             r#"{}
 [sqs]
 enable_fifo = true
+enable_dlq = true
 listen = "{}"
 origin = "{}"
 region = "us-east-1"
@@ -360,7 +361,7 @@ principal = "sdk-reader"
 access_key_env = "LAKE_SQS_ACCESS_KEY_ID"
 secret_key_env = "LAKE_SQS_SECRET_ACCESS_KEY"
 queue_prefix = "lake-"
-actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttributes", "ListQueues", "DeleteQueue", "PurgeQueue", "SendMessage", "ReceiveMessage", "ChangeMessageVisibility", "DeleteMessage", "TagQueue", "ListQueueTags", "UntagQueue"]
+actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttributes", "ListQueues", "ListDeadLetterSourceQueues", "DeleteQueue", "PurgeQueue", "SendMessage", "ReceiveMessage", "ChangeMessageVisibility", "DeleteMessage", "TagQueue", "ListQueueTags", "UntagQueue"]
 "#,
             self.base(self.ports.health[index], provision),
             self.ports.brokers[index],
@@ -620,7 +621,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
     }
 
     pub(super) async fn sdk_smoke(&self) {
-        for gate in ["standard", "fifo"] {
+        for gate in ["standard", "fifo", "dlq"] {
             let status = timeout(
                 STARTUP,
                 self.sdk()

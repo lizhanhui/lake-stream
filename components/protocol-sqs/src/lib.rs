@@ -75,6 +75,8 @@ pub struct SqsConfig {
     pub enable_query: bool,
     #[serde(default)]
     pub enable_fifo: bool,
+    #[serde(default)]
+    pub enable_dlq: bool,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub acknowledge_no_sse: bool,

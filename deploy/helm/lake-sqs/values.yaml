@@ -2,6 +2,7 @@
 enabled: false
 enableQuery: false
 enableFifo: false
+enableDlq: false
 acknowledgeNoSse: false
 image: lake-stream:0.32.0
 replicas: 2

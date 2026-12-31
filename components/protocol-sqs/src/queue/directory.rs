@@ -1,3 +1,5 @@
+mod topology;
+
 use std::sync::OnceLock;
 
 use broker_kv::Mutation;
@@ -8,7 +10,7 @@ use super::{
     Guard, Header, Queue, Spec, Store,
     keys::{self, Group},
     payload,
-    store::{Version, check, delete, put, retry},
+    store::{Version, delete, put, retry},
 };
 use crate::{Error, Result};
 
@@ -16,6 +18,8 @@ use crate::{Error, Result};
 struct Account {
     reserved: u32,
     lifetime: u64,
+    epoch: u64,
+    pending: Option<Uuid>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -94,8 +98,11 @@ impl Store {
     pub(crate) async fn create(&self, account: &str, name: &str, spec: Spec) -> Result<Queue> {
         let dir = self.directory(account);
         let key = dir.key(format!("N/{name}"));
+        spec.policies
+            .validate(&self.arn_prefix(&dir)?, name, |_, _| true)?;
         let pinned = OnceLock::new();
         retry(|| async {
+            self.help_topology(&dir).await?;
             let current = self.get::<Name>(key.clone()).await?;
             if let Some(entry) = &current {
                 let n = &entry.value;
@@ -131,6 +138,9 @@ impl Store {
             let root = self.get::<Account>(dir.key(b"A")).await?;
             let rev = root.as_ref().map(|a| a.rev);
             let mut a = root.map(|a| a.value).unwrap_or_default();
+            if a.pending.is_some() {
+                return Err(Error::Conflict);
+            }
             if a.reserved >= 10_000 || a.lifetime >= 100_000 {
                 return Err(Error::OverLimit);
             }
@@ -152,11 +162,16 @@ impl Store {
                 created: self.now()?,
                 stream: None,
             };
-            let ops = [
+            let mut ops = Vec::new();
+            if spec.policies.route.is_some() {
+                let graph = self.creation_edge(&dir, name, id, &spec).await?;
+                ops.push(graph.reserve(&dir, &mut a)?);
+            }
+            ops.extend([
                 put(dir.key(b"A"), &a, rev)?,
                 put(key.clone(), &n, current.map(|n| n.rev))?,
                 put(dir.key(format!("O/{operation}")), &intent, None)?,
-            ];
+            ]);
             self.commit(&ops).await?;
             pinned.get_or_init(|| id);
             Err(Error::Conflict)
@@ -217,6 +232,11 @@ impl Store {
                         stream,
                         marker: n.marker,
                         open: true,
+                        epoch: 0,
+                        route_epoch: 0,
+                        frozen: None,
+                        purging: false,
+                        target: None,
                         generation: 1,
                         spec,
                         created: intent.value.created,
@@ -226,6 +246,7 @@ impl Store {
                     };
                     let mut initial = vec![
                         put(qk, &guard, None)?,
+                        put(group.key(b"X"), &(), None)?,
                         put(group.key(keys::row(1, b'H')), &Header::default(), None)?,
                     ];
                     if guard.spec.fifo {
@@ -233,22 +254,24 @@ impl Store {
                     }
                     self.commit(&initial).await?;
                 }
-                self.guard(&n.queue(dir, name)?).await?;
+                let guard = self.guard(&n.queue(dir, name)?).await?;
+                // A routed create is published together with its directory edges.
+                if guard.value.spec.policies.route.is_some() {
+                    return Ok(());
+                }
                 updated.phase = Phase::Active;
             }
             Phase::Deleting => {
-                let mut guard = self.required::<Guard>(qk.clone()).await?;
+                let guard = self.required::<Guard>(qk).await?;
                 if guard.value.id != n.id
                     || Some(guard.value.stream) != n.stream
                     || guard.value.marker != n.marker
                 {
                     return Err(Error::ServiceUnavailable);
                 }
-                if guard.value.open {
-                    guard.value.open = false;
-                    self.commit(&[put(qk, &guard.value, Some(guard.rev))?])
-                        .await?;
-                    self.notify(n.id);
+                // Only the committed graph decision can close this queue.
+                if guard.value.frozen.is_some() || guard.value.open {
+                    return Err(Error::Conflict);
                 }
                 let mut a = self.required::<Account>(dir.key(b"A")).await?;
                 a.value.reserved = a
@@ -275,29 +298,14 @@ impl Store {
         let dir = &q.dir;
         let key = dir.key(format!("N/{}", q.name));
         retry(|| async {
-            let mut entry = self.required::<Name>(key.clone()).await?;
+            self.help_topology(dir).await?;
+            let entry = self.required::<Name>(key.clone()).await?;
             if entry.value.id != q.id {
                 return Err(Error::QueueDoesNotExist);
             }
             match entry.value.phase {
                 Phase::Active => {
-                    let a = self.required::<Account>(dir.key(b"A")).await?;
-                    let op = Uuid::new_v4();
-                    entry.value.operation = op;
-                    entry.value.phase = Phase::Deleting;
-                    let intent = Intent {
-                        id: q.id,
-                        name: q.name.clone(),
-                        created: self.now()?,
-                        spec: None,
-                        stream: Some(q.stream),
-                    };
-                    let ops = [
-                        check(dir.key(b"A"), a.rev),
-                        put(key.clone(), &entry.value, Some(entry.rev))?,
-                        put(dir.key(format!("O/{op}")), &intent, None)?,
-                    ];
-                    self.commit(&ops).await?;
+                    self.remove_node(q).await?;
                     Err(Error::Conflict)
                 }
                 Phase::Deleting => self.advance(dir, &q.name, &entry).await,

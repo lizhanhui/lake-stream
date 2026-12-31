@@ -1,3 +1,4 @@
+mod dlq;
 mod fifo;
 
 use std::future;
@@ -25,7 +26,7 @@ use super::*;
 #[derive(Default)]
 struct Log {
     data: Mutex<Vec<Value>>,
-    hold_append: bool,
+    hold_offset: Option<u64>,
     appended: Notify,
     release: Notify,
 }
@@ -41,7 +42,7 @@ impl PayloadLog for Log {
             log.push(data.clone());
             log.len() as u64
         };
-        if self.hold_append {
+        if self.hold_offset == Some(offset) {
             self.appended.notify_one();
             self.release.notified().await;
         }
@@ -127,7 +128,7 @@ impl Partition for Interrupt {
 
 #[tokio::test]
 async fn sweep_finishes_each_interrupted_create_and_delete_step() {
-    for step in 1..=7 {
+    for step in 1..=10 {
         let (mut s, _, ps) = open().await;
         let fault = Arc::new(Interrupt {
             ps: ps.clone(),
@@ -178,7 +179,7 @@ async fn stalled_payload_cannot_publish_across_purge_or_delete() {
     for delete in [false, true] {
         let (mut s, now, ps) = open().await;
         let log = Arc::new(Log {
-            hold_append: true,
+            hold_offset: Some(1),
             ..Log::default()
         });
         s.log = log.clone();
@@ -399,6 +400,12 @@ async fn sdk_standard_against_http_adapter() {
 
 #[tokio::test]
 #[ignore = "requires Boto3 JSON or legacy Query"]
+async fn sdk_dlq_against_http_adapter() {
+    run_sdk("interop.py", "dlq").await;
+}
+
+#[tokio::test]
+#[ignore = "requires Boto3 JSON or legacy Query"]
 async fn sdk_fifo_against_http_adapter() {
     run_sdk("interop.py", "fifo").await;
 }
@@ -439,10 +446,10 @@ async fn run_sdk(script: &str, gate: &str) {
     let other_access = Uuid::new_v4().simple().to_string();
     let other_secret = Uuid::new_v4().simple().to_string();
     let fixture = json!({
-        "listen":addr,"origin":origin,"region":"us-east-1","development_http":true,"enable_query":true,"enable_fifo":gate == "fifo",
+        "listen":addr,"origin":origin,"region":"us-east-1","development_http":true,"enable_query":true,"enable_fifo":matches!(gate,"fifo"|"dlq"),"enable_dlq":gate=="dlq",
         "acknowledge_no_sse":true,"receipt_key_env":"RECEIPT","pagination_key_env":"PAGE",
         "identities":[{"account":ACCOUNT,"principal":"sdk","access_key_env":"KEY","secret_key_env":"SECRET","queue_prefix":"lake-",
-            "actions":["CreateQueue","GetQueueUrl","DeleteQueue","ListQueues","TagQueue","UntagQueue","ListQueueTags","GetQueueAttributes","SetQueueAttributes","PurgeQueue","SendMessage","ReceiveMessage","ChangeMessageVisibility","DeleteMessage"]},
+            "actions":["ListDeadLetterSourceQueues","CreateQueue","GetQueueUrl","DeleteQueue","ListQueues","TagQueue","UntagQueue","ListQueueTags","GetQueueAttributes","SetQueueAttributes","PurgeQueue","SendMessage","ReceiveMessage","ChangeMessageVisibility","DeleteMessage"]},
             {"account":"123456789013","principal":"other","access_key_env":"OTHER_KEY",
              "secret_key_env":"OTHER_SECRET","queue_prefix":"lake-","actions":["ListQueues","ReceiveMessage"]}]
     });

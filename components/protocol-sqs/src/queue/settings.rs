@@ -3,12 +3,24 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::policy::Policies;
 use crate::{Error, Result};
 
 pub(crate) type Strings = BTreeMap<String, String>;
 
+pub(crate) fn valid_name(name: &str) -> bool {
+    (1..=80).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+pub(crate) fn valid_queue_name(name: &str) -> bool {
+    name.len() <= 80 && valid_name(name.strip_suffix(".fifo").unwrap_or(name))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Spec {
+    pub policies: Policies,
     pub fifo: bool,
     pub content_dedup: bool,
     pub visibility: u64,
@@ -21,6 +33,7 @@ pub(crate) struct Spec {
 impl Default for Spec {
     fn default() -> Self {
         Self {
+            policies: Policies::default(),
             fifo: false,
             content_dedup: false,
             visibility: 30,
@@ -34,6 +47,7 @@ impl Default for Spec {
 }
 impl Spec {
     pub fn apply(&mut self, attrs: &Strings) -> Result<()> {
+        self.policies.apply(attrs)?;
         for (k, v) in attrs {
             let number = |min, max| {
                 v.parse::<u64>()
@@ -53,9 +67,8 @@ impl Spec {
                 }
                 "DeduplicationScope" if self.fifo && v == "queue" => (),
                 "FifoThroughputLimit" if self.fifo && v == "perQueue" => (),
+                "RedrivePolicy" | "RedriveAllowPolicy" => (),
                 "Policy"
-                | "RedrivePolicy"
-                | "RedriveAllowPolicy"
                 | "FifoQueue"
                 | "ContentBasedDeduplication"
                 | "SqsManagedSseEnabled"

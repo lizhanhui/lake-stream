@@ -51,7 +51,9 @@ Build dependencies before isolation. This run includes a full cluster shutdown
 past the PS receipt window and a fenced reassignment, not just a frontend restart.
 Concurrent FIFO sends are checked against publication sequence. An outstanding
 receive attempt and its original handles, group blocking and queue-wide send
-deduplication must survive that restart.
+deduplication must survive that restart. The DLQ case reads one previously moved
+message and routes another after restart, then deletes the source before reading
+both payloads from the target.
 
 ~~~sh
 cargo build --locked -p partition-manager
@@ -79,6 +81,10 @@ ACLs. Extended gates require permission on `lake-sdk-` queues and list access.
 # Requires enable_fifo on both brokers. Exercise both JSON and Query/XML.
 "$tmp/json/bin/python" -B tests/sqs/sdk/interop.py fifo --no-retry
 "$tmp/query/bin/python" -B tests/sqs/sdk/interop.py fifo --no-retry
+# Requires enable_dlq and enable_fifo, ListDeadLetterSourceQueues and a queue
+# prefix restricted to lake- or lake-sdk- (also checks a denied target).
+"$tmp/json/bin/python" -B tests/sqs/sdk/interop.py dlq --no-retry
+"$tmp/query/bin/python" -B tests/sqs/sdk/interop.py dlq --no-retry
 # Requires a second account, with its own list permission, via LAKE_SQS_OTHER_ACCESS_KEY_ID,
 # LAKE_SQS_OTHER_SECRET_ACCESS_KEY and optionally LAKE_SQS_OTHER_SESSION_TOKEN.
 "$tmp/json/bin/python" -B tests/sqs/sdk/interop.py isolation

@@ -43,6 +43,14 @@ class RenderTest(unittest.TestCase):
             self.assertEqual(sqs["enable_fifo"], overrides.get("enableFifo", False))
             self.assertEqual(sqs["enable_query"], overrides.get("enableQuery", False))
 
+    def test_dlq_profile_is_independent(self):
+        for overrides in ({}, {"enableDlq": True}, {"enableDlq": True, "enableFifo": True}):
+            docs = yaml.safe_load_all(helm("template", ENABLED | overrides))
+            data = next(d["data"] for d in docs if d["kind"] == "ConfigMap")
+            sqs = tomllib.loads(data["lake-sqs.toml"])["sqs"]
+            self.assertEqual(sqs["enable_dlq"], overrides.get("enableDlq", False))
+            self.assertFalse(sqs["enable_query"])
+
     def test_queue_limits(self):
         limits = {"maxInFlight": 37, "maxLiveBytes": 17_179_869_185}
         docs = yaml.safe_load_all(helm("template", ENABLED | limits))

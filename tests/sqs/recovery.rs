@@ -52,10 +52,47 @@ print(json.dumps([request, messages, ordered[3]['MessageId']]))
             "recover-fifo",
         )
         .await;
+    cluster
+        .python(
+            r#"
+target = b.create_queue(QueueName=name+'-dlq')['QueueUrl']
+arn = a.get_queue_attributes(QueueUrl=target, AttributeNames=['QueueArn'])['Attributes']['QueueArn']
+policy = json.dumps({'deadLetterTargetArn':arn,'maxReceiveCount':1})
+assert a.create_queue(QueueName=name, Attributes={'RedrivePolicy':policy})['QueueUrl'] == url
+for body in ['settled', 'pending']:
+    a.send_message(QueueUrl=url, MessageBody=body)
+    msg, = b.receive_message(QueueUrl=url, VisibilityTimeout=0)['Messages']
+    assert msg['Body'] == body
+    if body == 'settled':
+        assert not a.receive_message(QueueUrl=url).get('Messages')
+"#,
+            "recover-dlq",
+        )
+        .await;
     cluster.stop().await;
     // Expire PS write receipts while every component (including the ENs) is down.
     sleep(Duration::from_secs(61)).await;
     cluster.reopen().await;
+    cluster
+        .python(
+            r#"
+target = a.get_queue_url(QueueName=name+'-dlq')['QueueUrl']
+assert b.list_dead_letter_source_queues(QueueUrl=target)['queueUrls'] == [url]
+assert not a.receive_message(QueueUrl=url).get('Messages')
+a.delete_queue(QueueUrl=url)
+seen = set()
+for _ in range(2):
+    msg, = b.receive_message(QueueUrl=target, AttributeNames=['All'])['Messages']
+    assert msg['Attributes']['ApproximateReceiveCount'] == '2'
+    assert msg['Attributes']['DeadLetterQueueSourceArn'].endswith(':'+name)
+    seen.add(msg['Body'])
+    a.delete_message(QueueUrl=target, ReceiptHandle=msg['ReceiptHandle'])
+assert seen == {'settled','pending'} and not b.receive_message(QueueUrl=target).get('Messages')
+b.delete_queue(QueueUrl=target)
+"#,
+            "recover-dlq",
+        )
+        .await;
     let replay = format!(
         r#"
 request, before, last = json.loads({fifo:?})
