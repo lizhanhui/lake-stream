@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use broker_core::BrokerContext;
 use broker_core::catalog::TopicInfo;
+use broker_core::cluster::KafkaBrokers;
 use kafka_protocol::messages::metadata_response::{
     MetadataResponseBroker, MetadataResponsePartition, MetadataResponseTopic,
 };
@@ -16,52 +17,26 @@ pub async fn handle_metadata(
     api_version: i16,
     req: MetadataRequest,
 ) -> MetadataResponse {
-    // Refresh broker topology on Metadata requests so clients quickly observe cluster changes.
-    let brokers_list = match ctx.registry.refresh_now().await {
-        Ok(b) => b,
-        Err(_) => ctx.registry.live_brokers(),
-    };
-
-    let vip_mode = ctx
-        .config
-        .advertise_vip
-        .as_deref()
-        .filter(|s| !s.is_empty());
-
-    let (brokers, replica_ids, controller_id) = if let Some(vip_host) = vip_mode {
-        let vip_port = ctx
-            .config
-            .advertise_vip_port
-            .unwrap_or(ctx.registry.local().kafka_port);
-        let mut item = MetadataResponseBroker::default()
-            .with_node_id(BrokerId(1))
-            .with_host(StrBytes::from_string(vip_host.to_string()))
-            .with_port(vip_port as i32);
-        if api_version >= 1 && !ctx.registry.local().rack.is_empty() {
-            item = item.with_rack(Some(StrBytes::from_string(
-                ctx.registry.local().rack.clone(),
-            )));
-        }
-        (vec![item], vec![BrokerId(1)], 1)
-    } else {
-        let brokers: Vec<MetadataResponseBroker> = brokers_list
-            .iter()
-            .map(|b| {
-                let mut item = MetadataResponseBroker::default()
-                    .with_node_id(BrokerId(b.broker_id))
-                    .with_host(StrBytes::from_string(b.host.clone()))
-                    .with_port(b.kafka_port as i32);
-                if api_version >= 1 && !b.rack.is_empty() {
-                    item = item.with_rack(Some(StrBytes::from_string(b.rack.clone())));
-                }
-                item
-            })
-            .collect();
-        let replica_ids: Vec<BrokerId> =
-            brokers_list.iter().map(|b| BrokerId(b.broker_id)).collect();
-        let controller_id = ctx.registry.controller_id();
-        (brokers, replica_ids, controller_id)
-    };
+    let live = super::discovery_nodes(ctx).await;
+    let kafka = KafkaBrokers::new(&live);
+    let brokers: Vec<_> = kafka
+        .iter()
+        .map(|b| {
+            let mut item = MetadataResponseBroker::default()
+                .with_node_id(BrokerId(b.broker_id))
+                .with_host(StrBytes::from_string(b.host.clone()))
+                .with_port(b.kafka_port as i32);
+            if api_version >= 1 && !b.rack.is_empty() {
+                item = item.with_rack(Some(StrBytes::from_string(b.rack.clone())));
+            }
+            item
+        })
+        .collect();
+    let replica_ids: Vec<_> = brokers.iter().map(|b| b.node_id).collect();
+    // The registry snapshot is ordered by broker ID. Do not re-read it while building topics.
+    let controller_id = replica_ids.first().copied().unwrap_or(BrokerId(-1));
+    let topic_metadata =
+        |topic: &TopicInfo| build_topic_metadata(ctx, api_version, topic, &kafka, &replica_ids);
 
     let mut response_topics = Vec::new();
     match req.topics {
@@ -69,14 +44,14 @@ pub async fn handle_metadata(
         None => {
             if let Ok(all_topics) = ctx.catalog.list_topics().await {
                 for t in all_topics {
-                    response_topics.push(build_topic_metadata(ctx, api_version, &t, &replica_ids));
+                    response_topics.push(topic_metadata(&t));
                 }
             }
         }
         Some(req_topics) if req_topics.is_empty() && api_version == 0 => {
             if let Ok(all_topics) = ctx.catalog.list_topics().await {
                 for t in all_topics {
-                    response_topics.push(build_topic_metadata(ctx, api_version, &t, &replica_ids));
+                    response_topics.push(topic_metadata(&t));
                 }
             }
         }
@@ -85,12 +60,7 @@ pub async fn handle_metadata(
                 // Lookup by topic_id (v10+) when name is None and topic_id != nil.
                 if rt.name.is_none() && rt.topic_id != Uuid::nil() {
                     match ctx.catalog.get_topic_by_id_fresh(rt.topic_id).await {
-                        Ok(Some(t)) => response_topics.push(build_topic_metadata(
-                            ctx,
-                            api_version,
-                            &t,
-                            &replica_ids,
-                        )),
+                        Ok(Some(t)) => response_topics.push(topic_metadata(&t)),
                         Ok(None) => {
                             let mut entry = MetadataResponseTopic::default()
                                 .with_error_code(error_codes::UNKNOWN_TOPIC_ID);
@@ -133,12 +103,7 @@ pub async fn handle_metadata(
                 };
 
                 match lookup {
-                    Ok(t) => response_topics.push(build_topic_metadata(
-                        ctx,
-                        api_version,
-                        &t,
-                        &replica_ids,
-                    )),
+                    Ok(t) => response_topics.push(topic_metadata(&t)),
                     Err(e) => {
                         let entry = MetadataResponseTopic::default()
                             .with_error_code(error_codes::broker_error_to_kafka_code(&e))
@@ -157,7 +122,7 @@ pub async fn handle_metadata(
         .with_topics(response_topics);
 
     if api_version >= 1 {
-        resp = resp.with_controller_id(BrokerId(controller_id));
+        resp = resp.with_controller_id(controller_id);
     }
     if api_version >= 2 {
         resp = resp.with_cluster_id(Some(StrBytes::from_string(
@@ -177,38 +142,24 @@ fn build_topic_metadata(
     ctx: &BrokerContext,
     api_version: i16,
     topic: &TopicInfo,
+    kafka: &KafkaBrokers<'_>,
     live_replica_ids: &[BrokerId],
 ) -> MetadataResponseTopic {
-    let vip_mode = ctx
-        .config
-        .advertise_vip
-        .as_deref()
-        .is_some_and(|s| !s.is_empty());
-
     let partitions = topic
         .partitions
         .iter()
         .map(|pm| {
-            let leader = if vip_mode {
-                BrokerId(1)
-            } else {
-                BrokerId(
-                    ctx.registry
-                        .owner_for_partition(topic.topic_id, pm.partition)
-                        .broker_id,
-                )
-            };
-            let replicas = if live_replica_ids.is_empty() {
-                vec![leader]
-            } else {
-                live_replica_ids.to_vec()
+            let (leader, error_code) = match kafka.owner_for_partition(topic.topic_id, pm.partition)
+            {
+                Some(owner) => (BrokerId(owner.broker_id), error_codes::NONE),
+                None => (BrokerId(-1), error_codes::LEADER_NOT_AVAILABLE),
             };
             let mut p = MetadataResponsePartition::default()
-                .with_error_code(error_codes::NONE)
+                .with_error_code(error_code)
                 .with_partition_index(pm.partition)
                 .with_leader_id(leader)
-                .with_replica_nodes(replicas.clone())
-                .with_isr_nodes(replicas);
+                .with_replica_nodes(live_replica_ids.to_vec())
+                .with_isr_nodes(live_replica_ids.to_vec());
             if api_version >= 7 {
                 p = p.with_leader_epoch(ctx.log_manager.cached_leader_epoch(pm.stream_id));
             }

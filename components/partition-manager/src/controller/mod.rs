@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::config::FailoverConfig;
-use partition_api::PartitionId;
 use partition_api::control::{
-    Change, Command, PartitionSpec, PsHeartbeat, PsRangeState, TransferKind,
+    Change, Command, PartitionSpec, Pending, PsHeartbeat, PsRangeState, TransferKind,
 };
+use partition_api::{Assignment, PartitionId};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -96,6 +96,25 @@ struct ObservedServer {
     ambiguous_session: bool,
 }
 
+impl ObservedServer {
+    fn load_failure(&self, pending: &Pending) -> Option<&str> {
+        let assignment = &pending.assignment;
+        self.report.ranges.iter().find_map(|range| {
+            (range.partition_id == assignment.range.id.0
+                && range.epoch == assignment.epoch
+                && range.operation == Some(pending.operation)
+                && range.state == PsRangeState::Failed)
+                .then_some(range.error.as_str())
+        })
+    }
+}
+
+struct RejectedTarget {
+    epoch: u64,
+    incarnation: Uuid,
+    session: Uuid,
+}
+
 #[derive(Clone, Debug)]
 struct SourceHints {
     failure_domain: String,
@@ -111,6 +130,8 @@ struct LivenessState {
     source_hints: BTreeMap<u64, SourceHints>,
     /// Monotonic timestamp when the current leader first observed a withdrawn un-excluded transfer.
     withdrawal_observed: BTreeMap<(u64, Uuid), Instant>,
+    /// (Partition, server) rejections survive retargets within the same unclaimed epoch.
+    rejected: BTreeMap<(u64, u64), RejectedTarget>,
     /// Per-partition backoff deadline after a blocked or failed attempt.
     retry_after: BTreeMap<u64, Instant>,
     /// Monotonic start time of in-progress failover attempts for duration telemetry.
@@ -125,6 +146,7 @@ impl Default for LivenessState {
             servers: BTreeMap::new(),
             source_hints: BTreeMap::new(),
             withdrawal_observed: BTreeMap::new(),
+            rejected: BTreeMap::new(),
             retry_after: BTreeMap::new(),
             attempt_started: BTreeMap::new(),
         }
@@ -194,6 +216,7 @@ impl LivenessState {
         self.term_started_at = now;
         self.servers.clear();
         self.withdrawal_observed.clear();
+        self.rejected.clear();
         self.retry_after.clear();
         self.attempt_started.clear();
     }
@@ -219,58 +242,58 @@ impl LivenessState {
         now.saturating_duration_since(self.term_started_at) >= timeout
     }
 
-    fn target_unclaimed_is_dead(
-        &self,
-        server_id: u64,
-        expected_incarnation: Uuid,
+    fn should_retarget_unclaimed(
+        &mut self,
+        catalog: &Catalog,
+        pending: &Pending,
         now: Instant,
         timeout: Duration,
     ) -> bool {
-        if let Some(obs) = self.servers.get(&server_id) {
-            if obs.report.incarnation != expected_incarnation
-                || obs.report.draining
-                || !obs.report.ready
-            {
-                return true;
-            }
-            return now.saturating_duration_since(obs.last_seen) >= timeout;
-        }
-        now.saturating_duration_since(self.term_started_at) >= timeout
-    }
-
-    fn loader_reported_failure(
-        &self,
-        server_id: u64,
-        expected_incarnation: Uuid,
-        expected_session: Uuid,
-        pid: u64,
-        epoch: u64,
-        operation: Uuid,
-    ) -> Option<String> {
-        let obs = self.servers.get(&server_id)?;
-        if obs.report.incarnation != expected_incarnation || obs.report.session != expected_session
+        let target = &pending.assignment;
+        let Some(obs) = self.servers.get(&target.server_id) else {
+            return now.saturating_duration_since(self.term_started_at) >= timeout;
+        };
+        let report = &obs.report;
+        if report.incarnation != target.incarnation
+            || report.draining
+            || !report.ready
+            || now.saturating_duration_since(obs.last_seen) >= timeout
         {
-            return None;
+            return true;
         }
-        obs.report.ranges.iter().find_map(|r| {
-            (r.partition_id == pid
-                && r.epoch == epoch
-                && r.operation == Some(operation)
-                && r.state == PsRangeState::Failed)
-                .then(|| r.error.clone())
-        })
+        // There is no claimed session to compare. Only accept an unambiguous
+        // heartbeat from the registered target for this exact load attempt.
+        if obs.ambiguous_session
+            || !catalog
+                .map
+                .servers
+                .get(&target.server_id)
+                .is_some_and(|reg| {
+                    reg.incarnation == report.incarnation && reg.endpoint == report.endpoint
+                })
+            || obs.load_failure(pending).is_none()
+        {
+            return false;
+        }
+        let rejection = RejectedTarget {
+            epoch: target.epoch,
+            incarnation: report.incarnation,
+            session: report.session,
+        };
+        self.rejected
+            .insert((target.range.id.0, target.server_id), rejection);
+        true
     }
 
     fn select_target(
         &self,
         catalog: &Catalog,
-        source_server_id: u64,
+        source: &Assignment,
         exclude_server_id: u64,
-        exclude_incarnation: Uuid,
         now: Instant,
         timeout: Duration,
     ) -> Option<(u64, Uuid)> {
-        let source_hints = self.source_hints.get(&source_server_id);
+        let source_hints = self.source_hints.get(&source.server_id);
         let source_domain = source_hints
             .map(|h| h.failure_domain.as_str())
             .unwrap_or("");
@@ -287,7 +310,13 @@ impl LivenessState {
         let mut best: Option<((bool, u32, u64), u64, Uuid)> = None;
         for (&sid, obs) in &self.servers {
             if sid == exclude_server_id
-                || obs.report.incarnation == exclude_incarnation
+                || obs.report.incarnation == source.incarnation
+                || self
+                    .rejected
+                    .get(&(source.range.id.0, sid))
+                    .is_some_and(|r| {
+                        r.incarnation == obs.report.incarnation && r.session == obs.report.session
+                    })
                 || obs.ambiguous_session
                 || now.saturating_duration_since(obs.last_seen) >= timeout
                 || !obs.report.ready
@@ -383,6 +412,14 @@ pub(crate) fn plan_reconcile_step(
             .get(pid)
             .is_some_and(|t| t.operation == *op && t.exclusion.is_none())
     });
+    // RetargetPending rotates the operation and writer token, but not the epoch.
+    // Forget old rejections once a target claims or the transfer moves on.
+    s.rejected.retain(|&(pid, _), rejection| {
+        catalog
+            .pending
+            .get(&pid)
+            .is_some_and(|p| p.session.is_none() && p.assignment.epoch == rejection.epoch)
+    });
     let completed: Vec<u64> = s
         .attempt_started
         .keys()
@@ -450,18 +487,11 @@ pub(crate) fn plan_reconcile_step(
             }
             match pending.session {
                 None => {
-                    // Unclaimed target died before claiming -> conditional RetargetPending.
-                    if s.target_unclaimed_is_dead(
-                        pending.assignment.server_id,
-                        pending.assignment.incarnation,
-                        now,
-                        hb_timeout,
-                    ) {
+                    if s.should_retarget_unclaimed(catalog, pending, now, hb_timeout) {
                         if let Some((new_target, new_inc)) = s.select_target(
                             catalog,
-                            transfer.source.server_id,
+                            &transfer.source,
                             pending.assignment.server_id,
-                            transfer.source.incarnation,
                             now,
                             hb_timeout,
                         ) {
@@ -484,14 +514,14 @@ pub(crate) fn plan_reconcile_step(
                 Some(loader_session) => {
                     // Claimed provisional loader died or explicitly reported load failure ->
                     // treat as a potential writer and fence with a strictly higher writer_token.
-                    let failed = s.loader_reported_failure(
-                        pending.assignment.server_id,
-                        pending.assignment.incarnation,
-                        loader_session,
-                        pid,
-                        pending.assignment.epoch,
-                        pending.operation,
-                    );
+                    let failed = s
+                        .servers
+                        .get(&pending.assignment.server_id)
+                        .filter(|obs| {
+                            obs.report.incarnation == pending.assignment.incarnation
+                                && obs.report.session == loader_session
+                        })
+                        .and_then(|obs| obs.load_failure(pending));
                     let dead = failed.is_some()
                         || s.owner_is_dead(
                             pending.assignment.server_id,
@@ -503,9 +533,8 @@ pub(crate) fn plan_reconcile_step(
                     if dead {
                         if let Some((target, inc)) = s.select_target(
                             catalog,
+                            &pending.assignment,
                             pending.assignment.server_id,
-                            pending.assignment.server_id,
-                            pending.assignment.incarnation,
                             now,
                             hb_timeout,
                         ) {
@@ -581,14 +610,9 @@ pub(crate) fn plan_reconcile_step(
             s.retry_after.insert(pid, now + backoff);
             continue;
         }
-        if let Some((target, inc)) = s.select_target(
-            catalog,
-            route.server_id,
-            route.server_id,
-            route.incarnation,
-            now,
-            hb_timeout,
-        ) {
+        if let Some((target, inc)) =
+            s.select_target(catalog, route, route.server_id, now, hb_timeout)
+        {
             metrics.clear_blocked(pid);
             s.attempt_started.entry(pid).or_insert(now);
             return Some(Change::BeginFailover {
@@ -669,239 +693,4 @@ pub(crate) fn spawn_reconciler(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use partition_api::control::{PsRangeStatus, Server};
-    use partition_api::{RangePartition, TableId};
-
-    fn apply_ok(catalog: &mut Catalog, term: u64, change: Change) -> Uuid {
-        let req = Uuid::new_v4();
-        catalog
-            .apply(
-                Command {
-                    term,
-                    request: req,
-                    expected_revision: catalog.map.revision,
-                    change,
-                },
-                term,
-            )
-            .expect("apply change");
-        req
-    }
-
-    fn hb(server: &Server, session: Uuid, domain: &str, sc: u8, ready: bool) -> PsHeartbeat {
-        PsHeartbeat {
-            server_id: server.id,
-            incarnation: server.incarnation,
-            session,
-            endpoint: server.endpoint.clone(),
-            ready,
-            draining: false,
-            failure_domain: domain.into(),
-            storage_class: sc,
-            replication_factor: 2,
-            capacity_ranges: 8,
-            hosted_ranges: 0,
-            supports_managed_failover: true,
-            ranges: vec![],
-        }
-    }
-
-    #[test]
-    fn reconciler_waits_grace_and_grant_expiry_and_prefers_distinct_domain() {
-        let mut catalog = Catalog::default();
-        let s1 = Server {
-            id: 1,
-            incarnation: Uuid::new_v4(),
-            endpoint: "127.0.0.1:7901".into(),
-        };
-        let s2 = Server {
-            id: 2,
-            incarnation: Uuid::new_v4(),
-            endpoint: "127.0.0.1:7902".into(),
-        };
-        let s3 = Server {
-            id: 3,
-            incarnation: Uuid::new_v4(),
-            endpoint: "127.0.0.1:7903".into(),
-        };
-        apply_ok(
-            &mut catalog,
-            1,
-            Change::Bootstrap {
-                table: TableId(1),
-                partitions: vec![PartitionSpec {
-                    range: RangePartition {
-                        id: PartitionId(10),
-                        table: TableId(1),
-                        lower: None,
-                        upper: None,
-                    },
-                    generation: Uuid::new_v4(),
-                    binding: "file:///tmp/ctrl/10".into(),
-                    managed_failover: true,
-                }],
-            },
-        );
-        for s in [&s1, &s2, &s3] {
-            apply_ok(&mut catalog, 1, Change::Register(s.clone()));
-        }
-        let op = apply_ok(
-            &mut catalog,
-            1,
-            Change::Assign {
-                partition: PartitionId(10),
-                expected_epoch: 0,
-                server_id: s1.id,
-                incarnation: s1.incarnation,
-            },
-        );
-        let sess1 = Uuid::new_v4();
-        apply_ok(
-            &mut catalog,
-            1,
-            Change::Claim {
-                partition: PartitionId(10),
-                operation: op,
-                session: sess1,
-                incarnation: s1.incarnation,
-            },
-        );
-        apply_ok(
-            &mut catalog,
-            1,
-            Change::Ready {
-                session: sess1,
-                recovery: None,
-                partition: PartitionId(10),
-                operation: op,
-                epoch: 1,
-                server_id: s1.id,
-                incarnation: s1.incarnation,
-            },
-        );
-
-        let liveness = LivenessTracker::default();
-        let metrics = FailoverMetrics::default();
-        let cfg = FailoverConfig {
-            enabled: true,
-            reconcile_interval_ms: 100,
-            heartbeat_timeout_ms: 1_000,
-            grant_expiry_wait_ms: 5_500,
-            max_concurrent_recoveries: 2,
-            retry_backoff_ms: 500,
-        };
-        let t0 = Instant::now();
-        let sess2 = Uuid::new_v4();
-        let sess3 = Uuid::new_v4();
-        liveness.record_heartbeat(1, hb(&s1, sess1, "az-a", 2, true), t0);
-        liveness.record_heartbeat(1, hb(&s2, sess2, "az-a", 2, true), t0);
-        liveness.record_heartbeat(1, hb(&s3, sess3, "az-b", 2, true), t0);
-
-        // Healthy at t0 + 500ms -> no failover.
-        assert!(
-            plan_reconcile_step(
-                1,
-                &catalog,
-                &liveness,
-                &metrics,
-                &cfg,
-                t0 + Duration::from_millis(500)
-            )
-            .is_none()
-        );
-
-        // Refresh s2 & s3 at t0 + 1200ms while s1 goes silent -> BeginFailover picks s3 (distinct az-b!).
-        let t1 = t0 + Duration::from_millis(1200);
-        liveness.record_heartbeat(1, hb(&s2, sess2, "az-a", 2, true), t1);
-        liveness.record_heartbeat(1, hb(&s3, sess3, "az-b", 2, true), t1);
-        let begin = plan_reconcile_step(1, &catalog, &liveness, &metrics, &cfg, t1)
-            .expect("expected BeginFailover");
-        assert_eq!(
-            begin,
-            Change::BeginFailover {
-                partition: PartitionId(10),
-                expected_epoch: 1,
-                target: s3.id,
-                incarnation: s3.incarnation,
-            }
-        );
-        let move_op = apply_ok(&mut catalog, 1, begin);
-
-        // Before grant_expiry_wait_ms (5.5s), GrantFencing MUST NOT be emitted!
-        assert!(
-            plan_reconcile_step(
-                1,
-                &catalog,
-                &liveness,
-                &metrics,
-                &cfg,
-                t1 + Duration::from_secs(4)
-            )
-            .is_none()
-        );
-
-        // Leadership change to term 2 restarts the grant expiry wait!
-        let t2 = t1 + Duration::from_secs(5);
-        assert!(plan_reconcile_step(2, &catalog, &liveness, &metrics, &cfg, t2).is_none());
-        assert!(
-            plan_reconcile_step(
-                2,
-                &catalog,
-                &liveness,
-                &metrics,
-                &cfg,
-                t2 + Duration::from_secs(4)
-            )
-            .is_none()
-        );
-
-        // After full 5.5s under term 2, GrantFencing fires!
-        let t3 = t2 + Duration::from_millis(5_600);
-        let grant = plan_reconcile_step(2, &catalog, &liveness, &metrics, &cfg, t3)
-            .expect("expected GrantFencing");
-        assert_eq!(
-            grant,
-            Change::GrantFencing {
-                partition: PartitionId(10),
-                operation: move_op,
-                source_epoch: 1,
-            }
-        );
-        apply_ok(&mut catalog, 2, grant);
-
-        // If s3 claims and reports PsRangeState::Failed, reconciler issues a new BeginFailover to s2!
-        apply_ok(
-            &mut catalog,
-            2,
-            Change::Claim {
-                partition: PartitionId(10),
-                operation: move_op,
-                session: sess3,
-                incarnation: s3.incarnation,
-            },
-        );
-        liveness.record_heartbeat(2, hb(&s2, sess2, "az-a", 2, true), t3);
-        let mut s3_failed = hb(&s3, sess3, "az-b", 2, true);
-        s3_failed.ranges.push(PsRangeStatus {
-            partition_id: 10,
-            epoch: 2,
-            operation: Some(move_op),
-            state: PsRangeState::Failed,
-            error: "storage failure".into(),
-        });
-        liveness.record_heartbeat(2, s3_failed, t3);
-        let retry = plan_reconcile_step(2, &catalog, &liveness, &metrics, &cfg, t3)
-            .expect("expected BeginFailover after claimed load failure");
-        assert_eq!(
-            retry,
-            Change::BeginFailover {
-                partition: PartitionId(10),
-                expected_epoch: 2,
-                target: s2.id,
-                incarnation: s2.incarnation,
-            }
-        );
-    }
-}
+mod tests;
