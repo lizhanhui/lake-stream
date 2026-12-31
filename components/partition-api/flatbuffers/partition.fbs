@@ -308,6 +308,16 @@ table U64PairEntry {
     value: uint64;
 }
 
+table TableProfile {
+    storage_class: ubyte;
+    replication_factor: ubyte;
+}
+
+table TableProfileEntry {
+    table_id: uint32;
+    profile: TableProfile;
+}
+
 table TablePartitionsEntry {
     table_id: uint32;
     partitions: [PartitionSpec];
@@ -323,6 +333,7 @@ table PartitionMap {
     tables: [TablePartitionsEntry];
     servers: [ServerInfo];
     routes: [RouteEntry];
+    profiles: [TableProfileEntry];
 }
 
 table PendingEntry {
@@ -374,6 +385,12 @@ table PmView {
 table ChangeBootstrap {
     table_id: uint32;
     partitions: [PartitionSpec];
+}
+
+table ChangeBootstrapManaged {
+    table_id: uint32;
+    partitions: [PartitionSpec];
+    profile: TableProfile;
 }
 
 table ChangeRegister {
@@ -473,6 +490,7 @@ union ChangeSpec {
     ChangeGrantFencing,
     ChangeRetargetPending,
     ChangeRecordWalFence,
+    ChangeBootstrapManaged,
 }
 
 table PmCommand {

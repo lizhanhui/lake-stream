@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use partition_api::control::Change;
+use partition_api::control::{Change, TableProfile};
 use partition_manager::scheduler::{BalancerConfig, RangeBalancer, RangeLoad, ServerLoad};
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
@@ -343,6 +343,10 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         ServerLoad {
             server_id: cluster.ps_servers[0].id,
             incarnation: cluster.ps_servers[0].incarnation,
+            profile: TableProfile {
+                storage_class: 2,
+                replication_factor: 2,
+            },
             failure_domain: "az-1".into(),
             ranges: vec![
                 RangeLoad {
@@ -362,6 +366,10 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         ServerLoad {
             server_id: cluster.ps_servers[1].id,
             incarnation: cluster.ps_servers[1].incarnation,
+            profile: TableProfile {
+                storage_class: 2,
+                replication_factor: 2,
+            },
             failure_domain: "az-2".into(),
             ranges: vec![RangeLoad {
                 partition_id: 2,

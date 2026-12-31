@@ -1,7 +1,7 @@
 # Partition Manager: single-voter development instance, internal network only.
 # Run from the repository root: cargo run --locked -p partition-manager -- conf/partition-manager.toml
 listen = "127.0.0.1:7900"       # broker/PS and administrative control RPCs
-cluster = "pm-dev"              # must match the broker's managers.cluster
+cluster = "lake-stream-cluster" # must match the broker cluster ID
 
 # Metadata backend: "raft" (embedded OpenRaft + RocksDB) or "mysql".
 metadata_backend = "raft"
@@ -49,6 +49,26 @@ raft_addr = "127.0.0.1:7911"    # consensus and leader forwarding
 # grant_expiry_wait_ms = 6000
 # max_concurrent_recoveries = 2
 # retry_backoff_ms = 2000
+
+# Optional PM-managed tables. Use the same layouts on all voters. This is
+# independent of raft_bootstrap: retain the layouts on every restart. Empty by
+# default; these single-host examples reserve metadata, not storage or a PS.
+# For multiple hosts replace file URLs with shared durable object prefixes.
+# [[tables]]
+# id = 1                         # MQTT
+# base_url = "file:///data/lake-stream/managed/mqtt"
+# storage_class = "journal_s3"
+# replication_factor = 3
+# [[tables.ranges]]
+# id = 1                         # unbounded on both sides
+#
+# [[tables]]
+# id = 20                        # SQS
+# base_url = "file:///data/lake-stream/managed/sqs"
+# storage_class = "journal_s3"
+# replication_factor = 3
+# [[tables.ranges]]
+# id = 2                         # range IDs are unique across tables
 
 # Embedded RocksDB (Raft only; ignored in MySQL mode). Omitted keys use SM defaults.
 # PM uses one column family for both the catalog and Raft log, not SM's raft_logs CF.

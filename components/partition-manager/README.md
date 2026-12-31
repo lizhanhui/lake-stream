@@ -83,6 +83,32 @@ MySQL mode does not open RocksDB. PM's single column family uses `write_buffer_s
 for both catalog and log entries; SM's separate `raft_log_write_buffer_size_bytes` does not apply.
 The tuning options do not disable synchronous Raft writes or change the database layout.
 
+## Managed table layouts
+
+Use the same `[[tables]]` on every PM voter or MySQL candidate. The [sample](../../conf/partition-manager.toml)
+shows one full range each for MQTT and SQS. An empty list creates nothing. To split a table,
+set the first range's `upper = { namespace = 1, key = [128] }` and the next range's
+`lower` to the identical key. Ranges are half-open and ordered; omit the outer bounds.
+Use unique positive table IDs, globally unique positive range IDs and distinct durable
+base URLs without credentials. Use shared prefixes across hosts; reserve `file://` for isolated
+single-host testing. Choose `s3` or `journal_s3` WAL storage and a replication factor from 1 to 5.
+SQS requires `journal_s3` with at least three replicas. Keep `failover.enabled = true`
+and `failover.grant_expiry_wait_ms` above the 5,000 ms serving grant. The default 6,000 ms
+allows a 1,000 ms margin for clock drift.
+
+The leader commits each new table once, with fresh generation UUIDs and bindings under
+`<base_url>/<range_id>/<generation>`. Keep these layout declarations even after setting
+`raft_bootstrap = false`. Changing or removing a committed layout blocks reconciliation:
+inspect the leader log or `failover_metrics().layout_error` and restore the committed settings.
+PM never drops, imports or recreates an existing generation on configuration changes.
+
+A fresh, ready, non-draining PS must match the registered endpoint, incarnation and exact
+WAL profile and have free capacity. Otherwise the range stays unassigned; inspect
+`failover_metrics().blocked_partitions`. PM grants no serving route until `Ready`. Before
+`Claim` an unsuccessful assignment can be retargeted. After `Claim` even the first loader
+requires writer fencing on failure. This is PM metadata provisioning only: automatic PS
+enrollment and initial storage creation by the broker are separate migration steps.
+
 ## Control protocol
 
 One length-prefixed FlatBuffers request and response per TCP connection (unsigned 32-bit big-endian
@@ -124,7 +150,7 @@ leader can enumerate pending operations in `View` and complete them without allo
 
 M2.1 bounds commands at 512 KiB and the serialized catalog (including retry receipts) at 2 MiB.
 Both backends rewrite the catalog as a unit. This is for static maps, not high-rate heartbeats.
-There is no receipt GC, online resharding, automatic PS reassignment or backend migration.
+There is no receipt GC, online resharding or backend migration.
 
 ## Controlled handoff
 
