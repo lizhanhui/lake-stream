@@ -1,45 +1,46 @@
 # Broker KV — fixed-range partition client
 
 `BrokerContext::kv` is absent by default. Choose either `[partition]` (distributed) or `[local_kv]`
-(single range). There is no public KV API, automatic takeover or protocol state migration.
+(single range). There is no public KV API or local-data migration.
 See the [partition layer plan](../../docs/plan/partition-layer.md).
 
 ## Distributed mode
 
 Use a dedicated [Partition Manager](../partition-manager/README.md) with either metadata backend.
-Bootstrap the complete table, register each fixed PS identity and assign each range to it. PM's
-`binding` is the dedicated object-store URL, not the path to the binding JSON. Leave the initial
-assignments pending. The broker claims each range with a unique process session, loads it and
-checks the published assignment before serving. `partitions` lists **unclaimed initial** ranges.
-Use `partitions = []` for an idle transfer target. The supervisor picks up incoming moves at runtime
-and always opens existing storage. A restart cannot reuse an old session. Follow the
-[controlled handoff procedure](../partition-manager/README.md#controlled-handoff) for any range
-already claimed, including an interrupted load. Never recreate missing storage to clear a claim.
+Declare shared table layouts on PM. On each embedded host, omit the PS identity and range list.
+The broker binds first and enrolls its advertised host and actual PS port with a fresh incarnation
+and session. Use an address specific to the broker, not a load balancer. The broker cluster ID
+must match the PM cluster. For example:
 
 ```toml
 [partition]
-managers = { cluster = "pm-dev", endpoints = ["127.0.0.1:7900"] }
+managers = { cluster = "lake-stream-cluster", endpoints = ["127.0.0.1:7900"] }
 timeout_ms = 5000
 rpc_key_env = "LAKE_PS_RPC_KEY"
 
 [partition.host]
-server = { id = 1, incarnation = "25e7732c-fabb-4c17-bec7-867aad6a34cf", endpoint = "127.0.0.1:7921" }
-listen = "127.0.0.1:7921"
-partitions = [{ id = 1, mode = "create" }, { id = 3, mode = "create" }]
+listen = "127.0.0.1:7910"
+storage_class = "journal_s3"
 replication_factor = 3
 max_in_flight = 1
-keepalive_ms = 86400000
-concurrency = 8
+keepalive_ms = 5000
+concurrency = 16
 ```
 
-Omit `[partition.host]` on a client-only broker. Supply the same cluster-specific random secret
-(at least 32 bytes) via the named environment variable to every participant. PS frames use
-HMAC-SHA256, not encryption. Keep both PM and PS on a trusted private network. PM control RPCs
-are unauthenticated. Synchronize clocks for request deadlines and expiry. A configured incarnation
-identifies the registered PS; a separate per-process session owns each claimed range. The local
-serving deadline is five seconds from the start of a successful authoritative PM read. Once it
-expires, that range retires and cannot be revived by a late renewal. Move it through PM, not by
-restarting a broker with the same configuration. A deadline is not proof of storage isolation.
+Supply a shared, random cluster-specific secret (at least 32 bytes) via the named environment
+variable. PS frames authenticate but do not encrypt traffic; PM control RPCs are unauthenticated.
+Keep both endpoints on a trusted private network. Synchronize clocks for deadlines and expiry.
+
+Restart with unchanged settings. Prepare one enrollment intent per boot and reuse it across
+retries, including after an uncertain RPC. After directory discovery, the enrollment budget
+is the PM-advertised heartbeat timeout plus 30 seconds. A live predecessor blocks replacement.
+A competing replacement ends this startup attempt; the client never retries against the winner
+as a new predecessor. A registered PS can have no ranges. For configured tables the supervisor
+claims first assignments before exclusive creation and reopens recovered generations only after
+fencing. See [endpoint replacement](../partition-manager/README.md#automatic-enrollment-and-restart).
+If the Ready acknowledgement or grant read is lost, the dynamic loader keeps the writer
+inactive and retries until a fresh directory confirms the exact route and session, PM
+supersedes the assignment, or the broker drains. Never recreate missing storage to clear a writer claim.
 
 A warm request goes directly to the owner, locally or by internal TCP. A stale route triggers one
 map refresh. An ambiguous remote write gets at most one retry with the same operation UUID;

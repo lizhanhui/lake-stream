@@ -238,6 +238,14 @@ table ServerInfo {
     endpoint: string;
 }
 
+table Enrollment {
+    endpoint: string;
+    incarnation: [ubyte]; // 16-byte UUID
+    session: [ubyte]; // 16-byte UUID
+    previous_id: uint64;
+    observed_revision: uint64;
+}
+
 table PartitionSpec {
     range: RangePartition;
     generation: [ubyte]; // 16-byte UUID
@@ -328,10 +336,16 @@ table RouteEntry {
     assignment: Assignment;
 }
 
+table EnrolledEntry {
+    server_id: uint64;
+    session: [ubyte]; // 16-byte UUID
+}
+
 table PartitionMap {
     revision: uint64;
     tables: [TablePartitionsEntry];
     servers: [ServerInfo];
+    enrolled: [EnrolledEntry];
     routes: [RouteEntry];
     profiles: [TableProfileEntry];
 }
@@ -352,12 +366,14 @@ table TransferEntry {
 }
 
 table ReceiptEntry {
+    partition_id: uint64 = null;
     request_id: [ubyte]; // 16-byte UUID
     digest: [ubyte];     // 32-byte SHA-256
     revision: uint64;
 }
 
 table Directory {
+    heartbeat_timeout_ms: uint64;
     term: uint64;
     map: PartitionMap;
     pending: [PendingEntry];
@@ -368,6 +384,7 @@ table Directory {
 }
 
 table CatalogSnapshot {
+    pruned_through: uint64;
     map: PartitionMap;
     pending: [PendingEntry];
     sessions: [SessionEntry];
@@ -395,6 +412,11 @@ table ChangeBootstrapManaged {
 
 table ChangeRegister {
     server: ServerInfo;
+}
+
+table ChangeEnroll {
+    prune: [uint64];
+    boot: Enrollment;
 }
 
 table ChangeAssign {
@@ -479,6 +501,7 @@ table ChangeRecordWalFence {
 union ChangeSpec {
     ChangeBootstrap,
     ChangeRegister,
+    ChangeEnroll,
     ChangeAssign,
     ChangeClaim,
     ChangeBeginMove,
@@ -529,6 +552,13 @@ table ReqPublish {
     command: PmCommand;
 }
 
+table ReqEnroll {
+    cluster: string;
+    term: uint64;
+    expected_revision: uint64;
+    boot: Enrollment;
+}
+
 table ReqView {
 }
 
@@ -577,6 +607,7 @@ table ReqHeartbeat {
 union PmRequestBody {
     ReqDirectory,
     ReqPublish,
+    ReqEnroll,
     ReqView,
     ReqMap,
     ReqExecute,

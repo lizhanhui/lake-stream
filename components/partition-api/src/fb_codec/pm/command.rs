@@ -1,8 +1,9 @@
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use super::fields::{
-    decode_profile, decode_recovery, decode_server, decode_specs, decode_wal_fence, encode_profile,
-    encode_recovery, encode_server, encode_specs, encode_wal_fence,
+    decode_enrollment, decode_profile, decode_recovery, decode_server, decode_specs,
+    decode_wal_fence, encode_enrollment, encode_profile, encode_recovery, encode_server,
+    encode_specs, encode_wal_fence,
 };
 use crate::control::{Change, Command};
 use crate::fb::lake_stream::partition as fb;
@@ -50,6 +51,18 @@ pub(super) fn encode_command<'a>(
                 },
             );
             (fb::ChangeSpec::ChangeRegister, c.as_union_value())
+        }
+        Change::Enroll { boot, prune } => {
+            let prune = fbb.create_vector(prune);
+            let boot = encode_enrollment(fbb, boot);
+            let c = fb::ChangeEnroll::create(
+                fbb,
+                &fb::ChangeEnrollArgs {
+                    boot: Some(boot),
+                    prune: Some(prune),
+                },
+            );
+            (fb::ChangeSpec::ChangeEnroll, c.as_union_value())
         }
         Change::Assign {
             partition,
@@ -304,6 +317,18 @@ pub(super) fn decode_command(cmd: fb::PmCommand<'_>) -> Result<Command> {
                 c.server()
                     .ok_or_else(|| invalid("missing ChangeRegister.server"))?,
             )?)
+        }
+        fb::ChangeSpec::ChangeEnroll => {
+            let c = cmd
+                .change_as_change_enroll()
+                .ok_or_else(|| invalid("missing ChangeEnroll"))?;
+            Change::Enroll {
+                boot: decode_enrollment(c.boot())?,
+                prune: c
+                    .prune()
+                    .map(|ids| ids.iter().collect())
+                    .unwrap_or_default(),
+            }
         }
         fb::ChangeSpec::ChangeAssign => {
             let c = cmd

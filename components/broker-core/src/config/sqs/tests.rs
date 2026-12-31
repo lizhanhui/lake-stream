@@ -40,6 +40,20 @@ fn config(base: &str) -> BrokerConfig {
 }
 
 #[test]
+fn managed_host_needs_neither_server_identity_nor_load_modes() {
+    let managed = HOST
+        .lines()
+        .filter(|line| !line.starts_with("server =") && !line.starts_with("partitions ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cfg = config(&format!("{managed}\n"));
+    cfg.validate_sqs().unwrap();
+    let host = cfg.partition.unwrap().host.unwrap();
+    assert!(host.partitions.is_empty());
+    assert_eq!(host.server.id, 0);
+}
+
+#[test]
 fn optional_sqs_uses_shared_storage_and_dedicated_table() {
     let disabled: BrokerConfig = toml::from_str(HOST).unwrap();
     assert!(disabled.sqs.is_none());

@@ -8,7 +8,7 @@ use super::fields::{
     encode_recovery, encode_server, encode_specs, encode_wal_fence,
 };
 use crate::control::{
-    CatalogSnapshot, ControlView, Directory, Exclusion, PartitionMap, Pending, Transfer,
+    CatalogSnapshot, ControlView, Directory, Exclusion, PartitionMap, Pending, Receipt, Transfer,
     TransferKind,
 };
 use crate::fb::lake_stream::partition as fb;
@@ -238,6 +238,19 @@ pub(super) fn encode_map<'a>(
         .collect();
     let servers = fbb.create_vector(&server_offsets);
 
+    let enrolled_offsets: Vec<_> = map
+        .enrolled
+        .iter()
+        .map(|(&server_id, session)| {
+            let args = fb::EnrolledEntryArgs {
+                server_id,
+                session: Some(encode_uuid(fbb, session)),
+            };
+            fb::EnrolledEntry::create(fbb, &args)
+        })
+        .collect();
+    let enrolled = fbb.create_vector(&enrolled_offsets);
+
     let route_offsets: Vec<_> = map
         .routes
         .iter()
@@ -258,6 +271,7 @@ pub(super) fn encode_map<'a>(
         revision: map.revision,
         tables: Some(tables),
         servers: Some(servers),
+        enrolled: Some(enrolled),
         routes: Some(routes),
         profiles: Some(profiles),
     };
@@ -292,6 +306,19 @@ pub(super) fn decode_map(m: fb::PartitionMap<'_>) -> Result<PartitionMap> {
             servers.insert(server.id, server);
         }
     }
+    let mut enrolled = BTreeMap::new();
+    if let Some(entries) = m.enrolled() {
+        for entry in entries {
+            let id = entry.server_id();
+            let session = decode_uuid(entry.session())?;
+            if id == 0 || !servers.contains_key(&id) || session.is_nil() {
+                return Err(invalid("invalid enrolled server or session"));
+            }
+            if enrolled.insert(id, session).is_some() {
+                return Err(invalid("duplicate enrollment for server"));
+            }
+        }
+    }
     let mut routes = BTreeMap::new();
     if let Some(entries) = m.routes() {
         for entry in entries {
@@ -308,6 +335,7 @@ pub(super) fn decode_map(m: fb::PartitionMap<'_>) -> Result<PartitionMap> {
         tables,
         profiles,
         servers,
+        enrolled,
         routes,
     })
 }
@@ -427,6 +455,7 @@ pub(super) fn encode_directory<'a>(
         fbb,
         &fb::DirectoryArgs {
             term: d.term,
+            heartbeat_timeout_ms: d.heartbeat_timeout_ms,
             map: Some(map),
             pending: Some(pending),
             sessions: Some(sessions),
@@ -445,6 +474,7 @@ pub(super) fn decode_directory(d: fb::Directory<'_>) -> Result<Directory> {
     let recovery_floors = decode_u64_pairs(d.recovery_floors());
     Ok(Directory {
         term: d.term(),
+        heartbeat_timeout_ms: d.heartbeat_timeout_ms(),
         map,
         pending,
         sessions,
@@ -471,15 +501,16 @@ pub(super) fn encode_view<'a>(
         .catalog
         .receipts
         .iter()
-        .map(|(req_id, (digest, rev))| {
+        .map(|(req_id, receipt)| {
             let request_id = encode_uuid(fbb, req_id);
-            let digest = fbb.create_vector(digest);
+            let digest = fbb.create_vector(&receipt.digest);
             fb::ReceiptEntry::create(
                 fbb,
                 &fb::ReceiptEntryArgs {
                     request_id: Some(request_id),
                     digest: Some(digest),
-                    revision: *rev,
+                    revision: receipt.revision,
+                    partition_id: receipt.partition_id,
                 },
             )
         })
@@ -493,6 +524,7 @@ pub(super) fn encode_view<'a>(
             sessions: Some(sessions),
             transfers: Some(transfers),
             receipts: Some(receipts),
+            pruned_through: v.catalog.pruned_through,
             writer_tokens: Some(writer_tokens),
             recovery_floors: Some(recovery_floors),
         },
@@ -528,12 +560,18 @@ pub(super) fn decode_view(v: fb::PmView<'_>) -> Result<ControlView> {
                 .bytes()
                 .try_into()
                 .map_err(|_| invalid("invalid 32-byte receipt digest"))?;
-            receipts.insert(id, (digest, e.revision()));
+            let receipt = Receipt {
+                digest,
+                revision: e.revision(),
+                partition_id: e.partition_id(),
+            };
+            receipts.insert(id, receipt);
         }
     }
     Ok(ControlView {
         term: v.term(),
         catalog: CatalogSnapshot {
+            pruned_through: c.pruned_through(),
             map,
             pending,
             sessions,

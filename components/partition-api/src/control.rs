@@ -11,6 +11,17 @@ use crate::{Assignment, PartitionId, PartitionKey, RangePartition, TableId};
 pub const GRANT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Enrollment {
+    pub endpoint: String,
+    pub incarnation: Uuid,
+    pub session: Uuid,
+    /// Observed owner of the endpoint, or zero for a new endpoint.
+    pub previous_id: u64,
+    /// Frozen first observation, not the revision refreshed on each retry.
+    pub observed_revision: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
     pub id: u64,
     pub incarnation: Uuid,
@@ -58,6 +69,11 @@ pub enum Change {
         enabled: bool,
     },
     Register(Server),
+    Enroll {
+        boot: Enrollment,
+        /// Expired, unused registrations selected by the leader, never the broker.
+        prune: Vec<u64>,
+    },
     Assign {
         partition: PartitionId,
         expected_epoch: u64,
@@ -245,6 +261,8 @@ pub struct PartitionMap {
     /// Only PM-configured tables have profiles; admin bootstraps omit them.
     pub profiles: BTreeMap<u32, TableProfile>,
     pub servers: BTreeMap<u64, Server>,
+    /// Active server IDs bound to boot sessions; manual registrations have no entry.
+    pub enrolled: BTreeMap<u64, Uuid>,
     pub routes: BTreeMap<u64, Assignment>,
 }
 impl PartitionMap {
@@ -270,6 +288,7 @@ impl std::fmt::Display for Command {
 /// A control snapshot for the serving and provisional owners. No PM retry journal.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Directory {
+    pub heartbeat_timeout_ms: u64,
     pub term: u64,
     pub map: PartitionMap,
     pub pending: BTreeMap<u64, Pending>,
@@ -281,9 +300,18 @@ pub struct Directory {
     pub recovery_floors: BTreeMap<u64, u64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub digest: [u8; 32],
+    pub revision: u64,
+    /// Range lifecycle receipts expire when the next operation supersedes this one.
+    pub partition_id: Option<u64>,
+}
+
 /// Wire snapshot of the full PM catalog, including retry receipts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
+    pub pruned_through: u64,
     pub map: PartitionMap,
     pub pending: BTreeMap<u64, Pending>,
     pub sessions: BTreeMap<u64, Uuid>,
@@ -292,7 +320,7 @@ pub struct CatalogSnapshot {
     pub writer_tokens: BTreeMap<u64, u64>,
     #[serde(default)]
     pub recovery_floors: BTreeMap<u64, u64>,
-    pub receipts: BTreeMap<Uuid, ([u8; 32], u64)>,
+    pub receipts: BTreeMap<Uuid, Receipt>,
 }
 
 /// Wire representation of a PM controller view (`term` + `CatalogSnapshot`).
@@ -345,6 +373,12 @@ pub enum PmRequest {
     Publish {
         cluster: String,
         command: Command,
+    },
+    Enroll {
+        cluster: String,
+        term: u64,
+        expected_revision: u64,
+        boot: Enrollment,
     },
     Heartbeat {
         cluster: String,

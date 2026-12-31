@@ -1,4 +1,6 @@
 //! Deterministic metadata transitions. No clocks, network calls or generated IDs here.
+mod enrollment;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use aws_lc_rs::digest;
@@ -20,7 +22,9 @@ pub struct Catalog {
     /// Highest committed WAL offset proven for each partition across recoveries.
     #[serde(default)]
     pub recovery_floors: BTreeMap<u64, u64>,
-    receipts: BTreeMap<Uuid, ([u8; 32], u64)>,
+    // Highest enrollment revision removed from an endpoint that became vacant.
+    pruned_through: u64,
+    receipts: BTreeMap<Uuid, Receipt>,
 }
 
 impl From<Catalog> for CatalogSnapshot {
@@ -33,6 +37,7 @@ impl From<Catalog> for CatalogSnapshot {
             writer_tokens: c.writer_tokens,
             recovery_floors: c.recovery_floors,
             receipts: c.receipts,
+            pruned_through: c.pruned_through,
         }
     }
 }
@@ -47,6 +52,7 @@ impl From<CatalogSnapshot> for Catalog {
             writer_tokens: c.writer_tokens,
             recovery_floors: c.recovery_floors,
             receipts: c.receipts,
+            pruned_through: c.pruned_through,
         }
     }
 }
@@ -67,9 +73,9 @@ impl Catalog {
             .as_ref()
             .try_into()
             .expect("SHA-256 digest is 32 bytes");
-        if let Some((prior, rev)) = self.receipts.get(&cmd.request) {
-            return if prior == &digest {
-                Ok(*rev)
+        if let Some(prior) = self.receipts.get(&cmd.request) {
+            return if prior.digest == digest {
+                Ok(prior.revision)
             } else {
                 Err(RequestMismatch)
             };
@@ -78,10 +84,34 @@ impl Catalog {
             return Err(StaleRevision);
         }
         let mut next = self.clone();
+        // Only a successful operation rotation invalidates old retry receipts.
+        // Old commands still fail revision CAS; writer proofs live in the catalog.
+        let partition_id = match &cmd.change {
+            Change::Assign { partition, .. }
+            | Change::BeginMove { partition, .. }
+            | Change::BeginFailover { partition, .. }
+            | Change::RetargetPending { partition, .. } => {
+                next.receipts
+                    .retain(|_, r| r.partition_id != Some(partition.0));
+                Some(partition.0)
+            }
+            Change::Claim { partition, .. }
+            | Change::GrantFencing { partition, .. }
+            | Change::RecordWalFence { partition, .. }
+            | Change::Release { partition, .. }
+            | Change::ConfirmIsolation { partition, .. }
+            | Change::Ready { partition, .. } => Some(partition.0),
+            _ => None,
+        };
         next.transition(cmd.request, cmd.change)?;
         let revision = self.map.revision.checked_add(1).ok_or(Capacity)?;
         next.map.revision = revision;
-        next.receipts.insert(cmd.request, (digest, revision));
+        let receipt = Receipt {
+            digest,
+            revision,
+            partition_id,
+        };
+        next.receipts.insert(cmd.request, receipt);
         // Static M2.1 maps are deliberately bounded. Never commit an untransferable snapshot.
         if serde_json::to_vec(&next).map_err(|_| Capacity)?.len() > 2 * 1024 * 1024 {
             return Err(Capacity);
@@ -224,10 +254,20 @@ impl Catalog {
                 let spec = self.find_spec_mut(partition).ok_or(UnknownPartition)?;
                 spec.managed_failover = enabled;
             }
+            Change::Enroll { boot, prune } => self.enroll(request, boot, prune)?,
             Change::Register(server) => {
                 if server.id == 0
                     || server.incarnation.is_nil()
                     || server.endpoint.trim().is_empty()
+                {
+                    return Err(InvalidServer);
+                }
+                if self
+                    .map
+                    .enrolled
+                    .keys()
+                    .next_back()
+                    .is_some_and(|&last| server.id <= last)
                 {
                     return Err(InvalidServer);
                 }
@@ -303,7 +343,10 @@ impl Catalog {
                 incarnation,
             } => {
                 let pending = self.pending.get_mut(&partition.0).ok_or(StaleAssignment)?;
-                if session.is_nil()
+                let owner = pending.assignment.server_id;
+                if !self.map.servers.contains_key(&owner)
+                    || self.map.enrolled.get(&owner).is_some_and(|s| *s != session)
+                    || session.is_nil()
                     || pending.operation != operation
                     || pending.assignment.incarnation != incarnation
                 {
@@ -514,7 +557,8 @@ impl Catalog {
             } => {
                 let id = partition.0;
                 let pending = self.pending.get(&id).ok_or(StaleAssignment)?;
-                if pending.operation != operation
+                if !self.map.servers.contains_key(&pending.assignment.server_id)
+                    || pending.operation != operation
                     || pending.session != Some(session)
                     || pending.writer_token == 0
                     || fence.writer_token != pending.writer_token
@@ -549,7 +593,9 @@ impl Catalog {
                 revision,
             } => {
                 let movement = self.transfers.get(&partition.0).ok_or(StaleAssignment)?;
-                if movement.source_session != session {
+                if movement.source_session != session
+                    || !self.map.servers.contains_key(&movement.source.server_id)
+                {
                     return Err(StaleAssignment);
                 }
                 return self.exclude(
@@ -595,7 +641,8 @@ impl Catalog {
                 let id = partition.0;
                 let pending = self.pending.get(&id).ok_or(StaleAssignment)?;
                 let a = &pending.assignment;
-                if pending.session != Some(session)
+                if !self.map.servers.contains_key(&server_id)
+                    || pending.session != Some(session)
                     || pending.operation != operation
                     || a.epoch != epoch
                     || a.server_id != server_id
@@ -608,6 +655,11 @@ impl Catalog {
                 if a.epoch > 1 {
                     let movement = self.transfers.get_mut(&id).ok_or(StaleAssignment)?;
                     let report = recovery.ok_or(InvalidRequest)?;
+                    if self.map.profiles.contains_key(&a.range.table.0)
+                        && movement.wal_fence.is_none()
+                    {
+                        return Err(InvalidRequest);
+                    }
                     if movement.target != *a
                         || movement.operation != operation
                         || report.sealed_epoch <= report.previous_epoch
@@ -659,5 +711,7 @@ impl Catalog {
     }
 }
 
+#[cfg(test)]
+mod enrollment_tests;
 #[cfg(test)]
 mod tests;

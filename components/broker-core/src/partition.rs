@@ -1,13 +1,17 @@
 //! Shared KV routing and embedded partition server lifecycle.
 use std::collections::BTreeMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use broker_kv::control::{Change, Directory, Pending, PsHeartbeat, PsRangeState, PsRangeStatus};
+use broker_kv::control::{
+    Change, Directory, Pending, PsHeartbeat, PsRangeState, PsRangeStatus, Server,
+};
 use broker_kv::rpc::{Auth, MAX_TIMEOUT_MS};
-use broker_kv::{Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid};
+use broker_kv::{Error, Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid};
 use client::ClusterClient;
+use common::config::MAX_REPLICATION_FACTOR;
 use partition_server::{
     GRANT, HostConfig, PartitionServer, PartitionStore, ServerMetricsSnapshot, WalStorageClass,
 };
@@ -31,6 +35,7 @@ pub struct PartitionConfig {
 enum Engine {
     Local(Arc<PartitionStore>),
     Hosted {
+        identity: Server,
         server: Arc<PartitionServer>,
         listener: Mutex<Option<JoinHandle<()>>>,
         stop: watch::Sender<bool>,
@@ -75,6 +80,13 @@ impl PartitionRuntime {
         }
     }
 
+    pub(crate) fn identity(&self) -> Option<&Server> {
+        match self.engine.as_ref()? {
+            Engine::Hosted { identity, .. } => Some(identity),
+            Engine::Local(_) => None,
+        }
+    }
+
     /// Only currently valid serving grants, never pending or expired assignments.
     pub fn hosted_status(&self) -> Vec<(u64, u64)> {
         match &self.engine {
@@ -93,6 +105,7 @@ impl PartitionRuntime {
                 stop,
                 draining,
                 supervisor,
+                ..
             }) => {
                 draining.store(true, Ordering::Release);
                 let _ = stop.send(true);
@@ -137,8 +150,8 @@ impl PartitionRuntime {
         let auth =
             Auth::new(std::env::var(&cfg.rpc_key_env).map_err(|_| invalid("missing PS RPC key"))?)?;
         let pm = &cfg.managers;
-        let directory = pm.directory().await?;
-        let Some(host) = &cfg.host else {
+        let Some(mut host) = cfg.host.clone() else {
+            let directory = pm.directory().await?;
             let kv =
                 PartitionClient::routed(pm.clone(), directory.map, None, auth, cfg.timeout_ms)?;
             return Ok(Some(Self { kv, engine: None }));
@@ -152,10 +165,43 @@ impl PartitionRuntime {
                 .build()
             })?,
         };
-        if directory.map.servers.get(&host.server.id) != Some(&host.server) {
+        let server = Arc::new(PartitionServer::new(host.concurrency)?);
+        let session = Uuid::new_v4();
+        let automatic = host.server == Server::default();
+        let directory = if automatic {
+            if !host.partitions.is_empty() || pm.cluster != cluster {
+                return Err(invalid(
+                    "automatic enrollment requires the broker PM cluster and no static ranges",
+                ));
+            }
+            if host.storage_class == WalStorageClass::Memory
+                || !(1..=MAX_REPLICATION_FACTOR).contains(&usize::from(host.replication_factor))
+            {
+                return Err(invalid(
+                    "managed PS requires a durable WAL and supported replication factor",
+                ));
+            }
+            let port = listener
+                .local_addr()
+                .map_err(|_| invalid("invalid PS listener"))?
+                .port();
+            let address = broker.resolved_advertise_host();
+            let endpoint = match address.parse::<IpAddr>() {
+                Ok(ip) => SocketAddr::new(ip, port).to_string(),
+                Err(_) => format!("{}:{port}", address.to_ascii_lowercase()),
+            };
+            let boot = pm.prepare_enrollment(endpoint, session).await?;
+            let (identity, directory) = pm.enroll(&boot).await?;
+            host.server = identity;
+            directory
+        } else {
+            pm.directory().await?
+        };
+        if directory.map.servers.get(&host.server.id) != Some(&host.server)
+            || directory.map.enrolled.get(&host.server.id).copied() != automatic.then_some(session)
+        {
             return Err(invalid("PS registration mismatch"));
         }
-        let server = Arc::new(PartitionServer::new(host.concurrency)?);
         let host_ready = Arc::new(AtomicBool::new(false));
         let host_draining = Arc::new(AtomicBool::new(false));
         let supervisor = Arc::new(Supervisor {
@@ -165,7 +211,7 @@ impl PartitionRuntime {
             server: server.clone(),
             cluster: cluster.to_owned(),
             client,
-            session: Uuid::new_v4(),
+            session,
             ready: host_ready.clone(),
             draining: host_draining.clone(),
             loading_ranges: StdMutex::new(BTreeMap::new()),
@@ -207,6 +253,7 @@ impl PartitionRuntime {
                     tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat())
                         .await;
                 let engine = Engine::Hosted {
+                    identity: host.server,
                     server,
                     listener: Mutex::new(Some(listener)),
                     stop,
@@ -285,11 +332,12 @@ impl Supervisor {
             })
             .await?;
         let check = |d: &Directory| {
-            d.pending.get(&id).is_some_and(|entry| {
-                entry.session == Some(session)
-                    && entry.operation == p.operation
-                    && entry.assignment == *a
-            })
+            d.map.servers.get(&a.server_id) == Some(&self.config.server)
+                && d.pending.get(&id).is_some_and(|entry| {
+                    entry.session == Some(session)
+                        && entry.operation == p.operation
+                        && entry.assignment == *a
+                })
         };
         let d = self.pm.directory().await?;
         if !check(&d) {
@@ -381,9 +429,9 @@ impl Supervisor {
         let granted = |d: &Directory| {
             d.map.routes.get(&id) == Some(a) && d.sessions.get(&id) == Some(&session)
         };
-        let grant = async {
+        let grant = || async {
             self.pm
-                .reconcile(ready, |d| {
+                .reconcile(ready.clone(), |d| {
                     if granted(d) {
                         Ok(true)
                     } else if check(d) {
@@ -398,9 +446,21 @@ impl Supervisor {
                 return StaleRouteSnafu.fail();
             }
             Ok(start + GRANT)
-        }
-        .await;
-        match grant {
+        };
+        // A committed Ready removes the pending entry. Keep the inactive
+        // writer until a fresh authoritative read proves or rejects this exact grant.
+        let result = loop {
+            match grant().await {
+                Err(Error::Unavailable { .. })
+                    if self.ready.load(Ordering::Acquire)
+                        && !self.draining.load(Ordering::Acquire) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                result => break result,
+            }
+        };
+        match result {
             Ok(until) => self.server.activate(loaded, until).await,
             Err(e) => {
                 loaded.store.close().await?;
@@ -597,7 +657,8 @@ impl Supervisor {
                 if loading.len() >= 2 {
                     break;
                 }
-                if p.assignment.epoch == 1
+                if (p.assignment.epoch == 1
+                    && !d.map.profiles.contains_key(&p.assignment.range.table.0))
                     || !self.mine(p)
                     || p.session.is_some()
                     || self.server.contains(p.assignment.range.id.0)

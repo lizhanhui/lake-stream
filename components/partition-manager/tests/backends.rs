@@ -5,6 +5,8 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Duration, sleep, timeout};
 use uuid::Uuid;
 
+#[path = "backends/enrollment.rs"]
+mod enrollment;
 #[path = "backends/failover.rs"]
 mod failover;
 #[path = "backends/managed.rs"]

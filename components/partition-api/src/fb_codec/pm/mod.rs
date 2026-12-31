@@ -12,6 +12,7 @@ use self::catalog::{
     decode_directory, decode_map, decode_view, encode_directory, encode_map, encode_view,
 };
 use self::command::{decode_command, encode_command};
+use self::fields::{decode_enrollment, encode_enrollment};
 use crate::control::{
     Outcome, PmAnswer, PmControlRequest, PmForward, PmPeer, PmReply, PmRequest, PsHeartbeat,
     PsRangeState, PsRangeStatus, Rejection,
@@ -195,6 +196,21 @@ fn encode_pm_request_body<'a>(
             );
             (fb::PmRequestBody::ReqPublish, r.as_union_value())
         }
+        PmRequest::Enroll {
+            cluster,
+            term,
+            expected_revision,
+            boot,
+        } => {
+            let args = fb::ReqEnrollArgs {
+                cluster: Some(fbb.create_string(cluster)),
+                term: *term,
+                expected_revision: *expected_revision,
+                boot: Some(encode_enrollment(fbb, boot)),
+            };
+            let r = fb::ReqEnroll::create(fbb, &args);
+            (fb::PmRequestBody::ReqEnroll, r.as_union_value())
+        }
         PmRequest::Heartbeat { cluster, report } => {
             let cluster = fbb.create_string(cluster);
             let report = encode_ps_heartbeat(fbb, report);
@@ -234,6 +250,7 @@ fn decode_pm_request_body(
     as_pub: Option<fb::ReqPublish<'_>>,
     as_exec: Option<fb::ReqExecute<'_>>,
     as_hb: Option<fb::ReqHeartbeat<'_>>,
+    as_enroll: Option<fb::ReqEnroll<'_>>,
 ) -> Result<PmRequest> {
     match req_type {
         fb::PmRequestBody::ReqDirectory => {
@@ -257,6 +274,19 @@ fn decode_pm_request_body(
                         .ok_or_else(|| invalid("missing ReqPublish.command"))?,
                 )?,
             })
+        }
+        fb::PmRequestBody::ReqEnroll => {
+            let r = as_enroll.ok_or_else(|| invalid("missing ReqEnroll"))?;
+            let request = PmRequest::Enroll {
+                cluster: r
+                    .cluster()
+                    .ok_or_else(|| invalid("missing ReqEnroll.cluster"))?
+                    .to_owned(),
+                term: r.term(),
+                expected_revision: r.expected_revision(),
+                boot: decode_enrollment(r.boot())?,
+            };
+            Ok(request)
         }
         fb::PmRequestBody::ReqHeartbeat => {
             let r = as_hb.ok_or_else(|| invalid("missing ReqHeartbeat"))?;
@@ -408,6 +438,7 @@ pub fn decode_control_request(buf: &[u8]) -> Result<PmControlRequest> {
         req.request_as_req_publish(),
         req.request_as_req_execute(),
         req.request_as_req_heartbeat(),
+        req.request_as_req_enroll(),
     )?;
     Ok(PmControlRequest {
         deadline_ms: req.has_deadline().then(|| req.deadline_ms()),
@@ -456,6 +487,7 @@ pub fn decode_forward(buf: &[u8]) -> Result<PmForward> {
         fwd.request_as_req_publish(),
         fwd.request_as_req_execute(),
         fwd.request_as_req_heartbeat(),
+        fwd.request_as_req_enroll(),
     )?;
     Ok(PmForward {
         cluster: fwd

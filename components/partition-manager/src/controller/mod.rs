@@ -25,6 +25,7 @@ use self::placement::Placement;
 pub(crate) use self::placement::Target;
 use crate::{Catalog, Local, layout};
 
+mod enrollment;
 mod placement;
 
 const STORAGE_CLASS_MEMORY: u8 = 0;
@@ -141,6 +142,7 @@ struct LivenessState {
     term: u64,
     term_started_at: Instant,
     servers: BTreeMap<u64, ObservedServer>,
+    unseen: BTreeMap<u64, Instant>,
     /// Last known storage/topology profile per server_id (retained across crash for compatibility).
     source_hints: BTreeMap<u64, SourceHints>,
     /// Monotonic timestamp when the current leader first observed a withdrawn un-excluded transfer.
@@ -159,6 +161,7 @@ impl Default for LivenessState {
             term: 0,
             term_started_at: Instant::now(),
             servers: BTreeMap::new(),
+            unseen: BTreeMap::new(),
             source_hints: BTreeMap::new(),
             withdrawal_observed: BTreeMap::new(),
             rejected: BTreeMap::new(),
@@ -230,6 +233,7 @@ impl LivenessState {
         self.term = term;
         self.term_started_at = now;
         self.servers.clear();
+        self.unseen.clear();
         self.withdrawal_observed.clear();
         self.rejected.clear();
         self.retry_after.clear();
@@ -265,6 +269,9 @@ impl LivenessState {
         timeout: Duration,
     ) -> bool {
         let target = &pending.assignment;
+        if !catalog.map.servers.contains_key(&target.server_id) {
+            return true;
+        }
         let Some(obs) = self.servers.get(&target.server_id) else {
             return now.saturating_duration_since(self.term_started_at) >= timeout;
         };
@@ -330,6 +337,10 @@ pub(crate) fn plan_reconcile_step(
         s.reset_for_term(term, now);
     }
 
+    s.servers
+        .retain(|id, _| catalog.map.servers.contains_key(id));
+    s.source_hints
+        .retain(|id, _| catalog.map.servers.contains_key(id));
     let placement = Placement::new(catalog, now, hb_timeout);
 
     // Track completed recoveries for duration metrics and prune stale withdrawal timers.
@@ -429,7 +440,9 @@ pub(crate) fn plan_reconcile_step(
         {
             continue;
         }
-        if transfer.is_none() && pending.session.is_some() && unfinished_transfers.len() >= max_conc
+        if !unfinished_transfers.contains(&pid)
+            && pending.session.is_some()
+            && unfinished_transfers.len() >= max_conc
         {
             continue;
         }
@@ -472,7 +485,11 @@ pub(crate) fn plan_reconcile_step(
                             && obs.report.session == loader_session
                     })
                     .and_then(|obs| obs.load_failure(pending));
-                let dead = failed.is_some()
+                let dead = !catalog
+                    .map
+                    .servers
+                    .contains_key(&pending.assignment.server_id)
+                    || failed.is_some()
                     || s.owner_is_dead(
                         pending.assignment.server_id,
                         pending.assignment.incarnation,
@@ -633,7 +650,7 @@ pub(crate) fn spawn_reconciler(
                 continue;
             };
             let now = Instant::now();
-            liveness.sync_term(view.term, now);
+            liveness.observe_registrations(view.term, &view.catalog.map, now);
             let bootstrap = match layout::reconcile(&tables, &view.catalog.map) {
                 Ok(change) => change,
                 Err(error) => {
