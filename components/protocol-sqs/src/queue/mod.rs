@@ -79,7 +79,7 @@ pub(crate) struct Queue {
     stream: u64,
     dir: Group,
     group: Group,
-    name: String,
+    pub(crate) name: String,
     pub(crate) generation: u64,
     marker: [u8; 32],
 }

@@ -24,7 +24,7 @@ use tokio::sync::Semaphore;
 use tracing::dispatcher::{self, Dispatch};
 use url::form_urlencoded;
 
-use crate::{Error, Result, SqsConfig};
+use crate::{Error, PolicyProvider, PolicyRequest, Result, SqsConfig};
 
 #[cfg(test)]
 mod tests;
@@ -73,18 +73,34 @@ impl Identity {
         (self.not_before_ms..self.expires_at_ms).contains(&now_ms)
     }
 
-    pub(crate) fn allows(&self, action: &str, queue: Option<&str>) -> bool {
+    pub(crate) fn allows(
+        &self,
+        provider: &dyn PolicyProvider,
+        region: &str,
+        action: &str,
+        queue: Option<&str>,
+    ) -> bool {
         let grant = match action {
             "SendMessageBatch" => "SendMessage",
             "ChangeMessageVisibilityBatch" => "ChangeMessageVisibility",
             "DeleteMessageBatch" => "DeleteMessage",
             _ => action,
         };
-        self.actions.contains(grant)
-            && match queue {
-                Some(name) => name.starts_with(&self.queue_prefix),
-                None => grant == "ListQueues",
-            }
+        let in_scope = match queue {
+            Some(name) => name.starts_with(&self.queue_prefix),
+            None => grant == "ListQueues",
+        };
+        if !in_scope || !self.actions.contains(grant) {
+            return false;
+        }
+        let request = PolicyRequest {
+            account: &self.account,
+            principal: &self.principal,
+            region,
+            action: grant,
+            queue,
+        };
+        provider.allows(&request)
     }
 }
 

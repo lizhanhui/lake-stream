@@ -435,7 +435,7 @@ async fn run_sdk(script: &str, gate: &str) {
     use tokio::sync::Semaphore;
     use tokio_util::sync::CancellationToken;
 
-    use crate::{SqsConfig, SqsContext, SqsServer, auth::Auth, server::Metrics};
+    use crate::{AllowAllProvider, SqsConfig, SqsContext, SqsServer, auth::Auth, server::Metrics};
 
     let (store, _, ps) = open().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -466,6 +466,7 @@ async fn run_sdk(script: &str, gate: &str) {
     let context = SqsContext {
         config,
         auth,
+        provider: Arc::new(AllowAllProvider),
         store,
         metrics: Metrics::default(),
         health: watch::channel(false).0,
