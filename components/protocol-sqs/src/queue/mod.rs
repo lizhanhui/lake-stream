@@ -81,6 +81,12 @@ pub(crate) struct Queue {
     marker: [u8; 32],
 }
 
+impl Queue {
+    pub(crate) fn fifo(&self) -> bool {
+        self.name.ends_with(".fifo")
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Guard {
     id: Uuid,
@@ -176,6 +182,7 @@ impl Store {
         if v.value.id != q.id
             || v.value.stream != q.stream
             || v.value.marker != q.marker
+            || v.value.spec.fifo != q.fifo()
             || !v.value.open
         {
             return Err(Error::ServiceUnavailable);

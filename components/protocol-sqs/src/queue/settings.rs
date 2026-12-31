@@ -9,6 +9,8 @@ pub(crate) type Strings = BTreeMap<String, String>;
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Spec {
+    pub fifo: bool,
+    pub content_dedup: bool,
     pub visibility: u64,
     pub wait: u64,
     pub delay: u64,
@@ -19,6 +21,8 @@ pub(crate) struct Spec {
 impl Default for Spec {
     fn default() -> Self {
         Self {
+            fifo: false,
+            content_dedup: false,
             visibility: 30,
             wait: 0,
             delay: 0,
@@ -44,6 +48,11 @@ impl Spec {
                 "MessageRetentionPeriod" => self.retention = number(60, 1209600)?,
                 "MaximumMessageSize" => self.maximum = number(1024, 1048576)? as usize,
                 "SqsManagedSseEnabled" if v == "false" => (),
+                "ContentBasedDeduplication" if self.fifo => {
+                    self.content_dedup = v.parse().map_err(|_| Error::InvalidAttributeValue)?;
+                }
+                "DeduplicationScope" if self.fifo && v == "queue" => (),
+                "FifoThroughputLimit" if self.fifo && v == "perQueue" => (),
                 "Policy"
                 | "RedrivePolicy"
                 | "RedriveAllowPolicy"

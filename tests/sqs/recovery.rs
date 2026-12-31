@@ -31,10 +31,49 @@ assert url in a.list_queues(QueueNamePrefix=name)['QueueUrls']
             "recovery",
         )
         .await;
+    let fifo = cluster
+        .python(
+            r#"
+url = a.create_queue(QueueName=name+'.fifo', Attributes={'FifoQueue':'true'})['QueueUrl']
+def publish(i):
+    return (a if i%2 else b).send_message(QueueUrl=url, MessageBody=str(i),
+        MessageGroupId='one', MessageDeduplicationId=str(i))
+with ThreadPoolExecutor(3) as pool:
+    sent = list(pool.map(publish, range(4)))
+ordered = sorted(sent, key=lambda item:int(item['SequenceNumber']))
+assert len({item['SequenceNumber'] for item in ordered}) == 4
+request = dict(QueueUrl=url, ReceiveRequestAttemptId='before-restart', MaxNumberOfMessages=3,
+               AttributeNames=['All'], VisibilityTimeout=240)
+messages = a.receive_message(**request)['Messages']
+assert [m['MessageId'] for m in messages] == [m['MessageId'] for m in ordered[:3]]
+assert b.receive_message(**request)['Messages'] == messages
+print(json.dumps([request, messages, ordered[3]['MessageId']]))
+"#,
+            "recover-fifo",
+        )
+        .await;
     cluster.stop().await;
     // Expire PS write receipts while every component (including the ENs) is down.
     sleep(Duration::from_secs(61)).await;
     cluster.reopen().await;
+    let replay = format!(
+        r#"
+request, before, last = json.loads({fifo:?})
+url = request['QueueUrl']
+assert b.receive_message(**request)['Messages'] == before
+assert not a.receive_message(QueueUrl=url).get('Messages')
+for m in reversed(before):
+    a.delete_message(QueueUrl=url, ReceiptHandle=m['ReceiptHandle'])
+    duplicate = b.send_message(QueueUrl=url, MessageBody=m['Body'], MessageGroupId='two',
+                               MessageDeduplicationId=m['Body'])
+    assert duplicate['MessageId'] == m['MessageId']
+    assert duplicate['SequenceNumber'] == m['Attributes']['SequenceNumber']
+remaining, = b.receive_message(QueueUrl=url, MaxNumberOfMessages=10)['Messages']
+assert remaining['MessageId'] == last
+a.delete_queue(QueueUrl=url)
+"#
+    );
+    cluster.python(&replay, "recover-fifo").await;
     let script = format!(
         r#"
 ids, expired, token, other = json.loads({ledger:?})

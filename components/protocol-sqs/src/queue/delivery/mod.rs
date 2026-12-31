@@ -1,3 +1,7 @@
+mod claim;
+mod fifo;
+mod replay;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -7,13 +11,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use self::replay::Replay;
 use super::{
     Guard, Header, Queue, Store,
     keys::row,
     payload::Pointer,
     store::{Version, check, delete, put, retry},
 };
-use crate::{Error, Result, attributes, server};
+use crate::{Error, Result, attributes};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
 enum State {
@@ -25,6 +30,7 @@ enum State {
 #[derive(Serialize, Deserialize)]
 struct Message {
     id: Uuid,
+    fifo: Option<Fifo>,
     pointer: Pointer,
     sender: String,
     tenant: String,
@@ -35,6 +41,13 @@ struct Message {
     first: u64,
     start: u64,
     nonce: Uuid,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Fifo {
+    sequence: u128,
+    dedup: String,
+    lease_version: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -69,6 +82,7 @@ fn message(q: &Queue, g: u64, id: Uuid) -> Key {
 }
 fn position(g: u64, m: &Message) -> Vec<u8> {
     match m.state {
+        State::Ready(_) if m.fifo.is_some() && m.count == 0 => index(g, b'U', m.sent, m.id),
         State::Ready(order) => [
             by_tenant(g, b'R', &m.tenant).as_slice(),
             &order.to_be_bytes(),
@@ -105,19 +119,27 @@ struct Decision<'a> {
     h: Version<Header>,
     ops: Vec<Mutation>,
     deltas: BTreeMap<String, (i64, i64, bool)>,
+    members: fifo::Changes,
 }
 impl Decision<'_> {
     fn count(&mut self, m: &Message, d: i64) -> Result<()> {
-        let delta = self.deltas.entry(m.tenant.clone()).or_default();
+        let delta = m
+            .fifo
+            .is_none()
+            .then(|| self.deltas.entry(m.tenant.clone()).or_default());
         let count = match m.state {
             State::Ready(_) => {
-                delta.0 += d;
-                delta.2 |= d < 0;
+                if let Some(delta) = delta {
+                    delta.0 += d;
+                    delta.2 |= d < 0;
+                }
                 &mut self.h.value.ready
             }
             State::Delayed(_) => &mut self.h.value.delayed,
             State::Leased(_) => {
-                delta.1 += d;
+                if let Some(delta) = delta {
+                    delta.1 += d;
+                }
                 &mut self.h.value.leased
             }
         };
@@ -133,12 +155,16 @@ impl Decision<'_> {
     }
     fn insert(&mut self, m: &Message, rev: Option<u64>) -> Result<()> {
         self.count(m, 1)?;
+        if let Some(fifo) = &m.fifo {
+            self.member(m, fifo.sequence, rev)?;
+        }
         self.ops.push(put(message(self.q, self.g, m.id), m, rev)?);
         self.ops
             .push(put(self.q.group.key(position(self.g, m)), &m.count, None)?);
         Ok(())
     }
     async fn finish(mut self, s: &Store) -> Result<()> {
+        self.schedule_heads(s).await?;
         let group = &self.q.group;
         for (tenant, (ready, leased, served)) in self.deltas {
             if (ready, leased) == (0, 0) && !served {
@@ -196,10 +222,11 @@ impl Store {
             h,
             ops: vec![check(q.group.key(b"Q"), guard.rev)],
             deltas: BTreeMap::new(),
+            members: BTreeMap::new(),
         })
     }
     pub(crate) async fn send(&self, q: &Queue, input: &Value, sender: &str) -> Result<Value> {
-        let size = attributes::validate(input)?;
+        let size = attributes::validate(input, q.fifo())?;
         let delay = input
             .get("DelaySeconds")
             .map(|n| {
@@ -216,6 +243,19 @@ impl Store {
         if g != q.generation {
             return Err(Error::ServiceUnavailable);
         }
+        let dedup = if q.fifo() {
+            let key = replay::dedup_id(input, initial.spec.content_dedup)?;
+            if let Some(hit) = self
+                .get::<Replay<Value>>(replay::key(q, b'd', &key))
+                .await?
+                && hit.value.expires > self.now()?
+            {
+                return Ok(hit.value.result);
+            }
+            Some(key)
+        } else {
+            None
+        };
         let size = size as u64;
         // Decline a full queue before appending, then enforce again in the
         // publication CAS. Storage shares follow the directory quota slots.
@@ -238,6 +278,8 @@ impl Store {
                 self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
             })?;
         self.stats.appends.fetch_add(1, Ordering::Relaxed);
+        let mut response = attributes::sent(input);
+        response["MessageId"] = json!(id);
         retry(|| async {
             let guard = self.guard(q).await?;
             if guard.value.generation != g || started.elapsed() >= Duration::from_secs(30) {
@@ -247,21 +289,49 @@ impl Store {
                 return Err(Error::InvalidParameterValue);
             }
             let mut d = self.decision(q, &guard).await?;
+            let mut out = response.clone();
+            let sent = self.now()?;
+            let fifo = if let Some(dedup) = &dedup {
+                if input.get("MessageDeduplicationId").is_none() && !guard.value.spec.content_dedup
+                {
+                    return Err(Error::MissingParameter);
+                }
+                let key = replay::key(q, b'd', dedup);
+                let old = self.get::<Replay<Value>>(key.clone()).await?;
+                if let Some(hit) = &old
+                    && hit.value.expires > sent
+                {
+                    return Ok(hit.value.result.clone());
+                }
+                let sequence_key = q.group.key(b"S");
+                let last = self.required::<u128>(sequence_key.clone()).await?;
+                let sequence = last.value.checked_add(1).ok_or(Error::OverLimit)?;
+                d.ops.push(put(sequence_key, &sequence, Some(last.rev))?);
+                out["SequenceNumber"] = json!(sequence.to_string());
+                d.remember(key, old, out.clone(), sent)?;
+                Some(Fifo {
+                    sequence,
+                    dedup: dedup.clone(),
+                    lease_version: 0,
+                })
+            } else {
+                None
+            };
             d.h.value.live_bytes =
                 d.h.value
                     .live_bytes
                     .checked_add(size)
                     .filter(|bytes| *bytes <= self.max_live_bytes)
                     .ok_or(Error::OverLimit)?;
-            let sent = self.now()?;
             let delay = delay.unwrap_or(guard.value.spec.delay);
-            let state = if delay == 0 {
+            let state = if delay == 0 || q.fifo() {
                 State::Ready(d.h.value.next())
             } else {
                 State::Delayed(sent + delay * 1000)
             };
             let m = Message {
                 id,
+                fifo,
                 pointer: pointer.clone(),
                 sender: sender.into(),
                 tenant: input["MessageGroupId"].as_str().unwrap_or_default().into(),
@@ -276,16 +346,14 @@ impl Store {
             d.insert(&m, None)?;
             d.ops
                 .push(put(q.group.key(index(g, b'T', sent, id)), &id, None)?);
-            d.finish(self).await
+            d.finish(self).await?;
+            self.stats.published.fetch_add(1, Ordering::Relaxed);
+            Ok(out)
         })
-        .await?;
-        self.stats.published.fetch_add(1, Ordering::Relaxed);
-        let mut out = attributes::sent(input);
-        out["MessageId"] = json!(id);
-        Ok(out)
+        .await
     }
 
-    async fn candidates(&self, q: &Queue, g: u64, max: usize) -> Result<Vec<(Key, u64)>> {
+    async fn candidates(&self, q: &Queue, g: u64, max: usize) -> Result<Vec<(Key, u64, Uuid)>> {
         let mut buckets = Vec::new();
         for (_, v) in self.rows(&q.group, &row(g, b'P'), None, max).await? {
             let tenant = Version::<String>::decode(&v)?.value;
@@ -301,7 +369,8 @@ impl Store {
             let before = out.len();
             for bucket in &mut buckets {
                 if let Some((k, v)) = bucket.next() {
-                    out.push((k, v.revision))
+                    let id = item_id(&k.row)?;
+                    out.push((k, v.revision, id))
                 }
                 if out.len() == max {
                     return Ok(out);
@@ -313,111 +382,11 @@ impl Store {
         }
     }
 
-    pub(crate) async fn claim(
-        &self,
-        q: &Queue,
-        input: &Value,
-        max: usize,
-        visibility: Option<u64>,
-    ) -> Result<Vec<Value>> {
-        retry(|| async {
-            self.drain(q, 32).await?;
-            let guard = self.guard(q).await?;
-            if guard.value.generation != q.generation {
-                return Ok(Vec::new());
-            }
-            let visibility = visibility.unwrap_or(guard.value.spec.visibility);
-            let mut d = self.decision(q, &guard).await?;
-            let max = max.min(self.max_in_flight.saturating_sub(d.h.value.leased as usize));
-            if max == 0 {
-                return Err(Error::OverLimit);
-            }
-            let mut selected = Vec::new();
-            let mut budget = 0;
-            for (k, rev) in self.candidates(q, d.g, max).await? {
-                let id = item_id(&k.row)?;
-                let record = self.required::<Message>(message(q, d.g, id)).await?;
-                let m = record.value;
-                if record.rev != rev
-                    || m.id != id
-                    || position(d.g, &m) != k.row
-                    || m.sent <= guard.value.cutoff(self.now()?)
-                {
-                    return Err(Error::Conflict);
-                }
-                let bytes = budget + m.pointer.length * 8 + 65536;
-                if !selected.is_empty() && bytes > 24 * 1024 * 1024 {
-                    break;
-                }
-                server::reserve_response(bytes)?;
-                budget = bytes;
-                let data = self
-                    .log
-                    .read(q.stream, q.id, d.g, id, &m.pointer)
-                    .await
-                    .inspect_err(|_| {
-                        self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
-                    })?;
-                selected.push((m, rev, data));
-            }
-            if selected.is_empty() {
-                return Ok(Vec::new());
-            }
-            let mut out = Vec::new();
-            let now = self.now()?;
-            let deadline = now + visibility * 1000;
-            for (mut m, rev, data) in selected {
-                if m.sent <= guard.value.cutoff(now) {
-                    return Err(Error::Conflict);
-                }
-                d.remove(&m, rev)?;
-                m.nonce = Uuid::new_v4();
-                m.count += 1;
-                m.start = now;
-                if m.count == 1 {
-                    m.first = now
-                }
-                m.state = if visibility == 0 {
-                    State::Ready(d.h.value.next())
-                } else {
-                    State::Leased(deadline)
-                };
-                d.insert(&m, Some(rev))?;
-                let receipt = Receipt {
-                    generation: d.g,
-                    id: m.id,
-                    count: m.count,
-                    nonce: m.nonce,
-                };
-                let handle = self
-                    .tokens
-                    .receipt
-                    .issue(&q.group.partition.key, &receipt)?;
-                let system = BTreeMap::from([
-                    ("SenderId".into(), m.sender),
-                    ("SentTimestamp".into(), m.sent.to_string()),
-                    ("ApproximateReceiveCount".into(), m.count.to_string()),
-                    (
-                        "ApproximateFirstReceiveTimestamp".into(),
-                        m.first.to_string(),
-                    ),
-                ]);
-                let mut item = attributes::received(input, &data, system);
-                item["MessageId"] = json!(m.id);
-                item["ReceiptHandle"] = json!(handle);
-                out.push(item);
-            }
-            d.finish(self).await?;
-            if visibility > 0 && self.now()? >= deadline {
-                return Err(Error::ServiceUnavailable);
-            }
-            Ok(out)
-        })
-        .await
-    }
-
     async fn erase(&self, d: &mut Decision<'_>, m: &Message, rev: u64) -> Result<()> {
         d.remove(m, rev)?;
+        if let Some(fifo) = &m.fifo {
+            d.forget_member(m, fifo.sequence, rev);
+        }
         d.h.value.live_bytes =
             d.h.value
                 .live_bytes
@@ -471,8 +440,20 @@ impl Store {
                 if seconds > 43200 || now + seconds * 1000 > m.start + 43_200_000 {
                     return Err(Error::InvalidParameterValue);
                 }
+                if let Some(fifo) = &mut m.fifo {
+                    fifo.lease_version += 1;
+                }
                 if now + seconds * 1000 == until {
-                    return Ok(());
+                    let Some(fifo) = &m.fifo else {
+                        return Ok(());
+                    };
+                    // Even a same-deadline visibility change invalidates the
+                    // attempt. Rewrite all revision-coupled rows in place.
+                    d.member(m, fifo.sequence, Some(v.rev))?;
+                    d.ops.push(put(message(q, d.g, m.id), m, Some(v.rev))?);
+                    d.ops
+                        .push(put(q.group.key(position(d.g, m)), &m.count, Some(v.rev))?);
+                    return d.finish(self).await;
                 }
                 d.remove(m, v.rev)?;
                 m.state = if seconds == 0 {

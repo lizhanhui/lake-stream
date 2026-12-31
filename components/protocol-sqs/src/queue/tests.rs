@@ -1,3 +1,5 @@
+mod fifo;
+
 use std::future;
 use std::sync::{
     Mutex,
@@ -396,6 +398,12 @@ async fn sdk_standard_against_http_adapter() {
 }
 
 #[tokio::test]
+#[ignore = "requires Boto3 JSON or legacy Query"]
+async fn sdk_fifo_against_http_adapter() {
+    run_sdk("interop.py", "fifo").await;
+}
+
+#[tokio::test]
 #[ignore = "requires Boto3 and a second account"]
 async fn sdk_account_isolation_and_disconnect() {
     run_sdk("interop.py", "isolation").await;
@@ -431,7 +439,7 @@ async fn run_sdk(script: &str, gate: &str) {
     let other_access = Uuid::new_v4().simple().to_string();
     let other_secret = Uuid::new_v4().simple().to_string();
     let fixture = json!({
-        "listen":addr,"origin":origin,"region":"us-east-1","development_http":true,"enable_query":true,
+        "listen":addr,"origin":origin,"region":"us-east-1","development_http":true,"enable_query":true,"enable_fifo":gate == "fifo",
         "acknowledge_no_sse":true,"receipt_key_env":"RECEIPT","pagination_key_env":"PAGE",
         "identities":[{"account":ACCOUNT,"principal":"sdk","access_key_env":"KEY","secret_key_env":"SECRET","queue_prefix":"lake-",
             "actions":["CreateQueue","GetQueueUrl","DeleteQueue","ListQueues","TagQueue","UntagQueue","ListQueueTags","GetQueueAttributes","SetQueueAttributes","PurgeQueue","SendMessage","ReceiveMessage","ChangeMessageVisibility","DeleteMessage"]},
