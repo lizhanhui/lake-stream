@@ -1,38 +1,34 @@
-# Example configuration for lake-broker (Kafka, MQTT and optional SQS).
-# MQTT and SQS share a KV runtime but not tables. See the examples below.
+# Example configuration for lake-broker (mandatory embedded Partition Server +
+# optional Kafka, MQTT, and SQS listeners; zero client listeners is valid).
 #
-# Client compatibility notes:
-# - Idempotent producers (`InitProducerId` v0..v5, `enable.idempotence=true`) work
-#   out-of-the-box with default Kafka 3.0+/4.x Java SDKs (multi-partition transactions
-#   with non-null `transactional.id` remain unsupported).
-# - Retention is governed cluster-wide by StreamManager `metadata_retention_secs`
-#   and S3 bucket lifecycle policies (per-topic `retention.ms` overrides are rejected).
+# Layout:
+#   1. Common / Core (mandatory)
+#   2. Embedded Partition Server & Routed KV (mandatory)
+#   3. Kafka (optional; kafka_port = 0 disables)
+#   4. MQTT (optional; mqtt_port = 0 disables)
+#   5. SQS HTTPS (opt-in; uncomment [sqs] to enable)
 
-# Positive integer Kafka broker ID (0 = auto-allocate unique ID on startup).
+# ==============================================================================
+# 1. Common / Core (Mandatory)
+# ==============================================================================
+
+# Positive integer broker ID (0 = auto-allocate unique ID on startup).
 broker_id = 0
 
-# Logical Kafka cluster ID advertised in MetadataResponse.
+# Logical cluster ID shared across brokers and Partition Manager voters.
 cluster_id = "lake-stream-cluster"
 
-# Local bind IP and protocol TCP listener ports (0 disables a listener).
+# Local bind IP and internal BrokerMesh TCP port (0 = ephemeral OS-assigned port).
 bind_ip = "0.0.0.0"
-kafka_port = 9092
-mqtt_port = 1883
 mesh_port = 9093
 
-# Optional advertised host/port for clients (and internal pod-to-pod forwarding in VIP mode).
+# Reachable host/IP advertised for peer forwarding and PM enrollment (never a shared VIP).
 # advertise_host = "127.0.0.1"
-# advertise_kafka_port = 9092
-#
-# Optional shared VIP / Service / NLB DNS advertised to Kafka clients when running as a
-# stateless Kubernetes Deployment. Non-owner pods forward consumer group RPCs internally.
-# advertise_vip = "kafka.example.com"
-# advertise_vip_port = 9092
 
 # Optional rack / availability zone label.
 rack = ""
 
-# HTTP health & Prometheus metrics port (/healthz, /readyz, /metrics; 0 disables).
+# HTTP health & Prometheus metrics port (/healthz, /readyz, /readyz/sqs, /metrics; 0 disables).
 health_port = 9812
 
 # LakeStream StreamManager endpoints (round-robin failover).
@@ -50,7 +46,56 @@ mysql_max_connections = 32
 heartbeat_interval_ms = 3000
 broker_ttl_ms = 10000
 
-# Default topic settings.
+# Unified AuthN / Audit policy (clients sending credentials are rejected until a user authenticator is installed).
+allow_anonymous = true
+audit_log_enabled = true
+
+# ==============================================================================
+# 2. Embedded Partition Server & Routed KV (Mandatory)
+# ==============================================================================
+# Every broker runs an embedded Partition Server (PS) and routed KV client,
+# independent of enabled Kafka/MQTT/SQS listeners. Having a PS does not imply
+# owning a range; declare needed MQTT/SQS [[tables]] in partition-manager.toml
+# (or leave tables empty for Kafka-only clusters).
+#
+# Uses dotted `partition.*` keys so top-level protocol settings below remain in
+# the root table (do not add a separate `[partition]` header alongside them).
+# Set the named environment variable to the shared PS RPC key (>= 32 bytes).
+partition.manager_addrs = ["127.0.0.1:7900"]
+partition.port = 7921
+partition.rpc_key_env = "LAKE_PS_RPC_KEY"
+partition.timeout_ms = 5000
+
+# Optional PS WAL & runtime tuning (defaults shown):
+# partition.storage_class = "journal_s3"    # "journal_s3" (default, required for SQS) or "s3"
+# partition.replication_factor = 3          # 1..=5 (SQS requires >= 3)
+# partition.max_in_flight = 1               # 1..=5 concurrent WAL appends per range
+# partition.keepalive_ms = 5000             # WAL producer keepalive interval (ms)
+# partition.concurrency = 64                # 1..=4096 concurrent RPC dispatch slots
+# partition.l0_flush_interval_secs = 300    # 0 disables periodic dirty L0 flushes
+# partition.failure_domain = ""             # AZ / rack label for PM placement spread
+# partition.capacity_ranges = 0             # 0 = default 64 hosted ranges
+# partition.receipt_ttl_ms = 3600000        # 0 = default 1 hour (min 60000 ms)
+
+# ==============================================================================
+# 3. Kafka (Optional; set kafka_port = 0 to disable)
+# ==============================================================================
+# Compatibility notes:
+# - Idempotent producers (`InitProducerId` v0..v5, `enable.idempotence=true`) work
+#   out-of-the-box with default Kafka 3.0+/4.x Java SDKs (multi-partition transactions
+#   with non-null `transactional.id` remain unsupported).
+# - Retention is governed cluster-wide by StreamManager `metadata_retention_secs`
+#   and S3 bucket lifecycle policies (per-topic `retention.ms` overrides are rejected).
+
+kafka_port = 9092
+# advertise_kafka_port = 9092
+#
+# Optional shared VIP / Service / NLB DNS advertised to Kafka clients when running as a
+# stateless Kubernetes Deployment. Non-owner pods forward consumer group RPCs internally.
+# advertise_vip = "kafka.example.com"
+# advertise_vip_port = 9092
+
+# Default topic & stream settings.
 auto_create_topics_enable = true
 default_num_partitions = 1
 default_replication_factor = 2
@@ -66,28 +111,15 @@ group_min_session_timeout_ms = 6000
 group_max_session_timeout_ms = 1800000
 group_initial_rebalance_delay_ms = 50
 
-# MQTT & AdaptiveTrieGeneralization (ATG) stream density controls.
-mqtt_max_packet_bytes = 16777216        # 16 MiB default (up to 256 MiB)
-mqtt_default_receive_maximum = 65535
-mqtt_topic_alias_maximum = 64
-mqtt_max_qos = 2                        # 0, 1, or 2
-mqtt_retain_available = true
-mqtt_retained_table_id = 1              # Shared object table: retained namespaces 1/2 and Will namespace 3
-mqtt_retained_scan_page_items = 64      # Bounded items per KV scan page
-mqtt_retained_scan_page_bytes = 1048576 # Bounded bytes per KV scan page (1 MiB)
-mqtt_wildcard_sub_available = true
-mqtt_sub_id_available = true
-mqtt_shared_sub_available = true
-mqtt_validate_utf8_payload = false
-mqtt_reject_disallowed_unicode = false
-mqtt_sys_topic_interval_secs = 0        # 0 disables $SYS/broker/* publishing
-# Optional MQTT v5 policy & redirection overrides:
-# mqtt_server_keep_alive_secs = 60
-# mqtt_max_session_expiry_secs = 86400
-# mqtt_response_information = "reply/"
-# mqtt_server_reference = "broker-2.example.com:1883"
-# mqtt_redirect_permanent = false
-#
+# ==============================================================================
+# 4. MQTT (Optional; set mqtt_port = 0 to disable)
+# ==============================================================================
+# Serving MQTT requires a PM-configured object table covering namespaces 1..=6
+# (default table 1), even when mqtt_retain_available = false.
+
+mqtt_port = 1883
+# advertise_mqtt_port = 1883
+
 # Optional MQTT TLS/mTLS (:8883) and WebSocket (WS :80 disabled by default, WSS :443 auto-enabled with certs):
 # mqtt_tls_port = 8883
 # mqtt_tls_cert_path = "/etc/lake-broker/tls/server.crt"
@@ -97,35 +129,45 @@ mqtt_sys_topic_interval_secs = 0        # 0 disables $SYS/broker/* publishing
 # mqtt_ws_enabled = false
 # mqtt_ws_port = 80
 # mqtt_wss_port = 443
+
+# Protocol limits & capabilities.
+mqtt_max_packet_bytes = 16777216        # 16 MiB default (up to 256 MiB)
+mqtt_default_receive_maximum = 65535
+mqtt_topic_alias_maximum = 64
+mqtt_max_qos = 2                        # 0, 1, or 2
 mqtt_qos0_max_in_flight = 1024
-# Unified AuthN / Audit policy (clients sending credentials are rejected until a user authenticator is installed).
-allow_anonymous = true
-audit_log_enabled = true
+mqtt_wildcard_sub_available = true
+mqtt_sub_id_available = true
+mqtt_shared_sub_available = true
+mqtt_validate_utf8_payload = false
+mqtt_reject_disallowed_unicode = false
+mqtt_sys_topic_interval_secs = 0        # 0 disables $SYS/broker/* publishing
+
+# Optional MQTT v5 policy & redirection overrides:
+# mqtt_server_keep_alive_secs = 60
+# mqtt_max_session_expiry_secs = 86400
+# mqtt_response_information = "reply/"
+# mqtt_server_reference = "broker-2.example.com:1883"
+# mqtt_redirect_permanent = false
+
+# Shared MQTT KV object table (NS 1..=6: retained, Wills, sessions, shared cursors, indexes).
+mqtt_retain_available = true
+mqtt_retained_table_id = 1
+mqtt_retained_scan_page_items = 64      # Bounded items per KV scan page
+mqtt_retained_scan_page_bytes = 1048576 # Bounded bytes per KV scan page (1 MiB)
+
+# AdaptiveTrieGeneralization (ATG) stream density controls.
 atg_generalize_thresholds = [100, 10]
 atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB
 
-# Required shared Partition Server + routed KV runtime for every lake-broker
-# (independent of enabled Kafka/MQTT/SQS listeners).
-#
-# Every broker enrolls its bound PS endpoint automatically with PM using
-# cluster_id and advertise_host (never a shared VIP). Keep this configuration
-# unchanged across restarts; declare any needed MQTT/SQS layouts in
-# partition-manager.toml. Set the named environment variable to the shared
-# PS RPC key (>= 32 bytes).
-[partition]
-manager_addrs = ["127.0.0.1:7900"]
-port = 7921
-rpc_key_env = "LAKE_PS_RPC_KEY"
-timeout_ms = 5000
-# Defaults: storage_class = "journal_s3", replication_factor = 3,
-# max_in_flight = 1, keepalive_ms = 5000, concurrency = 64,
-# l0_flush_interval_secs = 300, failure_domain = "", capacity_ranges = 0.
-
-# SQS HTTPS (opt-in). Enable the shared [partition] above and this [sqs]
-# block, including its identities. MQTT and SQS need different tables (1, 20).
-# Use lake-broker --config conf/lake-broker.toml for all three listeners.
-# See deploy/helm/lake-stream/SQS.md for TLS and fencing.
+# ==============================================================================
+# 5. SQS HTTPS (Opt-in)
+# ==============================================================================
+# MQTT and SQS require separate PM-managed tables (defaults: 1 and 20) and SQS
+# requires JournalS3 with replication_factor >= 3.
+# Use `lake-broker --config conf/lake-broker.toml` for all three listeners.
+# See deploy/helm/lake-stream/SQS.md for TLS, storage, and fencing prerequisites.
 #
 # [sqs]
 # provision = false # true only on initial sentinel provisioning; not PM bootstrap
