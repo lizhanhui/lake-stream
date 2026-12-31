@@ -15,15 +15,17 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use common::config::FailoverConfig;
-use partition_api::control::{
-    Change, Command, PartitionSpec, Pending, PsHeartbeat, PsRangeState, TransferKind,
-};
-use partition_api::{Assignment, PartitionId};
+use common::config::{FailoverConfig, PartitionTableConfig};
+use partition_api::PartitionId;
+use partition_api::control::{Change, Command, Pending, PsHeartbeat, PsRangeState, TransferKind};
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::{Catalog, Local};
+use self::placement::Placement;
+pub(crate) use self::placement::Target;
+use crate::{Catalog, Local, layout};
+
+mod placement;
 
 const STORAGE_CLASS_MEMORY: u8 = 0;
 
@@ -39,6 +41,7 @@ pub struct FailoverMetricsSnapshot {
     pub blocked_storage_incompatible_total: u64,
     pub last_recovery_duration_ms: u64,
     pub active_recoveries: u64,
+    pub layout_error: Option<String>,
     pub blocked_partitions: BTreeMap<u64, String>,
 }
 
@@ -54,6 +57,7 @@ pub struct FailoverMetrics {
     blocked_storage_incompatible_total: AtomicU64,
     last_recovery_duration_ms: AtomicU64,
     active_recoveries: AtomicU64,
+    layout_error: Mutex<Option<String>>,
     blocked_partitions: Mutex<BTreeMap<u64, String>>,
 }
 
@@ -71,7 +75,18 @@ impl FailoverMetrics {
                 .load(Ordering::Relaxed),
             last_recovery_duration_ms: self.last_recovery_duration_ms.load(Ordering::Relaxed),
             active_recoveries: self.active_recoveries.load(Ordering::Relaxed),
+            layout_error: self.layout_error.lock().unwrap().clone(),
             blocked_partitions: self.blocked_partitions.lock().unwrap().clone(),
+        }
+    }
+
+    fn set_layout_error(&self, error: Option<String>) {
+        let mut current = self.layout_error.lock().unwrap();
+        if *current != error {
+            if let Some(reason) = &error {
+                eprintln!("PM reconciliation blocked: {reason}");
+            }
+            *current = error;
         }
     }
 
@@ -271,8 +286,18 @@ impl LivenessState {
                 .is_some_and(|reg| {
                     reg.incarnation == report.incarnation && reg.endpoint == report.endpoint
                 })
-            || obs.load_failure(pending).is_none()
         {
+            return false;
+        }
+        if catalog
+            .map
+            .profiles
+            .get(&target.range.table.0)
+            .is_some_and(|p| !obs.supports(p))
+        {
+            return true;
+        }
+        if obs.load_failure(pending).is_none() {
             return false;
         }
         let rejection = RejectedTarget {
@@ -284,97 +309,6 @@ impl LivenessState {
             .insert((target.range.id.0, target.server_id), rejection);
         true
     }
-
-    fn select_target(
-        &self,
-        catalog: &Catalog,
-        source: &Assignment,
-        exclude_server_id: u64,
-        now: Instant,
-        timeout: Duration,
-    ) -> Option<(u64, Uuid)> {
-        let source_hints = self.source_hints.get(&source.server_id);
-        let source_domain = source_hints
-            .map(|h| h.failure_domain.as_str())
-            .unwrap_or("");
-        let mut pending_counts: BTreeMap<u64, u32> = BTreeMap::new();
-        for p in catalog.pending.values() {
-            *pending_counts.entry(p.assignment.server_id).or_default() += 1;
-        }
-        for t in catalog.transfers.values() {
-            if t.recovery.is_none() && !catalog.pending.contains_key(&t.target.range.id.0) {
-                *pending_counts.entry(t.target.server_id).or_default() += 1;
-            }
-        }
-
-        let mut best: Option<((bool, u32, u64), u64, Uuid)> = None;
-        for (&sid, obs) in &self.servers {
-            if sid == exclude_server_id
-                || obs.report.incarnation == source.incarnation
-                || self
-                    .rejected
-                    .get(&(source.range.id.0, sid))
-                    .is_some_and(|r| {
-                        r.incarnation == obs.report.incarnation && r.session == obs.report.session
-                    })
-                || obs.ambiguous_session
-                || now.saturating_duration_since(obs.last_seen) >= timeout
-                || !obs.report.ready
-                || obs.report.draining
-                || !obs.report.supports_managed_failover
-                || obs.report.storage_class == STORAGE_CLASS_MEMORY
-                || obs.report.replication_factor == 0
-            {
-                continue;
-            }
-            let Some(reg) = catalog.map.servers.get(&sid) else {
-                continue;
-            };
-            if reg.incarnation != obs.report.incarnation || reg.endpoint != obs.report.endpoint {
-                continue;
-            }
-            if let Some(hints) = source_hints {
-                if hints.storage_class == STORAGE_CLASS_MEMORY {
-                    continue;
-                }
-                if hints.storage_class != 0 && obs.report.storage_class != hints.storage_class {
-                    continue;
-                }
-                if hints.replication_factor != 0
-                    && obs.report.replication_factor != hints.replication_factor
-                {
-                    continue;
-                }
-            }
-            let pending = pending_counts.get(&sid).copied().unwrap_or(0);
-            let used = obs.report.hosted_ranges.saturating_add(pending);
-            let cap = if obs.report.capacity_ranges == 0 {
-                64
-            } else {
-                obs.report.capacity_ranges
-            };
-            if used >= cap {
-                continue;
-            }
-            let same_domain = !source_domain.is_empty()
-                && !obs.report.failure_domain.is_empty()
-                && source_domain == obs.report.failure_domain;
-            let score = (same_domain, used, sid);
-            if best.as_ref().is_none_or(|b| score < b.0) {
-                best = Some((score, sid, obs.report.incarnation));
-            }
-        }
-        best.map(|(_, sid, inc)| (sid, inc))
-    }
-}
-
-fn find_spec(catalog: &Catalog, pid: u64) -> Option<&PartitionSpec> {
-    catalog
-        .map
-        .tables
-        .values()
-        .flatten()
-        .find(|s| s.range.id.0 == pid)
 }
 
 /// Evaluate one leader reconciliation step against an authoritative `(term, catalog)` view.
@@ -395,6 +329,8 @@ pub(crate) fn plan_reconcile_step(
     if s.term != term {
         s.reset_for_term(term, now);
     }
+
+    let placement = Placement::new(catalog, now, hb_timeout);
 
     // Track completed recoveries for duration metrics and prune stale withdrawal timers.
     let unfinished_transfers: BTreeSet<u64> = catalog
@@ -445,7 +381,7 @@ pub(crate) fn plan_reconcile_step(
         if transfer.recovery.is_some() {
             continue;
         }
-        let Some(spec) = find_spec(catalog, pid) else {
+        let Some(spec) = catalog.find_spec(PartitionId(pid)) else {
             continue;
         };
         if !spec.managed_failover {
@@ -479,98 +415,108 @@ pub(crate) fn plan_reconcile_step(
             }
             continue;
         }
+    }
 
-        // Case A2: Exclusion recorded and a provisional Pending assignment exists.
-        if let Some(pending) = catalog.pending.get(&pid) {
-            if s.retry_after.get(&pid).is_some_and(|&until| now < until) {
-                continue;
-            }
-            match pending.session {
-                None => {
-                    if s.should_retarget_unclaimed(catalog, pending, now, hb_timeout) {
-                        if let Some((new_target, new_inc)) = s.select_target(
-                            catalog,
-                            &transfer.source,
-                            pending.assignment.server_id,
-                            now,
-                            hb_timeout,
-                        ) {
-                            metrics.clear_blocked(pid);
-                            return Some(Change::RetargetPending {
-                                partition: PartitionId(pid),
-                                operation: pending.operation,
-                                expected_target: pending.assignment.server_id,
-                                new_target,
-                                new_incarnation: new_inc,
-                            });
-                        }
-                        metrics
-                            .blocked_no_spare_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        metrics.set_blocked(pid, "retarget blocked: no eligible spare PS");
-                        s.retry_after.insert(pid, now + backoff);
+    // A fresh creator has no transfer. After Claim it must be fenced like any other writer.
+    let max_conc = config.max_concurrent_recoveries.max(1);
+    for (&pid, pending) in &catalog.pending {
+        let Some(spec) = catalog.find_spec(PartitionId(pid)) else {
+            continue;
+        };
+        let transfer = catalog.transfers.get(&pid);
+        if !spec.managed_failover
+            || (transfer.is_none() && !catalog.map.profiles.contains_key(&spec.range.table.0))
+        {
+            continue;
+        }
+        if transfer.is_none() && pending.session.is_some() && unfinished_transfers.len() >= max_conc
+        {
+            continue;
+        }
+        if s.retry_after.get(&pid).is_some_and(|&until| now < until) {
+            continue;
+        }
+        match pending.session {
+            None => {
+                if s.should_retarget_unclaimed(catalog, pending, now, hb_timeout) {
+                    if let Some((new_target, new_inc)) = placement.select(
+                        &s,
+                        spec,
+                        transfer.map(|t| &t.source),
+                        Some(pending.assignment.server_id),
+                    ) {
+                        metrics.clear_blocked(pid);
+                        return Some(Change::RetargetPending {
+                            partition: PartitionId(pid),
+                            operation: pending.operation,
+                            expected_target: pending.assignment.server_id,
+                            new_target,
+                            new_incarnation: new_inc,
+                        });
                     }
+                    metrics
+                        .blocked_no_spare_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    metrics.set_blocked(pid, "retarget blocked: no eligible spare PS");
+                    s.retry_after.insert(pid, now + backoff);
                 }
-                Some(loader_session) => {
-                    // Claimed provisional loader died or explicitly reported load failure ->
-                    // treat as a potential writer and fence with a strictly higher writer_token.
-                    let failed = s
-                        .servers
-                        .get(&pending.assignment.server_id)
-                        .filter(|obs| {
-                            obs.report.incarnation == pending.assignment.incarnation
-                                && obs.report.session == loader_session
-                        })
-                        .and_then(|obs| obs.load_failure(pending));
-                    let dead = failed.is_some()
-                        || s.owner_is_dead(
-                            pending.assignment.server_id,
-                            pending.assignment.incarnation,
-                            loader_session,
-                            now,
-                            hb_timeout,
-                        );
-                    if dead {
-                        if let Some((target, inc)) = s.select_target(
-                            catalog,
-                            &pending.assignment,
-                            pending.assignment.server_id,
-                            now,
-                            hb_timeout,
-                        ) {
-                            metrics.clear_blocked(pid);
-                            s.attempt_started.entry(pid).or_insert(now);
-                            return Some(Change::BeginFailover {
-                                partition: PartitionId(pid),
-                                expected_epoch: pending.assignment.epoch,
-                                target,
-                                incarnation: inc,
-                            });
-                        }
-                        let reason = match failed {
-                            Some(err) => {
-                                format!("claimed loader failed ({err}); no eligible spare PS")
-                            }
-                            None => "claimed loader unresponsive; no eligible spare PS".to_string(),
-                        };
-                        metrics
-                            .blocked_no_spare_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        metrics.set_blocked(pid, reason);
-                        s.retry_after.insert(pid, now + backoff);
+            }
+            Some(loader_session) => {
+                // Claimed provisional loader died or explicitly reported load failure ->
+                // treat as a potential writer and fence with a strictly higher writer_token.
+                let failed = s
+                    .servers
+                    .get(&pending.assignment.server_id)
+                    .filter(|obs| {
+                        obs.report.incarnation == pending.assignment.incarnation
+                            && obs.report.session == loader_session
+                    })
+                    .and_then(|obs| obs.load_failure(pending));
+                let dead = failed.is_some()
+                    || s.owner_is_dead(
+                        pending.assignment.server_id,
+                        pending.assignment.incarnation,
+                        loader_session,
+                        now,
+                        hb_timeout,
+                    );
+                if dead {
+                    if let Some((target, inc)) = placement.select(
+                        &s,
+                        spec,
+                        Some(&pending.assignment),
+                        Some(pending.assignment.server_id),
+                    ) {
+                        metrics.clear_blocked(pid);
+                        s.attempt_started.entry(pid).or_insert(now);
+                        return Some(Change::BeginFailover {
+                            partition: PartitionId(pid),
+                            expected_epoch: pending.assignment.epoch,
+                            target,
+                            incarnation: inc,
+                        });
                     }
+                    let reason = match failed {
+                        Some(err) => {
+                            format!("claimed loader failed ({err}); no eligible spare PS")
+                        }
+                        None => "claimed loader unresponsive; no eligible spare PS".to_string(),
+                    };
+                    metrics
+                        .blocked_no_spare_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    metrics.set_blocked(pid, reason);
+                    s.retry_after.insert(pid, now + backoff);
                 }
             }
         }
     }
 
     // Phase B: Initiate automatic failover for serving routes whose owner lost liveness.
-    let max_conc = config.max_concurrent_recoveries.max(1);
-    if unfinished_transfers.len() >= max_conc {
-        return None;
-    }
-
     for (&pid, route) in &catalog.map.routes {
+        if unfinished_transfers.len() >= max_conc {
+            break;
+        }
         if catalog.pending.contains_key(&pid) || unfinished_transfers.contains(&pid) {
             continue;
         }
@@ -590,7 +536,7 @@ pub(crate) fn plan_reconcile_step(
             metrics.clear_blocked(pid);
             continue;
         }
-        let Some(spec) = find_spec(catalog, pid) else {
+        let Some(spec) = catalog.find_spec(PartitionId(pid)) else {
             continue;
         };
         if !spec.managed_failover {
@@ -610,8 +556,7 @@ pub(crate) fn plan_reconcile_step(
             s.retry_after.insert(pid, now + backoff);
             continue;
         }
-        if let Some((target, inc)) =
-            s.select_target(catalog, route, route.server_id, now, hb_timeout)
+        if let Some((target, inc)) = placement.select(&s, spec, Some(route), Some(route.server_id))
         {
             metrics.clear_blocked(pid);
             s.attempt_started.entry(pid).or_insert(now);
@@ -629,6 +574,36 @@ pub(crate) fn plan_reconcile_step(
         s.retry_after.insert(pid, now + backoff);
     }
 
+    // Only configured tables opt in to automatic first placement.
+    for table in catalog.map.profiles.keys() {
+        for spec in &catalog.map.tables[table] {
+            let pid = spec.range.id.0;
+            if catalog.map.routes.contains_key(&pid)
+                || catalog.pending.contains_key(&pid)
+                || catalog.transfers.contains_key(&pid)
+                || s.retry_after.get(&pid).is_some_and(|&until| now < until)
+            {
+                continue;
+            }
+            if let Some((server_id, incarnation)) = placement.select(&s, spec, None, None) {
+                metrics.clear_blocked(pid);
+                return Some(Change::Assign {
+                    partition: spec.range.id,
+                    expected_epoch: 0,
+                    server_id,
+                    incarnation,
+                });
+            }
+            metrics
+                .blocked_no_spare_total
+                .fetch_add(1, Ordering::Relaxed);
+            metrics.set_blocked(
+                pid,
+                "initial placement blocked: no eligible PS with matching WAL profile and capacity",
+            );
+            s.retry_after.insert(pid, now + backoff);
+        }
+    }
     None
 }
 
@@ -638,6 +613,7 @@ pub(crate) fn spawn_reconciler(
     liveness: Arc<LivenessTracker>,
     metrics: Arc<FailoverMetrics>,
     config: FailoverConfig,
+    tables: Vec<PartitionTableConfig>,
     mut stop: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -658,9 +634,23 @@ pub(crate) fn spawn_reconciler(
             };
             let now = Instant::now();
             liveness.sync_term(view.term, now);
-            let Some(change) =
+            let bootstrap = match layout::reconcile(&tables, &view.catalog.map) {
+                Ok(change) => change,
+                Err(error) => {
+                    metrics.set_layout_error(Some(error.to_string()));
+                    continue;
+                }
+            };
+            if bootstrap.is_none() {
+                metrics.set_layout_error(None);
+            }
+            // Even a candidate with empty tables and disabled failover must report drift.
+            if !config.enabled {
+                continue;
+            }
+            let Some(change) = bootstrap.or_else(|| {
                 plan_reconcile_step(view.term, &view.catalog, &liveness, &metrics, &config, now)
-            else {
+            }) else {
                 continue;
             };
             let cmd = Command {
@@ -669,7 +659,7 @@ pub(crate) fn spawn_reconciler(
                 expected_revision: view.catalog.map.revision,
                 change: change.clone(),
             };
-            match local.execute(cmd).await {
+            match local.commit(cmd).await {
                 Ok(Ok(_)) => match change {
                     Change::BeginFailover { .. } => {
                         metrics
@@ -684,6 +674,13 @@ pub(crate) fn spawn_reconciler(
                     }
                     _ => {}
                 },
+                Ok(Err(crate::Rejection::Capacity))
+                    if matches!(change, Change::BootstrapManaged { .. }) =>
+                {
+                    metrics.set_layout_error(Some(
+                        "configured layout exceeds PM command or catalog capacity".into(),
+                    ));
+                }
                 Ok(Err(_)) | Err(_) => {
                     // Ambiguous or stale term/revision: re-read authoritative state next tick.
                 }

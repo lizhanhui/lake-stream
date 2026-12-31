@@ -1,6 +1,8 @@
-use super::*;
-use partition_api::control::{PsRangeStatus, Server};
+use partition_api::control::{PartitionSpec, PsRangeStatus, Server};
 use partition_api::{RangePartition, TableId};
+
+use super::*;
+use crate::{Rejection, TableProfile};
 
 fn apply_ok(catalog: &mut Catalog, term: u64, change: Change) -> Uuid {
     let req = Uuid::new_v4();
@@ -329,4 +331,169 @@ fn fresh_leader_retargets_live_preclaim_failures_without_revisiting_rejected_hos
     assert_eq!(pending.writer_token, 4);
     assert!(pending.fencing && pending.session.is_none());
     assert!(!catalog.map.routes.contains_key(&10));
+}
+
+#[test]
+fn configured_placement_checks_profile_on_first_assignment_retarget_and_failover() {
+    let (mut catalog, [weak, eligible, spare], _) = serving_range(TableId(20));
+    catalog.map.routes.clear();
+    catalog.sessions.clear();
+    catalog.writer_tokens.clear();
+    let profile = TableProfile {
+        storage_class: 2,
+        replication_factor: 3,
+    };
+    catalog.map.profiles.insert(20, profile);
+    let disable = Change::SetManagedFailover {
+        partition: PartitionId(10),
+        enabled: false,
+    };
+    let cmd = Command {
+        term: 1,
+        expected_revision: catalog.map.revision,
+        request: Uuid::new_v4(),
+        change: disable,
+    };
+    assert_eq!(catalog.apply(cmd, 1), Err(Rejection::InvalidLayout));
+    let tracker = LivenessTracker::default();
+    let metrics = FailoverMetrics::default();
+    let cfg = FailoverConfig {
+        heartbeat_timeout_ms: 500,
+        retry_backoff_ms: 10,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut now = start;
+    let plan = |c: &Catalog, time| plan_reconcile_step(1, c, &tracker, &metrics, &cfg, time);
+    let under_replicated = hb(&weak, Uuid::new_v4(), "", 2, true);
+    tracker.record_heartbeat(1, under_replicated.clone(), now);
+    let mut first = hb(&eligible, Uuid::new_v4(), "", 1, true);
+    first.replication_factor = 3;
+    tracker.record_heartbeat(1, first.clone(), now);
+    assert!(plan(&catalog, now).is_none());
+    assert!(metrics.snapshot().blocked_partitions.contains_key(&10));
+    now += Duration::from_millis(20);
+    first.storage_class = 2;
+    tracker.record_heartbeat(1, first.clone(), now);
+    let assign = plan(&catalog, now).expect("eligible initial owner");
+    assert!(matches!(
+        assign,
+        Change::Assign {
+            server_id: 2,
+            expected_epoch: 0,
+            ..
+        }
+    ));
+    let operation = apply_ok(&mut catalog, 1, assign);
+    assert!(catalog.map.routes.is_empty());
+    assert!(plan(&catalog, now).is_none());
+    let mut healthy = hb(&spare, Uuid::new_v4(), "", 2, true);
+    healthy.replication_factor = 3;
+    tracker.record_heartbeat(1, healthy.clone(), now);
+    for (rf, supported) in [(2, true), (3, false)] {
+        let mut changed = first.clone();
+        changed.replication_factor = rf;
+        changed.supports_managed_failover = supported;
+        tracker.record_heartbeat(1, changed, now);
+        assert!(matches!(
+            plan(&catalog, now),
+            Some(Change::RetargetPending { new_target: 3, .. })
+        ));
+    }
+    first.ranges.push(PsRangeStatus {
+        partition_id: 10,
+        epoch: 1,
+        operation: Some(operation),
+        state: PsRangeState::Failed,
+        error: "load rejected".into(),
+    });
+    tracker.record_heartbeat(1, first, now);
+    let retry = plan(&catalog, now).expect("unclaimed initial target rejected");
+    assert!(matches!(
+        retry,
+        Change::RetargetPending { new_target: 3, .. }
+    ));
+    let operation = apply_ok(&mut catalog, 1, retry);
+    let claim = Change::Claim {
+        partition: PartitionId(10),
+        operation,
+        incarnation: spare.incarnation,
+        session: healthy.session,
+    };
+    apply_ok(&mut catalog, 1, claim);
+    // Restart the PM without source hints; a claimed creator may already be a writer.
+    let cold = LivenessTracker::default();
+    cold.sync_term(2, now);
+    now += Duration::from_secs(1);
+    cold.record_heartbeat(2, under_replicated, now);
+    let mut replacement = hb(&eligible, Uuid::new_v4(), "", 2, true);
+    replacement.replication_factor = 3;
+    cold.record_heartbeat(2, replacement, now);
+    let step = plan_reconcile_step(2, &catalog, &cold, &metrics, &cfg, now).unwrap();
+    assert!(matches!(
+        step,
+        Change::BeginFailover {
+            expected_epoch: 1,
+            target: 2,
+            ..
+        }
+    ));
+    apply_ok(&mut catalog, 2, step);
+    assert_eq!(catalog.transfers[&10].target.epoch, 2);
+    assert!(catalog.transfers[&10].exclusion.is_none());
+}
+
+#[test]
+fn pending_transfer_reserves_one_slot_without_blocking_unrelated_first_placement() {
+    let (mut catalog, [_, loading, idle], _) = serving_range(TableId(1));
+    let transfer = Change::BeginFailover {
+        partition: PartitionId(10),
+        expected_epoch: 1,
+        target: loading.id,
+        incarnation: loading.incarnation,
+    };
+    apply_ok(&mut catalog, 1, transfer);
+    let spec = PartitionSpec {
+        range: RangePartition {
+            table: TableId(20),
+            id: PartitionId(20),
+            lower: None,
+            upper: None,
+        },
+        binding: "s3://bucket/queue".to_owned(),
+        generation: Uuid::new_v4(),
+        managed_failover: true,
+    };
+    let profile = TableProfile {
+        storage_class: 2,
+        replication_factor: 3,
+    };
+    let bootstrap = Change::BootstrapManaged {
+        table: TableId(20),
+        partitions: vec![spec],
+        profile,
+    };
+    apply_ok(&mut catalog, 1, bootstrap);
+    let now = Instant::now();
+    let tracker = LivenessTracker::default();
+    let metrics = FailoverMetrics::default();
+    let cfg = FailoverConfig {
+        max_concurrent_recoveries: 1,
+        ..Default::default()
+    };
+    for host in [&loading, &idle] {
+        let mut report = hb(host, Uuid::new_v4(), "", 2, true);
+        report.capacity_ranges = 1;
+        report.replication_factor = 3;
+        tracker.record_heartbeat(1, report, now);
+    }
+    let step = plan_reconcile_step(1, &catalog, &tracker, &metrics, &cfg, now);
+    assert!(matches!(
+        step,
+        Some(Change::Assign {
+            server_id: 3,
+            partition: PartitionId(20),
+            ..
+        })
+    ));
 }

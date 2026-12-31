@@ -1,8 +1,14 @@
 //! PM control types shared by the manager, embedded servers and clients.
-use crate::{Assignment, PartitionId, PartitionKey, RangePartition, TableId};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::{Assignment, PartitionId, PartitionKey, RangePartition, TableId};
+
+/// Serving lifetime measured from the start of an authoritative PM read.
+pub const GRANT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Server {
@@ -26,11 +32,24 @@ pub struct PartitionSpec {
     pub managed_failover: bool,
 }
 
+/// Durable WAL requirements for a PM-configured table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableProfile {
+    pub storage_class: u8,
+    pub replication_factor: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Change {
     Bootstrap {
         table: TableId,
         partitions: Vec<PartitionSpec>,
+    },
+    /// Install the configured ranges and their WAL requirements atomically.
+    BootstrapManaged {
+        table: TableId,
+        partitions: Vec<PartitionSpec>,
+        profile: TableProfile,
     },
     /// Offline enrollment or unenrollment of a range generation for automatic failover.
     /// Rejected while any pending assignment or transfer is active for that range.
@@ -223,6 +242,8 @@ pub struct Transfer {
 pub struct PartitionMap {
     pub revision: u64,
     pub tables: BTreeMap<u32, Vec<PartitionSpec>>,
+    /// Only PM-configured tables have profiles; admin bootstraps omit them.
+    pub profiles: BTreeMap<u32, TableProfile>,
     pub servers: BTreeMap<u64, Server>,
     pub routes: BTreeMap<u64, Assignment>,
 }

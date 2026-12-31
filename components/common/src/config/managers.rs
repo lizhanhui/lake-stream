@@ -14,6 +14,38 @@ fn default_flush_staleness_threshold_ms() -> u32 {
     300_000
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionTableConfig {
+    pub id: u32,
+    pub base_url: String,
+    pub storage_class: PartitionWalClass,
+    pub replication_factor: u8,
+    pub ranges: Vec<PartitionRangeConfig>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionWalClass {
+    S3,
+    JournalS3,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionRangeConfig {
+    pub id: u64,
+    pub lower: Option<PartitionBound>,
+    pub upper: Option<PartitionBound>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionBound {
+    pub namespace: u16,
+    pub key: Vec<u8>,
+}
+
 /// Configuration for a StreamManager process.
 #[derive(Clone, Deserialize)]
 #[serde(default)]
@@ -242,6 +274,8 @@ impl Default for FailoverConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct PartitionManagerConfig {
+    /// Immutable table layouts reconciled by the elected PM leader.
+    pub tables: Vec<PartitionTableConfig>,
     /// Internal TCP address for broker/PS and administrative control RPCs.
     pub listen: String,
     /// Stable PM cluster name (must match the broker's `managers.cluster`).
@@ -272,6 +306,7 @@ pub struct PartitionManagerConfig {
 impl Default for PartitionManagerConfig {
     fn default() -> Self {
         Self {
+            tables: Vec::new(),
             listen: format!("127.0.0.1:{DEFAULT_PM_PORT}"),
             cluster: "pm-dev".to_string(),
             metadata_backend: MetadataBackendKind::Raft,

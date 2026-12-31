@@ -73,7 +73,7 @@ pub struct HostedRange {
 
 /// Renewed by authoritative PM reads. A delayed response cannot revive an
 /// expired grant. Losing the grant never authorizes another writer.
-pub const GRANT: Duration = Duration::from_secs(5);
+pub use partition_api::control::GRANT;
 pub struct Retiring(Arc<Hosted>);
 impl Retiring {
     pub async fn drain(self) -> Result<(Assignment, u64)> {

@@ -1,6 +1,7 @@
 //! Independent control plane for partition maps and opt-in automatic PS failover.
 pub mod controller;
 pub mod errors;
+mod layout;
 mod model;
 mod mysql;
 mod raft;
@@ -15,6 +16,7 @@ pub use common::config::{
     FailoverConfig, MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig,
     RaftPeerConfig, RocksDbConfig,
 };
+use controller::Target;
 pub use controller::{FailoverMetricsSnapshot, LivenessTracker};
 pub use errors::*;
 pub use model::*;
@@ -36,6 +38,7 @@ pub(crate) struct Local {
     peer: Peer,
     cluster: String,
     backend: Backend,
+    heartbeat_timeout: Duration,
     liveness: Arc<controller::LivenessTracker>,
 }
 
@@ -46,14 +49,12 @@ pub struct PartitionManager {
     metrics: Arc<controller::FailoverMetrics>,
     listener: tokio::task::JoinHandle<()>,
     reconciler_stop: tokio::sync::watch::Sender<bool>,
-    reconciler: Option<tokio::task::JoinHandle<()>>,
+    reconciler: tokio::task::JoinHandle<()>,
 }
 impl Drop for PartitionManager {
     fn drop(&mut self) {
         let _ = self.reconciler_stop.send(true);
-        if let Some(task) = &self.reconciler {
-            task.abort();
-        }
+        self.reconciler.abort();
         self.listener.abort();
     }
 }
@@ -64,9 +65,10 @@ impl PartitionManager {
 
     /// Start [`PartitionManager`] using an optional pre-bound internal peer/Raft listener.
     pub async fn start_with_peer_listener(
-        config: PartitionManagerConfig,
+        mut config: PartitionManagerConfig,
         peer_listener: Option<TcpListener>,
     ) -> Result<Self> {
+        layout::validate(&mut config)?;
         let cluster = config.cluster.clone();
         if cluster.is_empty() || cluster.len() > 128 {
             return InvalidConfigSnafu {
@@ -147,21 +149,21 @@ impl PartitionManager {
         let metrics = Arc::new(controller::FailoverMetrics::default());
         let local = Arc::new(Local {
             backend,
+            heartbeat_timeout: Duration::from_millis(config.failover.heartbeat_timeout_ms.max(100)),
             cluster,
             peer,
             liveness: liveness.clone(),
         });
         let listener = tokio::spawn(router::listen(socket, Arc::downgrade(&local)));
         let (reconciler_stop, stop_rx) = tokio::sync::watch::channel(false);
-        let reconciler = config.failover.enabled.then(|| {
-            controller::spawn_reconciler(
-                local.clone(),
-                liveness,
-                metrics.clone(),
-                config.failover,
-                stop_rx,
-            )
-        });
+        let reconciler = controller::spawn_reconciler(
+            local.clone(),
+            liveness,
+            metrics.clone(),
+            config.failover,
+            config.tables,
+            stop_rx,
+        );
         Ok(Self {
             local,
             peer_addr,
@@ -189,9 +191,7 @@ impl PartitionManager {
     }
     pub async fn stop(&self) -> Result<()> {
         let _ = self.reconciler_stop.send(true);
-        if let Some(task) = &self.reconciler {
-            task.abort();
-        }
+        self.reconciler.abort();
         self.listener.abort();
         self.local.stop().await
     }
@@ -204,6 +204,56 @@ impl Local {
         }
     }
     pub async fn execute(&self, cmd: Command) -> Result<Outcome> {
+        let target = match cmd.change {
+            // Only the leader reconciler may commit a configured layout.
+            Change::BootstrapManaged { .. } => return Ok(Err(Rejection::InvalidRequest)),
+            Change::Assign {
+                partition,
+                server_id,
+                ..
+            }
+            | Change::BeginMove {
+                partition,
+                target: server_id,
+                ..
+            }
+            | Change::BeginFailover {
+                partition,
+                target: server_id,
+                ..
+            }
+            | Change::RetargetPending {
+                partition,
+                new_target: server_id,
+                ..
+            } => Some((partition, Target::New(server_id))),
+            Change::Claim {
+                partition, session, ..
+            } => Some((partition, Target::Claim(session))),
+            _ => None,
+        };
+        if let Some((partition, target)) = target {
+            let view = self.view().await?;
+            // Older revisions may be lost-ack retries. Let the durable receipt decide those.
+            if view.term != cmd.term {
+                return Ok(Err(Rejection::StaleTerm));
+            }
+            if cmd.expected_revision > view.catalog.map.revision {
+                return Ok(Err(Rejection::StaleRevision));
+            }
+            if view.catalog.map.revision == cmd.expected_revision
+                && let Some(spec) = view.catalog.find_spec(partition)
+                && !self
+                    .liveness
+                    .accepts_target(&view, spec, target, self.heartbeat_timeout)
+            {
+                return Ok(Err(Rejection::InvalidServer));
+            }
+        }
+        self.commit(cmd).await
+    }
+
+    async fn commit(&self, cmd: Command) -> Result<Outcome> {
         if serde_json::to_vec(&cmd)?.len() > 512 * 1024 {
             return Ok(Err(Rejection::Capacity));
         }
