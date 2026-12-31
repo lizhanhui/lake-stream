@@ -4,6 +4,13 @@
 
 **Storage contract:** `broker-kv` owns every SQS decision, including names, configuration, work queues and recovery evidence. Lake Stream owns private immutable payload logs. Append first; only a durable, conditional KV write publishes a pointer. Never infer delivery state from the stream tail. Use one directory group per account/region for infrequent control operations and one independent group per queue incarnation for delivery. Scale across queues first. No third state store, SQL schema, registry, distributed lock, external scheduler or broker mesh. This boundary includes cold start, health checks, administrative APIs, optional features, recovery and tests.
 
+## Implementation review (workspace 0.32.0)
+
+- **Available for qualification:** the standalone, SQL-independent Standard path (17 actions), JSON 1.0 and opt-in Query/XML. See [standalone configuration](../../conf/lake-sqs.toml), [storage and deployment runbook](../../deploy/helm/lake-sqs/README.md) and [SDK gates](../../tests/sqs/sdk/README.md). Neither standalone role starts by default.
+- **Storage boundary:** only queue-local conditional writes publish payloads. Account queue reservations bound the number of independent live-byte budgets; these do not cap physical logs. Local notifications and coalesced KV checks replace optional wake hints. A Linux kernel clock sample is mandatory. The static SigV4 provider and audit log are adapter-local, not the legacy broker's anonymous-capable providers.
+- **Evidence boundary:** local SDK tests use real HTTP and PartitionStore with a fixture payload log. The separate distributed test uses TLS, two brokers, independent partition hosting, Raft managers and journaled payloads, including cold reopen and fencing. Neither suite establishes a production capacity envelope.
+- **Not enabled or implemented:** FIFO (P6), DLQ routing and asynchronous moves (P7), resource policies and cross-account access (P8). Keep those requests explicitly unsupported. Before promotion, complete independent signing review, pinned CLI and deployment checks, sustained capacity, physical retention and the full P9 failure matrix.
+
 ## 1. Baseline and changes
 
 Checked merged `develop` at `5915f62e82f732c9a9d22fd4785b3199a729098c` (0.31.0). Paths below are relative to `lizhanhui/lake-stream` at that revision. Everything named SQS below is proposed.

@@ -1,0 +1,31 @@
+# Nothing is installed until both flags are explicitly set to true.
+enabled: false
+enableQuery: false
+acknowledgeNoSse: false
+image: lake-stream:0.32.0
+replicas: 2
+clusterId: lake-sqs
+smHosts: [lake-sm]
+pmHosts: [lake-pm]
+table: 20
+maxInFlight: 120000
+maxLiveBytes: 17179869184
+port: 9324
+origin: https://sqs.example.test:9324
+region: us-east-1
+
+# Names of existing, separate Kubernetes Secrets; never pass key material here.
+tlsSecret: lake-sqs-tls
+rpcSecret: lake-sqs-ps-rpc
+receiptSecret: lake-sqs-receipt
+paginationSecret: lake-sqs-pagination
+# previousReceiptSecret: lake-sqs-receipt-v1
+# previousPaginationSecret: lake-sqs-pagination-v1
+identities:
+  - account: "123456789012"
+    principal: canary
+    secret: lake-sqs-canary
+    sessionToken: false
+    queuePrefix: canary-
+    actions: [CreateQueue, GetQueueUrl, ListQueues, SendMessage, ReceiveMessage,
+              ChangeMessageVisibility, DeleteMessage, DeleteQueue]

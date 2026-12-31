@@ -1,0 +1,215 @@
+{
+  "canonicalModelSha256": "926a9406d4eadf3561230f35ba52c7a366c7f95f1bad65e2af51dd4a6d16d4f3",
+  "protocol": "query",
+  "operations": {
+    "AddPermission": {
+      "input": "AWSAccountIds,Actions,Label,QueueUrl",
+      "output": "",
+      "errors": "OverLimit"
+    },
+    "CancelMessageMoveTask": {
+      "input": "TaskHandle",
+      "output": "ApproximateNumberOfMessagesMoved",
+      "errors": "ResourceNotFoundException,UnsupportedOperation"
+    },
+    "ChangeMessageVisibility": {
+      "input": "QueueUrl,ReceiptHandle,VisibilityTimeout",
+      "output": "",
+      "errors": "MessageNotInflight,ReceiptHandleIsInvalid"
+    },
+    "ChangeMessageVisibilityBatch": {
+      "input": "Entries,QueueUrl",
+      "output": "Failed,Successful",
+      "errors": "BatchEntryIdsNotDistinct,EmptyBatchRequest,InvalidBatchEntryId,TooManyEntriesInBatchRequest"
+    },
+    "CreateQueue": {
+      "input": "Attributes,QueueName,tags",
+      "output": "QueueUrl",
+      "errors": "QueueDeletedRecently,QueueNameExists"
+    },
+    "DeleteMessage": {
+      "input": "QueueUrl,ReceiptHandle",
+      "output": "",
+      "errors": "InvalidIdFormat,ReceiptHandleIsInvalid"
+    },
+    "DeleteMessageBatch": {
+      "input": "Entries,QueueUrl",
+      "output": "Failed,Successful",
+      "errors": "BatchEntryIdsNotDistinct,EmptyBatchRequest,InvalidBatchEntryId,TooManyEntriesInBatchRequest"
+    },
+    "DeleteQueue": {
+      "input": "QueueUrl",
+      "output": "",
+      "errors": ""
+    },
+    "GetQueueAttributes": {
+      "input": "AttributeNames,QueueUrl",
+      "output": "Attributes",
+      "errors": "InvalidAttributeName"
+    },
+    "GetQueueUrl": {
+      "input": "QueueName,QueueOwnerAWSAccountId",
+      "output": "QueueUrl",
+      "errors": "QueueDoesNotExist"
+    },
+    "ListDeadLetterSourceQueues": {
+      "input": "MaxResults,NextToken,QueueUrl",
+      "output": "NextToken,queueUrls",
+      "errors": "QueueDoesNotExist"
+    },
+    "ListMessageMoveTasks": {
+      "input": "MaxResults,SourceArn",
+      "output": "Results",
+      "errors": "ResourceNotFoundException,UnsupportedOperation"
+    },
+    "ListQueueTags": {
+      "input": "QueueUrl",
+      "output": "Tags",
+      "errors": ""
+    },
+    "ListQueues": {
+      "input": "MaxResults,NextToken,QueueNamePrefix",
+      "output": "NextToken,QueueUrls",
+      "errors": ""
+    },
+    "PurgeQueue": {
+      "input": "QueueUrl",
+      "output": "",
+      "errors": "PurgeQueueInProgress,QueueDoesNotExist"
+    },
+    "ReceiveMessage": {
+      "input": "AttributeNames,MaxNumberOfMessages,MessageAttributeNames,QueueUrl,ReceiveRequestAttemptId,VisibilityTimeout,WaitTimeSeconds",
+      "output": "Messages",
+      "errors": "OverLimit"
+    },
+    "RemovePermission": {
+      "input": "Label,QueueUrl",
+      "output": "",
+      "errors": ""
+    },
+    "SendMessage": {
+      "input": "DelaySeconds,MessageAttributes,MessageBody,MessageDeduplicationId,MessageGroupId,MessageSystemAttributes,QueueUrl",
+      "output": "MD5OfMessageAttributes,MD5OfMessageBody,MD5OfMessageSystemAttributes,MessageId,SequenceNumber",
+      "errors": "InvalidMessageContents,UnsupportedOperation"
+    },
+    "SendMessageBatch": {
+      "input": "Entries,QueueUrl",
+      "output": "Failed,Successful",
+      "errors": "BatchEntryIdsNotDistinct,BatchRequestTooLong,EmptyBatchRequest,InvalidBatchEntryId,TooManyEntriesInBatchRequest,UnsupportedOperation"
+    },
+    "SetQueueAttributes": {
+      "input": "Attributes,QueueUrl",
+      "output": "",
+      "errors": "InvalidAttributeName"
+    },
+    "StartMessageMoveTask": {
+      "input": "DestinationArn,MaxNumberOfMessagesPerSecond,SourceArn",
+      "output": "TaskHandle",
+      "errors": "ResourceNotFoundException,UnsupportedOperation"
+    },
+    "TagQueue": {
+      "input": "QueueUrl,Tags",
+      "output": "",
+      "errors": ""
+    },
+    "UntagQueue": {
+      "input": "QueueUrl,TagKeys",
+      "output": "",
+      "errors": ""
+    }
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:9324/",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=fixture/20260102/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=ec6151ebf6e85c3e3631408c194fcc15fe013b9f927cb200e5b54526ebefcdc4"
+      },
+      "body": "Action=ListQueues&Version=2012-11-05"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:9324/",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=fixture/20260102/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=da99ae12bd1cbe06f6befcdf47ed37fe1471b4717d2aaa409a1d3671d25628b3"
+      },
+      "body": "Action=SendMessage&Version=2012-11-05&QueueUrl=http%3A%2F%2F127.0.0.1%3A9324%2F123456789012%2Fdemo&MessageBody=lake+%2B+%E6%B0%B4&MessageAttribute.1.Name=sample&MessageAttribute.1.Value.DataType=Binary.raw&MessageAttribute.1.Value.BinaryValue=AP8%3D"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:9324/",
+      "headers": {
+        "content-type": "application/x-www-form-urlencoded; charset=utf-8",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=fixture/20260102/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=59347a4180fdb5c3c895ffe237fdf37a32a28de6521f561ee2705806fe2387d7"
+      },
+      "body": "Action=GetQueueUrl&Version=2012-11-05&QueueName=missing"
+    }
+  ],
+  "responses": {
+    "QueueDoesNotExist": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>AWS.SimpleQueueService.NonExistentQueue</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "AWS.SimpleQueueService.NonExistentQueue"
+    },
+    "QueueNameExists": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>QueueAlreadyExists</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "QueueAlreadyExists"
+    },
+    "ReceiptHandleIsInvalid": {
+      "status": 404,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>ReceiptHandleIsInvalid</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "ReceiptHandleIsInvalid"
+    },
+    "PurgeQueueInProgress": {
+      "status": 403,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>AWS.SimpleQueueService.PurgeQueueInProgress</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "AWS.SimpleQueueService.PurgeQueueInProgress"
+    },
+    "RequestThrottled": {
+      "status": 403,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>RequestThrottled</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "RequestThrottled"
+    },
+    "AccessDenied": {
+      "status": 403,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "AccessDenied"
+    },
+    "InvalidSignatureException": {
+      "status": 403,
+      "headers": {
+        "x-amzn-requestid": "fixture-id"
+      },
+      "body": "<ErrorResponse><Error><Type>Sender</Type><Code>InvalidSignatureException</Code><Message>example</Message></Error><RequestId>fixture-id</RequestId></ErrorResponse>",
+      "sdkCode": "InvalidSignatureException"
+    }
+  },
+  "success": {
+    "ListQueues": "<ListQueuesResponse xmlns=\"http://queue.amazonaws.com/doc/2012-11-05/\"><ListQueuesResult></ListQueuesResult><ResponseMetadata><RequestId>fixture-id</RequestId></ResponseMetadata></ListQueuesResponse>",
+    "SendMessage": "<SendMessageResponse xmlns=\"http://queue.amazonaws.com/doc/2012-11-05/\"><SendMessageResult><MessageId>fixture-message</MessageId></SendMessageResult><ResponseMetadata><RequestId>fixture-id</RequestId></ResponseMetadata></SendMessageResponse>"
+  }
+}

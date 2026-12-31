@@ -222,6 +222,8 @@ fn strip_share_prefix(filter: &str) -> &str {
 
 fn resource_matches(rule: &AclResource, target: &AclResource) -> bool {
     match (rule, target) {
+        (AclResource::Queue { .. }, AclResource::Queue { .. })
+        | (AclResource::QueueList { .. }, AclResource::QueueList { .. }) => rule == target,
         (AclResource::Cluster, AclResource::Cluster) => true,
         (AclResource::Group(pat), AclResource::Group(g)) => pat == "*" || pat == g,
         (AclResource::Topic(pat), AclResource::Topic(t))

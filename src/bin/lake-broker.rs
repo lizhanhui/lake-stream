@@ -1,9 +1,24 @@
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
+use clap::Parser;
 use common::config::load_config_from_file;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use tokio::net::TcpListener;
+
+mod sqs;
+
+#[derive(Parser)]
+struct Args {
+    #[arg(short, long)]
+    config: Option<String>,
+    /// Run only the SQS endpoint and its storage client.
+    #[arg(long, requires = "config", conflicts_with = "partition_host_only")]
+    sqs_only: bool,
+    /// Host partition ranges without starting application protocols.
+    #[arg(long, requires = "config")]
+    partition_host_only: bool,
+}
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
@@ -11,7 +26,25 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[tokio::main]
 async fn main() {
-    let config = match parse_config_path() {
+    let args = Args::parse();
+    if args.sqs_only || args.partition_host_only {
+        let role = if args.sqs_only {
+            sqs::Role::Sqs
+        } else {
+            sqs::Role::Host
+        };
+        let path = args.config.as_deref().expect("clap requires --config");
+        lake_stream::telemetry::init_telemetry("lake-broker", "info", "");
+        let result = sqs::run(role, path).await;
+        lake_stream::telemetry::shutdown_telemetry();
+        if let Err(error) = result {
+            eprintln!("lake-broker: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let config = match args.config {
         Some(path) => load_config_from_file::<BrokerConfig>(&path).unwrap_or_else(|e| {
             eprintln!("{e}");
             std::process::exit(1);
@@ -137,21 +170,4 @@ async fn shutdown_signal() {
         _ = ctrl_c => { log::info!("received SIGINT, initiating graceful shutdown"); }
         _ = terminate => { log::info!("received SIGTERM, initiating graceful shutdown"); }
     }
-}
-
-fn parse_config_path() -> Option<String> {
-    let args: Vec<String> = std::env::args().collect();
-    let mut i = 1;
-    while i < args.len() {
-        if args[i] == "--config" || args[i] == "-c" {
-            if i + 1 < args.len() {
-                return Some(args[i + 1].clone());
-            } else {
-                eprintln!("--config requires a file path argument");
-                std::process::exit(1);
-            }
-        }
-        i += 1;
-    }
-    None
 }
