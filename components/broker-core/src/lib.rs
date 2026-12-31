@@ -84,6 +84,13 @@ pub struct BrokerContext {
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
+fn advertised_kafka_port(bound: u16, advertised: Option<u16>) -> u16 {
+    if bound == 0 {
+        return 0;
+    }
+    advertised.unwrap_or(bound)
+}
+
 impl BrokerContext {
     /// Connect to MySQL / OceanBase, apply in-place broker schema, bind `BrokerMesh`,
     /// connect to LakeStream StreamManagers, register this broker node, and start shared
@@ -116,9 +123,7 @@ impl BrokerContext {
 
         let advertise_host = config.resolved_advertise_host();
         let advertised_ports = BoundBrokerPorts {
-            kafka_port: config
-                .advertise_kafka_port
-                .unwrap_or(bound_ports.kafka_port),
+            kafka_port: advertised_kafka_port(bound_ports.kafka_port, config.advertise_kafka_port),
             mqtt_port: config.advertise_mqtt_port.unwrap_or(bound_ports.mqtt_port),
             mesh_port: bound_ports.mesh_port,
         };

@@ -85,11 +85,9 @@ pub async fn maybe_forward_group_request(
 
     // Refresh live broker topology from MySQL before forwarding so both pods agree on ownership.
     let _ = ctx.registry.refresh_now().await;
-    if ctx.registry.is_local_group_coordinator(group_id) {
-        return ForwardResult::HandleLocal;
-    }
-
-    let owner = ctx.registry.owner_for_group(group_id);
+    let Some(owner) = ctx.registry.owner_for_group(group_id) else {
+        return ForwardResult::ForwardFailed;
+    };
     let local = ctx.registry.local();
     if owner.broker_id == local.broker_id && owner.incarnation_id == local.incarnation_id {
         return ForwardResult::HandleLocal;

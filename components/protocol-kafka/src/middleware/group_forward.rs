@@ -272,20 +272,18 @@ async fn fanout_batched_offset_fetch(
 
     for (idx, g) in req.groups.into_iter().enumerate() {
         let gid = g.group_id.0.as_str();
-        if ctx.registry.is_local_group_coordinator(gid) {
-            local_items.push((idx, g));
+        let local = ctx.registry.local();
+        if let Some(owner) = ctx.registry.owner_for_group(gid)
+            && (owner.broker_id != local.broker_id || owner.incarnation_id != local.incarnation_id)
+        {
+            let addr = format!("{}:{}", owner.host, owner.kafka_port);
+            remote_buckets
+                .entry((owner.broker_id, addr))
+                .or_default()
+                .push((idx, g));
         } else {
-            let owner = ctx.registry.owner_for_group(gid);
-            let local = ctx.registry.local();
-            if owner.broker_id == local.broker_id && owner.incarnation_id == local.incarnation_id {
-                local_items.push((idx, g));
-            } else {
-                let addr = format!("{}:{}", owner.host, owner.kafka_port);
-                remote_buckets
-                    .entry((owner.broker_id, addr))
-                    .or_default()
-                    .push((idx, g));
-            }
+            // The local handler also reports NOT_COORDINATOR when no owner exists.
+            local_items.push((idx, g));
         }
     }
 
@@ -378,20 +376,18 @@ async fn fanout_batched_describe_groups(
     let mut remote_buckets: HashMap<(i32, String), Vec<(usize, GroupId)>> = HashMap::new();
 
     for (idx, gid) in req.groups.into_iter().enumerate() {
-        if ctx.registry.is_local_group_coordinator(gid.0.as_str()) {
-            local_items.push((idx, gid));
+        let local = ctx.registry.local();
+        if let Some(owner) = ctx.registry.owner_for_group(gid.0.as_str())
+            && (owner.broker_id != local.broker_id || owner.incarnation_id != local.incarnation_id)
+        {
+            let addr = format!("{}:{}", owner.host, owner.kafka_port);
+            remote_buckets
+                .entry((owner.broker_id, addr))
+                .or_default()
+                .push((idx, gid));
         } else {
-            let owner = ctx.registry.owner_for_group(gid.0.as_str());
-            let local = ctx.registry.local();
-            if owner.broker_id == local.broker_id && owner.incarnation_id == local.incarnation_id {
-                local_items.push((idx, gid));
-            } else {
-                let addr = format!("{}:{}", owner.host, owner.kafka_port);
-                remote_buckets
-                    .entry((owner.broker_id, addr))
-                    .or_default()
-                    .push((idx, gid));
-            }
+            // The local handler also reports NOT_COORDINATOR when no owner exists.
+            local_items.push((idx, gid));
         }
     }
 

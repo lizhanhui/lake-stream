@@ -4,6 +4,8 @@ mod consumer_groups;
 mod helpers;
 #[path = "kafka/idempotent_producer.rs"]
 mod idempotent_producer;
+#[path = "kafka/mixed_membership.rs"]
+mod mixed_membership;
 #[path = "kafka/protocol_and_fencing.rs"]
 mod protocol_and_fencing;
 #[path = "kafka/storage_and_transport.rs"]

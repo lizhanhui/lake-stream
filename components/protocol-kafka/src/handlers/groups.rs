@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use broker_core::BrokerContext;
+use broker_core::cluster::KafkaBrokers;
 use broker_core::coordinator::{
     ERR_NONE, ERR_NOT_COORDINATOR, JoinGroupInput, JoinProtocol, LeaveMemberInput,
     OffsetCommitEntry,
@@ -67,58 +68,52 @@ pub async fn handle_find_coordinator(
             .with_node_id(BrokerId(-1));
     }
 
-    // Refresh live brokers so FindCoordinator reflects recently stopped/started pods.
-    let _ = ctx.registry.refresh_now().await;
+    let live = super::discovery_nodes(ctx).await;
+    find_coordinators(api_version, req, &KafkaBrokers::new(&live))
+}
 
-    let vip_endpoint = ctx
-        .config
-        .advertise_vip
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(|vip_host| {
-            let vip_port = ctx
-                .config
-                .advertise_vip_port
-                .unwrap_or(ctx.registry.local().kafka_port);
-            (1i32, vip_host.to_string(), vip_port as i32)
-        });
-
+fn find_coordinators(
+    api_version: i16,
+    req: FindCoordinatorRequest,
+    kafka: &KafkaBrokers<'_>,
+) -> FindCoordinatorResponse {
+    let lookup = |key: &str| match kafka.owner_for_group(key) {
+        Some(owner) => (
+            BrokerId(owner.broker_id),
+            StrBytes::from_string(owner.host.clone()),
+            i32::from(owner.kafka_port),
+            error_codes::NONE,
+        ),
+        None => (
+            BrokerId(-1),
+            StrBytes::default(),
+            -1,
+            error_codes::COORDINATOR_NOT_AVAILABLE,
+        ),
+    };
     if api_version >= 4 {
         let coordinators = req
             .coordinator_keys
             .into_iter()
             .map(|key| {
-                let (node_id, host, port) = match &vip_endpoint {
-                    Some((id, h, p)) => (*id, h.clone(), *p),
-                    None => {
-                        let owner = ctx.registry.owner_for_group(key.as_str());
-                        (owner.broker_id, owner.host, owner.kafka_port as i32)
-                    }
-                };
+                let (node_id, host, port, code) = lookup(key.as_str());
                 Coordinator::default()
                     .with_key(key)
-                    .with_node_id(BrokerId(node_id))
-                    .with_host(StrBytes::from_string(host))
+                    .with_node_id(node_id)
+                    .with_host(host)
                     .with_port(port)
-                    .with_error_code(error_codes::NONE)
+                    .with_error_code(code)
             })
             .collect();
         return FindCoordinatorResponse::default()
             .with_throttle_time_ms(0)
             .with_coordinators(coordinators);
     }
-
-    let (node_id, host, port) = match vip_endpoint {
-        Some((id, h, p)) => (id, h, p),
-        None => {
-            let owner = ctx.registry.owner_for_group(req.key.as_str());
-            (owner.broker_id, owner.host, owner.kafka_port as i32)
-        }
-    };
+    let (node_id, host, port, code) = lookup(req.key.as_str());
     let mut resp = FindCoordinatorResponse::default()
-        .with_error_code(error_codes::NONE)
-        .with_node_id(BrokerId(node_id))
-        .with_host(StrBytes::from_string(host))
+        .with_error_code(code)
+        .with_node_id(node_id)
+        .with_host(host)
         .with_port(port);
     if api_version >= 1 {
         resp = resp.with_throttle_time_ms(0);
@@ -670,6 +665,38 @@ pub async fn handle_list_groups(
                 resp = resp.with_throttle_time_ms(0);
             }
             resp
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_coordinator_without_candidates_reports_unavailable_for_each_key() {
+        let kafka = KafkaBrokers::new(&[]);
+        let keys = vec![
+            StrBytes::from_static_str("first"),
+            StrBytes::from_static_str("second"),
+        ];
+        let single = FindCoordinatorRequest::default().with_key(keys[0].clone());
+        let response = find_coordinators(3, single, &kafka);
+        assert_eq!(response.error_code, error_codes::COORDINATOR_NOT_AVAILABLE);
+        assert_eq!(response.node_id, BrokerId(-1));
+        assert_eq!(response.port, -1);
+
+        let batch = FindCoordinatorRequest::default().with_coordinator_keys(keys.clone());
+        let response = find_coordinators(4, batch, &kafka);
+        assert_eq!(response.coordinators.len(), keys.len());
+        for (coordinator, key) in response.coordinators.iter().zip(keys) {
+            assert_eq!(coordinator.key, key);
+            assert_eq!(
+                coordinator.error_code,
+                error_codes::COORDINATOR_NOT_AVAILABLE
+            );
+            assert_eq!(coordinator.node_id, BrokerId(-1));
+            assert_eq!(coordinator.port, -1);
         }
     }
 }

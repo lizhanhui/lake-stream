@@ -689,6 +689,7 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
             .context()
             .registry
             .owner_for_group(&candidate)
+            .expect("live Kafka group coordinator")
             .broker_id;
         if owner == id0 && g_on_0.is_none() {
             g_on_0 = Some(candidate);
