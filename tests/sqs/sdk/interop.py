@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack
 import hashlib
+import json
 from ipaddress import ip_address, ip_network
 import os
 import re
@@ -298,6 +299,41 @@ def fifo(a, b, public):
         assert int(new["SequenceNumber"]) > seq[-1]
 
 
+def dlq(a, b, public):
+    for fifo_queue in (False, True):
+        suffix = ".fifo" if fifo_queue else ""
+        attrs = {"FifoQueue": "true"} if fifo_queue else {}
+        name = "lake-sdk-" + uuid4().hex
+        with ExitStack() as stack:
+            _, target = stack.enter_context(queue(a, public, name + "-dlq" + suffix, Attributes=attrs))
+            target_arn = b.get_queue_attributes(QueueUrl=target, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+            foreign = target_arn.rsplit(":", 1)[0] + ":outside-prefix" + suffix
+            with rejected("AccessDenied", status=403):
+                b.set_queue_attributes(QueueUrl=target, Attributes={
+                    "RedrivePolicy": json.dumps({"deadLetterTargetArn": foreign})})
+            policy = {"deadLetterTargetArn": target_arn, "maxReceiveCount": "1"}
+            attrs = attrs | {"RedrivePolicy": json.dumps(policy)}
+            _, source = stack.enter_context(queue(b, public, name + suffix, Attributes=attrs))
+            source_arn = a.get_queue_attributes(QueueUrl=source, AttributeNames=["QueueArn"])["Attributes"]["QueueArn"]
+            assert b.list_dead_letter_source_queues(QueueUrl=target)["queueUrls"] == [source]
+            args = {"MessageGroupId": "item", "MessageDeduplicationId": "original"} if fifo_queue else {}
+            sent = a.send_message(QueueUrl=source, MessageBody=BODY, MessageAttributes=ATTRS, **args)
+            first, = b.receive_message(QueueUrl=source, VisibilityTimeout=0)["Messages"]
+            assert first["MessageId"] == sent["MessageId"]
+            assert not a.receive_message(QueueUrl=source).get("Messages")
+            msg, = b.receive_message(QueueUrl=target, AttributeNames=["All"], MessageAttributeNames=["All"])["Messages"]
+            assert msg["Attributes"]["DeadLetterQueueSourceArn"] == source_arn
+            assert msg["Attributes"]["ApproximateReceiveCount"] == "2"
+            expected = ATTRS | {"price": {"DataType": "Number", "StringValue": "1.23"}}
+            assert msg["Body"] == BODY and msg["MessageAttributes"] == expected
+            assert msg["MD5OfMessageAttributes"] == attribute_md5(expected)
+            if fifo_queue:
+                assert msg["Attributes"]["MessageDeduplicationId"] == sent["MessageId"]
+            a.delete_message(QueueUrl=target, ReceiptHandle=msg["ReceiptHandle"])
+            b.set_queue_attributes(QueueUrl=source, Attributes={"RedrivePolicy": ""})
+            assert not a.list_dead_letter_source_queues(QueueUrl=target).get("queueUrls")
+
+
 def isolation(a, b, public):
     other = client(b.meta.endpoint_url, other=True)
     with queue(a, public) as (name, url):
@@ -328,7 +364,7 @@ def pagination(a, b, public):
 
 
 if __name__ == "__main__":
-    gates = {gate.__name__: gate for gate in (smoke, standard, fifo, isolation, pagination)}
+    gates = {gate.__name__: gate for gate in (smoke, standard, fifo, dlq, isolation, pagination)}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gate", choices=gates)
     parser.add_argument("--no-retry", action="store_true")

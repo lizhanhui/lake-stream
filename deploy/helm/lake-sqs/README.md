@@ -7,8 +7,8 @@ an enforcing network plugin. This is a bounded qualification setup, not an HA or
 AWS compatibility guarantee. Run commands below from the repository root.
 
 The endpoint serves **same-account Standard queues** (JSON; optional Query/XML via
-`enableQuery`). FIFO is an independent opt-in. Dead-letter routing, move tasks,
-policies and cross-account access are unavailable. A Standard message group is a
+`enableQuery`). FIFO and DLQ routing are independent opt-ins. Asynchronous move
+tasks, resource policies and cross-account access are unavailable. A Standard message group is a
 fairness hint, not an ordering or deduplication guarantee. Consumers must tolerate
 redelivery for both queue types.
 
@@ -49,6 +49,35 @@ and 100,000 lifetime creations. Each slot defaults to 120,000 concurrent leases
 (`maxInFlight`) and 16 GiB of live body and user attribute bytes (`maxLiveBytes`).
 Set the same limits on all replicas. These are logical limits: retired generations,
 failed publications, replication, WAL and physical retention need separate capacity.
+
+### Dead-letter routing qualification
+
+Use a fresh qualification table and a P7a-capable build on all replicas and
+maintenance workers. Set `enableDlq: true` (standalone: `enable_dlq = true`).
+This gates graph configuration and reverse listing. Disabling the switch does
+not detach existing policies or cancel durable work. Detach sources before
+turning it off and never downgrade a writer against this table.
+
+1. Create the target first, in the same account, region and queue type. Prefer a
+   longer retention period than the source. With no `RedriveAllowPolicy`, it accepts
+   all eligible sources. A JSON string can instead select `denyAll` or `byQueue`
+   with one to ten distinct `sourceQueueArns`. Explicit sources must be in the
+   caller's `GetQueueAttributes` scope.
+2. On source creation or update, supply `RedrivePolicy` as a JSON string with
+   `deadLetterTargetArn` and optional `maxReceiveCount` (1–1000, default 10).
+   The caller also needs `SendMessage` on the target. Grant
+   `ListDeadLetterSourceQueues` on the target and visible sources. Restart listing
+   if a graph change invalidates a page token.
+3. A receive following N failed deliveries moves the message instead of issuing
+   delivery N+1. Standard keeps the original retention base. FIFO resets the
+   enqueue time and uses the original message ID for deduplication. A moving
+   FIFO head blocks its group until settlement; DLQs can break end-to-end order.
+4. Set `RedrivePolicy` to the empty string on each source before deleting a
+   referenced DLQ or tightening its allow list to exclude that source. Monitor
+   `sqs_dlq_transfers_total`, `sqs_dlq_rejections_total`, `sqs_dlq_expired_total`
+   and sweep errors. A full target or a lower target message size limit leaves
+   the message on the source with a five-second retry delay. Investigate stalled
+   copies immediately; do not trim payloads or remove recovery rows.
 
 ## 1. Build and start storage
 

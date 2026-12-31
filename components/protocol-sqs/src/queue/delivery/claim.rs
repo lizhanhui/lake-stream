@@ -53,6 +53,9 @@ impl Message {
                 self.first.to_string(),
             ),
         ]);
+        if let Some(arn) = self.source_arn {
+            system.insert("DeadLetterQueueSourceArn".into(), arn);
+        }
         if let Some(fifo) = self.fifo {
             system.insert("SequenceNumber".into(), fifo.sequence.to_string());
             system.insert("MessageDeduplicationId".into(), fifo.dedup);
@@ -226,6 +229,26 @@ impl Store {
                 {
                     return Err(Error::Conflict);
                 }
+                if let Some(route) = &guard.value.spec.policies.route
+                    && m.local_count >= route.max_receive_count
+                {
+                    // Never skip over a poison member in a FIFO window. Return
+                    // a selected prefix first; only move an unresolved head.
+                    if !selected.is_empty() {
+                        break;
+                    }
+                    if final_check && let (Some(key), Some(fingerprint)) = (&key, fingerprint) {
+                        let attempt = Attempt {
+                            generation: d.g,
+                            fingerprint,
+                            visibility,
+                            leases: Vec::new(),
+                        };
+                        d.remember(key.clone(), old, attempt, self.now()?)?;
+                    }
+                    self.start_transfer(d, &guard.value, m, rev).await?;
+                    return Ok(final_check.then(Vec::new));
+                }
                 let bytes = m.charge(budget);
                 if !selected.is_empty() && bytes > 24 * 1024 * 1024 {
                     break;
@@ -253,6 +276,7 @@ impl Store {
                 d.remove(&m, rev)?;
                 m.nonce = Uuid::new_v4();
                 m.count += 1;
+                m.local_count += 1;
                 m.start = now;
                 if m.count == 1 {
                     m.first = now;

@@ -46,8 +46,9 @@ pub(super) fn membership(g: u64, m: &Message, sequence: u128) -> Vec<u8> {
 impl Decision<'_> {
     pub(super) fn member(&mut self, m: &Message, sequence: u128, rev: Option<u64>) -> Result<()> {
         let ready = match m.state {
-            State::Ready(order) => Some((if m.count == 0 { m.sent } else { 0 }, order)),
-            State::Leased(_) => None,
+            State::Ready(order) => Some((if m.local_count == 0 { m.sent } else { 0 }, order)),
+            State::Leased(_) | State::Moving(_) => None,
+            State::Delayed(_) if m.local_count > 0 => None,
             State::Delayed(_) => return Err(Error::InternalFailure),
         };
         let member = Member { id: m.id, ready };

@@ -20,6 +20,7 @@ max_live_bytes = 17179869184
 development_http = false
 enable_query = false
 enable_fifo = false
+enable_dlq = false
 tls_cert = "/etc/lake/tls/tls.crt"
 tls_key = "/etc/lake/tls/tls.key"
 # Set true only after reviewing the lack of SQS-managed encryption and storage controls.

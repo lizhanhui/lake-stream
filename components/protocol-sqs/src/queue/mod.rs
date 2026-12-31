@@ -2,6 +2,8 @@ mod delivery;
 mod directory;
 mod keys;
 mod payload;
+mod policy;
+pub(crate) use policy::Policies;
 mod receipt;
 mod scheduler;
 pub(crate) mod settings;
@@ -37,6 +39,7 @@ pub(crate) struct Store {
     table: TableId,
     prefix: Vec<u8>,
     cluster_hash: String,
+    region: String,
     clock: Arc<dyn Fn() -> Result<u64> + Send + Sync>,
     tokens: Tokens,
     changes: Mutex<HashMap<Uuid, Arc<PollGroup>>>,
@@ -93,6 +96,12 @@ pub(crate) struct Guard {
     stream: u64,
     marker: [u8; 32],
     open: bool,
+    epoch: u64,
+    // Aborted topology edits advance the barrier fence, not the routing policy.
+    route_epoch: u64,
+    frozen: Option<u64>,
+    purging: bool,
+    target: Option<Uuid>,
     pub generation: u64,
     pub spec: Spec,
     pub created: u64,
@@ -139,6 +148,7 @@ impl Store {
             table,
             prefix,
             cluster_hash,
+            region: region.into(),
             clock,
             tokens,
             changes: Mutex::default(),
@@ -175,6 +185,13 @@ impl Store {
         format!("sqs/v1/{}/{id}/0", self.cluster_hash)
     }
     async fn guard(&self, q: &Queue) -> Result<Version<Guard>> {
+        let v = self.control(q).await?;
+        if v.value.frozen.is_some() || v.value.purging {
+            return Err(Error::ServiceUnavailable);
+        }
+        Ok(v)
+    }
+    async fn control(&self, q: &Queue) -> Result<Version<Guard>> {
         let v = self
             .get::<Guard>(q.group.key(b"Q"))
             .await?

@@ -1,6 +1,7 @@
 mod claim;
 mod fifo;
 mod replay;
+mod transfer;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -25,6 +26,7 @@ enum State {
     Ready(u64),
     Delayed(u64),
     Leased(u64),
+    Moving(Uuid),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +40,8 @@ struct Message {
     size: u64,
     state: State,
     count: u64,
+    local_count: u64,
+    source_arn: Option<String>,
     first: u64,
     start: u64,
     nonce: Uuid,
@@ -82,7 +86,7 @@ fn message(q: &Queue, g: u64, id: Uuid) -> Key {
 }
 fn position(g: u64, m: &Message) -> Vec<u8> {
     match m.state {
-        State::Ready(_) if m.fifo.is_some() && m.count == 0 => index(g, b'U', m.sent, m.id),
+        State::Ready(_) if m.fifo.is_some() && m.local_count == 0 => index(g, b'U', m.sent, m.id),
         State::Ready(order) => [
             by_tenant(g, b'R', &m.tenant).as_slice(),
             &order.to_be_bytes(),
@@ -91,6 +95,7 @@ fn position(g: u64, m: &Message) -> Vec<u8> {
         .concat(),
         State::Delayed(t) => index(g, b'D', t, m.id),
         State::Leased(t) => index(g, b'V', t, m.id),
+        State::Moving(id) => index(g, b'X', 0, id),
     }
 }
 fn turn(g: u64, tenant: &str, order: u64) -> Vec<u8> {
@@ -122,7 +127,17 @@ struct Decision<'a> {
     members: fifo::Changes,
 }
 impl Decision<'_> {
+    async fn allocate_sequence(&mut self, s: &Store) -> Result<u128> {
+        let key = self.q.group.key(b"S");
+        let last = s.required::<u128>(key.clone()).await?;
+        let sequence = last.value.checked_add(1).ok_or(Error::OverLimit)?;
+        self.ops.push(put(key, &sequence, Some(last.rev))?);
+        Ok(sequence)
+    }
     fn count(&mut self, m: &Message, d: i64) -> Result<()> {
+        if matches!(m.state, State::Moving(_)) {
+            return Ok(());
+        }
         let delta = m
             .fifo
             .is_none()
@@ -135,6 +150,7 @@ impl Decision<'_> {
                 }
                 &mut self.h.value.ready
             }
+            State::Moving(_) => unreachable!(),
             State::Delayed(_) => &mut self.h.value.delayed,
             State::Leased(_) => {
                 if let Some(delta) = delta {
@@ -303,10 +319,7 @@ impl Store {
                 {
                     return Ok(hit.value.result.clone());
                 }
-                let sequence_key = q.group.key(b"S");
-                let last = self.required::<u128>(sequence_key.clone()).await?;
-                let sequence = last.value.checked_add(1).ok_or(Error::OverLimit)?;
-                d.ops.push(put(sequence_key, &sequence, Some(last.rev))?);
+                let sequence = d.allocate_sequence(self).await?;
                 out["SequenceNumber"] = json!(sequence.to_string());
                 d.remember(key, old, out.clone(), sent)?;
                 Some(Fifo {
@@ -339,6 +352,8 @@ impl Store {
                 size,
                 state,
                 count: 0,
+                local_count: 0,
+                source_arn: None,
                 first: 0,
                 start: 0,
                 nonce: Uuid::nil(),
@@ -500,6 +515,11 @@ impl Store {
                 let m = &mut v.value;
                 if m.id != id || (tag != b'T' && position(g, m) != key.row) {
                     return Err(Error::Conflict);
+                }
+                if let State::Moving(id) = m.state {
+                    self.resume_outbox(q, id).await?;
+                    found = true;
+                    break;
                 }
                 if m.sent <= guard.value.cutoff(now) {
                     self.erase(&mut d, m, v.rev).await?
