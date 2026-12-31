@@ -16,8 +16,7 @@ tokio::task_local! {
     static ADMISSION:(watch::Receiver<bool>,u64);
 }
 
-// Static grants cannot change without draining the listener. Recheck the two
-// mutable admission conditions before each write, including after payload I/O.
+// Recheck health and credential expiry before each write, including after payload I/O.
 pub(crate) fn check_admission() -> Result<()> {
     ADMISSION
         .try_with(|(health, expires)| {
@@ -202,13 +201,16 @@ impl SqsContext {
         let account = &id.account;
         let region = &self.config.region;
         let origin = &self.config.origin;
+        let allows = |action: &str, queue: Option<&str>| {
+            id.allows(self.provider.as_ref(), region, action, queue)
+        };
         let url = |name: &str| format!("{origin}/{account}/{name}");
         let named = matches!(action, "GetQueueUrl" | "CreateQueue");
         if (named || action == "ListQueues") && path != "/" {
             return Err(Error::InvalidAddress);
         }
         if action == "ListQueues" {
-            if !id.allows(action, None) {
+            if !allows(action, None) {
                 return Err(Error::AccessDenied);
             }
             server::authorized_scope(&format!("arn:aws:sqs:{region}:{account}:*"));
@@ -237,7 +239,7 @@ impl SqsContext {
                 .store
                 .list(account, &id.principal, prefix, max, token, |name| {
                     (self.config.enable_fifo || !name.ends_with(".fifo"))
-                        && id.allows(action, Some(name))
+                        && allows(action, Some(name))
                 })
                 .await?;
             let mut response = json!({"QueueUrls":names.iter().map(|s|url(s)).collect::<Vec<_>>()});
@@ -261,8 +263,8 @@ impl SqsContext {
         if input
             .get("QueueOwnerAWSAccountId")
             .is_some_and(|owner| owner != account)
-            || !id.allows(action, Some(name))
-            || input.get("tags").is_some() && !id.allows("TagQueue", Some(name))
+            || !allows(action, Some(name))
+            || input.get("tags").is_some() && !allows("TagQueue", Some(name))
         {
             return Err(Error::AccessDenied);
         }
@@ -282,7 +284,7 @@ impl SqsContext {
                 &format!("arn:aws:sqs:{region}:{account}:"),
                 name,
                 |peer, target| {
-                    id.allows(
+                    allows(
                         if target {
                             "SendMessage"
                         } else {
@@ -324,9 +326,7 @@ impl SqsContext {
                     .transpose()?;
                 let (names, next) = self
                     .store
-                    .sources(&q, &id.principal, max, token, |s| {
-                        id.allows(action, Some(s))
-                    })
+                    .sources(&q, &id.principal, max, token, |s| allows(action, Some(s)))
                     .await?;
                 let mut result =
                     json!({"queueUrls":names.iter().map(|s|url(s)).collect::<Vec<_>>()});
@@ -374,6 +374,14 @@ impl SqsContext {
             let probe = poll.start_probe(now);
             if initial_check || probe || now >= deadline {
                 if !initial_check {
+                    if !id.allows(
+                        self.provider.as_ref(),
+                        &self.config.region,
+                        "ReceiveMessage",
+                        Some(&q.name),
+                    ) {
+                        return Err(Error::AccessDenied);
+                    }
                     self.store.stats.poll_probes.fetch_add(1, Ordering::Relaxed);
                 }
                 initial_check = false;

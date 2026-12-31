@@ -39,6 +39,34 @@ fn default_max_live_bytes() -> u64 {
     16 * 1024 * 1024 * 1024
 }
 
+/// An authenticated SQS grant check. No signing credentials are exposed.
+#[derive(Debug)]
+pub struct PolicyRequest<'a> {
+    pub account: &'a str,
+    pub principal: &'a str,
+    pub region: &'a str,
+    /// SQS grant name, e.g. `SendMessage` for both single and batch sends.
+    pub action: &'a str,
+    /// Queue name, or `None` for the account-level `ListQueues` check.
+    pub queue: Option<&'a str>,
+}
+
+/// Optional additional authorization after configured identity grants.
+/// Checks run inline, including for each list candidate, and must not block.
+pub trait PolicyProvider: Send + Sync {
+    fn allows(&self, request: &PolicyRequest<'_>) -> bool;
+}
+
+/// Adds no restrictions beyond the endpoint's existing identity checks.
+#[derive(Default)]
+pub struct AllowAllProvider;
+
+impl PolicyProvider for AllowAllProvider {
+    fn allows(&self, _: &PolicyRequest<'_>) -> bool {
+        true
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
@@ -132,6 +160,7 @@ impl SqsConfig {
 pub struct SqsContext {
     config: SqsConfig,
     auth: Auth,
+    provider: Arc<dyn PolicyProvider>,
     store: Store,
     metrics: server::Metrics,
     shutdown: CancellationToken,
@@ -152,6 +181,16 @@ impl SqsContext {
         config: SqsConfig,
         kv: PartitionClient,
         client: Arc<ClusterClient>,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_provider(cluster_id, config, kv, client, Arc::new(AllowAllProvider))
+    }
+
+    pub fn new_with_provider(
+        cluster_id: String,
+        config: SqsConfig,
+        kv: PartitionClient,
+        client: Arc<ClusterClient>,
+        provider: Arc<dyn PolicyProvider>,
     ) -> Result<Arc<Self>> {
         config.validate(&cluster_id)?;
         let auth = Auth::new(&config)?;
@@ -181,6 +220,7 @@ impl SqsContext {
         let context = Self {
             config,
             auth,
+            provider,
             store,
             metrics: server::Metrics::default(),
             shutdown: CancellationToken::new(),
