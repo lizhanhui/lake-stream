@@ -346,9 +346,10 @@ src/bin/lake-broker.rs ──┬──> protocol-kafka ──┐
 | **partition-manager** | bin + lib | Independent WAS-style Partition Manager (`partition-manager`) managing ordered range layouts, PS incarnations, serving leases, conditional transitions (`BeginMove`/`Release`/`Claim`/`Ready`/`ConfirmIsolation`), and `RangeBalancer` whole-range scheduling over pluggable MySQL or OpenRaft + RocksDB backends with transparent leader forwarding. |
 | **partition-server** | lib | Multi-range embedded Partition Server hosting one SlateDB `PartitionStore` per range partition. Implements zero-linger group commit (coalescing up to 128 writes / 1 MiB per WAL frame with in-wave CAS & receipt isolation), lock-free `DurabilityLevel::Remote` reads, dirty-only periodic L0 flushes, inline fast-path `Get` dispatch, and full-duplex multiplexed FlatBuffers TCP handling. |
 | **broker-kv** | lib | Internal routed KV client (`PartitionClient`) used by `broker-core` and protocol adapters: caches the partition map (zero PM round trips on warm calls), dispatches locally when owning the range, and multiplexes remote requests over pooled TCP lanes (`MuxConn`) with parallel cross-range `multi_get` and bounded multi-range scans. |
-| **broker-core** | lib | Protocol-agnostic unified broker engine (`BrokerContext`) shared symmetrically by Kafka and MQTT adapters: `TopicCatalog`, `BindingStore`, `AdaptiveTrieGeneralization`, `BrokerMesh`, `ClusterSubRouter`, `PublishRouter`, `PartitionLogManager`, `broker-kv` / `partition-server` assembly, `GroupCoordinator`, and `ProducerIdAllocator`. |
+| **broker-core** | lib | Protocol-agnostic unified broker engine (`BrokerContext`) shared by Kafka, MQTT and SQS adapters: `TopicCatalog`, `BindingStore`, `AdaptiveTrieGeneralization`, `BrokerMesh`, `ClusterSubRouter`, `PublishRouter`, `PartitionLogManager`, `broker-kv` / `partition-server` assembly, `GroupCoordinator`, and `ProducerIdAllocator`. |
 | **protocol-kafka** | lib | Apache Kafka TCP wire protocol server (19 APIs including `InitProducerId`, `Produce`, `Fetch`, `AlterConfigs`, `IncrementalAlterConfigs`, Classic Consumer Groups with VIP forwarding) plus reusable `KafkaAdminClient` for `lsctl binding`. |
 | **protocol-mqtt** | lib | MQTT 3.1.1 & 5.0 wire protocol server with custom bounds-checked zero-copy codec, cross-node `session_epoch`-fenced session takeover, pipelined QoS 0 / quorum QoS 1 & 3-stage QoS 2, Partition-KV wildcard `RetainedStore` with streaming backpressure, crash-safe Last Will coordinator with durable retained intents, shared subscriptions, and per-stream backpressured tailing. |
+| **protocol-sqs** | lib | SQS HTTPS adapter with SigV4 identities, private payload logs and a dedicated queue-state table. |
 
 The `client` crate is used internally by both process types: Extent Node uses it to send keepalive heartbeats to Stream Manager, and Stream Manager uses it to issue seal/allocate commands to Extent Nodes. It is also the protocol interface for external consumers -- any client can re-implement the same wire format in their language of choice.
 
@@ -773,34 +774,25 @@ lookup_timestamp(stream, target_ts)
 
 See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete timestamp specification.
 
-## Unified Multi-Protocol Broker (`lake-broker`: Kafka & MQTT)
+## Unified Multi-Protocol Broker (`lake-broker`: Kafka, MQTT and SQS)
 
-Above the LakeStream storage tier, `lake-broker` provides a **100% stateless multi-protocol compute layer** serving **Apache Kafka (`9092`)** and **MQTT 3.1.1 / 5.0 (`1883`)** symmetrically over a single shared `Arc<BrokerContext>` (`components/broker-core`), with zero broker-local disk state.
+Run `lake-broker --config conf/lake-broker.toml`. The binary binds the enabled listeners and gives each adapter the same `Arc<BrokerContext>`. Kafka and MQTT keep their existing port switches; an optional `[sqs]` section enables the HTTPS listener. The broker uses SQL for platform metadata and membership, not SQS delivery state.
 
-```
-  Kafka Clients (:9092)    MQTT 3.1.1/5.0 Clients (:1883)
-         │                                │
-         ▼                                ▼
-  ┌──────────────────────────────────────────────────────────┐
-  │                 lake-broker Cluster                      │
-  │  ┌──────────────┐          ┌──────────────────────────┐  │
-  │  │protocol-kafka│          │      protocol-mqtt       │  │
-  │  └──────┬───────┘          └────────────┬─────────────┘  │
-  │         └──────────────┬────────────────┘                │
-  │                        ▼                                 │
-  │  ┌────────────────────────────────────────────────────┐  │
-  │  │            broker-core (Arc<BrokerContext>)        │  │
-  │  │  TopicCatalog · BindingStore · ATG · PublishRouter │  │
-  │  │  PartitionLogManager · broker-kv · embedded PS     │  │
-  │  │  ClusterSubRouter · BrokerMesh:9093                │  │
-  │  └────────┬─────────────────────┬─────────────────────┘  │
-  └───────────┼─────────────────────┼────────────────────────┘
-              │                     │
-              ▼                     ▼
-       LakeStream EN/S3      Partition Manager (:7900)
-       (RecordBatch v2 +     & MySQL / OceanBase (Catalog,
-        SlateDB WAL/SSTs)     Bindings, ATG, Groups, Routes)
-```
+~~~text
+                one lake-broker process
+  Kafka TCP          MQTT TCP/TLS/WS         SQS HTTPS
+      │                     │                    │
+  protocol-kafka       protocol-mqtt        protocol-sqs
+      └──── topic routing ──┘                    │
+                    │                     private queues
+  ───────────────── BrokerContext ───────────────────────
+    SQL membership, catalog, mesh    shared ClusterClient
+    PartitionRuntime: routed KV + optional embedded PS
+                         │
+      PM assignments · stream managers · journaled ENs/S3
+~~~
+
+All partition servers run inside brokers. A broker with `[partition.host]` serves its assigned ranges; other brokers can route to it with `[partition]` alone. Hosting couples range availability to broker restarts. Provision separate MQTT (default 1) and SQS (default 20) tables with unique range IDs, generations and storage prefixes. A single `[local_kv]` range cannot serve both. See the [configuration example](../conf/lake-broker.toml) and [bootstrap and fencing procedure](../deploy/helm/lake-stream/SQS.md).
 
 ### Unified Routing Model
 
@@ -825,9 +817,9 @@ Kafka and MQTT publish and consume through a **protocol-independent hierarchical
 
 See [docs/plan/unified-broker-kafka.md](plan/unified-broker-kafka.md), [docs/plan/kafka-idempotent-producer.md](plan/kafka-idempotent-producer.md), [docs/plan/unified-broker-mqtt.md](plan/unified-broker-mqtt.md), [docs/plan/mqtt-exchange-forwarding-kafka.md](plan/mqtt-exchange-forwarding-kafka.md), and [docs/plan/partition-layer.md](plan/partition-layer.md) for the full protocol and implementation specifications.
 
-## Standalone SQS Endpoint (`lake-broker --sqs-only`)
+## SQS queue isolation
 
-SQS shares the storage tier with Kafka and MQTT, **not their topic space or broker runtime**. An unmodified SQS SDK uses a regional HTTPS origin and SigV4 credentials. Any healthy replica can serve a returned queue URL. The standalone process starts neither `BrokerContext` nor a SQL client, catalog, mesh or Kafka/MQTT listener. A separate `lake-broker --partition-host-only` process hosts the assigned KV ranges. Both roles are opt-in.
+The SQS adapter follows MQTT’s listener lifecycle, but **does not use the shared topic space**. It builds its queue store from the shared KV and stream clients. A queue and topic with the same name are unrelated: no Kafka metadata, Fetch results or MQTT subscriptions expose SQS messages, and Kafka/MQTT publishes never enter queues. The SDK uses a regional HTTPS origin and SigV4 credentials. Any healthy SQS listener for that origin can serve a queue URL; no Kafka VIP, topic registration or mesh routing is involved.
 
 ```text
 SQS SDK ── HTTPS / SigV4 ──► protocol-sqs replicas
@@ -838,6 +830,8 @@ SQS SDK ── HTTPS / SigV4 ──► protocol-sqs replicas
                                                     (RF3 JournalS3, not Kafka topics)
 ```
 
+All brokers must agree on `mqtt_retained_table_id` (default 1) and reserve a different table for SQS (default 20). Before claiming a range, an embedded owner requires JournalS3 with at least three replicas for every table except the dedicated MQTT table. This protects queues routed through another broker even when the owner has no SQS listener. Brokers enabling SQS also require this durability for their entire embedded host.
+
 ### Publication and delivery
 
 - **Directory:** One atomic KV group per cluster, region and account owns names, reservations and recoverable lifecycle intents. Creation binds a fresh queue UUID to a private stream and verifies its marker before publishing the queue. Recreating a name does not reuse its previous delivery state.
@@ -845,27 +839,27 @@ SQS SDK ── HTTPS / SigV4 ──► protocol-sqs replicas
 - **Receive and delete:** Fetch and verify candidate payloads, then conditionally claim them before returning bodies and receipt handles. The queue generation fences purges; the lease generation and nonce fence redeliveries. A stale delete may succeed without removing the current delivery. Durable deadlines drive delayed visibility, redelivery and retention. Local notifications only shorten a poll; replicas recheck KV.
 - **Scaling:** Each queue incarnation has one independently routed group. Moving a range changes its serving PS, not the atomicity boundary. More brokers add HTTP capacity; distributing many queues across ranges does not eliminate contention on a single hot queue.
 
-Standard queues use JSON by default. Query/XML, FIFO group ordering and deduplication, and automatic dead-letter routing are separately enabled. A durable source outbox and destination evidence make dead-letter transfers recoverable without cross-group transactions. The optional Rust policy provider can restrict authenticated grants; it does not implement AWS resource policies. See the [compatibility contract](plan/protocol-sqs.md) and [standalone deployment runbook](../deploy/helm/lake-sqs/README.md).
+Standard queues use JSON by default. Query/XML, FIFO group ordering and deduplication, and automatic dead-letter routing are separately enabled. A durable source outbox and destination evidence make dead-letter transfers recoverable without cross-group transactions. The optional Rust policy provider can restrict authenticated grants; it does not implement AWS resource policies. See the [compatibility contract](plan/protocol-sqs.md) and [broker deployment runbook](../deploy/helm/lake-stream/SQS.md).
 
 ### Recovery and qualification
 
-Readiness depends on bounded clock error, SM availability and complete, probed PM routes. An unavailable dependency is not an empty queue. After a writer failure, fence the old PS before opening its range from the manifest and WAL on the replacement. Brokers can restart with empty caches; the durable queue state remains authoritative.
+The shared admin listener exposes process liveness (`/healthz`), broker readiness (`/readyz`), queue readiness (`/readyz/sqs`) and combined `/metrics`. Route SQS traffic only when its probe succeeds. Clock error, SM or PM outages, missing grants or failed range sentinels stop SQS admission; these are not empty queues. SQS-specific failures do not disable other listeners. On shutdown, cancel long polls and drain protocol workers before closing storage. If an owning broker fails, fence its old PS before reopening the ranges from their manifests and WAL on a replacement.
 
-[P9 qualification](../tests/sqs/sdk/README.md#p9-capacity-matrix) separates a provisioned-cluster capacity matrix from a disposable SQL-free failure test. The latter keeps the SDK's accepted IDs across broker and primary loss, quorum outages and a fenced range move. It verifies a flushed payload on a fresh EN and reconciles deliveries and deletes after restart. This establishes recovery evidence for that workload, not a throughput guarantee or a production capacity envelope.
+[P9 qualification](../tests/sqs/sdk/README.md#p9-capacity-matrix) separates a provisioned-cluster capacity matrix from a disposable failure test with an isolated broker metadata database. The latter keeps the SDK's accepted IDs across broker and primary loss, quorum outages and a fenced range move. It verifies a flushed payload on a fresh EN and reconciles deliveries and deletes after restart. This establishes recovery evidence for that workload, not a throughput guarantee or a production capacity envelope.
 
 ## Ordered Distributed KV & Partition Layer (WAS Model)
 
 Inspired by the Windows Azure Storage (WAS) Partition Layer, Lake Stream layers an **ordered distributed KV engine** directly over its replicated Stream Layer and object storage so a single Lake Stream cluster serves both append-only message streams and mutable broker state:
 
 ```
-  lake-broker front ends (MQTT state or standalone SQS)
+  lake-broker (MQTT state and SQS queues in separate tables)
        │
        ▼
   broker-kv (PartitionClient + cached map + full-duplex multiplexed TCP lanes)
        ├── lookup / refresh ──────────────► Partition Manager (:7900)
        │                                      └── MySQL/OB OR OpenRaft + RocksDB
        ▼ (direct local or zero-copy FlatBuffers + aws-lc-rs HMAC TCP RPC)
-  Partition Server (embedded or --partition-host-only)
+  Partition Server (embedded in an owning broker)
        ├── Range A (PartitionStore: SlateDB LSM + zero-linger group commit)
        └── Range B (PartitionStore: SlateDB LSM + zero-linger group commit)
               ├── private WAL stream (slatedb-wal) ──► ExtentNode(s) (JournalS3 / S3)
@@ -945,8 +939,8 @@ See [docs/plan/partition-layer.md](plan/partition-layer.md), [docs/plan/automati
 - `components/partition-api`, `components/partition-manager`, `components/partition-server`, `components/broker-kv`: Ordered tuple keys, pluggable MySQL / OpenRaft+RocksDB Partition Manager with transparent leader forwarding, controlled range handoff & `ConfirmIsolation`, `RangeBalancer`, zero-linger group-committing `PartitionStore` with lock-free durable reads and dirty-only periodic L0 flushes, and full-duplex multiplexed zero-copy FlatBuffers + `aws-lc-rs` HMAC-SHA256 RPCs.
 - MQTT retained migration (`components/protocol-mqtt/src/retained/mod.rs`): Replaced `broker_mqtt_retained` SQL storage with multi-range Partition KV, streaming wildcard delivery with `Receive Maximum` backpressure, conditional expired cleanup, durable QoS 2 / retained-Will intents, Prometheus observability, and 3-host cluster qualification/profiling ([docs/testing/profiling-kv.md](testing/profiling-kv.md)).
 
-### Phase 7: Standalone SQS
-- [SQS endpoint and qualification](#standalone-sqs-endpoint-lake-broker---sqs-only): SQL-free queue serving over private payload streams and Partition KV, with separate storage hosts and opt-in compatibility profiles.
+### Phase 7: SQS on the unified broker
+- [SQS endpoint and qualification](#sqs-queue-isolation): a third listener on the same broker, with isolated KV state and private payload streams.
 
 ## Key Design Decisions
 

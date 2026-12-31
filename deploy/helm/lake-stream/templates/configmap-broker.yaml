@@ -1,4 +1,40 @@
-{{- if .Values.broker.enabled }}
+{{- $broker := .Values.broker }}
+{{- $sqs := $broker.sqs }}
+{{- if and $sqs.enabled (not $broker.enabled) }}
+{{- fail "broker.sqs.enabled requires broker.enabled" }}
+{{- end }}
+{{- if $broker.enabled }}
+{{- $ports := list (int $broker.kafkaPort) (int $broker.meshPort) (int $broker.healthPort) (int $broker.mqttPort) | compact }}
+{{- $mysqlSecret := include "lake-stream.mysqlSecretName" . }}
+{{- if $sqs.enabled }}
+{{- if not $broker.healthPort }}
+{{- fail "SQS requires broker.healthPort for /readyz/sqs" }}
+{{- end }}
+{{- $ports = append $ports (int $sqs.port) }}
+{{- if not $sqs.acknowledgeNoSse }}
+{{- fail "SQS-managed encryption is unavailable; review storage encryption and set acknowledgeNoSse=true" }}
+{{- end }}
+{{- $secrets := list $sqs.tlsSecret $broker.partition.rpcSecret $mysqlSecret $sqs.receiptSecret $sqs.paginationSecret }}
+{{- with $sqs.previousReceiptSecret }}
+{{- $secrets = append $secrets . }}
+{{- end }}
+{{- with $sqs.previousPaginationSecret }}
+{{- $secrets = append $secrets . }}
+{{- end }}
+{{- range $sqs.identities }}
+{{- $secrets = append $secrets .secret }}
+{{- end }}
+{{- if ne (len $secrets) (len (uniq $secrets)) }}
+{{- fail "Use distinct Secrets for MySQL, TLS, PS RPC, receipts, pagination and each identity" }}
+{{- end }}
+{{- end }}
+{{- if ne (len $ports) (len (uniq $ports)) }}
+{{- fail "Broker TCP listener ports must be distinct" }}
+{{- end }}
+{{- $sm := list }}
+{{- range $broker.smHosts | default (list (printf "%s-stream-manager" .Release.Name)) }}
+{{- $sm = append $sm (printf "%s:%d" . ($.Values.streamManager.port | int)) }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -19,37 +55,96 @@ data:
     # Stateless Deployment behind a single shared VIP (Kubernetes Service or external NLB):
     # - `advertise_host` registers this pod's internal IP in MySQL for pod-to-pod group forwarding.
     # - `advertise_vip` is the sole endpoint returned to Kafka clients in Metadata / FindCoordinator.
-    ADVERTISE_VIP={{ .Values.broker.advertiseVip | default (printf "%s-broker.%s.svc.cluster.local" .Release.Name .Release.Namespace) | quote }}
 
     {
       cat <<'EOF'
     broker_id = 0
-    cluster_id = {{ .Values.broker.clusterId | quote }}
+    cluster_id = {{ $broker.clusterId | quote }}
     bind_ip = "0.0.0.0"
-    kafka_port = {{ .Values.broker.kafkaPort | int64 }}
-    advertise_vip_port = {{ .Values.broker.advertiseVipPort | default .Values.broker.kafkaPort | int64 }}
-    health_port = {{ .Values.broker.healthPort | int64 }}
-    stream_manager_addrs = [{{ printf "%s-stream-manager:%d" .Release.Name (.Values.streamManager.port | int64) | quote }}]
+    kafka_port = {{ $broker.kafkaPort | int }}
+    mqtt_port = {{ $broker.mqttPort | int }}
+    mesh_port = {{ $broker.meshPort | int }}
+    advertise_vip = {{ $broker.advertiseVip | default (printf "%s-broker.%s.svc.cluster.local" .Release.Name .Release.Namespace) | toJson }}
+    advertise_vip_port = {{ $broker.advertiseVipPort | default $broker.kafkaPort | int64 }}
+    health_port = {{ $broker.healthPort | int64 }}
+    stream_manager_addrs = {{ $sm | toJson }}
     mysql_host = {{ required "mysql.host is required" .Values.mysql.host | quote }}
     mysql_port = {{ .Values.mysql.port | int64 }}
     mysql_user = {{ .Values.mysql.username | quote }}
     mysql_database = {{ .Values.mysql.database | quote }}
-    auto_create_topics_enable = {{ .Values.broker.autoCreateTopicsEnable }}
-    default_num_partitions = {{ .Values.broker.defaultNumPartitions | int64 }}
-    default_replication_factor = {{ .Values.broker.defaultReplicationFactor | int64 }}
-    default_storage_class = {{ .Values.broker.defaultStorageClass | int64 }}
-    default_timestamp_type = {{ .Values.broker.defaultTimestampType | int64 }}
-    default_retention_ms = {{ .Values.broker.defaultRetentionMs | int64 }}
-    max_message_bytes = {{ .Values.broker.maxMessageBytes | int64 }}
-    heartbeat_interval_ms = {{ .Values.broker.heartbeatIntervalMs | int64 }}
-    broker_ttl_ms = {{ .Values.broker.brokerTtlMs | int64 }}
-    {{- if .Values.broker.otlpEndpoint }}
-    otlp_endpoint = {{ .Values.broker.otlpEndpoint | quote }}
+    auto_create_topics_enable = {{ $broker.autoCreateTopicsEnable }}
+    default_num_partitions = {{ $broker.defaultNumPartitions | int64 }}
+    default_replication_factor = {{ $broker.defaultReplicationFactor | int64 }}
+    default_storage_class = {{ $broker.defaultStorageClass | int64 }}
+    default_timestamp_type = {{ $broker.defaultTimestampType | int64 }}
+    default_retention_ms = {{ $broker.defaultRetentionMs | int64 }}
+    max_message_bytes = {{ $broker.maxMessageBytes | int64 }}
+    heartbeat_interval_ms = {{ $broker.heartbeatIntervalMs | int64 }}
+    broker_ttl_ms = {{ $broker.brokerTtlMs | int64 }}
+    {{- if $broker.otlpEndpoint }}
+    otlp_endpoint = {{ $broker.otlpEndpoint | quote }}
     {{- end }}
     EOF
       printf 'advertise_host = "%s"\n' "${POD_IP}"
-      printf 'advertise_vip = "%s"\n' "${ADVERTISE_VIP}"
       printf 'mysql_password = "%s"\n' "${escaped_pw}"
+    {{- if or $broker.mqttPort $sqs.enabled }}
+    {{- $pm := list }}
+    {{- range $broker.partition.pmHosts }}
+    {{- $pm = append $pm (printf "%s:7900" .) }}
+    {{- end }}
+      cat <<'EOF'
+
+    [partition]
+    managers = { cluster = {{ $broker.clusterId | toJson }}, endpoints = {{ $pm | toJson }} }
+    rpc_key_env = "LAKE_PS_RPC_KEY"
+    timeout_ms = 5000
+    {{- if $sqs.enabled }}
+
+    [sqs]
+    provision = false
+    listen = "0.0.0.0:{{ $sqs.port | int }}"
+    origin = {{ $sqs.origin | toJson }}
+    region = {{ $sqs.region | toJson }}
+    table = {{ $sqs.table | int64 }}
+    max_in_flight = {{ $sqs.maxInFlight | int64 }}
+    max_live_bytes = {{ $sqs.maxLiveBytes | int64 }}
+    development_http = false
+    enable_query = {{ $sqs.enableQuery }}
+    enable_fifo = {{ $sqs.enableFifo }}
+    enable_dlq = {{ $sqs.enableDlq }}
+    tls_cert = "/etc/lake/tls/tls.crt"
+    tls_key = "/etc/lake/tls/tls.key"
+    acknowledge_no_sse = {{ $sqs.acknowledgeNoSse }}
+    receipt_key_env = "LAKE_SQS_RECEIPT_KEY"
+    pagination_key_env = "LAKE_SQS_PAGINATION_KEY"
+    {{- if $sqs.previousReceiptSecret }}
+    previous_receipt_key_envs = ["LAKE_SQS_PREVIOUS_RECEIPT_KEY"]
+    {{- end }}
+    {{- if $sqs.previousPaginationSecret }}
+    previous_pagination_key_envs = ["LAKE_SQS_PREVIOUS_PAGINATION_KEY"]
+    {{- end }}
+    {{- range $index, $identity := $sqs.identities }}
+
+    [[sqs.identities]]
+    account = {{ $identity.account | toJson }}
+    principal = {{ $identity.principal | toJson }}
+    access_key_env = "LAKE_SQS_ACCESS_{{ $index }}"
+    secret_key_env = "LAKE_SQS_SECRET_{{ $index }}"
+    {{- if $identity.sessionToken }}
+    token_env = "LAKE_SQS_TOKEN_{{ $index }}"
+    {{- end }}
+    {{- if hasKey $identity "notBeforeMs" }}
+    not_before_ms = {{ $identity.notBeforeMs | int64 }}
+    {{- end }}
+    {{- with $identity.expiresAtMs }}
+    expires_at_ms = {{ . | int64 }}
+    {{- end }}
+    actions = {{ $identity.actions | toJson }}
+    queue_prefix = {{ $identity.queuePrefix | toJson }}
+    {{- end }}
+    {{- end }}
+    EOF
+    {{- end }}
     } > /tmp/lake-broker.toml
 
     exec /app/lake-broker --config /tmp/lake-broker.toml

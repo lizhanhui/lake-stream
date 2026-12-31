@@ -48,6 +48,10 @@ async fn raft_directory_does_not_publish_an_unopened_sqs_range() {
     let directory = cluster.managers.directory().await.unwrap();
     assert_eq!(directory.map.servers[&server.id], server);
     assert_eq!(directory.map.tables[&20].len(), 1);
+    assert_eq!(
+        directory.pending[&2].assignment.range,
+        directory.map.tables[&1][0].range
+    );
     let pending = &directory.pending[&1];
     assert_eq!(pending.assignment.range, directory.map.tables[&20][0].range);
     assert_eq!(pending.assignment.incarnation, server.incarnation);

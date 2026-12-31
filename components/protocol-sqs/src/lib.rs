@@ -1,4 +1,4 @@
-//! SQL-independent SQS protocol adapter.
+//! SQS protocol adapter for the unified broker.
 mod attributes;
 mod auth;
 mod clock;
@@ -8,15 +8,16 @@ mod errors;
 mod queue;
 mod server;
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use broker_core::BrokerContext;
+use broker_core::config::sqs::{SqsConfig, default_max_in_flight, default_max_live_bytes};
+use broker_core::metrics::ProtocolHealth;
 use broker_kv::{PartitionClient, PartitionKey, TableId};
 use client::ClusterClient;
 use http::Uri;
-use serde::Deserialize;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -30,14 +31,6 @@ const ACTIVE: usize = 128;
 const PARKED: usize = 1024;
 const INBOUND: usize = 128 * 1024 * 1024;
 const OUTBOUND: usize = 112 * 1024 * 1024;
-
-fn default_max_in_flight() -> usize {
-    120_000
-}
-
-fn default_max_live_bytes() -> u64 {
-    16 * 1024 * 1024 * 1024
-}
 
 /// An authenticated SQS grant check. No signing credentials are exposed.
 #[derive(Debug)]
@@ -67,96 +60,44 @@ impl PolicyProvider for AllowAllProvider {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IdentityConfig {
-    pub account: String,
-    pub principal: String,
-    pub access_key_env: String,
-    pub secret_key_env: String,
-    pub token_env: Option<String>,
-    pub not_before_ms: Option<u64>,
-    pub expires_at_ms: Option<u64>,
-    pub actions: Vec<String>,
-    pub queue_prefix: String,
-}
-
-fn default_table() -> u32 {
-    20
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SqsConfig {
-    pub listen: SocketAddr,
-    pub origin: String,
-    pub region: String,
-    #[serde(default = "default_table")]
-    pub table: u32,
-    #[serde(default = "default_max_in_flight")]
-    pub max_in_flight: usize,
-    #[serde(default = "default_max_live_bytes")]
-    pub max_live_bytes: u64,
-    #[serde(default)]
-    pub development_http: bool,
-    #[serde(default)]
-    pub enable_query: bool,
-    #[serde(default)]
-    pub enable_fifo: bool,
-    #[serde(default)]
-    pub enable_dlq: bool,
-    pub tls_cert: Option<String>,
-    pub tls_key: Option<String>,
-    pub acknowledge_no_sse: bool,
-    pub receipt_key_env: String,
-    pub pagination_key_env: String,
-    #[serde(default)]
-    pub previous_receipt_key_envs: Vec<String>,
-    #[serde(default)]
-    pub previous_pagination_key_envs: Vec<String>,
-    pub identities: Vec<IdentityConfig>,
-}
-impl SqsConfig {
-    fn validate(&self, cluster: &str) -> Result<()> {
-        let uri = self
-            .origin
-            .parse::<Uri>()
-            .map_err(|_| Error::InvalidAddress)?;
-        let authority = uri.authority().ok_or(Error::InvalidAddress)?;
-        let scheme = if self.development_http {
-            "http"
-        } else {
-            "https"
-        };
-        if self.origin != format!("{scheme}://{authority}")
-            || authority.as_str().contains('@')
-            || authority.host().is_empty()
-            || (self.development_http
-                && (!self.listen.ip().is_loopback()
-                    || !matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")))
-        {
-            return Err(Error::InvalidAddress);
-        }
-        if !self.acknowledge_no_sse
-            || self.table <= 1
-            || self.max_in_flight == 0
-            || self.max_live_bytes == 0
-            || cluster.is_empty()
-            || cluster.len() > 256
-            || self.region.is_empty()
-            || self.region.len() > 64
-            || !self
-                .region
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            || self.identities.iter().any(|id| id.principal.len() > 256)
-        {
-            return Err(Error::InvalidSecurity);
-        }
-        Ok(())
+fn validate(config: &SqsConfig, cluster: &str) -> Result<()> {
+    let uri = config
+        .origin
+        .parse::<Uri>()
+        .map_err(|_| Error::InvalidAddress)?;
+    let authority = uri.authority().ok_or(Error::InvalidAddress)?;
+    let scheme = if config.development_http {
+        "http"
+    } else {
+        "https"
+    };
+    if config.origin != format!("{scheme}://{authority}")
+        || authority.as_str().contains('@')
+        || authority.host().is_empty()
+        || (config.development_http
+            && (!config.listen.ip().is_loopback()
+                || !matches!(authority.host(), "localhost" | "127.0.0.1" | "[::1]")))
+    {
+        return Err(Error::InvalidAddress);
     }
+    if !config.acknowledge_no_sse
+        || config.table <= 1
+        || config.max_in_flight == 0
+        || config.max_live_bytes == 0
+        || cluster.is_empty()
+        || cluster.len() > 256
+        || config.region.is_empty()
+        || config.region.len() > 64
+        || !config
+            .region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || config.identities.iter().any(|id| id.principal.len() > 256)
+    {
+        return Err(Error::InvalidSecurity);
+    }
+    Ok(())
 }
-
 pub struct SqsContext {
     config: SqsConfig,
     auth: Auth,
@@ -176,13 +117,19 @@ fn now_ms() -> u64 {
 }
 
 impl SqsContext {
-    pub fn new(
-        cluster_id: String,
-        config: SqsConfig,
-        kv: PartitionClient,
-        client: Arc<ClusterClient>,
+    fn from_context(
+        broker: &BrokerContext,
+        provider: Arc<dyn PolicyProvider>,
     ) -> Result<Arc<Self>> {
-        Self::new_with_provider(cluster_id, config, kv, client, Arc::new(AllowAllProvider))
+        let config = broker.config.sqs.clone().ok_or(Error::InvalidAddress)?;
+        let kv = broker.kv.clone().ok_or(Error::ServiceUnavailable)?;
+        Self::new_with_provider(
+            broker.config.cluster_id.clone(),
+            config,
+            kv,
+            broker.log_manager.cluster_client().clone(),
+            provider,
+        )
     }
 
     pub fn new_with_provider(
@@ -192,7 +139,7 @@ impl SqsContext {
         client: Arc<ClusterClient>,
         provider: Arc<dyn PolicyProvider>,
     ) -> Result<Arc<Self>> {
-        config.validate(&cluster_id)?;
+        validate(&config, &cluster_id)?;
         let auth = Auth::new(&config)?;
         let tokens = Tokens::load(&config)?;
         let start = std::time::Instant::now();
@@ -276,5 +223,13 @@ impl SqsContext {
                 }=>(),
             }
         }
+    }
+}
+impl ProtocolHealth for SqsContext {
+    fn ready(&self) -> bool {
+        self.ready()
+    }
+    fn metrics(&self) -> String {
+        self.metrics()
     }
 }

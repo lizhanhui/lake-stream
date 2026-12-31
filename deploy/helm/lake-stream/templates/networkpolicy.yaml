@@ -236,6 +236,24 @@ spec:
             {{- toYaml .Values.networkPolicy.clientNamespaceSelector | nindent 12 }}
         {{- end }}
       {{- end }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: lake-broker
+      ports: [{ protocol: TCP, port: {{ .Values.broker.meshPort }} }]
+    {{- if .Values.broker.mqttPort }}
+    - from:
+        - podSelector:
+            matchLabels: { lake-mqtt-client: {{ .Release.Name | quote }} }
+      ports: [{ protocol: TCP, port: {{ .Values.broker.mqttPort }} }]
+    {{- end }}
+    {{- if .Values.broker.sqs.enabled }}
+    - from:
+        - podSelector:
+            matchLabels: { lake-sqs-client: {{ .Release.Name | quote }} }
+      ports: [{ protocol: TCP, port: {{ .Values.broker.sqs.port }} }]
+    {{- end }}
     {{- if gt (int .Values.broker.healthPort) 0 }}
     # Internal Prometheus /metrics & probe scrapes only
     - ports:
@@ -245,6 +263,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if .Values.broker.sqs.enabled }}
+        - podSelector:
+            matchLabels: { lake-sqs-monitor: {{ .Release.Name | quote }} }
+        {{- end }}
         {{- range .Values.networkPolicy.metricsCidrs }}
         - ipBlock:
             cidr: {{ . | quote }}
@@ -257,12 +279,25 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    {{- if or .Values.broker.mqttPort .Values.broker.sqs.enabled }}
+    # PM control and authenticated partition RPC on owning brokers.
+    {{- range $role, $port := dict "pm" 7900 "ps" 7921 }}
+    - to:
+        - podSelector:
+            matchLabels: { lake-sqs-storage: {{ $role | quote }} }
+      ports: [{ protocol: TCP, port: {{ $port }} }]
+    {{- end }}
+    {{- end }}
     # RPC to StreamManager
     - to:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: stream-manager
+        {{- if .Values.broker.smHosts }}
+        - podSelector:
+            matchLabels: { lake-sqs-storage: sm }
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.streamManager.port }}
@@ -272,6 +307,10 @@ spec:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: extent-node
+        {{- if .Values.broker.smHosts }}
+        - podSelector:
+            matchLabels: { lake-sqs-storage: en }
+        {{- end }}
       ports:
         - protocol: TCP
           port: {{ .Values.extentNode.port }}
@@ -284,6 +323,8 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.broker.kafkaPort }}
+        - protocol: TCP
+          port: {{ .Values.broker.meshPort }}
     # External MySQL metadata store
     - ports:
         - protocol: TCP

@@ -1,5 +1,5 @@
-# Example configuration for stateless `lake-broker` (Unified Multi-Protocol Broker — Kafka MVP)
-# A serving MQTT listener requires one KV backend; see examples at the end.
+# Example configuration for lake-broker (Kafka, MQTT and optional SQS).
+# MQTT and SQS share a KV runtime but not tables. See the examples below.
 #
 # Client compatibility notes:
 # - Idempotent producers (`InitProducerId` v0..v5, `enable.idempotence=true`) work
@@ -128,3 +128,50 @@ atg_max_extent_capacity = 16777216      # 16 MiB
 # max_in_flight = 1
 # keepalive_ms = 5000
 # storage_class = "journal_s3"
+
+# SQS HTTPS (opt-in). Enable the shared [partition] above and this [sqs]
+# block, including its identities. MQTT and SQS need different tables (1, 20).
+# Use lake-broker --config conf/lake-broker.toml for all three listeners.
+# See deploy/helm/lake-stream/SQS.md for PM bootstrap, TLS and fencing.
+#
+# On an owning broker only, add [partition.host] under [partition]. Replace
+# identity and endpoint with this broker's unique PM registration. Assign both
+# ranges first; use "create" only for new ranges and "open" for fenced recovery.
+# [partition.host]
+# listen = "127.0.0.1:7910"
+# server = { id = 1, incarnation = "REPLACE_WITH_REGISTERED_UUID", endpoint = "127.0.0.1:7910" }
+# partitions = [{ id = 1, mode = "create" }, { id = 2, mode = "create" }]
+# storage_class = "journal_s3"
+# replication_factor = 3
+# max_in_flight = 1
+# keepalive_ms = 5000
+# concurrency = 16
+#
+# [sqs]
+# provision = false # true only on initial sentinel provisioning; not PM bootstrap
+# listen = "127.0.0.1:9324"
+# origin = "https://sqs.example.test:9324"
+# region = "us-east-1"
+# table = 20
+# max_in_flight = 120000
+# max_live_bytes = 17179869184
+# development_http = false
+# enable_query = false
+# enable_fifo = false
+# enable_dlq = false
+# tls_cert = "/etc/lake/tls/tls.crt"
+# tls_key = "/etc/lake/tls/tls.key"
+# # Set true only after reviewing the lack of SQS-managed encryption and storage controls.
+# acknowledge_no_sse = false
+# receipt_key_env = "LAKE_SQS_RECEIPT_KEY"
+# pagination_key_env = "LAKE_SQS_PAGINATION_KEY"
+#
+# [[sqs.identities]]
+# account = "123456789012"
+# principal = "canary"
+# access_key_env = "LAKE_SQS_ACCESS_0"
+# secret_key_env = "LAKE_SQS_SECRET_0"
+# # token_env = "LAKE_SQS_TOKEN_0"
+# queue_prefix = "canary-"
+# actions = ["CreateQueue", "GetQueueUrl", "ListQueues", "SendMessage", "ReceiveMessage",
+#            "ChangeMessageVisibility", "DeleteMessage", "DeleteQueue"]

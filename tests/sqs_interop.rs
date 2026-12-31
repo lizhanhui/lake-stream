@@ -1,7 +1,7 @@
 //! Ordinary run: cargo test --locked --features fault-injection --test sqs_interop
 //! Distributed run (Linux): build `partition-manager` in the same profile first,
 //! then run the test with -- --ignored --nocapture in a loopback-only network
-//! namespace. Requires strace, openssl, python3 and tests/sqs/sdk's Boto3 pins.
+//! namespace with a disposable MySQL database. Requires strace, openssl, python3 and tests/sqs/sdk's Boto3 pins.
 
 #[path = "sqs/delivery.rs"]
 mod delivery;
@@ -14,16 +14,12 @@ mod recovery;
 
 use std::fs;
 use std::path::Path;
-use std::time::Duration;
-
-use tempfile::TempDir;
 use tokio::process::Command;
-use tokio::time::timeout;
 
 use helpers::Cluster;
 
 #[test]
-fn sqs_adapter_is_independent_of_full_broker_and_sql() {
+fn queue_storage_is_independent_of_the_broker_topic_path() {
     fn check(path: &Path) {
         for entry in fs::read_dir(path).unwrap() {
             let path = entry.unwrap().path();
@@ -57,55 +53,20 @@ fn sqs_adapter_is_independent_of_full_broker_and_sql() {
         }
     }
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("components/protocol-sqs");
-    let manifest: toml::Table =
-        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).unwrap()).unwrap();
-    for (name, spec) in manifest["dependencies"].as_table().unwrap() {
-        let package = spec
-            .get("package")
-            .and_then(toml::Value::as_str)
-            .unwrap_or(name);
-        assert!(
-            !matches!(
-                package,
-                "sqlx" | "mysql" | "mysql_async" | "refinery" | "broker-core"
-            ),
-            "direct dependency: {package}"
-        );
-    }
-    check(&root.join("src"));
+    check(&root.join("src/queue"));
 }
 
 #[tokio::test]
-async fn standalone_modes_reject_legacy_config_before_connecting() {
-    let dir = TempDir::new().unwrap();
-    let path = dir.path().join("invalid.toml");
-    let cluster = Cluster::new("https://127.0.0.1:9324".into());
-    let base = cluster.base("127.0.0.1:9325".parse().unwrap(), false);
-    for (mode, field) in [
-        ("--sqs-only", "kafka_port"),
-        ("--partition-host-only", "mysql_port"),
-    ] {
-        fs::write(&path, format!("{field} = 1\n{base}")).unwrap();
-        let result = timeout(
-            Duration::from_secs(5),
-            Command::new(env!("CARGO_BIN_EXE_lake-broker"))
-                .env_clear()
-                .args([mode, "--config"])
-                .arg(&path)
-                .kill_on_drop(true)
-                .output(),
-        )
+async fn broker_has_no_standalone_roles() {
+    let result = Command::new(env!("CARGO_BIN_EXE_lake-broker"))
+        .arg("--help")
+        .output()
         .await
-        .expect("legacy startup attempted")
         .unwrap();
-        let err = String::from_utf8_lossy(&result.stderr);
-        assert!(
-            !result.status.success()
-                && err.contains("invalid standalone runtime TOML")
-                && !err.contains(field),
-            "{mode}: {err}"
-        );
-    }
+    assert!(result.status.success());
+    let help = String::from_utf8(result.stdout).unwrap();
+    assert!(help.contains("--config"));
+    assert!(!help.contains("--sqs-only") && !help.contains("--partition-host-only"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -131,4 +92,17 @@ async fn distributed_sqs_qualification() {
     let mut cluster = Cluster::start().await;
     cluster.qualify().await;
     cluster.stop().await;
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "isolated MySQL, PM, journaled ENs and Boto3 required"]
+async fn unified_broker_isolates_queues_across_restart() {
+    if helpers::trace_isolated_run("unified_broker_isolates_queues_across_restart").await {
+        return;
+    }
+    let mut cluster = Cluster::single_broker().await;
+    cluster.check_isolation("before").await;
+    cluster.stop().await;
+    cluster.reopen().await;
+    cluster.check_isolation("after").await;
+    cluster.graceful_shutdown().await;
 }

@@ -1,4 +1,5 @@
 {{- if .Values.broker.enabled }}
+{{- $sqs := .Values.broker.sqs }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -28,12 +29,15 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
     spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
       terminationGracePeriodSeconds: {{ .Values.broker.terminationGracePeriodSeconds }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
         fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
       {{- if .Values.broker.topologySpreadConstraints }}
       topologySpreadConstraints:
         {{- range .Values.broker.topologySpreadConstraints }}
@@ -70,6 +74,16 @@ spec:
           ports:
             - name: kafka
               containerPort: {{ .Values.broker.kafkaPort }}
+            - name: mesh
+              containerPort: {{ .Values.broker.meshPort }}
+            {{- if .Values.broker.mqttPort }}
+            - name: mqtt
+              containerPort: {{ .Values.broker.mqttPort }}
+            {{- end }}
+            {{- if $sqs.enabled }}
+            - name: sqs
+              containerPort: {{ $sqs.port }}
+            {{- end }}
             {{- if gt (int .Values.broker.healthPort) 0 }}
             - name: health
               containerPort: {{ .Values.broker.healthPort }}
@@ -84,7 +98,48 @@ spec:
                 secretKeyRef:
                   name: {{ include "lake-stream.mysqlSecretName" . }}
                   key: {{ .Values.mysql.existingSecretPasswordKey }}
+            {{- if or .Values.broker.mqttPort $sqs.enabled }}
+            - name: LAKE_PS_RPC_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.broker.partition.rpcSecret | quote }}, key: key }
+            {{- end }}
+            {{- if $sqs.enabled }}
+            - name: LAKE_SQS_RECEIPT_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ $sqs.receiptSecret | quote }}, key: key }
+            - name: LAKE_SQS_PAGINATION_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ $sqs.paginationSecret | quote }}, key: key }
+            {{- with $sqs.previousReceiptSecret }}
+            - name: LAKE_SQS_PREVIOUS_RECEIPT_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ . | quote }}, key: key }
+            {{- end }}
+            {{- with $sqs.previousPaginationSecret }}
+            - name: LAKE_SQS_PREVIOUS_PAGINATION_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ . | quote }}, key: key }
+            {{- end }}
+            {{- range $index, $identity := $sqs.identities }}
+            - name: LAKE_SQS_ACCESS_{{ $index }}
+              valueFrom:
+                secretKeyRef: { name: {{ $identity.secret | quote }}, key: access }
+            - name: LAKE_SQS_SECRET_{{ $index }}
+              valueFrom:
+                secretKeyRef: { name: {{ $identity.secret | quote }}, key: secret }
+            {{- if $identity.sessionToken }}
+            - name: LAKE_SQS_TOKEN_{{ $index }}
+              valueFrom:
+                secretKeyRef: { name: {{ $identity.secret | quote }}, key: token }
+            {{- end }}
+            {{- end }}
+            {{- end }}
           volumeMounts:
+            {{- if $sqs.enabled }}
+            - name: tls
+              mountPath: /etc/lake/tls
+              readOnly: true
+            {{- end }}
             - name: entrypoint
               mountPath: /etc/lake-broker
               readOnly: true
@@ -109,6 +164,12 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
+        {{- if $sqs.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ $sqs.tlsSecret | quote }}
+            defaultMode: 0440
+        {{- end }}
         - name: entrypoint
           configMap:
             name: {{ .Release.Name }}-broker-entrypoint
@@ -130,6 +191,16 @@ spec:
     - name: kafka
       port: {{ .Values.broker.kafkaPort }}
       targetPort: kafka
+    {{- if .Values.broker.mqttPort }}
+    - name: mqtt
+      port: {{ .Values.broker.mqttPort }}
+      targetPort: mqtt
+    {{- end }}
+    {{- if $sqs.enabled }}
+    - name: sqs
+      port: {{ $sqs.port }}
+      targetPort: sqs
+    {{- end }}
 {{- if gt (int .Values.broker.healthPort) 0 }}
 ---
 apiVersion: v1

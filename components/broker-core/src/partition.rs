@@ -1,4 +1,4 @@
-//! Storage-only client and partition server lifetimes, independent of broker metadata.
+//! Shared KV routing and embedded partition server lifecycle.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -9,13 +9,15 @@ use broker_kv::rpc::{Auth, MAX_TIMEOUT_MS};
 use broker_kv::{Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid};
 use client::ClusterClient;
 use partition_server::{
-    GRANT, HostConfig, LocalConfig, PartitionServer, PartitionStore, ServerMetricsSnapshot,
+    GRANT, HostConfig, PartitionServer, PartitionStore, ServerMetricsSnapshot, WalStorageClass,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+use crate::config::BrokerConfig;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -106,14 +108,14 @@ impl PartitionRuntime {
         }
     }
 
-    /// No storage configured is valid for legacy brokers only.
-    pub async fn start(
-        cluster: &str,
-        local: Option<&LocalConfig>,
-        partition: Option<&PartitionConfig>,
+    pub(crate) async fn start(
+        broker: &BrokerConfig,
         client: Arc<ClusterClient>,
         prebound_listener: Option<TcpListener>,
     ) -> Result<Option<Self>> {
+        let cluster = broker.cluster_id.as_str();
+        let local = broker.local_kv.as_ref();
+        let partition = broker.partition.as_ref();
         if prebound_listener.is_some() && partition.and_then(|cfg| cfg.host.as_ref()).is_none() {
             return Err(invalid("PS listener requires partition.host"));
         }
@@ -159,6 +161,7 @@ impl PartitionRuntime {
         let supervisor = Arc::new(Supervisor {
             pm: pm.clone(),
             config: host.clone(),
+            mqtt_table: broker.mqtt_retained_table_id,
             server: server.clone(),
             cluster: cluster.to_owned(),
             client,
@@ -174,6 +177,7 @@ impl PartitionRuntime {
                 .pending
                 .get(&spec.id)
                 .ok_or_else(|| StaleRouteSnafu.build())?;
+            supervisor.check_durability(p)?;
             if !ids.insert(spec.id) || !supervisor.mine(p) || p.session.is_some() {
                 return StaleRouteSnafu.fail();
             }
@@ -228,6 +232,7 @@ impl PartitionRuntime {
 struct Supervisor {
     pm: Managers,
     config: HostConfig,
+    mqtt_table: u32,
     server: Arc<PartitionServer>,
     cluster: String,
     client: Arc<ClusterClient>,
@@ -245,7 +250,22 @@ impl Supervisor {
             && p.assignment.incarnation == self.config.server.incarnation
     }
 
+    // Even without an SQS listener this broker can own ranges for SQS peers.
+    // Only the cluster's dedicated MQTT table may use a weaker development WAL.
+    fn check_durability(&self, p: &Pending) -> Result<()> {
+        if p.assignment.range.table.0 != self.mqtt_table
+            && (self.config.storage_class != WalStorageClass::JournalS3
+                || self.config.replication_factor < 3)
+        {
+            return Err(invalid(
+                "non-MQTT broker ranges require JournalS3 with at least three replicas",
+            ));
+        }
+        Ok(())
+    }
+
     async fn load(&self, p: &Pending) -> Result<()> {
+        self.check_durability(p)?;
         let a = &p.assignment;
         let id = a.range.id.0;
         let session = self.session;
@@ -624,15 +644,16 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn storage_only_runtime_allows_disabled_kv_but_not_an_orphan_listener() {
+    async fn broker_allows_disabled_kv_but_not_an_orphan_listener() {
         let client = Arc::new(ClusterClient::new(vec!["127.0.0.1:1".into()]));
-        let disabled = PartitionRuntime::start("test", None, None, client.clone(), None)
+        let config = BrokerConfig::default();
+        let disabled = PartitionRuntime::start(&config, client.clone(), None)
             .await
             .unwrap();
         assert!(disabled.is_none());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(
-            PartitionRuntime::start("test", None, None, client, Some(listener))
+            PartitionRuntime::start(&config, client, Some(listener))
                 .await
                 .is_err()
         );

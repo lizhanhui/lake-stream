@@ -203,17 +203,53 @@ benchmark:
       memory: 4Gi
 
 broker:
-  # Stateless unified multi-protocol broker (Kafka MVP) deployed as a Kubernetes Deployment
-  # behind a single Service / L4 LoadBalancer VIP with transparent pod-to-pod group forwarding.
+  # One broker Deployment and Service. See SQS.md for storage and key prerequisites.
   enabled: false
   replicas: 2
   kafkaPort: 9092
+  # MQTT needs the shared partition service and retained/Will table 1. Zero disables it.
+  mqttPort: 0
+  # Internal pod-to-pod port, never exposed on the Service.
+  meshPort: 9093
   healthPort: 9812
   # Optional external VIP / NLB DNS advertised to Kafka clients (defaults to in-cluster Service DNS).
   advertiseVip: ""
   advertiseVipPort: 9092
   serviceType: ClusterIP
   clusterId: "lake-stream-cluster"
+  # Empty uses this release's StreamManager. Otherwise list existing SM hosts (no port).
+  smHosts: []
+  # MQTT and SQS route to stable range-owning brokers via PM. No static host identity here.
+  partition:
+    pmHosts: [lake-pm]
+    rpcSecret: lake-ps-rpc
+  sqs:
+    enabled: false
+    enableQuery: false
+    enableFifo: false
+    enableDlq: false
+    acknowledgeNoSse: false
+    table: 20
+    maxInFlight: 120000
+    maxLiveBytes: 17179869184
+    port: 9324
+    origin: https://sqs.example.test:9324
+    region: us-east-1
+
+    # Names of existing, separate Kubernetes Secrets; never pass key material here.
+    tlsSecret: lake-sqs-tls
+    receiptSecret: lake-sqs-receipt
+    paginationSecret: lake-sqs-pagination
+    # previousReceiptSecret: lake-sqs-receipt-v1
+    # previousPaginationSecret: lake-sqs-pagination-v1
+    identities:
+      - account: "123456789012"
+        principal: canary
+        secret: lake-sqs-canary
+        sessionToken: false
+        queuePrefix: canary-
+        actions: [CreateQueue, GetQueueUrl, ListQueues, SendMessage, ReceiveMessage,
+                  ChangeMessageVisibility, DeleteMessage, DeleteQueue]
   pdb:
     enabled: true
     minAvailable: 1

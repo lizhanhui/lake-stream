@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use broker_core::BrokerContext;
 use bytes::Bytes;
 use http::{HeaderMap, Request, Response, Version, header};
 use http_body_util::{BodyExt, Full};
@@ -27,7 +28,9 @@ use tokio_rustls::TlsAcceptor;
 use tracing::Instrument;
 use uuid::Uuid;
 
-use crate::{Error, Result, SqsContext, codec};
+use crate::{AllowAllProvider, Error, PolicyProvider, Result, SqsContext, codec};
+
+mod readiness;
 
 #[cfg(test)]
 mod tests;
@@ -47,7 +50,26 @@ pub struct SqsServer {
 impl SqsServer {
     pub async fn start_with_context(
         listener: TcpListener,
+        broker: Arc<BrokerContext>,
+    ) -> io::Result<Self> {
+        Self::start_with_provider(listener, broker, Arc::new(AllowAllProvider)).await
+    }
+
+    pub async fn start_with_provider(
+        listener: TcpListener,
+        broker: Arc<BrokerContext>,
+        provider: Arc<dyn PolicyProvider>,
+    ) -> io::Result<Self> {
+        broker.config.validate_sqs()?;
+        let context = SqsContext::from_context(&broker, provider)
+            .map_err(|_| io::Error::other("invalid SQS settings, storage or credentials"))?;
+        Self::start_endpoint(listener, context, Some(broker)).await
+    }
+
+    pub(crate) async fn start_endpoint(
+        listener: TcpListener,
         context: Arc<SqsContext>,
+        broker: Option<Arc<BrokerContext>>,
     ) -> io::Result<Self> {
         let addr = listener.local_addr()?;
         let config = &context.config;
@@ -58,7 +80,10 @@ impl SqsServer {
             config.tls_key.as_deref(),
         )
         .await?;
-        let worker = tokio::spawn(run(listener, tls, context.clone()));
+        if let Some(broker) = &broker {
+            broker.register_sqs_health(context.clone())?;
+        }
+        let worker = tokio::spawn(run(listener, tls, context.clone(), broker));
         Ok(Self {
             addr,
             context,
@@ -131,7 +156,12 @@ struct Endpoint {
     outbound: Arc<Semaphore>,
 }
 
-async fn run(listener: TcpListener, tls: Option<TlsAcceptor>, context: Arc<SqsContext>) {
+async fn run(
+    listener: TcpListener,
+    tls: Option<TlsAcceptor>,
+    context: Arc<SqsContext>,
+    broker: Option<Arc<BrokerContext>>,
+) {
     // Leave 16 MiB of the 256 MiB budget for maintenance; requests cannot starve replies.
     let endpoint = Arc::new(Endpoint {
         context: context.clone(),
@@ -141,7 +171,16 @@ async fn run(listener: TcpListener, tls: Option<TlsAcceptor>, context: Arc<SqsCo
     let mut workers = JoinSet::new();
     let maintenance = context.clone();
     let maintenance_id = workers
-        .spawn(async move { maintenance.maintain().await })
+        .spawn(async move {
+            if let Some(broker) = broker {
+                tokio::select! {
+                    _ = maintenance.maintain() => (),
+                    _ = readiness::monitor(&broker, &maintenance) => (),
+                }
+            } else {
+                maintenance.maintain().await;
+            }
+        })
         .id();
     loop {
         tokio::select! {
