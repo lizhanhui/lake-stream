@@ -111,7 +111,7 @@ async fn standalone_modes_reject_legacy_config_before_connecting() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Linux isolated network, partition-manager binary, strace, openssl and Boto3 required"]
 async fn distributed_tls_sdk_and_cold_recovery() {
-    if helpers::trace_isolated_run().await {
+    if helpers::trace_isolated_run("distributed_tls_sdk_and_cold_recovery").await {
         return;
     }
     let mut cluster = Cluster::start().await;
@@ -119,5 +119,16 @@ async fn distributed_tls_sdk_and_cold_recovery() {
     lifecycle::exercise(&cluster).await;
     delivery::exercise(&cluster).await;
     recovery::exercise(&mut cluster).await;
+    cluster.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "P9: isolated Linux network, PM binary, strace, openssl and pinned JSON Boto3"]
+async fn distributed_sqs_qualification() {
+    if helpers::trace_isolated_run("distributed_sqs_qualification").await {
+        return;
+    }
+    let mut cluster = Cluster::start().await;
+    cluster.qualify().await;
     cluster.stop().await;
 }

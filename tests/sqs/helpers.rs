@@ -1,5 +1,9 @@
 //! All persistent state, credentials, listeners and processes belong to one test.
+#[path = "faults.rs"]
+mod faults;
+
 use std::array;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
@@ -30,7 +34,7 @@ const POLL: Duration = Duration::from_millis(100);
 
 // Trace the entire process tree, including failed attempts. Require the runner to
 // supply a network namespace with no outbound interfaces, not a local AWS proxy.
-pub(super) async fn trace_isolated_run() -> bool {
+pub(super) async fn trace_isolated_run(test: &str) -> bool {
     let interfaces = fs::read_to_string("/proc/net/dev").unwrap();
     for line in interfaces.lines().skip(2) {
         assert_eq!(
@@ -48,12 +52,7 @@ pub(super) async fn trace_isolated_run() -> bool {
         .args(["-f", "-e", "trace=connect", "-o"])
         .arg(&connects)
         .arg(env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "distributed_tls_sdk_and_cold_recovery",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--ignored", "--nocapture"])
         .env("LAKE_SQS_UNDER_STRACE", "1")
         .status()
         .await
@@ -120,8 +119,18 @@ impl Ports {
     }
 }
 
+// Reverse order stops frontends before storage, then the Raft voters.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Member {
+    Pm(usize),
+    Sm(usize),
+    En(usize),
+    Host,
+    Broker(usize),
+}
+
 pub(super) struct Cluster {
-    processes: Vec<Child>,
+    processes: BTreeMap<Member, Child>,
     root: TempDir,
     ports: Ports,
     pub(super) managers: Managers,
@@ -145,7 +154,7 @@ impl Cluster {
             endpoints: ports.pm.map(|a| a.to_string()).to_vec(),
         };
         Self {
-            processes: Vec::new(),
+            processes: BTreeMap::new(),
             root,
             ports,
             managers,
@@ -267,7 +276,7 @@ rpc_addr = "{}"
             .to_string()
     }
 
-    fn en_config(&self, i: usize) -> String {
+    fn en_config(&self, i: usize, addr: SocketAddr) -> String {
         format!(
             r#"
 node_id = "en-{i}"
@@ -285,7 +294,7 @@ journal_io_depth = 16
 journal_max_batch_bytes = 2097152
 journal_direct_io = false
 "#,
-            self.ports.en[i].port(),
+            addr.port(),
             self.ports.sm.map(|a| a.to_string()),
             self.objects("extents"),
             self.root.path().display()
@@ -392,26 +401,42 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             .unwrap_or_else(|e| panic!("{}: {e}", binary.display()))
     }
 
-    async fn boot(&mut self, fresh: bool) {
-        let pm_bin = Path::new(BROKER).with_file_name("partition-manager");
-        assert!(
-            pm_bin.is_file(),
-            "cargo build --locked -p partition-manager first"
-        );
-        for i in 0..3 {
-            let pm = self.spawn(
-                &pm_bin,
-                &format!("pm-{i}"),
-                &[],
-                self.raft_config("pm", i, fresh),
-            );
-            let sm = self.spawn(
+    fn start_member(&mut self, member: Member, fresh: bool) {
+        let child = match member {
+            Member::Pm(i) => {
+                let pm_bin = Path::new(BROKER).with_file_name("partition-manager");
+                assert!(
+                    pm_bin.is_file(),
+                    "cargo build --locked -p partition-manager first"
+                );
+                self.spawn(
+                    &pm_bin,
+                    &format!("pm-{i}"),
+                    &[],
+                    self.raft_config("pm", i, fresh),
+                )
+            }
+            Member::Sm(i) => self.spawn(
                 Path::new(env!("CARGO_BIN_EXE_stream-manager")),
                 &format!("sm-{i}"),
                 &["--config"],
                 self.raft_config("sm", i, fresh),
-            );
-            self.processes.extend([pm, sm]);
+            ),
+            Member::En(i) => self.spawn(
+                Path::new(env!("CARGO_BIN_EXE_extent-node")),
+                &format!("en-{i}"),
+                &["--config"],
+                self.en_config(i, self.ports.en[i]),
+            ),
+            Member::Broker(_) | Member::Host => unreachable!("separate readiness handshake"),
+        };
+        assert!(self.processes.insert(member, child).is_none());
+    }
+
+    async fn boot(&mut self, fresh: bool) {
+        for i in 0..3 {
+            self.start_member(Member::Pm(i), fresh);
+            self.start_member(Member::Sm(i), fresh);
         }
         timeout(STARTUP, async {
             while self.managers.directory().await.is_err() {
@@ -421,13 +446,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
         .await
         .expect("PM election");
         for i in 0..3 {
-            let en = self.spawn(
-                Path::new(env!("CARGO_BIN_EXE_extent-node")),
-                &format!("en-{i}"),
-                &["--config"],
-                self.en_config(i),
-            );
-            self.processes.push(en);
+            self.start_member(Member::En(i), fresh);
         }
         timeout(STARTUP, async {
             loop {
@@ -569,7 +588,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             self.managers.directory().await.unwrap().map.routes[&RANGE.0].incarnation,
             server.incarnation
         );
-        self.processes.push(ps);
+        self.processes.insert(Member::Host, ps);
     }
 
     async fn start_frontend(&mut self, index: usize, provision: bool) {
@@ -580,21 +599,26 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             self.broker_config(index, provision),
         );
         wait_ready(&mut broker, self.ports.health[index]).await;
-        self.processes.push(broker);
+        self.processes.insert(Member::Broker(index), broker);
     }
 
     pub(super) async fn restart_frontend(&mut self) {
-        self.processes.pop().unwrap().kill().await.unwrap();
+        self.kill(Member::Broker(1)).await;
         self.start_frontend(1, false).await;
     }
 
+    async fn kill(&mut self, member: Member) {
+        let mut child = self.processes.remove(&member).unwrap();
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{member:?} exited unexpectedly"
+        );
+        child.kill().await.unwrap();
+    }
+
     pub(super) async fn stop(&mut self) {
-        while let Some(mut child) = self.processes.pop() {
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "cluster member exited unexpectedly"
-            );
-            child.kill().await.unwrap();
+        while let Some(&member) = self.processes.keys().next_back() {
+            self.kill(member).await;
         }
     }
 
@@ -719,6 +743,10 @@ async fn execute(managers: &Managers, change: Change) {
 }
 
 async fn wait_ready(child: &mut Child, addr: SocketAddr) {
+    wait_status(child, addr, b"HTTP/1.1 200").await;
+}
+
+async fn wait_status(child: &mut Child, addr: SocketAddr, expected: &[u8; 12]) {
     timeout(STARTUP, async {
         loop {
             if let Some(status) = child.try_wait().unwrap() {
@@ -733,7 +761,7 @@ async fn wait_ready(child: &mut Child, addr: SocketAddr) {
                     .await
                     .is_ok()
                     && stream.read_exact(&mut status).await.is_ok()
-                    && &status == b"HTTP/1.1 200"
+                    && &status == expected
                 {
                     break;
                 }

@@ -1,6 +1,8 @@
 //! External-cluster benchmark, using the pinned boto3 client (no server SDK dependency).
-//! See tests/sqs/sdk/README.md for setup and qualification scenarios.
-//! cargo bench --bench sqs_cluster -- --clients 32 --batch 10 --queues 1 --calls 500
+//! See tests/sqs/sdk/README.md for setup and the separate, fixture-owned fault suite.
+//! Preview the P9 matrix without credentials or a cluster before sizing the run:
+//! cargo bench --locked --bench sqs_cluster -- --matrix --dry-run
+//! cargo bench --locked --bench sqs_cluster -- --clients 32 --batch 10 --queues 1 --calls 500
 
 use std::env;
 use std::path::Path;
