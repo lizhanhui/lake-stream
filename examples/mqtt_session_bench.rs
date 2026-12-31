@@ -318,7 +318,7 @@ async fn main() {
         let mqtt_port = mqtt_l.local_addr().unwrap().port();
         let ctx = BrokerContext::start_with_options(
             BrokerConfig {
-                broker_id: (idx + 1) as i32,
+                broker_id: (idx + 1),
                 cluster_id: BENCH_CLUSTER_ID.into(),
                 bind_ip: "127.0.0.1".into(),
                 advertise_host: Some("127.0.0.1".into()),
