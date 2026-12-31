@@ -203,11 +203,10 @@ mysql_host = "mysql"
 mysql_user = "lake_broker"
 mysql_database = "lake_stream"
 [partition]
-managers = { cluster = "lake-stream-cluster", endpoints = ["10.1.0.20:7900"] }
+manager_addrs = ["10.1.0.20:7900"]
+port = 7921
 rpc_key_env = "LAKE_PS_RPC_KEY"
 timeout_ms = 5000
-[partition.host]
-listen = "0.0.0.0:7921"
 storage_class = "journal_s3"
 replication_factor = 3
 max_in_flight = 1

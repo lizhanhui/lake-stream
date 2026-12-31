@@ -24,14 +24,13 @@ use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::security::{
     AclOperation, AclResource, AllowAnonymousAuthenticator, Authorizer, AuthzDecision,
     NoopAuditSink, Principal, SecurityServices,
 };
-use broker_kv::Managers;
+use broker_core::{BrokerContext, BrokerStartOptions};
 use common::config::{
     ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
     RaftPeerConfig, StreamManagerConfig,
@@ -40,10 +39,9 @@ use common::types::StorageClass;
 use extent_node::ExtentNode;
 use partition_api::{
     PartitionId, PartitionKey, RangePartition, TableId,
-    control::{Change, Command as PmCommand, PartitionSpec, Server},
+    control::{Change, PartitionSpec},
 };
 use partition_manager::PartitionManager;
-use partition_server::HostConfig;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::retained::NS_NORMAL;
@@ -239,23 +237,6 @@ impl InteropCluster {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let pm_exec = |change: Change| {
-            let pm = pm.clone();
-            async move {
-                let view = pm.view().await.unwrap();
-                let res = pm
-                    .execute(PmCommand {
-                        term: view.term,
-                        request: Uuid::new_v4(),
-                        expected_revision: view.catalog.map.revision,
-                        change,
-                    })
-                    .await
-                    .unwrap();
-                assert!(res.is_ok(), "interop PM command rejected: {res:?}");
-            }
-        };
-
         let table = TableId(1);
         let spec = |id: u64, lower: Option<PartitionKey>, upper: Option<PartitionKey>| {
             let dir = kv_dir.join(format!("range-{id}"));
@@ -272,47 +253,21 @@ impl InteropCluster {
                 managed_failover: true,
             }
         };
-        pm_exec(Change::Bootstrap {
-            table,
-            partitions: vec![
-                spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
-                spec(2, Some(PartitionKey::new(NS_NORMAL, "m")), None),
-            ],
-        })
+        support::pm_exec(
+            &pm,
+            Change::Bootstrap {
+                table,
+                partitions: vec![
+                    spec(1, None, Some(PartitionKey::new(NS_NORMAL, "m"))),
+                    spec(2, Some(PartitionKey::new(NS_NORMAL, "m")), None),
+                ],
+            },
+        )
         .await;
 
-        let mut servers = Vec::with_capacity(num_brokers);
-        let mut ps_listeners = Vec::with_capacity(num_brokers);
-        for idx in 1..=num_brokers {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = listener.local_addr().unwrap().to_string();
-            let srv = Server {
-                id: idx as u64,
-                incarnation: Uuid::new_v4(),
-                endpoint,
-            };
-            pm_exec(Change::Register(srv.clone())).await;
-            servers.push(srv);
-            ps_listeners.push(listener);
-        }
-        let assignments: Vec<(u64, usize)> = if num_brokers >= 2 {
-            vec![(1, 0), (2, 1)]
-        } else {
-            vec![(1, 0), (2, 0)]
-        };
-        for &(pid, b_idx) in &assignments {
-            let srv = &servers[b_idx];
-            pm_exec(Change::Assign {
-                partition: PartitionId(pid),
-                expected_epoch: 0,
-                server_id: srv.id,
-                incarnation: srv.incarnation,
-            })
-            .await;
-        }
-
-        let mut brokers = Vec::with_capacity(num_brokers);
-        for (idx, (ps_srv, ps_listener)) in servers.iter().zip(ps_listeners).enumerate() {
+        let mut contexts = Vec::with_capacity(num_brokers);
+        for idx in 0..num_brokers {
+            let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ports = BoundBrokerPorts {
@@ -320,7 +275,6 @@ impl InteropCluster {
                 mqtt_port: mqtt_listener.local_addr().unwrap().port(),
                 mesh_port: 0,
             };
-            let srv = ps_srv.clone();
             let mut cfg = BrokerConfig {
                 broker_id: (idx + 1) as i32,
                 cluster_id: INTEROP_CLUSTER_ID.into(),
@@ -336,41 +290,47 @@ impl InteropCluster {
                 default_replication_factor: 2,
                 default_storage_class: StorageClass::Memory.as_u8(),
                 atg_generalize_thresholds: vec![100, 10],
-                partition: Some(PartitionConfig {
-                    managers: Managers {
-                        cluster: INTEROP_CLUSTER_ID.into(),
-                        endpoints: vec![pm_addr.clone()],
-                    },
+                partition: PartitionConfig {
+                    manager_addrs: vec![pm_addr.clone()],
                     rpc_key_env: INTEROP_PS_RPC_KEY_ENV.into(),
                     timeout_ms: 5_000,
-                    host: Some(HostConfig {
-                        listen: srv.endpoint.clone(),
-                        server: srv,
-                        replication_factor: 2,
-                        max_in_flight: 1,
-                        keepalive_ms: 5_000,
-                        concurrency: 64,
-                        l0_flush_interval_secs: 300,
-                        storage_class: Default::default(),
-                        failure_domain: String::new(),
-                        capacity_ranges: 0,
-                        receipt_ttl_ms: 0,
-                    }),
-                }),
+                    replication_factor: 2,
+                    max_in_flight: 1,
+                    keepalive_ms: 5_000,
+                    concurrency: 64,
+                    l0_flush_interval_secs: 300,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
             configure(&mut cfg);
-            let ctx = BrokerContext::start_with_options(
-                cfg,
-                ports,
-                broker_core::BrokerStartOptions {
-                    security: security.clone(),
-                    ps_listener: Some(ps_listener),
-                },
-            )
-            .await
-            .expect("start BrokerContext");
-            support::wait_for_initial_grants(&ctx, idx, &assignments).await;
+            let options = BrokerStartOptions {
+                security: security.clone(),
+                ps_listener: Some(ps_listener),
+            };
+            let ctx = BrokerContext::start_with_options(cfg, ports, options)
+                .await
+                .expect("start BrokerContext");
+            contexts.push((ctx, kafka_listener, mqtt_listener));
+        }
+
+        let assignments = [(1, 0), (2, usize::from(num_brokers >= 2))];
+        for (pid, owner) in assignments {
+            let server = contexts[owner].0.partition_identity();
+            let change = Change::Assign {
+                partition: PartitionId(pid),
+                expected_epoch: 0,
+                server_id: server.id,
+                incarnation: server.incarnation,
+            };
+            support::pm_exec(&pm, change).await;
+        }
+        for (idx, (ctx, _, _)) in contexts.iter().enumerate() {
+            support::wait_for_initial_grants(ctx, idx, &assignments).await;
+        }
+
+        let mut brokers = Vec::with_capacity(num_brokers);
+        for (ctx, kafka_listener, mqtt_listener) in contexts {
             let kafka = KafkaServer::start_with_context(kafka_listener, ctx.clone())
                 .expect("start KafkaServer");
             let mqtt = MqttServer::start_with_context(mqtt_listener, ctx.clone())

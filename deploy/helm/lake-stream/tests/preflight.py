@@ -8,6 +8,10 @@ import tomllib
 def validate(sm, pm, en, broker):
     if any(v.get("metadata_backend") != "raft" for v in sm + pm):
         raise ValueError("every SM and PM voter must explicitly select raft")
+    clusters = {v.get("cluster", "").strip() for v in pm}
+    if len(clusters) != 1 or not next(iter(clusters)):
+        raise ValueError("every PM voter must share a non-empty cluster ID")
+    cluster = next(iter(clusters))
     for voter in sm:
         retention = voter.get("metadata_retention_secs", -1)
         if retention != 0 and retention < 16 * 86400:
@@ -22,19 +26,35 @@ def validate(sm, pm, en, broker):
             raise ValueError("each EN needs durable object storage")
     endpoints = set()
     for config in broker:
-        host = config.get("partition", {}).get("host", {})
-        if {"server", "partitions", "mode"}.intersection(host):
-            raise ValueError("use PM enrollment and placement, not static PS identities or ranges")
+        if "local_kv" in config:
+            raise ValueError("remove obsolete [local_kv]; use shared PM-managed [partition]")
+        if config.get("cluster_id", "").strip() != cluster:
+            raise ValueError("each broker cluster_id must match the PM cluster")
+        partition = config.get("partition", {})
+        if {"server", "partitions", "mode", "host", "managers", "listen"}.intersection(partition):
+            raise ValueError("use flat [partition] with PM enrollment and placement")
+        addrs = partition.get("manager_addrs", [])
+        if not isinstance(addrs, list) or not addrs or any(not isinstance(a, str) or not a.strip() for a in addrs):
+            raise ValueError("each broker needs non-empty partition.manager_addrs")
+        if not isinstance(partition.get("rpc_key_env"), str) or not partition["rpc_key_env"].strip():
+            raise ValueError("each broker needs partition.rpc_key_env")
         address = config.get("advertise_host", "").strip().lower()
-        bind, _, port = host.get("listen", "").rpartition(":")
-        if address in ("", "0.0.0.0", "::") or not bind or not port.isdecimal() or not 0 < int(port) <= 65535:
-            raise ValueError("each host needs an advertised address and a fixed PS listen port")
-        endpoint = (address, int(port))
+        port = partition.get("port")
+        if (
+            address in ("", "0.0.0.0", "::")
+            or isinstance(port, bool)
+            or not isinstance(port, int)
+            or not 0 < port <= 65535
+        ):
+            raise ValueError("each broker needs an advertised address and a fixed PS port")
+        endpoint = (address, port)
         if endpoint in endpoints:
             raise ValueError("each broker needs a distinct advertised PS endpoint")
         endpoints.add(endpoint)
-        if host.get("storage_class") != "journal_s3" or host.get("replication_factor", 0) < 3:
-            raise ValueError("each range-owning broker needs an explicit JournalS3 WAL and at least three replicas")
+        storage_class = partition.get("storage_class", "journal_s3")
+        replication_factor = partition.get("replication_factor", 3)
+        if storage_class != "journal_s3" or replication_factor < 3:
+            raise ValueError("each range-owning broker needs a JournalS3 WAL and at least three replicas")
 
 
 if __name__ == "__main__":

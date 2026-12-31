@@ -4,10 +4,9 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
-use broker_kv::Managers;
+use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::config::{
     ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
@@ -17,10 +16,9 @@ use common::types::StorageClass;
 use extent_node::ExtentNode;
 use partition_api::{
     PartitionId, PartitionKey, RangePartition, TableId,
-    control::{Change, Command, PartitionSpec, Server},
+    control::{Change, PartitionSpec, Server},
 };
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, LocalConfig, OpenMode};
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
@@ -332,44 +330,17 @@ impl UnifiedTestCluster {
         }
         Self::pm_exec(&pm, Change::Bootstrap { table, partitions }).await;
 
-        let mut ps_servers = Vec::with_capacity(num_brokers);
-        let mut ps_listeners = Vec::with_capacity(num_brokers);
-        for idx in 1..=num_brokers {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint = listener.local_addr().unwrap().to_string();
-            let srv = Server {
-                id: idx as u64,
-                incarnation: Uuid::new_v4(),
-                endpoint,
-            };
-            Self::pm_exec(&pm, Change::Register(srv.clone())).await;
-            ps_servers.push(srv);
-            ps_listeners.push(listener);
-        }
-
-        // Assign each initial range to a broker PS.
         let initial_assignments: Vec<(u64, usize)> = match kv {
-            TestKv::Local => vec![],
+            TestKv::Local => vec![(1, 0), (2, 0)],
             TestKv::SplitWills => vec![(1, 0), (2, 1), (3, 0), (4, 1)],
             TestKv::Routed if num_brokers == 1 => vec![(1, 0), (2, 0)],
             TestKv::Routed | TestKv::RetainDisabledPeer => vec![(1, 0), (2, 1), (3, 0)],
         };
-        for &(pid, b_idx) in &initial_assignments {
-            let srv = &ps_servers[b_idx];
-            Self::pm_exec(
-                &pm,
-                Change::Assign {
-                    partition: PartitionId(pid),
-                    expected_epoch: 0,
-                    server_id: srv.id,
-                    incarnation: srv.incarnation,
-                },
-            )
-            .await;
-        }
 
-        let mut brokers = Vec::with_capacity(num_brokers);
-        for (idx, (ps_srv, ps_listener)) in ps_servers.iter().zip(ps_listeners).enumerate() {
+        let mut contexts = Vec::with_capacity(num_brokers);
+        let mut ps_servers = Vec::with_capacity(num_brokers);
+        for idx in 0..num_brokers {
+            let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let kafka_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let ports = BoundBrokerPorts {
@@ -377,7 +348,6 @@ impl UnifiedTestCluster {
                 mqtt_port: mqtt_listener.local_addr().unwrap().port(),
                 mesh_port: 0,
             };
-            let srv = ps_srv.clone();
             let cfg = BrokerConfig {
                 broker_id: (idx + 1) as i32,
                 cluster_id: TEST_CLUSTER_ID.into(),
@@ -394,58 +364,50 @@ impl UnifiedTestCluster {
                 default_replication_factor: 2,
                 default_storage_class: StorageClass::Memory.as_u8(),
                 atg_generalize_thresholds: atg_thresholds.clone(),
-                local_kv: (kv == TestKv::Local).then(|| LocalConfig {
-                    mode: OpenMode::Create,
-                    object_store_url: url::Url::from_directory_path(kv_dir.join("local"))
-                        .unwrap()
-                        .to_string(),
-                    generation: Uuid::new_v4().to_string(),
-                    range: RangePartition {
-                        id: PartitionId(1),
-                        table,
-                        lower: None,
-                        upper: None,
-                    },
+                partition: PartitionConfig {
+                    manager_addrs: vec![pm_addr.clone()],
+                    rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
+                    timeout_ms: 5_000,
                     replication_factor: 2,
                     max_in_flight: 1,
                     keepalive_ms: 5_000,
-                    storage_class: Default::default(),
-                    receipt_ttl_ms: 0,
-                }),
-                partition: (kv != TestKv::Local).then_some(PartitionConfig {
-                    managers: Managers {
-                        cluster: TEST_CLUSTER_ID.into(),
-                        endpoints: vec![pm_addr.clone()],
-                    },
-                    rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
-                    timeout_ms: 5_000,
-                    host: Some(HostConfig {
-                        listen: srv.endpoint.clone(),
-                        server: srv,
-                        replication_factor: 2,
-                        max_in_flight: 1,
-                        keepalive_ms: 5_000,
-                        concurrency: 64,
-                        l0_flush_interval_secs: 300,
-                        storage_class: Default::default(),
-                        failure_domain: String::new(),
-                        capacity_ranges: 0,
-                        receipt_ttl_ms: 0,
-                    }),
-                }),
+                    concurrency: 64,
+                    l0_flush_interval_secs: 300,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
-            let ctx = BrokerContext::start_with_options(
-                cfg,
-                ports,
-                broker_core::BrokerStartOptions {
-                    security: security.clone(),
-                    ps_listener: (kv != TestKv::Local).then_some(ps_listener),
+            let options = BrokerStartOptions {
+                security: security.clone(),
+                ps_listener: Some(ps_listener),
+            };
+            let ctx = BrokerContext::start_with_options(cfg, ports, options)
+                .await
+                .expect("start BrokerContext");
+            ps_servers.push(ctx.partition_identity().clone());
+            contexts.push((ctx, kafka_listener, mqtt_listener));
+        }
+
+        // Assign each initial range to an enrolled broker PS.
+        for &(pid, b_idx) in &initial_assignments {
+            let srv = &ps_servers[b_idx];
+            Self::pm_exec(
+                &pm,
+                Change::Assign {
+                    partition: PartitionId(pid),
+                    expected_epoch: 0,
+                    server_id: srv.id,
+                    incarnation: srv.incarnation,
                 },
             )
-            .await
-            .expect("start BrokerContext");
-            support::wait_for_initial_grants(&ctx, idx, &initial_assignments).await;
+            .await;
+        }
+        for (idx, (ctx, _, _)) in contexts.iter().enumerate() {
+            support::wait_for_initial_grants(ctx, idx, &initial_assignments).await;
+        }
+
+        let mut brokers = Vec::with_capacity(num_brokers);
+        for (ctx, kafka_listener, mqtt_listener) in contexts {
             let kafka = KafkaServer::start_with_context(kafka_listener, ctx.clone())
                 .expect("start KafkaServer");
             let mqtt = MqttServer::start_with_context(mqtt_listener, ctx.clone())
@@ -474,15 +436,7 @@ impl UnifiedTestCluster {
     }
 
     pub(crate) async fn pm_exec(pm: &PartitionManager, change: Change) {
-        let view = pm.view().await.expect("pm view");
-        let cmd = Command {
-            term: view.term,
-            request: Uuid::new_v4(),
-            expected_revision: view.catalog.map.revision,
-            change,
-        };
-        let outcome = pm.execute(cmd).await.expect("pm execute");
-        assert!(outcome.is_ok(), "PM command rejected: {outcome:?}");
+        support::pm_exec(pm, change).await;
     }
 
     pub(crate) async fn begin_move(&self, partition_id: u64, target_broker_idx: usize) -> u64 {
@@ -517,7 +471,7 @@ impl UnifiedTestCluster {
         support::wait_for_grants(target, &[(partition_id, target_epoch)]).await;
         let view = self.pm.view().await.expect("pm view");
         let route = &view.catalog.map.routes[&partition_id];
-        let owner = target.partition_identity().expect("target PS identity");
+        let owner = target.partition_identity();
         assert_eq!(route.epoch, target_epoch);
         assert_eq!(route.server_id, owner.id);
         assert_eq!(route.incarnation, owner.incarnation);
@@ -525,13 +479,11 @@ impl UnifiedTestCluster {
 
     pub(crate) fn client_partition_config(&self) -> PartitionConfig {
         PartitionConfig {
-            managers: Managers {
-                cluster: TEST_CLUSTER_ID.into(),
-                endpoints: vec![self.pm_addr.clone()],
-            },
+            manager_addrs: vec![self.pm_addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             timeout_ms: 5_000,
-            host: None,
+            replication_factor: 2,
+            ..Default::default()
         }
     }
 

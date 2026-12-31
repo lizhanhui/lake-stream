@@ -60,7 +60,7 @@ impl SqsServer {
         broker: Arc<BrokerContext>,
         provider: Arc<dyn PolicyProvider>,
     ) -> io::Result<Self> {
-        broker.config.validate_sqs()?;
+        broker.config.validate()?;
         let context = SqsContext::from_context(&broker, provider)
             .map_err(|_| io::Error::other("invalid SQS settings, storage or credentials"))?;
         Self::start_endpoint(listener, context, Some(broker)).await

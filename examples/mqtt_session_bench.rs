@@ -17,11 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::Managers;
+use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::config::{
     ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
@@ -32,10 +31,9 @@ use extent_node::ExtentNode;
 use hdrhistogram::Histogram;
 use partition_api::{
     PartitionId, PartitionKey, RangePartition, TableId,
-    control::{Change, Command, PartitionSpec, Server},
+    control::{Change, Command, PartitionSpec, Rejection},
 };
 use partition_manager::PartitionManager;
-use partition_server::HostConfig;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion,
@@ -313,34 +311,9 @@ async fn main() {
     })
     .await;
 
-    let mut servers = Vec::new();
-    let mut ps_listeners = Vec::new();
-    for id in [1u64, 2u64] {
-        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let ep = l.local_addr().unwrap().to_string();
-        servers.push(Server {
-            id,
-            incarnation: Uuid::new_v4(),
-            endpoint: ep,
-        });
-        ps_listeners.push(l);
-    }
-    for s in &servers {
-        pm_exec(Change::Register(s.clone())).await;
-    }
-    let assignments = [(1, 0), (2, 1), (3, 0), (4, 1)];
-    for (pid, s_idx) in assignments {
-        pm_exec(Change::Assign {
-            partition: PartitionId(pid),
-            expected_epoch: 0,
-            server_id: servers[s_idx].id,
-            incarnation: servers[s_idx].incarnation,
-        })
-        .await;
-    }
-
     let mut brokers = Vec::new();
-    for (idx, (srv, ps_listener)) in servers.iter().zip(ps_listeners).enumerate() {
+    for idx in 0..2 {
+        let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mqtt_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mqtt_port = mqtt_l.local_addr().unwrap().port();
         let ctx = BrokerContext::start_with_options(
@@ -355,27 +328,17 @@ async fn main() {
                 stream_manager_addrs: vec![sm_addr.clone()],
                 default_replication_factor: 2,
                 default_storage_class: StorageClass::Memory.as_u8(),
-                partition: Some(PartitionConfig {
-                    managers: Managers {
-                        cluster: BENCH_CLUSTER_ID.into(),
-                        endpoints: vec![pm_addr.clone()],
-                    },
+                partition: PartitionConfig {
+                    manager_addrs: vec![pm_addr.clone()],
                     rpc_key_env: BENCH_PS_KEY_ENV.into(),
                     timeout_ms: 5_000,
-                    host: Some(HostConfig {
-                        server: srv.clone(),
-                        listen: srv.endpoint.clone(),
-                        replication_factor: 2,
-                        max_in_flight: 1,
-                        keepalive_ms: 5_000,
-                        concurrency: 512,
-                        l0_flush_interval_secs: 300,
-                        storage_class: Default::default(),
-                        failure_domain: String::new(),
-                        capacity_ranges: 0,
-                        receipt_ttl_ms: 0,
-                    }),
-                }),
+                    replication_factor: 2,
+                    max_in_flight: 1,
+                    keepalive_ms: 5_000,
+                    concurrency: 512,
+                    l0_flush_interval_secs: 300,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             BoundBrokerPorts {
@@ -383,7 +346,7 @@ async fn main() {
                 mqtt_port,
                 mesh_port: 0,
             },
-            broker_core::BrokerStartOptions {
+            BrokerStartOptions {
                 security: None,
                 ps_listener: Some(ps_listener),
             },
@@ -391,6 +354,32 @@ async fn main() {
         .await
         .unwrap();
         brokers.push((ctx, mqtt_l));
+    }
+    let assignments = [(1, 0), (2, 1), (3, 0), (4, 1)];
+    for (pid, s_idx) in assignments {
+        let server = brokers[s_idx].0.partition_identity();
+        loop {
+            let view = pm.view().await.unwrap();
+            match pm
+                .execute(Command {
+                    term: view.term,
+                    request: Uuid::new_v4(),
+                    expected_revision: view.catalog.map.revision,
+                    change: Change::Assign {
+                        partition: PartitionId(pid),
+                        expected_epoch: 0,
+                        server_id: server.id,
+                        incarnation: server.incarnation,
+                    },
+                })
+                .await
+                .unwrap()
+            {
+                Ok(_) => break,
+                Err(Rejection::StaleRevision) => continue,
+                Err(err) => panic!("PM assign rejected: {err:?}"),
+            }
+        }
     }
     tokio::time::timeout(Duration::from_secs(30), async {
         while !assignments

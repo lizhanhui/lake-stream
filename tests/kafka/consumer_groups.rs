@@ -504,6 +504,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
     .await;
     support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
 
+    let pm = support::DisposablePm::start("lake-stream-cluster").await;
     let mut brokers = Vec::new();
     for _ in 0..2 {
         let srv = KafkaServer::start(BrokerConfig {
@@ -511,6 +512,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
             bind_ip: "127.0.0.1".into(),
             advertise_host: Some("127.0.0.1".into()),
             kafka_port: 0,
+            mqtt_port: 0,
             advertise_vip: Some("kafka.vip.local".into()),
             advertise_vip_port: Some(9092),
             health_port: 0,
@@ -518,6 +520,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
             default_replication_factor: 1,
             default_storage_class: StorageClass::Memory.as_u8(),
             group_initial_rebalance_delay_ms: 40,
+            partition: pm.partition_config(1),
             ..Default::default()
         })
         .await
@@ -799,6 +802,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
     for b in brokers {
         b.stop().await;
     }
+    pm.stop().await;
     en.stop().await;
     sm.stop().await;
 }

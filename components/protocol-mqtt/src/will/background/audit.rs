@@ -70,9 +70,7 @@ impl WillCoordinator {
     /// Throttled background scan of `NS_SESSION = 4` reconciling any `NS_SESSION` -> `NS_INDEX` discovery drift
     /// (e.g. a broker crashing in the ~1 ms gap between `NS_SESSION` commit and `NS_INDEX` sync).
     pub(super) async fn audit_sessions(self: Arc<Self>) {
-        let Some(kv) = &self.ctx.kv else {
-            return;
-        };
+        let kv = &self.ctx.kv;
         let table = TableId(self.ctx.config.mqtt_retained_table_id);
         let mut scan = SessionAuditScan::default();
         let mut schedule = Schedule::new(Cadence::SESSION_AUDIT);
@@ -254,9 +252,7 @@ impl WillCoordinator {
     /// A stage RPC can land after its timed-out reservation was cleaned up.
     /// This audit only discovers garbage; it never dispatches scanned bytes.
     pub(super) async fn audit_wills(self: Arc<Self>) {
-        let Some(kv) = &self.ctx.kv else {
-            return;
-        };
+        let kv = &self.ctx.kv;
         let table = TableId(self.ctx.config.mqtt_retained_table_id);
         let mut scan = AuditScan::default();
         let mut schedule = Schedule::new(Cadence::AUDIT);

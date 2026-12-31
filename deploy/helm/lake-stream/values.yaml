@@ -203,10 +203,11 @@ benchmark:
       memory: 4Gi
 
 broker:
-  # One broker Deployment and Service. See SQS.md for storage and key prerequisites.
+  # Every broker hosts a partition server. The client Service is omitted without listeners.
+  # See SQS.md for external PM, storage and key prerequisites.
   enabled: false
   replicas: 2
-  kafkaPort: 9092
+  kafkaPort: 9092  # Zero disables Kafka.
   # MQTT needs the shared partition service and retained/Will table 1. Zero disables it.
   mqttPort: 0
   # Internal pod-to-pod port, never exposed on the Service.
@@ -219,10 +220,13 @@ broker:
   clusterId: "lake-stream-cluster"
   # Empty uses this release's StreamManager. Otherwise list existing SM hosts (no port).
   smHosts: []
-  # MQTT and SQS route to stable range-owning brokers via PM. No static host identity here.
   partition:
+    # External PM voters (port 7900) must use clusterId. No tables needed for Kafka alone.
     pmHosts: [lake-pm]
-    rpcSecret: lake-ps-rpc
+    port: 7921  # Internal pod-to-pod RPC; never exposed on a shared Service.
+    rpcSecret: lake-ps-rpc  # Existing Secret containing key, shared by all brokers.
+    # Optional dedicated Secret with object-store environment for PM-managed tables.
+    # storageSecret: lake-ps-storage
   sqs:
     enabled: false
     enableQuery: false

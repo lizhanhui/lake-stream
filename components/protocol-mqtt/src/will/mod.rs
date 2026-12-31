@@ -21,8 +21,10 @@ use crate::retained::RetainedStore;
 use crate::store::MqttStateStore;
 
 pub use record::{WillBody, WillClaim, WillPair, WillProgress, WillStep};
+#[cfg(test)]
 pub(crate) use store::covers_mqtt_objects;
 pub use store::{NS_WILL, WillStore, parse_row_key};
+pub(crate) use store::{is_redirect_only, verify_mqtt_table_coverage};
 pub(crate) use work::{ABORTED_TOMBSTONE_GRACE_MS, STAGING_TIMEOUT_MS};
 pub use work::{PurgeWork, WillWork, WillWorkPage, WorkState};
 

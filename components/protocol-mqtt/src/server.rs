@@ -10,6 +10,7 @@ use std::time::Duration;
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::errors::BrokerError;
+use broker_kv::TableId;
 use log::{debug, info, warn};
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, Semaphore, watch};
@@ -28,7 +29,7 @@ use crate::sub_trie::LocalSubTrie;
 use crate::sys_topics::spawn_sys_topic_publisher;
 use crate::tailer::StreamTailerManager;
 use crate::transport::{WsMqttStream, build_tls_acceptor, extract_tls_peer_cn};
-use crate::will::{WillCoordinator, WillStore};
+use crate::will::{WillCoordinator, WillStore, is_redirect_only, verify_mqtt_table_coverage};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -124,18 +125,26 @@ impl MqttServer {
         let drain_notify = Arc::new(Notify::new());
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
-        let sessions = SessionStore::from_context(&ctx).await?;
-        let indexes = if sessions.is_enabled() {
-            IndexStore::new(sessions.client()?.clone(), sessions.table())
+        verify_mqtt_table_coverage(&ctx).await?;
+        let table = TableId(ctx.config.mqtt_retained_table_id);
+        let (sessions, indexes, wills) = if is_redirect_only(&ctx.config) {
+            (
+                SessionStore::disabled(table),
+                IndexStore::disabled(table),
+                WillStore::disabled(table),
+            )
         } else {
-            IndexStore::disabled(sessions.table())
+            (
+                SessionStore::new(ctx.kv.clone(), table),
+                IndexStore::new(ctx.kv.clone(), table),
+                WillStore::new(ctx.kv.clone(), table),
+            )
         };
         let store = MqttStateStore::new(sessions, indexes)
             .with_registry(ctx.registry.clone())
             .with_metrics(ctx.metrics.clone());
         let local_subs = LocalSubTrie::new(ctx.clone());
-        let wills = WillStore::from_context(&ctx).await?;
-        let retained = RetainedStore::from_context(&ctx)?;
+        let retained = RetainedStore::from_context(&ctx);
         let will_coord =
             WillCoordinator::new(ctx.clone(), store.clone(), retained.clone(), wills.clone());
         let active_sessions = Arc::new(ActiveSessions::default());

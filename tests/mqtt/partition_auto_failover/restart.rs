@@ -6,9 +6,7 @@ use std::time::Duration;
 use broker_core::BrokerContext;
 use broker_kv::{Key, Mutation};
 use common::config::{PartitionRangeConfig, PartitionTableConfig, PartitionWalClass};
-use partition_api::control::{
-    Change, Exclusion, PartitionSpec, PmReply, PmRequest, Server, TransferKind,
-};
+use partition_api::control::{Change, Exclusion, PartitionSpec, PmReply, PmRequest, TransferKind};
 use partition_api::fb_codec::pm::{decode_control_reply, decode_control_request};
 use partition_api::{PartitionId, RangePartition, TableId};
 use partition_manager::{Catalog, PartitionManager};
@@ -116,7 +114,6 @@ async fn start_owner(
     let endpoint = ps_listener.local_addr().unwrap().to_string();
     let cfg = PsBrokerConfig {
         broker_id: 1,
-        srv: Server::default(),
         ps_listener,
         sm_addr,
         pm_addr,
@@ -173,7 +170,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     assert!(!source.generation.is_nil());
 
     let key = Key::new(TableId(1), 1, "restart", "r");
-    let kv = first.kv.as_ref().unwrap();
+    let kv = &first.kv;
     let ack = kv
         .write_batch(Uuid::new_v4(), &[Mutation::put(key.clone(), "before")])
         .await
@@ -227,7 +224,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     assert_eq!(recovery.manifest_compactor_epoch, writer_token);
     assert!(recovery.revision >= ack);
 
-    let kv = second.kv.as_ref().unwrap();
+    let kv = &second.kv;
     let recovered = kv.get(&key).await.unwrap().unwrap();
     assert_eq!(recovered.revision, ack);
     assert_eq!(recovered.value, row.value);
@@ -260,7 +257,6 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
     pm_exec(&pm, Change::Register(first.clone())).await;
     let cfg = PsBrokerConfig {
         broker_id: 1,
-        srv: Server::default(),
         ps_listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
@@ -269,7 +265,7 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
     };
     let ctx = start_ps_broker(cfg).await;
     assert!(ctx.hosted_status().is_empty());
-    let target = ctx.partition_identity().unwrap();
+    let target = ctx.partition_identity();
     let partition = PartitionId(1);
     let table = TableId(1);
     let range = RangePartition {
@@ -320,8 +316,6 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
     assert_eq!(catalog.map.routes[&1].server_id, target.id);
     let key = Key::new(table, 1, "late", "row");
     ctx.kv
-        .as_ref()
-        .unwrap()
         .put(Uuid::new_v4(), key, "value".into())
         .await
         .unwrap();
@@ -368,7 +362,6 @@ async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
         addr = ps_listener.local_addr().unwrap().to_string();
         let cfg = PsBrokerConfig {
             broker_id: 1,
-            srv: Server::default(),
             ps_listener,
             sm_addr: &sm_addr,
             pm_addr: &pm_addr,
@@ -434,7 +427,6 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
     let addr = ps_listener.local_addr().unwrap();
     let cfg = PsBrokerConfig {
         broker_id: 1,
-        srv: Server::default(),
         ps_listener,
         sm_addr: &sm_addr,
         pm_addr: &proxy_addr,
@@ -482,6 +474,102 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
     );
     owner.stop().await;
     task.abort();
+    pm.stop().await.unwrap();
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn sole_broker_mqtt_converges_without_deadlock_and_sql_fencing_closes_ps_ranges() {
+    ensure_test_ps_rpc_key();
+    let tmp = tempfile::tempdir().unwrap();
+    let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
+    let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "sole", true).await;
+    let (pm, pm_addr, pm_task) =
+        start_failover_pm(tmp.path(), failover_config(), vec![layout(tmp.path())]).await;
+
+    // Wait for PM to commit the configured MQTT table layout with zero enrolled servers yet.
+    timeout(Duration::from_secs(5), async {
+        while !pm
+            .view()
+            .await
+            .is_ok_and(|v| v.catalog.map.tables.contains_key(&1))
+        {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("PM did not bootstrap table 1");
+    assert!(pm.view().await.unwrap().catalog.map.routes.is_empty());
+
+    // Start the sole broker and immediately start MqttServer without manual Assign or pre-waiting.
+    let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mqtt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cfg = PsBrokerConfig {
+        broker_id: 1,
+        ps_listener,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-a",
+    };
+    let ctx = start_ps_broker(cfg).await;
+    let mqtt = protocol_mqtt::MqttServer::start_with_context(mqtt_listener, ctx.clone())
+        .await
+        .expect("sole-broker MqttServer must converge without deadlock");
+
+    // Auto-placed range serves retained writes through the routed KV client.
+    timeout(Duration::from_secs(15), async {
+        while ctx.hosted_status() != [(1, 1)] {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("sole broker did not receive auto-placed range 1");
+    let retained = mqtt.retained_store();
+    retained
+        .put_or_delete(
+            "sole/topic",
+            bytes::Bytes::from_static(b"converged"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        retained
+            .get("sole/topic")
+            .await
+            .unwrap()
+            .unwrap()
+            .payload
+            .as_ref(),
+        b"converged"
+    );
+
+    // SQL incarnation fencing must stop PS placement/admission and close hosted ranges.
+    sqlx::query("DELETE FROM broker_node WHERE broker_id = ?")
+        .bind(ctx.registry.local().broker_id)
+        .execute(ctx.store.pool())
+        .await
+        .unwrap();
+    let _ = ctx.registry.refresh_now().await;
+    assert!(!ctx.registry.is_registered_alive());
+    timeout(Duration::from_secs(5), async {
+        while !ctx.hosted_status().is_empty() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("SQL fencing must retire hosted PS ranges");
+
+    // Closing protocol server and context after fencing is idempotent.
+    mqtt.stop().await;
+    ctx.stop().await;
+    ctx.stop().await;
+
+    pm_task.abort();
     pm.stop().await.unwrap();
     en1.stop().await;
     en2.stop().await;

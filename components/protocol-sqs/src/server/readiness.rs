@@ -3,7 +3,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use broker_core::BrokerContext;
 use broker_kv::PartitionKey;
-use broker_kv::control::PartitionMap;
+use broker_kv::control::Directory;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 
@@ -36,8 +36,10 @@ pub(super) async fn monitor(broker: &BrokerContext, ctx: &Arc<SqsContext>) {
         }
         if result.is_ok() {
             provision = false;
+            sleep(Duration::from_secs(2)).await;
+        } else {
+            sleep(Duration::from_millis(500)).await;
         }
-        sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -59,31 +61,24 @@ async fn check_dependencies(
         .ping_sm()
         .await
         .map_err(|_| "SM unavailable")?;
-    let Some(partition) = &broker.config.partition else {
-        return ctx
-            .probe(provision)
-            .await
-            .map_err(|_| "local sentinel probe failed");
-    };
-    let map = partition
-        .managers
+    let directory = broker
+        .partition_managers()
         .directory()
         .await
-        .map_err(|_| "PM unavailable")?
-        .map;
-    if let Some(server) = broker.partition_identity() {
-        let active = broker.hosted_status();
-        if map.servers.get(&server.id) != Some(server)
-            || map.routes.values().any(|a| {
-                a.server_id == server.id
-                    && (a.incarnation != server.incarnation
-                        || !active.contains(&(a.range.id.0, a.epoch)))
-            })
-        {
-            return Err("PS registration or serving grant mismatch");
-        }
+        .map_err(|_| "PM unavailable")?;
+    let server = broker.partition_identity();
+    let active = broker.hosted_status();
+    // Zero local ranges is healthy: only routes assigned to this PS require a local grant.
+    if directory.map.servers.get(&server.id) != Some(server)
+        || directory.map.routes.values().any(|a| {
+            a.server_id == server.id
+                && (a.incarnation != server.incarnation
+                    || !active.contains(&(a.range.id.0, a.epoch)))
+        })
+    {
+        return Err("PS registration or serving grant mismatch");
     }
-    let mut keys = probe_keys(&map, ctx.config.table)?.into_iter();
+    let mut keys = probe_keys(&directory, ctx.config.table)?.into_iter();
     let mut probes = JoinSet::new();
     loop {
         while probes.len() < 8
@@ -101,8 +96,10 @@ async fn check_dependencies(
 }
 
 /// Probe the inclusive lower bound of every range, including namespace zero.
-/// Reject holes, overlaps and provisional routes before any sentinel writes.
-fn probe_keys(map: &PartitionMap, table: u32) -> Result<Vec<PartitionKey>, &'static str> {
+/// Distinguish missing configured tables from temporarily pending routes and
+/// reject holes, overlaps and stale assignments before any sentinel writes.
+fn probe_keys(directory: &Directory, table: u32) -> Result<Vec<PartitionKey>, &'static str> {
+    let map = &directory.map;
     let specs = map.tables.get(&table).ok_or("missing SQS table")?;
     let mut keys = Vec::with_capacity(specs.len());
     let mut next = None;
@@ -115,7 +112,15 @@ fn probe_keys(map: &PartitionMap, table: u32) -> Result<Vec<PartitionKey>, &'sta
         {
             return Err("invalid SQS table layout");
         }
-        let route = map.routes.get(&range.id.0).ok_or("unpublished SQS range")?;
+        let route = match map.routes.get(&range.id.0) {
+            Some(route) => route,
+            None if directory.pending.contains_key(&range.id.0)
+                || directory.transfers.contains_key(&range.id.0) =>
+            {
+                return Err("pending SQS range assignment");
+            }
+            None => return Err("unpublished SQS range"),
+        };
         if route.range != *range
             || route.generation != spec.generation
             || route.epoch == 0

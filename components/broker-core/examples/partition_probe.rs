@@ -1,19 +1,23 @@
 //! Disposable two-broker test. Run through slatedb-wal/tests/local_cluster.py.
-use broker_core::{
-    BrokerContext,
-    config::{BoundBrokerPorts, BrokerConfig},
-};
-use broker_kv::{
-    control::{Change, Command, PartitionSpec, Server},
-    rpc::Auth,
-    *,
-};
 use std::{
     env, fs,
     path::Path,
     process::{Child, Command as Process},
     sync::Arc,
     time::Duration,
+};
+
+use broker_core::{
+    BrokerContext,
+    config::{BoundBrokerPorts, BrokerConfig},
+    partition::PartitionConfig,
+};
+use broker_kv::{
+    Error, Key, Managers, PageLimit, PartitionClient, PartitionId, PartitionKey, Query,
+    RangePartition, Scan, TableId,
+    control::{self, Change, Command, PartitionSpec, Rejection, Server},
+    fb_codec::pm,
+    rpc::{self, Auth},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -28,7 +32,20 @@ impl Drop for ChildGuard {
         let _ = self.0.wait();
     }
 }
+
 async fn bootstrap(pm: &Managers, change: Change) {
+    // A PS can claim an earlier assignment between our directory read and Execute.
+    for _ in 0..8 {
+        match execute(pm, change.clone()).await {
+            control::PmReply::Outcome(Ok(_)) => return,
+            control::PmReply::Outcome(Err(Rejection::StaleRevision)) => continue,
+            reply => panic!("unexpected PM response: {reply:?}"),
+        }
+    }
+    panic!("unable to commit PM command due to concurrent PS updates");
+}
+
+async fn execute(pm: &Managers, change: Change) -> control::PmReply {
     let d = pm.directory().await.unwrap();
     let command = Command {
         term: d.term,
@@ -36,7 +53,7 @@ async fn bootstrap(pm: &Managers, change: Change) {
         expected_revision: d.map.revision,
         change,
     };
-    let data = broker_kv::fb_codec::pm::encode_control_request(&control::PmControlRequest {
+    let data = pm::encode_control_request(&control::PmControlRequest {
         deadline_ms: None,
         request: control::PmRequest::Execute(command),
     });
@@ -47,36 +64,33 @@ async fn bootstrap(pm: &Managers, change: Change) {
     assert!(n < 4096);
     let mut data = vec![0; n as usize];
     io.read_exact(&mut data).await.unwrap();
-    let reply = broker_kv::fb_codec::pm::decode_control_reply(&data).unwrap();
-    assert!(matches!(reply, control::PmReply::Outcome(Ok(_))));
+    pm::decode_control_reply(&data).unwrap()
 }
 
-async fn broker(pm: &Managers, s: &Server, sm: &str, rf: u8) -> Arc<BrokerContext> {
-    let mut cfg: BrokerConfig = toml::from_str(&format!(
-        r#"
-        broker_id={}
-        cluster_id="partition-test"
-        bind_ip="127.0.0.1"
-        advertise_host="127.0.0.1"
-        health_port=0
-        stream_manager_addrs=["{sm}"]
-        [partition]
-        managers={{cluster="partition-test",endpoints=["{}"]}}
-        timeout_ms=5000
-        rpc_key_env="PS_TEST_KEY"
-        [partition.host]
-        server={{id={},incarnation="{}",endpoint="{}"}}
-        listen="{}"
-        replication_factor={rf}
-        max_in_flight=1
-        keepalive_ms=200
-        concurrency=4
-    "#,
-        s.id, pm.endpoints[0], s.id, s.incarnation, s.endpoint, s.endpoint
-    ))
-    .unwrap();
-    cfg.mysql_password = env::var("MYSQL_PASSWORD").unwrap();
-    cfg.mysql_database = env::var("MYSQL_DATABASE").unwrap();
+async fn broker(pm: &Managers, broker_id: i32, sm: &str, rf: u8) -> Arc<BrokerContext> {
+    let cfg = BrokerConfig {
+        broker_id,
+        cluster_id: pm.cluster.clone(),
+        bind_ip: "127.0.0.1".into(),
+        advertise_host: Some("127.0.0.1".into()),
+        kafka_port: 0,
+        mqtt_port: 0,
+        health_port: 0,
+        stream_manager_addrs: vec![sm.into()],
+        mysql_password: env::var("MYSQL_PASSWORD").unwrap(),
+        mysql_database: env::var("MYSQL_DATABASE").unwrap(),
+        partition: PartitionConfig {
+            manager_addrs: pm.endpoints.clone(),
+            timeout_ms: 5_000,
+            rpc_key_env: "PS_TEST_KEY".into(),
+            replication_factor: rf,
+            max_in_flight: 1,
+            keepalive_ms: 200,
+            concurrency: 4,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     BrokerContext::start(cfg, BoundBrokerPorts::default())
         .await
         .unwrap()
@@ -97,14 +111,7 @@ async fn wait_for_grants(ctx: &BrokerContext, expected: &[(u64, u64)]) {
     });
 }
 
-async fn exercise(
-    pm: ChildGuard,
-    managers: Managers,
-    sm: &str,
-    dir: &Path,
-    rf: u8,
-    servers: [Server; 3],
-) {
+async fn exercise(pm: ChildGuard, managers: Managers, sm: &str, dir: &Path, rf: u8) {
     let table = TableId(1);
     let part = |id, lower, upper| PartitionSpec {
         range: RangePartition {
@@ -130,10 +137,11 @@ async fn exercise(
         },
     )
     .await;
-    for s in &servers {
-        bootstrap(&managers, Change::Register(s.clone())).await;
-    }
-    for (id, s) in [(1, &servers[0]), (2, &servers[1]), (3, &servers[0])] {
+    let a = broker(&managers, 1, sm, rf).await;
+    let b = broker(&managers, 2, sm, rf).await;
+    let first = a.partition_identity();
+    let second = b.partition_identity();
+    for (id, s) in [(1, first), (2, second), (3, first)] {
         bootstrap(
             &managers,
             Change::Assign {
@@ -145,12 +153,10 @@ async fn exercise(
         )
         .await;
     }
-    let a = broker(&managers, &servers[0], sm, rf).await;
-    let b = broker(&managers, &servers[1], sm, rf).await;
     wait_for_grants(&a, &[(1, 1), (3, 1)]).await;
     wait_for_grants(&b, &[(2, 1)]).await;
-    let left = a.kv.as_ref().unwrap();
-    let right = b.kv.as_ref().unwrap();
+    let left = &a.kv;
+    let right = &b.kv;
     let key = |s| Key::new(table, 1, s, "row");
     // A's cached map predates B's readiness. Its first remote call must refresh.
     assert!(left.get(&key("g")).await.unwrap().is_none());
@@ -228,8 +234,8 @@ async fn exercise(
     // reach the actual owner with the original operation ID and return revision 2.
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut proxied = map;
-    let endpoint = servers[1].endpoint.clone();
-    proxied.servers.get_mut(&2).unwrap().endpoint = proxy.local_addr().unwrap().to_string();
+    let endpoint = second.endpoint.clone();
+    proxied.servers.get_mut(&second.id).unwrap().endpoint = proxy.local_addr().unwrap().to_string();
     let retry =
         PartitionClient::routed(managers.clone(), proxied, None, auth.clone(), 5000).unwrap();
     let relay = tokio::spawn(async move {
@@ -261,7 +267,7 @@ async fn exercise(
         target: server.id,
         incarnation: server.incarnation,
     };
-    bootstrap(&managers, move_to(1, &servers[0])).await;
+    bootstrap(&managers, move_to(1, first)).await;
     let moved = wait_for(&managers, 2).await;
     wait_for_grants(&a, &[(1, 1), (2, 2), (3, 1)]).await;
     let transfer = &moved.transfers[&2];
@@ -285,11 +291,26 @@ async fn exercise(
             .arg(sm)
             .arg(rf.to_string())
             .arg(&managers.endpoints[0])
-            .arg(serde_json::to_string(&servers[2]).unwrap())
             .spawn()
             .unwrap(),
     );
-    bootstrap(&managers, move_to(2, &servers[2])).await;
+    // This disposable PM has only the two parent brokers and the child.
+    let target = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let map = managers.directory().await.unwrap().map;
+            if let Some(server) = map
+                .servers
+                .into_values()
+                .find(|s| s.id != first.id && s.id != second.id)
+            {
+                return server;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("child did not enroll with PM");
+    bootstrap(&managers, move_to(2, &target)).await;
     wait_for(&managers, 3).await;
     // PM publishes Ready before the child activates its local serving grant.
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -309,11 +330,11 @@ async fn exercise(
     let pid = child.0.id();
     drop(child);
     assert!(left.get(&key("g")).await.is_err());
-    bootstrap(&managers, move_to(3, &servers[1])).await;
+    bootstrap(&managers, move_to(3, second)).await;
     let blocked = managers.directory().await.unwrap();
     assert!(!blocked.pending.contains_key(&2) && !blocked.map.routes.contains_key(&2));
     assert!(right.get(&key("g")).await.is_err());
-    // In this isolated fixture the child was the only process for PS3 and its
+    // In this isolated fixture the child was the only process for its PS and its
     // manifest writes were local filesystem calls. Never infer this from a timeout.
     bootstrap(
         &managers,
@@ -381,22 +402,16 @@ async fn main() {
             cluster: "partition-test".into(),
             endpoints: vec![args[4].clone()],
         };
-        let server: Server = serde_json::from_str(&args[5]).unwrap();
-        let _owner = broker(&managers, &server, &args[2], args[3].parse().unwrap()).await;
+        let _owner = broker(&managers, 3, &args[2], args[3].parse().unwrap()).await;
         std::future::pending::<()>().await;
         return;
     }
     let dir = Path::new(&args[2]);
     let mut ports = vec![];
-    for _ in 0..5 {
+    for _ in 0..2 {
         ports.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let addr = |index: usize| ports[index].local_addr().unwrap().to_string();
-    let servers = [1, 2, 3].map(|id| Server {
-        id,
-        incarnation: Uuid::new_v4(),
-        endpoint: addr(id as usize),
-    });
     let managers = Managers {
         cluster: "partition-test".into(),
         endpoints: vec![addr(0)],
@@ -417,7 +432,7 @@ raft_addr = "{}"
 "#,
             addr(0),
             dir.display(),
-            addr(4)
+            addr(1)
         ),
     )
     .unwrap();
@@ -434,13 +449,5 @@ raft_addr = "{}"
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    exercise(
-        pm,
-        managers,
-        &args[1],
-        dir,
-        args[3].parse().unwrap(),
-        servers,
-    )
-    .await;
+    exercise(pm, managers, &args[1], dir, args[3].parse().unwrap()).await;
 }

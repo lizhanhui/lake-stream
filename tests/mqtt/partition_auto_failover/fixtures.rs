@@ -6,7 +6,6 @@ use std::time::Duration;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::{BrokerContext, BrokerStartOptions};
-use broker_kv::Managers;
 use client::StreamClient;
 use common::config::{
     ExtentNodeConfig, FailoverConfig, MetadataBackendKind, ObjectStorageConfig,
@@ -14,9 +13,8 @@ use common::config::{
 };
 use common::types::{NodeState, StorageClass};
 use extent_node::ExtentNode;
-use partition_api::control::Server;
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, WalStorageClass};
+use partition_server::WalStorageClass;
 use stream_manager::StreamManager;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -168,7 +166,6 @@ pub(super) async fn start_failover_pm(
 
 pub(super) struct PsBrokerConfig<'a> {
     pub(super) broker_id: i32,
-    pub(super) srv: Server,
     pub(super) ps_listener: TcpListener,
     pub(super) sm_addr: &'a str,
     pub(super) pm_addr: &'a str,
@@ -179,14 +176,12 @@ pub(super) struct PsBrokerConfig<'a> {
 pub(super) async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContext> {
     let PsBrokerConfig {
         broker_id,
-        srv,
         ps_listener,
         sm_addr,
         pm_addr,
         wal_class,
         domain,
     } = cfg;
-    let listen = ps_listener.local_addr().unwrap().to_string();
     let config = BrokerConfig {
         broker_id,
         cluster_id: TEST_CLUSTER_ID.into(),
@@ -198,27 +193,21 @@ pub(super) async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContex
         stream_manager_addrs: vec![sm_addr.to_string()],
         default_replication_factor: 2,
         default_storage_class: StorageClass::JournalS3.as_u8(),
-        partition: Some(PartitionConfig {
-            managers: Managers {
-                cluster: TEST_CLUSTER_ID.into(),
-                endpoints: vec![pm_addr.to_string()],
-            },
+        partition: PartitionConfig {
+            manager_addrs: vec![pm_addr.to_string()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             timeout_ms: 5_000,
-            host: Some(HostConfig {
-                server: srv,
-                listen,
-                replication_factor: 2,
-                max_in_flight: 1,
-                keepalive_ms: 2_000,
-                concurrency: 8,
-                l0_flush_interval_secs: 0,
-                storage_class: wal_class,
-                failure_domain: domain.to_string(),
-                capacity_ranges: 8,
-                receipt_ttl_ms: 0,
-            }),
-        }),
+            replication_factor: 2,
+            max_in_flight: 1,
+            keepalive_ms: 2_000,
+            concurrency: 8,
+            l0_flush_interval_secs: 0,
+            storage_class: wal_class,
+            failure_domain: domain.to_string(),
+            capacity_ranges: 8,
+            receipt_ttl_ms: 0,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let ports = BoundBrokerPorts {

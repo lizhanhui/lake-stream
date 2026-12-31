@@ -97,22 +97,8 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
     }
 
     // Record PM map refresh counts after warmup -> subsequent warm operations must do 0 PM calls!
-    let b1_refreshes_before = b1
-        .ctx
-        .kv
-        .as_ref()
-        .unwrap()
-        .router_metrics()
-        .unwrap()
-        .pm_map_refreshes_total;
-    let b2_refreshes_before = b2
-        .ctx
-        .kv
-        .as_ref()
-        .unwrap()
-        .router_metrics()
-        .unwrap()
-        .pm_map_refreshes_total;
+    let b1_refreshes_before = b1.ctx.kv.router_metrics().unwrap().pm_map_refreshes_total;
+    let b2_refreshes_before = b2.ctx.kv.router_metrics().unwrap().pm_map_refreshes_total;
 
     for i in 0..10u16 {
         let t_local = format!("alpha/w-{i}");
@@ -154,8 +140,8 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
         );
     }
 
-    let b1_rm = b1.ctx.kv.as_ref().unwrap().router_metrics().unwrap();
-    let b2_rm = b2.ctx.kv.as_ref().unwrap().router_metrics().unwrap();
+    let b1_rm = b1.ctx.kv.router_metrics().unwrap();
+    let b2_rm = b2.ctx.kv.router_metrics().unwrap();
     assert_eq!(
         b1_rm.pm_map_refreshes_total, b1_refreshes_before,
         "warm routes on broker 1 must not call PM"
@@ -412,8 +398,8 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
     }
 
     // Verify PS metrics recorded retirement on Broker 1 and activation on Broker 2.
-    let ps1_snap = b1.ctx.partition_server_metrics().unwrap();
-    let ps2_snap = b2.ctx.partition_server_metrics().unwrap();
+    let ps1_snap = b1.ctx.partition_server_metrics();
+    let ps2_snap = b2.ctx.partition_server_metrics();
     assert!(ps1_snap.ownership_retirements_total >= 1);
     assert!(ps2_snap.ownership_activations_total >= 2);
     assert!(

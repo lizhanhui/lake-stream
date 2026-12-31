@@ -2,11 +2,125 @@
 
 #![allow(dead_code)]
 
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use broker_core::BrokerContext;
+use broker_core::partition::PartitionConfig;
+use common::config::{MetadataBackendKind, PartitionManagerConfig, RaftConfig, RaftPeerConfig};
+use partition_api::control::{Change, Command, Rejection};
+use partition_manager::PartitionManager;
 use stream_manager::metadata::MetadataStore;
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
+use uuid::Uuid;
+
+pub const TEST_PS_RPC_KEY_ENV: &str = "LAKE_TEST_PS_RPC_KEY";
+
+pub fn ensure_test_ps_rpc_key() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        if std::env::var(TEST_PS_RPC_KEY_ENV)
+            .map(|v| v.len() >= 32)
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let key = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        // SAFETY: initialized once under `OnceLock` at serial test startup before PS workers read it.
+        unsafe {
+            std::env::set_var(TEST_PS_RPC_KEY_ENV, key);
+        }
+    });
+}
+
+/// Execute one PM control command, retrying on concurrent PS `StaleRevision` updates.
+pub async fn pm_exec(pm: &PartitionManager, change: Change) {
+    for _ in 0..16 {
+        let view = pm.view().await.expect("pm view");
+        let cmd = Command {
+            term: view.term,
+            request: Uuid::new_v4(),
+            expected_revision: view.catalog.map.revision,
+            change: change.clone(),
+        };
+        match pm.execute(cmd).await.expect("pm execute") {
+            Ok(_) => return,
+            Err(Rejection::StaleRevision) => continue,
+            Err(rejection) => panic!("PM command rejected: {rejection:?}"),
+        }
+    }
+    panic!("unable to commit PM command due to concurrent PS updates");
+}
+
+/// Disposable single-voter Raft `PartitionManager` for hermetic integration tests.
+pub struct DisposablePm {
+    pub pm: Arc<PartitionManager>,
+    pub addr: String,
+    serve_task: JoinHandle<()>,
+    _tmp: TempDir,
+}
+
+impl DisposablePm {
+    pub async fn start(cluster: &str) -> Self {
+        ensure_test_ps_rpc_key();
+        let tmp = tempfile::tempdir().expect("create PM tempdir");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind PM");
+        let addr = listener.local_addr().unwrap().to_string();
+        let cfg = PartitionManagerConfig {
+            listen: addr.clone(),
+            cluster: cluster.to_owned(),
+            metadata_backend: MetadataBackendKind::Raft,
+            raft_bootstrap: true,
+            raft: RaftConfig {
+                raft_node_id: 1,
+                raft_data_dir: tmp.path().join("pm").to_string_lossy().into_owned(),
+                raft_peers: vec![RaftPeerConfig {
+                    node_id: 1,
+                    raft_addr: "127.0.0.1:0".into(),
+                    rpc_addr: String::new(),
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pm = Arc::new(PartitionManager::start(cfg).await.expect("start PM"));
+        let pm_serve = pm.clone();
+        let serve_task = tokio::spawn(async move {
+            let _ = partition_manager::serve(listener, pm_serve).await;
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pm.view().await.is_err() {
+            assert!(
+                Instant::now() < deadline,
+                "PM Raft leader election timed out"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+        Self {
+            pm,
+            addr,
+            serve_task,
+            _tmp: tmp,
+        }
+    }
+
+    pub fn partition_config(&self, replication_factor: u8) -> PartitionConfig {
+        PartitionConfig {
+            manager_addrs: vec![self.addr.clone()],
+            rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
+            replication_factor,
+            ..Default::default()
+        }
+    }
+
+    pub async fn stop(self) {
+        self.serve_task.abort();
+        let _ = self.pm.stop().await;
+    }
+}
 
 /// PM can publish a route before the owner has read it back and activated its grant.
 pub async fn wait_for_grants(ctx: &BrokerContext, expected: &[(u64, u64)]) {

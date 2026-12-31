@@ -78,9 +78,9 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "af-e2e", use_journal).await;
     let (pm, pm_addr, pm_task) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
 
-    let (ps1, ps1_l) = bind_ps_server(1).await;
-    let (ps2, ps2_l) = bind_ps_server(2).await;
-    let (ps3, ps3_l) = bind_ps_server(3).await;
+    let ps1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ps2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ps3_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let split = PartitionKey::new(1, "m");
     pm_exec(
         &pm,
@@ -117,9 +117,36 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
         },
     )
     .await;
-    for s in [&ps1, &ps2, &ps3] {
-        pm_exec(&pm, Change::Register(s.clone())).await;
-    }
+    let ctx1 = start_ps_broker(PsBrokerConfig {
+        broker_id: 1,
+        ps_listener: ps1_l,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class,
+        domain: "az-a",
+    })
+    .await;
+    let ctx2 = start_ps_broker(PsBrokerConfig {
+        broker_id: 2,
+        ps_listener: ps2_l,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class,
+        domain: "az-a",
+    })
+    .await;
+    let ctx3 = start_ps_broker(PsBrokerConfig {
+        broker_id: 3,
+        ps_listener: ps3_l,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class,
+        domain: "az-b",
+    })
+    .await;
+    let ps1 = ctx1.partition_identity().clone();
+    let ps2 = ctx2.partition_identity().clone();
+    let ps3 = ctx3.partition_identity().clone();
     pm_exec(
         &pm,
         Change::Assign {
@@ -141,42 +168,11 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     )
     .await;
 
-    let ctx1 = start_ps_broker(PsBrokerConfig {
-        broker_id: 1,
-        srv: ps1.clone(),
-        ps_listener: ps1_l,
-        sm_addr: &sm_addr,
-        pm_addr: &pm_addr,
-        wal_class,
-        domain: "az-a",
-    })
-    .await;
-    let ctx2 = start_ps_broker(PsBrokerConfig {
-        broker_id: 2,
-        srv: ps2.clone(),
-        ps_listener: ps2_l,
-        sm_addr: &sm_addr,
-        pm_addr: &pm_addr,
-        wal_class,
-        domain: "az-a",
-    })
-    .await;
-    let ctx3 = start_ps_broker(PsBrokerConfig {
-        broker_id: 3,
-        srv: ps3.clone(),
-        ps_listener: ps3_l,
-        sm_addr: &sm_addr,
-        pm_addr: &pm_addr,
-        wal_class,
-        domain: "az-b",
-    })
-    .await;
-
     wait_for_grants(&ctx1, &[(1, 1)]).await;
     wait_for_grants(&ctx2, &[(2, 1)]).await;
 
     // Write acknowledged rows + idempotent receipt to Range 1 (key < "m") and Range 2 (key >= "m").
-    let kv2: PartitionClient = ctx2.kv.as_ref().unwrap().clone();
+    let kv2: PartitionClient = ctx2.kv.clone();
     let k1 = Key::new(TableId(1), 1, "alpha", "r");
     let k2 = Key::new(TableId(1), 1, "zeta", "r");
     let receipt_id = Uuid::new_v4();
@@ -327,8 +323,8 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         })
     };
 
-    let (ps1, ps1_l) = bind_ps_server(1).await;
-    let (ps2, ps2_l) = bind_ps_server(2).await;
+    let ps1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ps2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let generation = Uuid::new_v4();
     pm_exec(
         &pm,
@@ -348,8 +344,26 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         },
     )
     .await;
-    pm_exec(&pm, Change::Register(ps1.clone())).await;
-    pm_exec(&pm, Change::Register(ps2.clone())).await;
+    let ctx1 = start_ps_broker(PsBrokerConfig {
+        broker_id: 1,
+        ps_listener: ps1_l,
+        sm_addr: &sm_addr,
+        pm_addr: &b1_pm_proxy_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-a",
+    })
+    .await;
+    let ctx2 = start_ps_broker(PsBrokerConfig {
+        broker_id: 2,
+        ps_listener: ps2_l,
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-b",
+    })
+    .await;
+    let ps1 = ctx1.partition_identity().clone();
+    let ps2 = ctx2.partition_identity().clone();
     pm_exec(
         &pm,
         Change::Assign {
@@ -361,33 +375,10 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     )
     .await;
 
-    let ctx1 = start_ps_broker(PsBrokerConfig {
-        broker_id: 1,
-        srv: ps1.clone(),
-        ps_listener: ps1_l,
-        sm_addr: &sm_addr,
-        pm_addr: &b1_pm_proxy_addr,
-        wal_class: WalStorageClass::JournalS3,
-        domain: "az-a",
-    })
-    .await;
-    let ctx2 = start_ps_broker(PsBrokerConfig {
-        broker_id: 2,
-        srv: ps2.clone(),
-        ps_listener: ps2_l,
-        sm_addr: &sm_addr,
-        pm_addr: &pm_addr,
-        wal_class: WalStorageClass::JournalS3,
-        domain: "az-b",
-    })
-    .await;
-
     wait_for_grants(&ctx1, &[(1, 1)]).await;
     let k = Key::new(TableId(1), 1, "asym-key", "r");
     let rev1 = ctx1
         .kv
-        .as_ref()
-        .unwrap()
         .write_batch(
             Uuid::new_v4(),
             &[Mutation::put(k.clone(), "before-partition")],
@@ -418,7 +409,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
 
     // 1. Live partitioned PS-1's local serving grant MUST be expired.
     assert!(
-        ctx1.kv.as_ref().unwrap().get(&k).await.is_err(),
+        ctx1.kv.get(&k).await.is_err(),
         "partitioned old PS-1 must reject reads after grant expiry"
     );
 
@@ -490,7 +481,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     );
 
     // 4. New owner PS-2 serves 100% of acknowledged data and accepts new writes cleanly!
-    let kv2 = ctx2.kv.as_ref().unwrap();
+    let kv2 = &ctx2.kv;
     let got = kv2.get(&k).await.unwrap().unwrap();
     assert_eq!(got.value.as_ref(), b"before-partition");
     assert_eq!(got.revision, rev1);

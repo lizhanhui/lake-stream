@@ -1,5 +1,6 @@
 //! Shared KV routing and embedded partition server lifecycle.
 use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -13,8 +14,8 @@ use broker_kv::{Error, Managers, PartitionClient, Result, StaleRouteSnafu, Stora
 use client::ClusterClient;
 use common::config::MAX_REPLICATION_FACTOR;
 use partition_server::{
-    GRANT, HostConfig, ManagedOpen, PartitionServer, PartitionStore, ServerMetricsSnapshot,
-    WalStorageClass,
+    DEFAULT_RECEIPT_TTL_MS, GRANT, HostConfig, MIN_RECEIPT_TTL_MS, ManagedOpen, PartitionServer,
+    ServerMetricsSnapshot, WalStorageClass,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -24,221 +25,336 @@ use uuid::Uuid;
 
 use crate::config::BrokerConfig;
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+pub const DEFAULT_PARTITION_TIMEOUT_MS: u64 = 5_000;
+pub const DEFAULT_PARTITION_REPLICATION_FACTOR: u8 = 3;
+pub const DEFAULT_PARTITION_MAX_IN_FLIGHT: usize = 1;
+pub const DEFAULT_PARTITION_KEEPALIVE_MS: u64 = 5_000;
+pub const DEFAULT_PARTITION_CONCURRENCY: usize = 64;
+pub const DEFAULT_PARTITION_L0_FLUSH_INTERVAL_SECS: u64 = 300;
+
+/// Mandatory embedded Partition Server and routed KV client configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PartitionConfig {
-    pub managers: Managers,
+    /// Partition Manager control endpoints (`host:port`).
+    pub manager_addrs: Vec<String>,
+    /// Partition Server RPC TCP listener port (must be nonzero in TOML; `0` binds ephemeral in tests).
+    pub port: u16,
+    /// Environment variable name holding the shared PS RPC HMAC key (>= 32 bytes).
     pub rpc_key_env: String,
+    /// Client RPC deadline timeout in milliseconds.
     pub timeout_ms: u64,
-    pub host: Option<HostConfig>,
+    /// LakeStream WAL replication factor for hosted ranges (default `3`).
+    pub replication_factor: u8,
+    /// Maximum concurrent in-flight WAL appends per hosted range (`1..=5`, default `1`).
+    pub max_in_flight: usize,
+    /// LakeStream WAL producer keepalive interval in milliseconds (default `5000`).
+    pub keepalive_ms: u64,
+    /// Maximum concurrent RPC dispatch slots on this Partition Server (`1..=4096`, default `64`).
+    pub concurrency: usize,
+    /// Periodic dirty-only L0 memtable flush interval in seconds (`0` disables; default `300`).
+    pub l0_flush_interval_secs: u64,
+    /// LakeStream storage class for hosted range WAL streams (`journal_s3` default, or `s3`).
+    pub storage_class: WalStorageClass,
+    /// Failure domain (AZ / rack) advertised in PS heartbeats for placement/failover spread.
+    pub failure_domain: String,
+    /// Maximum ranges this host can serve (`0` = default `64`).
+    pub capacity_ranges: u32,
+    /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum `60000`).
+    pub receipt_ttl_ms: u64,
 }
 
-enum Engine {
-    Local(Arc<PartitionStore>),
-    Hosted {
-        identity: Server,
-        server: Arc<PartitionServer>,
-        listener: Mutex<Option<JoinHandle<()>>>,
-        stop: watch::Sender<bool>,
-        draining: Arc<AtomicBool>,
-        supervisor: Mutex<Option<JoinHandle<()>>>,
-    },
-}
-
-impl Drop for Engine {
-    fn drop(&mut self) {
-        if let Self::Hosted {
-            listener,
-            stop,
-            draining,
-            ..
-        } = self
-        {
-            draining.store(true, Ordering::Release);
-            let _ = stop.send(true);
-            if let Some(task) = listener.get_mut() {
-                task.abort();
-            }
+impl Default for PartitionConfig {
+    fn default() -> Self {
+        Self {
+            manager_addrs: Vec::new(),
+            port: 0,
+            rpc_key_env: String::new(),
+            timeout_ms: DEFAULT_PARTITION_TIMEOUT_MS,
+            replication_factor: DEFAULT_PARTITION_REPLICATION_FACTOR,
+            max_in_flight: DEFAULT_PARTITION_MAX_IN_FLIGHT,
+            keepalive_ms: DEFAULT_PARTITION_KEEPALIVE_MS,
+            concurrency: DEFAULT_PARTITION_CONCURRENCY,
+            l0_flush_interval_secs: DEFAULT_PARTITION_L0_FLUSH_INTERVAL_SECS,
+            storage_class: WalStorageClass::JournalS3,
+            failure_domain: String::new(),
+            capacity_ranges: 0,
+            receipt_ttl_ms: DEFAULT_RECEIPT_TTL_MS,
         }
     }
 }
 
-/// Owns the storage resources behind a client. Stop all callers before closing it.
+fn invalid_io(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+impl PartitionConfig {
+    pub fn managers(&self, cluster_id: &str) -> Managers {
+        Managers {
+            cluster: cluster_id.to_owned(),
+            endpoints: self.manager_addrs.clone(),
+        }
+    }
+
+    pub fn bind_addr(&self, bind_ip: &str) -> String {
+        format!("{bind_ip}:{}", self.port)
+    }
+
+    pub(crate) fn validate(&self, require_port: bool) -> io::Result<()> {
+        if self.manager_addrs.is_empty()
+            || self.manager_addrs.iter().any(|addr| addr.trim().is_empty())
+        {
+            return Err(invalid_io("partition.manager_addrs is required"));
+        }
+        if require_port && self.port == 0 {
+            return Err(invalid_io("partition.port must be nonzero"));
+        }
+        if self.rpc_key_env.trim().is_empty() {
+            return Err(invalid_io("partition.rpc_key_env is required"));
+        }
+        if !(1..=MAX_TIMEOUT_MS).contains(&self.timeout_ms) {
+            return Err(invalid_io("invalid partition.timeout_ms"));
+        }
+        if self.storage_class == WalStorageClass::Memory
+            || !(1..=MAX_REPLICATION_FACTOR).contains(&usize::from(self.replication_factor))
+        {
+            return Err(invalid_io(
+                "partition requires a durable WAL and supported replication factor",
+            ));
+        }
+        if !(1..=5).contains(&self.max_in_flight) {
+            return Err(invalid_io("partition.max_in_flight must be in 1..=5"));
+        }
+        if self.keepalive_ms == 0 {
+            return Err(invalid_io("partition.keepalive_ms must be nonzero"));
+        }
+        if !(1..=4096).contains(&self.concurrency) {
+            return Err(invalid_io("partition.concurrency must be in 1..=4096"));
+        }
+        if self.receipt_ttl_ms != 0 && self.receipt_ttl_ms < MIN_RECEIPT_TTL_MS {
+            return Err(invalid_io(
+                "partition.receipt_ttl_ms must be 0 or at least 60000 ms",
+            ));
+        }
+        Ok(())
+    }
+
+    fn host_config(&self, server: Server, listen: String) -> HostConfig {
+        HostConfig {
+            server,
+            listen,
+            replication_factor: self.replication_factor,
+            max_in_flight: self.max_in_flight,
+            keepalive_ms: self.keepalive_ms,
+            concurrency: self.concurrency,
+            l0_flush_interval_secs: self.l0_flush_interval_secs,
+            storage_class: self.storage_class,
+            failure_domain: self.failure_domain.clone(),
+            capacity_ranges: self.capacity_ranges,
+            receipt_ttl_ms: self.receipt_ttl_ms,
+        }
+    }
+}
+
+/// Pre-validated and pre-bound PS resources created before SQL/PM side effects.
+pub(crate) struct PreparedPartition {
+    auth: Auth,
+    server: Arc<PartitionServer>,
+    listener: TcpListener,
+    listen: String,
+    endpoint: String,
+    port: u16,
+}
+
+impl PreparedPartition {
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+/// Owns the embedded Partition Server and routed KV client for a broker.
+/// Stop protocol callers before closing it.
 pub struct PartitionRuntime {
     pub kv: PartitionClient,
-    engine: Option<Engine>,
+    managers: Managers,
+    identity: Server,
+    server: Arc<PartitionServer>,
+    supervisor_ref: Arc<Supervisor>,
+    listener: Mutex<Option<JoinHandle<()>>>,
+    stop: watch::Sender<bool>,
+    rpc_stop: watch::Sender<bool>,
+    draining: Arc<AtomicBool>,
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+    closed: Mutex<bool>,
+}
+
+impl Drop for PartitionRuntime {
+    fn drop(&mut self) {
+        self.draining.store(true, Ordering::Release);
+        self.server.stop_admission();
+        let _ = self.rpc_stop.send(true);
+        let _ = self.stop.send(true);
+        if let Some(task) = self.listener.get_mut() {
+            task.abort();
+        }
+    }
 }
 
 impl PartitionRuntime {
-    pub fn metrics_snapshot(&self) -> Option<ServerMetricsSnapshot> {
-        match self.engine.as_ref()? {
-            Engine::Local(store) => Some(ServerMetricsSnapshot {
-                hosted_ranges: 1,
-                shards: vec![store.metrics_snapshot()],
-                ..Default::default()
-            }),
-            Engine::Hosted { server, .. } => Some(server.metrics_snapshot()),
-        }
+    pub fn metrics_snapshot(&self) -> ServerMetricsSnapshot {
+        self.server.metrics_snapshot()
     }
 
-    pub(crate) fn identity(&self) -> Option<&Server> {
-        match self.engine.as_ref()? {
-            Engine::Hosted { identity, .. } => Some(identity),
-            Engine::Local(_) => None,
-        }
+    pub(crate) fn identity(&self) -> &Server {
+        &self.identity
+    }
+
+    pub(crate) fn managers(&self) -> &Managers {
+        &self.managers
     }
 
     /// Only currently valid serving grants, never pending or expired assignments.
     pub fn hosted_status(&self) -> Vec<(u64, u64)> {
-        match &self.engine {
-            Some(Engine::Hosted { server, .. }) => server.hosted_status(),
-            _ => Vec::new(),
+        self.server.hosted_status()
+    }
+
+    /// Stop accepting new range placements while protocol listeners drain.
+    pub(crate) fn begin_drain(&self) {
+        if !self.draining.swap(true, Ordering::AcqRel) {
+            let supervisor = self.supervisor_ref.clone();
+            tokio::spawn(async move {
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat())
+                        .await;
+            });
         }
     }
 
+    /// Stop placement, admission, grant renewal, RPC, supervisor and ranges once.
     pub async fn close(&self) -> Result<()> {
-        match &self.engine {
-            None => Ok(()),
-            Some(Engine::Local(store)) => store.close().await,
-            Some(Engine::Hosted {
-                server,
-                listener,
-                stop,
-                draining,
-                supervisor,
-                ..
-            }) => {
-                draining.store(true, Ordering::Release);
-                let _ = stop.send(true);
-                if let Some(task) = listener.lock().await.take() {
-                    task.abort();
-                    let _ = task.await;
-                }
-                if let Some(task) = supervisor.lock().await.take() {
-                    let _ = task.await;
-                }
-                server.close().await
-            }
+        let mut closed = self.closed.lock().await;
+        if *closed {
+            return Ok(());
         }
+        self.begin_drain();
+        self.server.stop_admission();
+        let _ = self.rpc_stop.send(true);
+        let _ = self.stop.send(true);
+        if let Some(task) = self.listener.lock().await.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.supervisor.lock().await.take() {
+            let _ = task.await;
+        }
+        let result = self.server.close().await;
+        *closed = true;
+        result
     }
 
-    pub(crate) async fn start(
+    /// Validate credentials and prebind the PS RPC listener before SQL or PM side effects.
+    pub(crate) async fn prepare(
         broker: &BrokerConfig,
-        client: Arc<ClusterClient>,
         prebound_listener: Option<TcpListener>,
-    ) -> Result<Option<Self>> {
-        let cluster = broker.cluster_id.as_str();
-        let local = broker.local_kv.as_ref();
-        let partition = broker.partition.as_ref();
-        if prebound_listener.is_some() && partition.and_then(|cfg| cfg.host.as_ref()).is_none() {
-            return Err(invalid("PS listener requires partition.host"));
-        }
-        let cfg = match (local, partition) {
-            (None, None) => return Ok(None),
-            (Some(_), Some(_)) => return Err(invalid("choose local_kv or partition, not both")),
-            (Some(local), None) => {
-                let store = Arc::new(PartitionStore::start(local, cluster, client).await?);
-                return Ok(Some(Self {
-                    kv: PartitionClient::local(store.clone()),
-                    engine: Some(Engine::Local(store)),
-                }));
-            }
-            (None, Some(cfg)) => cfg,
-        };
-        if !(1..=MAX_TIMEOUT_MS).contains(&cfg.timeout_ms) {
-            return Err(invalid("invalid PS timeout"));
-        }
+    ) -> Result<PreparedPartition> {
+        let cfg = &broker.partition;
+        cfg.validate(false)
+            .map_err(|_| invalid("invalid partition configuration"))?;
         let auth =
             Auth::new(std::env::var(&cfg.rpc_key_env).map_err(|_| invalid("missing PS RPC key"))?)?;
-        let pm = &cfg.managers;
-        let Some(mut host) = cfg.host.clone() else {
-            let directory = pm.directory().await?;
-            let kv =
-                PartitionClient::routed(pm.clone(), directory.map, None, auth, cfg.timeout_ms)?;
-            return Ok(Some(Self { kv, engine: None }));
-        };
+        let server = Arc::new(PartitionServer::new(cfg.concurrency)?);
         let listener = match prebound_listener {
             Some(l) => l,
-            None => TcpListener::bind(&host.listen).await.map_err(|e| {
-                StorageSnafu {
-                    message: e.to_string(),
-                }
-                .build()
-            })?,
+            None => TcpListener::bind(cfg.bind_addr(&broker.bind_ip))
+                .await
+                .map_err(|e| {
+                    StorageSnafu {
+                        message: e.to_string(),
+                    }
+                    .build()
+                })?,
         };
-        let server = Arc::new(PartitionServer::new(host.concurrency)?);
+        let local_addr = listener
+            .local_addr()
+            .map_err(|_| invalid("invalid PS listener"))?;
+        let port = local_addr.port();
+        let address = broker.resolved_advertise_host();
+        let endpoint = match address.parse::<IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, port).to_string(),
+            Err(_) => format!("{}:{port}", address.to_ascii_lowercase()),
+        };
+        Ok(PreparedPartition {
+            auth,
+            server,
+            listener,
+            listen: local_addr.to_string(),
+            endpoint,
+            port,
+        })
+    }
+
+    /// Enroll this PS boot with PM, start authenticated RPC and supervisor, and
+    /// announce placement readiness before any protocol listener waits on tables.
+    pub(crate) async fn start(
+        prepared: PreparedPartition,
+        broker: &BrokerConfig,
+        client: Arc<ClusterClient>,
+        fenced: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        let cfg = &broker.partition;
+        let cluster = broker.cluster_id.as_str();
+        let pm = cfg.managers(cluster);
         let session = Uuid::new_v4();
-        let automatic = host.server == Server::default();
-        let directory = if automatic {
-            if pm.cluster != cluster {
-                return Err(invalid(
-                    "automatic enrollment requires the broker PM cluster",
-                ));
-            }
-            if host.storage_class == WalStorageClass::Memory
-                || !(1..=MAX_REPLICATION_FACTOR).contains(&usize::from(host.replication_factor))
-            {
-                return Err(invalid(
-                    "managed PS requires a durable WAL and supported replication factor",
-                ));
-            }
-            let port = listener
-                .local_addr()
-                .map_err(|_| invalid("invalid PS listener"))?
-                .port();
-            let address = broker.resolved_advertise_host();
-            let endpoint = match address.parse::<IpAddr>() {
-                Ok(ip) => SocketAddr::new(ip, port).to_string(),
-                Err(_) => format!("{}:{port}", address.to_ascii_lowercase()),
-            };
-            let boot = pm.prepare_enrollment(endpoint, session).await?;
-            let (identity, directory) = pm.enroll(&boot).await?;
-            host.server = identity;
-            directory
-        } else {
-            pm.directory().await?
-        };
-        if directory.map.servers.get(&host.server.id) != Some(&host.server)
-            || directory.map.enrolled.get(&host.server.id).copied() != automatic.then_some(session)
+        let boot = pm.prepare_enrollment(prepared.endpoint, session).await?;
+        let (identity, directory) = pm.enroll(&boot).await?;
+        if directory.map.servers.get(&identity.id) != Some(&identity)
+            || directory.map.enrolled.get(&identity.id).copied() != Some(session)
         {
             return Err(invalid("PS registration mismatch"));
         }
         let kv = PartitionClient::routed(
             pm.clone(),
             directory.map,
-            Some((host.server.clone(), server.clone())),
-            auth.clone(),
+            Some((identity.clone(), prepared.server.clone())),
+            prepared.auth.clone(),
             cfg.timeout_ms,
         )?;
-        let host_draining = Arc::new(AtomicBool::new(false));
+        let host = cfg.host_config(identity.clone(), prepared.listen);
+        let draining = Arc::new(AtomicBool::new(false));
+        let (stop, stop_rx) = watch::channel(false);
+        let (rpc_stop, rpc_stop_rx) = watch::channel(false);
         let supervisor = Arc::new(Supervisor {
             pm: pm.clone(),
             config: host,
             mqtt_table: broker.mqtt_retained_table_id,
-            server: server.clone(),
+            server: prepared.server.clone(),
             cluster: cluster.to_owned(),
             client,
             session,
-            draining: host_draining.clone(),
+            draining: draining.clone(),
+            rpc_stop: rpc_stop.clone(),
             loading_ranges: StdMutex::new(BTreeMap::new()),
             failed_loads: StdMutex::new(BTreeMap::new()),
         });
-        let listener = server.listen(listener, auth);
-        let (stop, rx) = watch::channel(false);
-        let engine = Engine::Hosted {
-            identity: supervisor.config.server.clone(),
-            server,
+        let listener =
+            prepared
+                .server
+                .listen_with_stop(prepared.listener, prepared.auth, rpc_stop_rx);
+        let supervisor_task = tokio::spawn(supervisor.clone().run(stop_rx, fenced));
+        // Placement eligibility does not depend on owning any ranges or serving protocols.
+        let _ = tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat()).await;
+        Ok(Self {
+            kv,
+            managers: pm,
+            identity,
+            server: prepared.server,
+            supervisor_ref: supervisor,
             listener: Mutex::new(Some(listener)),
             stop,
-            draining: host_draining,
-            supervisor: Mutex::new(Some(tokio::spawn(supervisor.clone().run(rx)))),
-        };
-        // Placement eligibility does not depend on owning any ranges.
-        let _ = tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat()).await;
-        Ok(Some(Self {
-            kv,
-            engine: Some(engine),
-        }))
+            rpc_stop,
+            draining,
+            supervisor: Mutex::new(Some(supervisor_task)),
+            closed: Mutex::new(false),
+        })
     }
 }
 
@@ -251,11 +367,13 @@ struct Supervisor {
     client: Arc<ClusterClient>,
     session: Uuid,
     draining: Arc<AtomicBool>,
+    rpc_stop: watch::Sender<bool>,
     /// Actively loading `(partition_id -> (epoch, operation))`.
     loading_ranges: StdMutex<BTreeMap<u64, (u64, Uuid)>>,
     /// Keep failures visible to PM until it supersedes the operation.
     failed_loads: StdMutex<BTreeMap<u64, PsRangeStatus>>,
 }
+
 impl Supervisor {
     fn mine(&self, p: &Pending) -> bool {
         p.assignment.server_id == self.config.server.id
@@ -560,7 +678,11 @@ impl Supervisor {
 
     /// Keep renewal independent of slow storage work. Only successfully closed
     /// stores are eligible to report release. Never re-open an expired grant.
-    async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+    async fn run(
+        self: Arc<Self>,
+        mut stop: watch::Receiver<bool>,
+        mut fenced: watch::Receiver<bool>,
+    ) {
         let mut jobs = tokio::task::JoinSet::new();
         let mut retired = BTreeMap::new();
         let mut loading = BTreeSet::new();
@@ -572,9 +694,25 @@ impl Supervisor {
         let mut tick = tokio::time::interval(Duration::from_millis(400));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            if *fenced.borrow() {
+                self.handle_fenced(&mut jobs).await;
+                return;
+            }
             tokio::select! {
-                _=stop.changed()=>break,
-                _=tick.tick()=>{}
+                _ = stop.changed() => {
+                    if *stop.borrow() {
+                        break;
+                    }
+                    continue;
+                }
+                _ = fenced.changed() => {
+                    if *fenced.borrow() {
+                        self.handle_fenced(&mut jobs).await;
+                        return;
+                    }
+                    continue;
+                }
+                _ = tick.tick() => {}
             }
             while let Some(done) = jobs.try_join_next() {
                 match done {
@@ -594,7 +732,9 @@ impl Supervisor {
                     Err(e) => log::error!("partition lifecycle task failed: {e}"),
                 }
             }
-            if !flushing
+            let draining = self.draining.load(Ordering::Acquire);
+            if !draining
+                && !flushing
                 && let Some(interval) = l0_flush_interval
                 && last_l0_flush.elapsed() >= interval
             {
@@ -612,6 +752,10 @@ impl Supervisor {
                 .await
                 .ok()
                 .and_then(Result::ok);
+            if *fenced.borrow() {
+                self.handle_fenced(&mut jobs).await;
+                return;
+            }
             for retiring in self
                 .server
                 .renew(self.session, snapshot.as_ref().map(|d| (d, start)))
@@ -655,8 +799,8 @@ impl Supervisor {
                     Work::Released(id)
                 });
             }
-            if self.draining.load(Ordering::Acquire) {
-                break;
+            if draining {
+                continue;
             }
             for p in d.pending.values() {
                 let pid = p.assignment.range.id.0;
@@ -694,6 +838,42 @@ impl Supervisor {
         // Do not cancel an in-progress writer close or manifest claim.
         while jobs.join_next().await.is_some() {}
     }
+
+    async fn handle_fenced(&self, jobs: &mut tokio::task::JoinSet<Work>) {
+        self.draining.store(true, Ordering::Release);
+        let _ = self.rpc_stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.send_heartbeat()).await;
+        for retiring in self.server.retire_all() {
+            jobs.spawn(async move {
+                match retiring.drain().await {
+                    Ok((a, revision)) => Work::Drained(a, revision),
+                    Err(e) => {
+                        log::error!("partition close failed on fence, withholding release: {e}");
+                        Work::Failed
+                    }
+                }
+            });
+        }
+        let mut drained = Vec::new();
+        while let Some(done) = jobs.join_next().await {
+            if let Ok(Work::Drained(a, revision)) = done {
+                drained.push((a, revision));
+            }
+        }
+        if !drained.is_empty()
+            && let Ok(Ok(d)) =
+                tokio::time::timeout(Duration::from_secs(2), self.pm.directory()).await
+        {
+            for (a, revision) in drained {
+                let Some(m) = d.transfers.get(&a.range.id.0) else {
+                    continue;
+                };
+                if m.source == a && m.source_session == self.session && m.exclusion.is_none() {
+                    let _ = self.release(&a, m.operation, revision).await;
+                }
+            }
+        }
+    }
 }
 
 enum Work {
@@ -709,18 +889,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn broker_allows_disabled_kv_but_not_an_orphan_listener() {
-        let client = Arc::new(ClusterClient::new(vec!["127.0.0.1:1".into()]));
+    async fn missing_partition_config_fails_before_side_effects() {
         let config = BrokerConfig::default();
-        let disabled = PartitionRuntime::start(&config, client.clone(), None)
-            .await
-            .unwrap();
-        assert!(disabled.is_none());
+        assert!(PartitionRuntime::prepare(&config, None).await.is_err());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(
-            PartitionRuntime::start(&config, client, Some(listener))
+            PartitionRuntime::prepare(&config, Some(listener))
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn partition_config_defaults_to_durable_journal_s3_rf3() {
+        let cfg = PartitionConfig::default();
+        assert_eq!(cfg.storage_class, WalStorageClass::JournalS3);
+        assert_eq!(cfg.replication_factor, 3);
+        assert_eq!(cfg.timeout_ms, DEFAULT_PARTITION_TIMEOUT_MS);
+        assert_eq!(cfg.port, 0);
+        assert!(cfg.validate(true).is_err());
     }
 }

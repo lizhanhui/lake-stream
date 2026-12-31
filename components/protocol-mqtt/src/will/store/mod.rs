@@ -1,8 +1,10 @@
 //! Revision-fenced `NS_WILL = 3` store for immutable MQTT Will bodies and delivery progress.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use broker_core::BrokerContext;
+use broker_core::config::BrokerConfig;
 use broker_core::errors::{BrokerError, InvalidConfigSnafu};
 use broker_kv::{
     Condition, Error as KvError, Key, Mutation, PartitionClient, PartitionKey, RangePartition,
@@ -87,69 +89,36 @@ pub(crate) fn covers_mqtt_objects<'a>(
     false
 }
 
-impl WillStore {
-    pub fn new(kv: PartitionClient, table: TableId) -> Arc<Self> {
-        Arc::new(Self {
-            kv: Some(kv),
-            table,
-        })
-    }
+const MQTT_ROUTE_CONVERGENCE_TIMEOUT: Duration = Duration::from_secs(2);
+const MQTT_ROUTE_CONVERGENCE_POLL: Duration = Duration::from_millis(50);
 
-    pub(crate) async fn from_context(ctx: &BrokerContext) -> Result<Arc<Self>, BrokerError> {
-        let cfg = &ctx.config;
-        let table = TableId(cfg.mqtt_retained_table_id);
-        if cfg
-            .mqtt_server_reference
-            .as_ref()
-            .is_some_and(|s| !s.is_empty())
-        {
-            return Ok(Arc::new(Self { kv: None, table }));
-        }
-        let kv = ctx.kv.clone().ok_or_else(|| InvalidConfigSnafu {
-            message: "serving MQTT requires [partition] or [local_kv] for Wills even when retained messages are disabled",
-        }.build())?;
-        let covered = if let Some(local) = &cfg.local_kv {
-            if ctx
-                .registry
-                .refresh_now()
-                .await?
-                .iter()
-                .any(|peer| peer.broker_id != ctx.registry.local().broker_id && peer.mqtt_port != 0)
-            {
-                return InvalidConfigSnafu {
-                    message: "[local_kv] is single-broker only; use shared [partition] for MQTT clusters",
-                }.fail();
-            }
-            covers_mqtt_objects(table, [&local.range])
-        } else if let Some(partition) = &cfg.partition {
-            if partition.managers.cluster != cfg.cluster_id {
-                return InvalidConfigSnafu {
-                    message: "MQTT and partition cluster IDs differ",
-                }
-                .fail();
-            }
-            // Brokers can host each other's ranges and start sequentially.
-            // Accept provisional assignments, not unprovisioned ranges. KV
-            // writes still require a live route before the lease can change.
-            let directory = partition.managers.directory().await?;
-            let ranges = directory
-                .map
-                .tables
-                .get(&table.0)
-                .into_iter()
-                .flatten()
-                .filter(|spec| {
-                    let id = &spec.range.id.0;
-                    directory.map.routes.contains_key(id)
-                        || directory.pending.contains_key(id)
-                        || directory.transfers.contains_key(id)
-                })
-                .map(|spec| &spec.range);
-            covers_mqtt_objects(table, ranges)
-        } else {
-            false
-        };
-        if !covered {
+pub(crate) fn is_redirect_only(cfg: &BrokerConfig) -> bool {
+    cfg.mqtt_server_reference
+        .as_deref()
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Verify that the PM catalog defines the configured MQTT object table across
+/// `NS_NORMAL..=NS_INDEX`.
+///
+/// Missing or incomplete table definitions fail immediately with
+/// [`BrokerError::InvalidConfig`]. When the table is defined in PM but one or
+/// more routes are still pending placement or failover, wait for a bounded
+/// convergence window and then continue startup so unrelated listeners are not
+/// disabled.
+pub(crate) async fn verify_mqtt_table_coverage(ctx: &BrokerContext) -> Result<(), BrokerError> {
+    if is_redirect_only(&ctx.config) {
+        return Ok(());
+    }
+    let table = TableId(ctx.config.mqtt_retained_table_id);
+    let managers = ctx.partition_managers();
+    let deadline = tokio::time::Instant::now() + MQTT_ROUTE_CONVERGENCE_TIMEOUT;
+    loop {
+        let directory = managers.directory().await?;
+        let specs = directory.map.tables.get(&table.0);
+        let configured = specs
+            .is_some_and(|specs| covers_mqtt_objects(table, specs.iter().map(|spec| &spec.range)));
+        if !configured {
             return InvalidConfigSnafu {
                 message: format!(
                     "provision MQTT object table {} covering namespaces {NS_NORMAL}..={NS_INDEX}",
@@ -158,7 +127,38 @@ impl WillStore {
             }
             .fail();
         }
-        Ok(Self::new(kv, table))
+        let live = specs.into_iter().flatten().filter_map(|spec| {
+            directory
+                .map
+                .routes
+                .get(&spec.range.id.0)
+                .filter(|route| route.range == spec.range && route.generation == spec.generation)
+                .map(|route| &route.range)
+        });
+        if covers_mqtt_objects(table, live) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            log::warn!(
+                "MQTT object table {} is configured in PM but routes are still pending; continuing startup",
+                table.0
+            );
+            return Ok(());
+        }
+        tokio::time::sleep(MQTT_ROUTE_CONVERGENCE_POLL).await;
+    }
+}
+
+impl WillStore {
+    pub fn new(kv: PartitionClient, table: TableId) -> Arc<Self> {
+        Arc::new(Self {
+            kv: Some(kv),
+            table,
+        })
+    }
+
+    pub fn disabled(table: TableId) -> Arc<Self> {
+        Arc::new(Self { kv: None, table })
     }
 
     fn client(&self) -> Result<&PartitionClient, BrokerError> {

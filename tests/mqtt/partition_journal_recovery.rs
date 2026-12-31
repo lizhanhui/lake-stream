@@ -6,10 +6,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
-use broker_kv::Managers;
+use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::config::{
     ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
@@ -19,10 +18,9 @@ use common::types::{EntrySequence, ExtentPolicy, StorageClass, TimestampType};
 use extent_node::ExtentNode;
 use partition_api::{
     PartitionId, RangePartition, TableId,
-    control::{Change, Command, PartitionSpec, Server},
+    control::{Change, PartitionSpec},
 };
 use partition_manager::PartitionManager;
-use partition_server::HostConfig;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{Packet, ProtocolVersion};
 use serial_test::serial;
@@ -138,27 +136,11 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     let pm_exec = |change: Change| {
         let pm = pm.clone();
         async move {
-            let v = pm.view().await.unwrap();
-            let res = pm
-                .execute(Command {
-                    term: v.term,
-                    request: Uuid::new_v4(),
-                    expected_revision: v.catalog.map.revision,
-                    change,
-                })
-                .await
-                .unwrap();
-            assert!(res.is_ok(), "PM command failed: {res:?}");
+            support::pm_exec(&pm, change).await;
         }
     };
 
     let ps1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ps1_ep = ps1_l.local_addr().unwrap().to_string();
-    let ps1 = Server {
-        id: 1,
-        incarnation: Uuid::new_v4(),
-        endpoint: ps1_ep.clone(),
-    };
     pm_exec(Change::Bootstrap {
         table: TableId(1),
         partitions: vec![PartitionSpec {
@@ -172,14 +154,6 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             binding: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
             managed_failover: false,
         }],
-    })
-    .await;
-    pm_exec(Change::Register(ps1.clone())).await;
-    pm_exec(Change::Assign {
-        partition: PartitionId(1),
-        expected_epoch: 0,
-        server_id: ps1.id,
-        incarnation: ps1.incarnation,
     })
     .await;
 
@@ -199,27 +173,17 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             stream_manager_addrs: vec![sm_addr.clone()],
             default_replication_factor: 2,
             default_storage_class: StorageClass::JournalS3.as_u8(),
-            partition: Some(PartitionConfig {
-                managers: Managers {
-                    cluster: TEST_CLUSTER_ID.into(),
-                    endpoints: vec![pm_addr.clone()],
-                },
+            partition: PartitionConfig {
+                manager_addrs: vec![pm_addr.clone()],
                 rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
                 timeout_ms: 5_000,
-                host: Some(HostConfig {
-                    server: ps1.clone(),
-                    listen: ps1_ep,
-                    replication_factor: 2,
-                    max_in_flight: 1,
-                    keepalive_ms: 200,
-                    concurrency: 8,
-                    l0_flush_interval_secs: 0,
-                    storage_class: Default::default(),
-                    failure_domain: String::new(),
-                    capacity_ranges: 0,
-                    receipt_ttl_ms: 0,
-                }),
-            }),
+                replication_factor: 2,
+                max_in_flight: 1,
+                keepalive_ms: 200,
+                concurrency: 8,
+                l0_flush_interval_secs: 0,
+                ..Default::default()
+            },
             ..Default::default()
         },
         BoundBrokerPorts {
@@ -227,13 +191,21 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             mqtt_port: mqtt_port1,
             mesh_port: 0,
         },
-        broker_core::BrokerStartOptions {
+        BrokerStartOptions {
             security: None,
             ps_listener: Some(ps1_l),
         },
     )
     .await
     .unwrap();
+    let ps1 = ctx1.partition_identity().clone();
+    pm_exec(Change::Assign {
+        partition: PartitionId(1),
+        expected_epoch: 0,
+        server_id: ps1.id,
+        incarnation: ps1.incarnation,
+    })
+    .await;
     support::wait_for_grants(&ctx1, &[(1, 1)]).await;
     let mqtt1 = MqttServer::start_with_context(mqtt_l1, ctx1.clone())
         .await
@@ -330,17 +302,9 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     let en2_restarted = ExtentNode::start(make_en_cfg(2, en2_port)).await;
     support::poll_alive_nodes(&meta, 2, Duration::from_secs(10)).await;
 
-    // 5. Register fresh Broker 2 incarnation, initiate BeginMove + explicit ConfirmIsolation
+    // 5. Enroll fresh Broker 2 incarnation, initiate BeginMove + explicit ConfirmIsolation
     //    (fenced crash recovery procedure), and verify 100% of ledger writes are recovered!
     let ps2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let ps2_ep = ps2_l.local_addr().unwrap().to_string();
-    let ps2 = Server {
-        id: 2,
-        incarnation: Uuid::new_v4(),
-        endpoint: ps2_ep.clone(),
-    };
-    pm_exec(Change::Register(ps2.clone())).await;
-
     let mqtt_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mqtt_port2 = mqtt_l2.local_addr().unwrap().port();
     let ctx2 = BrokerContext::start_with_options(
@@ -355,27 +319,17 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             stream_manager_addrs: vec![sm_addr.clone()],
             default_replication_factor: 2,
             default_storage_class: StorageClass::JournalS3.as_u8(),
-            partition: Some(PartitionConfig {
-                managers: Managers {
-                    cluster: TEST_CLUSTER_ID.into(),
-                    endpoints: vec![pm_addr.clone()],
-                },
+            partition: PartitionConfig {
+                manager_addrs: vec![pm_addr.clone()],
                 rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
                 timeout_ms: 5_000,
-                host: Some(HostConfig {
-                    server: ps2.clone(),
-                    listen: ps2_ep,
-                    replication_factor: 2,
-                    max_in_flight: 1,
-                    keepalive_ms: 200,
-                    concurrency: 8,
-                    l0_flush_interval_secs: 300,
-                    storage_class: Default::default(),
-                    failure_domain: String::new(),
-                    capacity_ranges: 0,
-                    receipt_ttl_ms: 0,
-                }),
-            }),
+                replication_factor: 2,
+                max_in_flight: 1,
+                keepalive_ms: 200,
+                concurrency: 8,
+                l0_flush_interval_secs: 300,
+                ..Default::default()
+            },
             ..Default::default()
         },
         BoundBrokerPorts {
@@ -383,13 +337,14 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             mqtt_port: mqtt_port2,
             mesh_port: 0,
         },
-        broker_core::BrokerStartOptions {
+        BrokerStartOptions {
             security: None,
             ps_listener: Some(ps2_l),
         },
     )
     .await
     .unwrap();
+    let ps2 = ctx2.partition_identity().clone();
     let mqtt2 = MqttServer::start_with_context(mqtt_l2, ctx2.clone())
         .await
         .unwrap();
@@ -430,7 +385,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
         mqtt2.retained_store().count_live().await.unwrap(),
         ledger.len() as u64
     );
-    let ps2_snap = ctx2.partition_server_metrics().unwrap();
+    let ps2_snap = ctx2.partition_server_metrics();
     assert_eq!(ps2_snap.shards.len(), 1);
     assert!(ps2_snap.shards[0].recovery_wal_committed_end >= ledger.len() as u64);
 
