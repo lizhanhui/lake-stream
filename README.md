@@ -63,29 +63,30 @@ The storage service runs as a dedicated Rust process:
 
 A length-field binary protocol carrying FlatBuffers metadata (`[frame_length: u32 BE][metadata_length: u32 BE][flatbuffer_metadata][binary_bulk_payload]`) with zero-copy scatter-gather (`writev`) transmission and native batching (`AppendBatch` / `AppendBatchAck`, `ForwardBatch`). Covers data path (APPEND, READ, SEAL), replication (FORWARD, WATERMARK), lifecycle (CONNECT, HEARTBEAT, REGISTER_EXTENT), and cluster management.
 
-### Stateless Unified Broker: Kafka & MQTT (`lake-broker`)
+### Unified Multi-Protocol Broker: Kafka, MQTT & SQS (`lake-broker`)
 
-Lake Stream includes a **stateless multi-protocol broker (`lake-broker`)** implementing **Apache Kafka (`:9092`)** and **MQTT 3.1.1 / 5.0 (`:1883`)** symmetrically over a single shared `Arc<BrokerContext>` on top of the replicated in-memory + S3 storage engine (see [docs/plan/unified-broker-kafka.md](docs/plan/unified-broker-kafka.md), [docs/plan/kafka-idempotent-producer.md](docs/plan/kafka-idempotent-producer.md), [docs/plan/unified-broker-mqtt.md](docs/plan/unified-broker-mqtt.md), and [docs/plan/mqtt-exchange-forwarding-kafka.md](docs/plan/mqtt-exchange-forwarding-kafka.md)):
+Lake Stream includes a **unified multi-protocol broker (`lake-broker`)** implementing **Apache Kafka (`:9092`)**, **MQTT 3.1.1 / 5.0 (`:1883`/TLS/WS/WSS)**, and opt-in **SQS HTTPS (`:9324`)** over a single shared `Arc<BrokerContext>` with a mandatory PM-managed embedded `PartitionServer` + routed `PartitionClient` (see [docs/plan/unified-broker-kafka.md](docs/plan/unified-broker-kafka.md), [docs/plan/kafka-idempotent-producer.md](docs/plan/kafka-idempotent-producer.md), [docs/plan/unified-broker-mqtt.md](docs/plan/unified-broker-mqtt.md), [docs/plan/mqtt-metadata.md](docs/plan/mqtt-metadata.md), [docs/plan/mqtt-exchange-forwarding-kafka.md](docs/plan/mqtt-exchange-forwarding-kafka.md), and [docs/plan/protocol-sqs.md](docs/plan/protocol-sqs.md)):
 
 - **Kafka wire APIs (`protocol-kafka`):** `Produce` (v3–v12, `acks=-1/0/1`), `InitProducerId` (v0–v5), `Fetch` (v4–v13, long-polling via `PartitionNotifier` + `< 1 ms` cross-broker `PartitionHwmAdvance` wakeup + KIP-74 byte budgeting), `ListOffsets` (v1–v9, `EARLIEST`/`LATEST`/timestamp), `Metadata` (v0–v12, including stateless VIP/NLB mode), `ApiVersions` (v0–v4, KIP-511), Admin (`CreateTopics`, `DeleteTopics`, `DescribeConfigs`, `AlterConfigs` v0–v2, `IncrementalAlterConfigs` v0–v1), and Classic Consumer Groups (`FindCoordinator`, `JoinGroup`, `SyncGroup`, `Heartbeat`, `LeaveGroup`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups` with MySQL persistence & VIP coordinator forwarding).
 - **Native Idempotent Producer Support (Kafka 3.0+/4.x out-of-the-box):** Stateless brokers allocate globally monotonic `producer_id`s in 1,000-ID MySQL blocks (`broker_producer_id_block`) and enforce per-connection FIFO enqueue ordering (`ProduceEnqueueGate`) without sacrificing 1-RTT pipelining. Per-stream 5-batch sequence/epoch deduplication (`ProducerStateTable`, modulo-`2^31` `i32::MAX -> 0` wraparound, KIP-360 client epoch bumps with multi-epoch fallback-seal rollback, and quorum-gated duplicate ACKs under `RF >= 2`) executes natively on the Primary `ExtentNode` and transfers cleanly across `Seal-and-New` failovers via `stream.producer_state` and `RegisterExtent` — keeping `lake-broker` 100% stateless with zero steady-state throughput/latency overhead.
-- **Stateless MQTT 3.1.1 & 5.0 (`protocol-mqtt`):** Custom bounds-checked zero-copy codec (including MQTT 5.0 `Reason String (0x1F)` diagnostics honoring OASIS §3.1.2.11.7 `Request Problem Information (0x17)` and §3.1.2.11.4 `Maximum Packet Size (0x27)`), QoS 0/1/2 (pipelined QoS 0 forwarding + quorum QoS 1 + reserve-before-append 3-stage QoS 2 failover dedup), `$`-isolated `+`/`#` wildcard & `$share/{group}/{filter}` subscriptions, `AdaptiveTrieGeneralization` (`ATG`) bounding LakeStream stream density for millions of dynamic MQTT topics (`atg/{route_hash:016x}`), two-tier broker-aggregated `ClusterSubRouter` + persistent `BrokerMesh` (`:9093`) with live-incarnation fencing and verified CRC32 anti-entropy, **Partition KV-backed Retained messages** (`RetainedStore` over `broker-kv` with structural `$` namespace isolation, streaming multi-range wildcard delivery with `Receive Maximum` backpressure, conditional expired cleanup, and durable QoS 2 / retained-Will intents), and MySQL / OceanBase relational tables (`broker_mqtt_session`, `subscription`, `cursor`, `filter_floor`, `inflight`, `qos2_in`, `will`, `share_cursor`, `broker_sub_route`) for session/Will/route state.
+- **Zero-SQL MQTT 3.1.1 & 5.0 (`protocol-mqtt`):** Custom bounds-checked zero-copy codec (including MQTT 5.0 `Reason String (0x1F)` diagnostics honoring OASIS §3.1.2.11.7 `Request Problem Information (0x17)` and §3.1.2.11.4 `Maximum Packet Size (0x27)`), QoS 0/1/2 (pipelined QoS 0 forwarding + quorum QoS 1 + reserve-before-append 3-stage QoS 2 failover dedup), `$`-isolated `+`/`#` wildcard & `$share/{group}/{filter}` subscriptions, `AdaptiveTrieGeneralization` (`ATG`) bounding LakeStream stream density for millions of dynamic MQTT topics (`atg/{route_hash:016x}`), two-tier broker-aggregated `ClusterSubRouter` + persistent `BrokerMesh` (`:9093`) with live-incarnation fencing and verified CRC32 anti-entropy, and **zero-SQL Partition KV state (`NS 1..=6` on table `1`)** covering retained messages (`NS_NORMAL = 1`, `NS_SYSTEM = 2`), Will bodies/progress (`NS_WILL = 3`), sessions/Will decisions/children (`NS_SESSION = 4`), `$share` cursors (`NS_SHARE_CURSOR = 5`), and self-healing discovery/wake indexes (`NS_INDEX = 6`) — zero `broker_mqtt_*` SQL tables.
+- **Opt-in SQS HTTPS (`protocol-sqs`):** AWS SQS 2012-11-05 Standard, FIFO, and DLQ queues over JSON 1.0 and opt-in Query/XML with SigV4 authentication and independent `/readyz/sqs` admission. Uses a dedicated PM-managed KV table (default `20`, `JournalS3` RF ≥ 3) and private queue payload streams, completely isolated from Kafka/MQTT topics and SQL metadata (see [deploy/helm/lake-stream/SQS.md](deploy/helm/lake-stream/SQS.md)).
 - **Zero-Bridge Cross-Protocol Routing (Kafka <-> MQTT):**
   - **1:1 Shared Stream Mapping (`home.room.23` <-> `home/room/23`)**: Kafka `Produce` delivers directly to live/wildcard/`$share` and offline persistent MQTT subscribers, and MQTT `PUBLISH` (`QoS 0/1/2`) writes directly to the same LakeStream partition stream readable by Kafka consumers in `< 1 ms`.
   - **Exchange-Like Multi-Filter Forwarding (`mqtt.bindings` & `mqtt.partition.key`)**: Bind one or multiple MQTT wildcard filters (`+`/`#`) to any Kafka topic via Kafka `CreateTopics` / `AlterConfigs` / `IncrementalAlterConfigs` / `DescribeConfigs` or `lsctl binding`, with per-topic deduplication, concurrent multi-topic fan-out, and configurable partitioning (`topic`, `client_id`, `round_robin`).
 - **[Single-extent append contract](docs/plan/record-batch-no-split.md):** Kafka Produce accepts one encoded batch per partition (`max.message.bytes`, error 10). Each explicit native batch must fit a fresh extent including all 16-byte entry headers; an oversized submission fails without committing a prefix. Submit independent batches explicitly when a larger workload needs several extents.
 - **Zero-decompression `RecordBatch` v2 pass-through (`broker-core`):** Validates `magic == 2`, producer headers, and hardware-accelerated `CRC32C` without decompressing (`none`, `gzip`, `snappy`, `lz4`, `zstd`), stores each Kafka `RecordBatch` as a single variable-stride Lake Stream entry (`offset_span = lastOffsetDelta + 1`, `1` for MQTT), and patches only `baseOffset`/`leaderEpoch` (plus `maxTimestamp` under `LogAppendTime`) on `Fetch`.
-- **Standard client compatibility:** Verified end-to-end with unmodified stock Apache Kafka Java SDK (`3.7.1`, `4.3.1`, `4.4.0`), `confluent-kafka` (`AdminClient`, idempotent `KafkaProducer`, `KafkaConsumer`), Eclipse Paho MQTT v3.1.1 & v5.0, and `rumqttc`.
+- **Standard client compatibility:** Verified end-to-end with unmodified stock Apache Kafka Java SDK (`3.7.1`, `4.3.1`, `4.4.0`), `confluent-kafka` (`AdminClient`, idempotent `KafkaProducer`, `KafkaConsumer`), Eclipse Paho MQTT v3.1.1 & v5.0, `rumqttc`, and AWS SDK SQS clients (Boto3, JS, Java, CLI).
 
 ### Ordered Distributed KV & Partition Layer (WAS Model)
 
 Built directly atop the Stream Layer, Lake Stream provides an **internal ordered distributed KV engine** modeled on the Windows Azure Storage (WAS) Partition Layer (see [docs/plan/partition-layer.md](docs/plan/partition-layer.md), [components/broker-kv/README.md](components/broker-kv/README.md), and [components/slatedb-wal/README.md](components/slatedb-wal/README.md)):
 
 - **Ordered Object Tables & Atomic Groups (`partition-api`):** Escaped, order-preserving binary key encoding for `(TableId, Namespace, PartitionKey, RowKey)` with non-overlapping `RangePartition`s, single-group atomic `write_batch` / CAS (`put_if_absent`, `compare_and_set`, `delete_if_version`), monotonic range revisions, absolute millisecond TTLs, and group-local idempotency receipts.
-- **Independent Partition Manager (`partition-manager`):** Pluggable **MySQL / OceanBase** or **OpenRaft + RocksDB** metadata control plane with transparent follower-to-leader forwarding over FlatBuffers RPC, conditional ownership transitions, controlled range handoff (`BeginMove -> Drain/L0-Flush -> Release -> Claim -> WAL-Seal/Replay -> Ready`), **automatic PS failover with pre-open two-store fencing** (enabled by default; leader-only reconciler over session-scoped `PsHeartbeat`s, `grant_expiry_wait_ms` serving-grant expiry, SM durable `FenceWalWriter` `writer_token` enforced on every ExtentNode append path for `JournalS3` and intact `S3`, and conditional SlateDB writer + compactor epoch claims; see [docs/plan/automatic-ps-failover.md](docs/plan/automatic-ps-failover.md)), explicit manual fallback (`ConfirmIsolation`), and `RangeBalancer` load-driven whole-range reassignment.
-- **Embedded Partition Server & SlateDB over LakeStream WAL (`partition-server`, `slatedb-wal`):** Each `RangePartition` runs a dedicated SlateDB LSM tree backed by a private LakeStream WAL stream (`JournalS3` or `S3`) and S3 SSTs/manifests. Features **zero-linger group commit** (coalescing up to 128 concurrent writes / 1 MiB into one atomic `WriteBatch` & WAL frame with strict in-wave CAS isolation and receipt dedup), **lock-free `DurabilityLevel::Remote` reads**, dirty-only periodic L0 memtable flushes (`l0_flush_interval_secs = 300s`), and WAL recovery/replay from `manifest.replay_after_wal_id + 1` (compatible with StreamManager age-based retention).
-- **Zero-Copy Routed Client (`broker-kv`):** Cached partition map (`0` PM round trips on warm paths), direct in-process local dispatch, and **full-duplex multiplexed TCP lanes** carrying zero-copy FlatBuffers (`partition.fbs`, `"LPKV"`) authenticated with `aws-lc-rs` hardware-accelerated HMAC-SHA256 (x86_64 SHA-NI/AVX2 & ARMv8 Crypto Extensions), zero-copy payload slicing, parallel cross-range `multi_get`, and bounded multi-range scans.
-- **First Protocol Consumer (MQTT Retained, M4–M5):** Replaces `broker_mqtt_retained` in SQL with authoritative multi-range KV storage (`NS_NORMAL = 1`, `NS_SYSTEM = 2`) verified across live range transfers, restart/journal recovery, Eclipse Paho v3.1.1 & v5.0 interoperability, and multi-broker MBT suites.
+- **Independent Partition Manager (`partition-manager`):** Pluggable **MySQL / OceanBase** or **OpenRaft + RocksDB** metadata control plane with transparent follower-to-leader forwarding over FlatBuffers RPC, PM-owned `[[tables]]` layout bootstrap and automatic PS enrollment/placement, controlled range handoff (`BeginMove -> Drain/L0-Flush -> Release -> Claim -> WAL-Seal/Replay -> Ready`), **automatic PS failover with pre-open two-store fencing** (enabled by default; leader-only reconciler over session-scoped `PsHeartbeat`s, `grant_expiry_wait_ms` serving-grant expiry, SM durable `FenceWalWriter` `writer_token` enforced on every ExtentNode append path for `JournalS3` and intact `S3`, and conditional SlateDB writer + compactor epoch claims; see [docs/plan/automatic-ps-failover.md](docs/plan/automatic-ps-failover.md)), explicit manual fallback (`ConfirmIsolation`), and `RangeBalancer` load-driven whole-range reassignment.
+- **Mandatory Embedded Partition Server & SlateDB over LakeStream WAL (`partition-server`, `slatedb-wal`):** Every `lake-broker` automatically enrolls its embedded `PartitionServer` with PM (owning zero local ranges is healthy). Each hosted `RangePartition` runs a dedicated SlateDB LSM tree backed by a private LakeStream WAL stream (`JournalS3` or `S3`) and S3 SSTs/manifests. Features **zero-linger group commit** (coalescing up to 128 concurrent writes / 1 MiB into one atomic `WriteBatch` & WAL frame with strict in-wave CAS isolation and receipt dedup), **lock-free `DurabilityLevel::Remote` reads**, dirty-only periodic L0 memtable flushes (`l0_flush_interval_secs = 300s`), and WAL recovery/replay from `manifest.replay_after_wal_id + 1` (compatible with StreamManager age-based retention).
+- **Zero-Copy Routed Client (`broker-kv`):** Cached partition map (`0` PM round trips on warm paths), direct exact-owner local dispatch, and **full-duplex multiplexed TCP lanes** carrying zero-copy FlatBuffers (`partition.fbs`, `"LPKV"`) authenticated with `aws-lc-rs` hardware-accelerated HMAC-SHA256 (x86_64 SHA-NI/AVX2 & ARMv8 Crypto Extensions), zero-copy payload slicing, parallel cross-range `multi_get`, and bounded multi-range scans.
+- **Protocol Consumers (MQTT & SQS):** MQTT stores all retained, Will, session, shared-cursor, and discovery-index state across `NS 1..=6` on table `1` (zero `broker_mqtt_*` SQL tables); SQS stores queue directory, incarnation, and wake-hint state on dedicated table `20` with private RF3 `JournalS3` payload streams.
 
 ## Architecture
 
@@ -95,25 +96,29 @@ Built directly atop the Stream Layer, Lake Stream provides an **internal ordered
                       │                                                                     │
   ┌──────────┐ Kafka  │   ┌────────────────────────┐   ┌──────────────┐   ┌──────────────┐  │   ┌────────┐
   │  Kafka   │───────►│   │      lake-broker       │──►│   Stream     │   │    Extent    │  │   │        │
-  │  Client  │  :9092 │   │  Kafka + MQTT + Mesh   │   │   Manager    │──►│    Node(s)   ├──┼──►│  S3    │
-  └──────────┘        │   │  + broker-kv client    │   │ (MySQL/Raft) │   │ (in-memory + │  │   │ (SSTs, │
-  ┌──────────┐ MQTT   │   │  + embedded Partition  │   └──────▲───────┘   │  JournalS3)  │  │   │ extents│
-  │  MQTT    │───────►│   │    Server (SlateDB)    │          │           └──────▲───────┘  │   │  cold) │
+  │  Client  │  :9092 │   │ Kafka + MQTT + SQS +   │   │   Manager    │──►│    Node(s)   ├──┼──►│  S3    │
+  └──────────┘        │   │ Mesh + broker-kv +     │   │ (MySQL/Raft) │   │ (in-memory + │  │   │ (SSTs, │
+  ┌──────────┐ MQTT   │   │ mandatory embedded PS  │   └──────▲───────┘   │  JournalS3)  │  │   │ extents│
+  │  MQTT    │───────►│   │ (SlateDB: MQTT/SQS KV) │          │           └──────▲───────┘  │   │  cold) │
   │  Client  │  :1883 │   └───┬────────────┬───────┘──► streams + WALs ──────────┤          │   └───▲────┘
   └──────────┘        │       │            │                  │                  │          │       │
-                      │       │            ├──────────► Partition Manager (MySQL/Raft)      │       │
-  ┌──────────┐ Native │       │            │            (range map, leases, handoff)        │       │
+  ┌──────────┐ SQS    │       │            ├──────────► Partition Manager (MySQL/Raft)      │       │
+  │  SQS     │───────►│───────┘            │            (tables, enroll, leases, handoff)   │       │
+  │  Client  │  :9324 │       │            │                                                │       │
+  └──────────┘        │       │            │                                                │       │
+  ┌──────────┐ Native │       │            │                                                │       │
   │  Native  │───────►│───────┼────────────┴──────────────────┘ (metadata) / (data) ────────┤       │
   │  Client  │  TCP   │       │                                                             │       │
   └──────────┘        │       ├───────────────────────► SlateDB SSTs & manifests ───────────┼───────┘
-                      │       └───────────────────────► MySQL / OceanBase (Catalog,         │
-                      │                                 Bindings, ATG, Sessions/Wills)      │
+                      │       └───────────────────────► MySQL / OceanBase (Broker Registry, │
+                      │                                 Catalog, Bindings, ATG, Kafka Grps) │
                       └─────────────────────────────────────────────────────────────────────┘
 ```
 
 - **Kafka Client -> `lake-broker` (`:9092`)**: Standard Kafka TCP protocol (`InitProducerId`, `Produce`, `Fetch`, `ListOffsets`, `Metadata`, Admin + `AlterConfigs`/`IncrementalAlterConfigs`, Classic Consumer Groups); stateless brokers translate partitions to Lake Stream `StreamId`s and pass `RecordBatch` v2 frames straight through without decompression.
-- **MQTT Client -> `lake-broker` (`:1883`)**: MQTT 3.1.1 & 5.0 over TCP/TLS/WS/WSS; brokers share `BrokerContext` with Kafka, coordinate peer subscriptions/takeovers/wakeups over `BrokerMesh` (`:9093`), store durable messages in LakeStream (`t/{topic_id}/p/{p}` or `atg/{route_hash}`), store **Retained messages in the Partition KV layer** (`broker-kv` -> `PartitionServer` / SlateDB), and persist sessions/Wills/routes in MySQL / OceanBase.
-- **`lake-broker` (`broker-kv` / embedded `PartitionServer`) -> Partition Manager (`:7900`)**: Control-plane range map lookup, serving-grant renewal, and controlled range transfers (warm KV data paths bypass PM completely).
+- **MQTT Client -> `lake-broker` (`:1883`)**: MQTT 3.1.1 & 5.0 over TCP/TLS/WS/WSS; brokers share `BrokerContext` with Kafka, coordinate peer subscriptions/takeovers/wakeups over `BrokerMesh` (`:9093`), store durable messages in LakeStream (`t/{topic_id}/p/{p}` or `atg/{route_hash}`), and store **all MQTT metadata (retained, Wills, sessions, shared cursors, discovery indexes) in the Partition KV layer** (`NS 1..=6` on table `1`, zero `broker_mqtt_*` SQL tables).
+- **SQS Client -> `lake-broker` (`:9324`, opt-in HTTPS)**: AWS SQS Standard/FIFO/DLQ queues over JSON 1.0 and Query/XML with SigV4 auth; uses dedicated Partition KV table `20` and private `JournalS3` RF3 payload streams, independent of Kafka/MQTT topics and SQL.
+- **`lake-broker` (`broker-kv` / embedded `PartitionServer`) -> Partition Manager (`:7900`)**: Automatic per-boot PS enrollment, managed table layout discovery, serving-grant renewal, and controlled/fenced range transfers (warm KV data paths bypass PM completely).
 - **Client / `lake-broker` / `slatedb-wal` -> Stream Manager (`:9800`)**: Metadata operations (create/describe/delete streams, seal extents).
 - **Client / `lake-broker` / `slatedb-wal` -> Extent Node (`:9801`)**: Data operations (append, read) for both message streams and private SlateDB WAL streams.
 - **Stream Manager -> Extent Node**: Extent allocation, seal commands, heartbeat monitoring.
@@ -136,7 +141,7 @@ Built directly atop the Stream Layer, Lake Stream provides an **internal ordered
 
 ### Process Types
 
-- **`lake-broker` (Unified Broker)** -- Multi-protocol TCP server (Kafka `:9092`, MQTT 3.1.1/5.0 `:1883`/TLS/WS/WSS, `BrokerMesh` `:9093`, health/metrics `:9812`) backed by `broker-core`, `protocol-kafka`, `protocol-mqtt`, `broker-kv`, and an optional embedded `PartitionServer` hosting SlateDB range partitions over `slatedb-wal` + S3. Persists topics, bindings, ATG, consumer groups, and MQTT sessions/Wills/routes in MySQL / OceanBase, stores MQTT retained state in the Partition KV layer, routes streams to Lake Stream `ExtentNode`s with zero-decompression `RecordBatch v2` pass-through, and supports zero-bridge Kafka <-> MQTT delivery.
+- **`lake-broker` (Unified Broker)** -- Multi-protocol server (optional Kafka `:9092`, optional MQTT 3.1.1/5.0 `:1883`/TLS/WS/WSS, opt-in SQS HTTPS `:9324`, `BrokerMesh` `:9093`, health/metrics `:9812`) backed by `broker-core`, `protocol-kafka`, `protocol-mqtt`, `protocol-sqs`, `broker-kv`, and a **mandatory embedded `PartitionServer`** (`:7921`) enrolled automatically with `partition-manager`. Persists broker membership, topics, bindings, ATG, sub-routes, and Kafka consumer groups in MySQL / OceanBase, stores all MQTT metadata (`NS 1..=6`) and SQS queue state in the Partition KV layer, routes streams to Lake Stream `ExtentNode`s with zero-decompression `RecordBatch v2` pass-through, and supports zero-bridge Kafka <-> MQTT delivery.
 - **`partition-manager` (Partition Manager)** -- Independent WAS-style control plane for ordered KV range partitions (`:7900`), backed by either MySQL / OceanBase or an independent OpenRaft + RocksDB consensus group with transparent follower-to-leader forwarding. Manages table layouts, PS registrations, serving leases, controlled range handoffs (`BeginMove`/`Release`/`Claim`/`Ready`), crash isolation confirmation (`ConfirmIsolation`), and load-driven whole-range balancing (`RangeBalancer`).
 - **Extent Node** -- Holds in-memory extent replicas, participates in broadcast replication, serves APPEND/READ requests for both message streams and private SlateDB WAL streams. Primary runs background S3 flusher for sealed extents (multipart upload for large objects, indefinite retry with exponential backoff capped at 30s, S3 HEAD check on retry to skip if peer already uploaded) and broadcasts ForwardFlushed to secondaries for coordinated eviction. On Primary outage, SM sends `FlushExtent` to ALL secondaries for concurrent upload (S3 PUT idempotent), maximizing data durability. Per-stream StorageClass controls flush behavior (`Memory`, `S3`, or `JournalS3`). S3 backpressure blocks new extent creation when flush is stalled, redirecting clients to healthy nodes via seal.
 - **Stream Manager** -- Single-Leader metadata coordinator (`SmRequestRouter` forwarding Follower frames over `raft_port`) with pluggable metadata backends (`mysql` for MySQL / OceanBase, or `raft` for embedded OpenRaft 0.10 + RocksDB). Serializes mutating per-stream lifecycle operations via a zero-idle-memory `StreamGate`, persists an explicit two-axis `epoch_transition` state machine (`ActivationState::{NotApplicable, Pending, Ready, Superseded}` and `Phase2State::{NotApplicable, Pending, Committed}`), and follows a Kubernetes-style declarative controller model for `CreateStream` (`Epoch(0)` spec -> `StreamController`) and `IsolateNode`/`UnisolateNode` (`Draining + drain_mode` -> `NodeController`), alongside `GcController` for stale S3 flush delegation and metadata retention pruning.
@@ -256,7 +261,7 @@ lake-stream/
 ├── src/bin/
 │   ├── extent-node.rs              # Extent Node binary
 │   ├── stream-manager.rs           # Stream Manager binary
-│   ├── lake-broker.rs              # Unified Broker (Kafka :9092 + MQTT :1883 + Mesh :9093 + embedded PS) binary
+│   ├── lake-broker.rs              # Unified Broker (Kafka :9092 + MQTT :1883 + optional SQS :9324 + Mesh :9093 + embedded PS :7921) binary
 │   └── lsctl/                      # Cluster admin, decommissioning & MQTT-to-Kafka binding CLI binary
 │       ├── main.rs                 # CLI entrypoint and module wiring
 │       ├── cli.rs                  # clap command/argument definitions
@@ -282,7 +287,8 @@ lake-stream/
 │   ├── broker-kv/                  # Routed PartitionClient (cached map, full-duplex multiplexed TCP lanes, parallel multi_get)
 │   ├── broker-core/                # Unified broker core (TopicCatalog, BindingStore, ATG, BrokerMesh, PublishRouter, Partition wiring)
 │   ├── protocol-kafka/             # Kafka TCP wire codec, dispatch, Admin/Group/Produce/Fetch handlers, KafkaAdminClient
-│   └── protocol-mqtt/              # MQTT 3.1.1/5.0 server (codec, MqttStateStore, Partition-KV RetainedStore, SessionActor, Will)
+│   ├── protocol-mqtt/              # Zero-SQL MQTT 3.1.1/5.0 server (codec, KV NS 1..=6 stores, SessionActor, WillCoordinator)
+│   └── protocol-sqs/               # Opt-in SQS HTTPS server (JSON 1.0 / Query XML, SigV4, Standard/FIFO/DLQ queues over KV + streams)
 ├── conf/                           # Example TOML configs (`stream-manager`, `extent-node`, `partition-manager`, `lake-broker`)
 ├── tests/                          # Integration tests (incl. Kafka, MQTT + retained KV + partition qualification, Paho interop)
 ├── benches/                        # End-to-end benchmarks (native streams, `kafka_cluster`, `distributed_kv`)
@@ -300,7 +306,7 @@ lake-stream/
 ### Prerequisites
 
 - Rust 2024 edition (1.95+)
-- MySQL 8.0+ / OceanBase (for Stream Manager & Broker metadata, including MQTT state)
+- MySQL 8.0+ / OceanBase (for Stream Manager & Broker platform metadata: registry, catalog, bindings, ATG, Kafka groups)
 - S3-compatible object storage (optional, for extent flush -- AWS S3, MinIO, etc.)
 
 ### Build
@@ -311,7 +317,7 @@ cargo build --release
 
 ### Run
 
-All server binaries accept an optional `--config <path>` flag to load a TOML configuration file. Missing fields fall back to defaults.
+All server binaries accept a `--config <path>` flag to load a TOML configuration file (`lake-broker` requires `[partition]` settings and `LAKE_PS_RPC_KEY`).
 
 ```bash
 # Start Stream Manager (MySQL or OpenRaft+RocksDB)
@@ -320,16 +326,16 @@ cargo run --release --bin stream-manager -- --config conf/stream-manager.toml
 # Start Extent Node(s)
 cargo run --release --bin extent-node -- --config conf/extent-node.toml
 
-# Start Partition Manager (for distributed KV / MQTT retained ranges; OpenRaft+RocksDB or MySQL)
+# Start Partition Manager (mandatory for lake-broker; OpenRaft+RocksDB or MySQL)
 cargo run --release -p partition-manager -- conf/partition-manager.toml
 
-# Start Unified Broker (Kafka :9092, MQTT :1883, BrokerMesh :9093, health/metrics :9812)
+# Start Unified Broker (mandatory embedded PS :7921 + optional Kafka :9092 / MQTT :1883 / SQS :9324)
+export LAKE_PS_RPC_KEY="$(openssl rand -hex 32)"
 cargo run --release --bin lake-broker -- --config conf/lake-broker.toml
 
-# Or use defaults (no config file needed)
+# Or start stream-manager / extent-node with defaults (no config file needed)
 cargo run --release --bin stream-manager
 cargo run --release --bin extent-node
-cargo run --release --bin lake-broker
 ```
 
 ### Cluster Operations (`lsctl`) & Graceful Decommissioning
@@ -426,9 +432,9 @@ KV_BENCH_STORAGE_CLASS=s3 KV_BENCH_RF=2 KV_BENCH_CONCURRENCY=64 KV_BENCH_OPS=128
 | 2b | Lock-free hot-path: papaya HashMap, AckQueue producer/consumer split, Arc\<ReplicaInfo\> | Done |
 | 3 | S3 flush: chunk-compressed codec (zstd/lz4), background flusher on Primary, ForwardFlushed broadcast, UpdateExtentFlushed notification, per-stream StorageClass (S3/Memory), S3 backpressure, multipart upload, DR flush (SM delegates all secondaries on Primary outage), S3 cold reads with LRU cache | Done |
 | 4 | Unified Stateless Broker (`lake-broker`) — Kafka Protocol: `InitProducerId` (`v0–v5`), `Produce` (`v3–v12`) with native Primary `ExtentNode` idempotent 5-batch deduplication & `Seal-and-New` state handoff, `Fetch` (`v4–v13`) with `< 1 ms` cross-broker wakeup, `ListOffsets`/`Metadata`/`Admin` (`AlterConfigs`, `IncrementalAlterConfigs`), Classic Consumer Groups over MySQL, zero-decompression `RecordBatch` v2 pass-through, `PartitionExtentCache`, VIP coordinator forwarding, stock Apache Kafka Java SDK (`3.7`/`4.x`) & `confluent-kafka` E2E verification | Done |
-| 5 | Unified Broker (`lake-broker`) — MQTT 3.1.1/5.0 & Exchange Forwarding: custom zero-copy codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, MySQL/OceanBase `MqttStateStore` (sessions/subscriptions/cursors/Wills), Partition-KV `RetainedStore`, crash-safe Wills & dead-broker recovery, cross-node ClientID takeover & Persistent Session replay, `$share` subscriptions, `BrokerMesh` subscription routing, 1:1 shared streams, `mqtt.bindings`/`mqtt.partition.key` exchange forwarding, pipelined QoS 0, `lsctl binding` CLI, and Eclipse Paho + `rumqttc` + Kafka cross-protocol E2E verification | Done |
+| 5 | Unified Broker (`lake-broker`) — Zero-SQL MQTT 3.1.1/5.0 & Exchange Forwarding: custom zero-copy codec, `AdaptiveTrieGeneralization` (`ATG`) stream density control, Partition-KV `NS 1..=6` stores (retained, Wills, sessions, shared cursors, discovery/wake indexes — zero `broker_mqtt_*` SQL tables), crash-safe Wills & dead-broker recovery, cross-node ClientID takeover & Persistent Session replay, `$share` subscriptions, `BrokerMesh` subscription routing, 1:1 shared streams, `mqtt.bindings`/`mqtt.partition.key` exchange forwarding, pipelined QoS 0, `lsctl binding` CLI, and Eclipse Paho + `rumqttc` + Kafka cross-protocol E2E verification | Done |
 | 6 | Financial-Grade Local Primary Journal (`StorageClass::JournalS3`) & Proactive Tail Reclamation: standalone `components/journal` crate (`io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC` reactor, dual ping-pong 4 KiB superblocks, SIMD `crc-fast` CRC32C, portable fallback), Primary-only `AckQueue` disk+quorum gating (`0` overhead on `Memory`/`S3`/Secondaries), `journal_enabled` allocator placement, full-cluster power-loss crash replay & reconciliation, lazy `InitExtent` on first append, proactive 80% high-watermark tail seal-and-flush worker (`SealReason::JournalReclaim`, `en_journal_reclaim_triggers_total`), and multi-wrap durability E2E verification | Done |
-| 7 | Ordered Distributed KV & WAS Partition Layer (`M1–M5`): `slatedb-wal` (LakeStream WAL adapter replaying from `manifest.replay_after_wal_id + 1`), `partition-api` (ordered tuple keys, zero-copy FlatBuffers + `aws-lc-rs` hardware-accelerated HMAC-SHA256 framing), independent `partition-manager` (MySQL / OpenRaft+RocksDB parity, transparent leader forwarding, controlled handoff, `ConfirmIsolation`, `RangeBalancer`), `partition-server` (multi-range SlateDB `PartitionStore` with zero-linger group commit, lock-free `DurabilityLevel::Remote` reads, dirty-only periodic L0 flushes), `broker-kv` (cached routed client, full-duplex multiplexed TCP lanes, parallel `multi_get`), MQTT retained migration (replacing `broker_mqtt_retained` + durable QoS 2/Will intents), Prometheus observability, and 3-host cluster qualification/profiling | Done |
+| 7 | Ordered Distributed KV, Mandatory Embedded PS & SQS (`M1–M6` / `P0–P9`): `slatedb-wal`, `partition-api`, independent `partition-manager` (PM-owned `[[tables]]`, automatic PS enrollment/placement, pre-open two-store fencing, `RangeBalancer`), mandatory embedded `partition-server` + routed `broker-kv` on every `lake-broker`, zero-SQL MQTT `NS 1..=6`, and opt-in `protocol-sqs` (Standard, FIFO, DLQ, JSON 1.0 & Query/XML, SigV4, isolated SDK qualification) | Done |
 
 ## Contributing
 

@@ -271,7 +271,7 @@ lsctl partition set-managed 1 false
 
 #### `partition register-server <SERVER_ID> <ENDPOINT> [--incarnation <UUID>]`
 
-Register a new or replacement Partition Server incarnation in PM (`Change::Register`). Generates a random UUIDv4 when `--incarnation` is omitted and prints the registered incarnation UUID for `lake-broker` host configuration.
+Explicit PM admin operation (`Change::Register`) to register a manually administered Partition Server identity. Normal `lake-broker` processes enroll automatically via `[partition]` (never put server ID or incarnation in `lake-broker` TOML), and manual registrations are not eligible for automatic endpoint replacement. Generates a random UUIDv4 when `--incarnation` is omitted.
 
 ```bash
 lsctl partition register-server 4 10.0.0.14:7980
@@ -339,7 +339,8 @@ export LS_PM_ADDR="pm-1.internal:7900,pm-2.internal:7900,pm-3.internal:7900"
 # 1. Inspect partitions, registered PS hosts, and any in-flight transfer/pending state
 lsctl partition status
 
-# 2. (Optional) Register a freshly provisioned replacement PS host
+# 2. (Manual-admin only) Normal lake-broker pods auto-enroll and appear in `partition status`;
+#    only use `register-server` for explicitly administered non-automatic registrations
 lsctl -o json partition register-server 4 10.0.0.14:7980
 
 # 3. Verify the failed PS is stopped/isolated, then restore partition 1 onto server 4

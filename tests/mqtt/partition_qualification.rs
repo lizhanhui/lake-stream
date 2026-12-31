@@ -285,7 +285,6 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
 async fn load_driven_reassignment_and_lease_loss_fencing() {
     let mut cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
     let b1 = cluster.broker(0);
-    let b2 = cluster.broker(1);
 
     let mut cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
     cli.send(&connect_v5("m5-bal-cli", None)).await;
@@ -317,7 +316,25 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         ledger.insert(t3, v3);
     }
 
-    // 1. Run `RangeBalancer` with simulated overload on Broker 1 (ranges 1 + 3) and spare capacity on Broker 2.
+    // 1. Run `RangeBalancer` with simulated overload on the busier broker (2 ranges) and spare capacity on the peer (1 range).
+    let view = cluster.pm.view().await.unwrap();
+    let mut ranges_by_broker: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+    for (&pid, route) in &view.catalog.map.routes {
+        let idx = cluster
+            .ps_servers
+            .iter()
+            .position(|s| s.id == route.server_id)
+            .expect("route owner in cluster");
+        ranges_by_broker[idx].push(pid);
+    }
+    let (hot_idx, spare_idx) = if ranges_by_broker[0].len() >= ranges_by_broker[1].len() {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    let hot_broker = cluster.broker(hot_idx);
+    let spare_broker = cluster.broker(spare_idx);
+
     let mut balancer = RangeBalancer::new(BalancerConfig {
         max_concurrent_moves: 1,
         cooldown: Duration::from_secs(30),
@@ -327,46 +344,43 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
     });
     let loads = vec![
         ServerLoad {
-            server_id: cluster.ps_servers[0].id,
-            incarnation: cluster.ps_servers[0].incarnation,
+            server_id: cluster.ps_servers[hot_idx].id,
+            incarnation: cluster.ps_servers[hot_idx].incarnation,
             profile: TableProfile {
                 storage_class: 2,
                 replication_factor: 2,
             },
             failure_domain: "az-1".into(),
-            ranges: vec![
-                RangeLoad {
-                    partition_id: 1,
+            ranges: ranges_by_broker[hot_idx]
+                .iter()
+                .map(|&partition_id| RangeLoad {
+                    partition_id,
                     ops_per_sec: 450,
                     pending_bytes: 0,
                     throttles: 0,
-                },
-                RangeLoad {
-                    partition_id: 3,
-                    ops_per_sec: 450,
-                    pending_bytes: 0,
-                    throttles: 0,
-                },
-            ],
+                })
+                .collect(),
         },
         ServerLoad {
-            server_id: cluster.ps_servers[1].id,
-            incarnation: cluster.ps_servers[1].incarnation,
+            server_id: cluster.ps_servers[spare_idx].id,
+            incarnation: cluster.ps_servers[spare_idx].incarnation,
             profile: TableProfile {
                 storage_class: 2,
                 replication_factor: 2,
             },
             failure_domain: "az-2".into(),
-            ranges: vec![RangeLoad {
-                partition_id: 2,
-                ops_per_sec: 50,
-                pending_bytes: 0,
-                throttles: 0,
-            }],
+            ranges: ranges_by_broker[spare_idx]
+                .iter()
+                .map(|&partition_id| RangeLoad {
+                    partition_id,
+                    ops_per_sec: 50,
+                    pending_bytes: 0,
+                    throttles: 0,
+                })
+                .collect(),
         },
     ];
 
-    let view = cluster.pm.view().await.unwrap();
     let t0 = Instant::now();
     assert!(balancer.plan(&view.catalog, &loads, t0).is_none());
     let change = balancer
@@ -376,18 +390,20 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         Change::BeginMove {
             partition, target, ..
         } => {
-            assert_eq!(*target, cluster.ps_servers[1].id);
+            assert_eq!(*target, cluster.ps_servers[spare_idx].id);
             partition.0
         }
         other => panic!("expected BeginMove, got {other:?}"),
     };
 
     UnifiedTestCluster::pm_exec(&cluster.pm, change).await;
-    cluster.wait_partition_epoch(&b2.ctx, moved_pid, 2).await;
+    cluster
+        .wait_partition_epoch(&spare_broker.ctx, moved_pid, 2)
+        .await;
 
     // Verify all ledger entries survive intact after load-driven reassignment!
     for (topic, expected) in &ledger {
-        let got = b2
+        let got = spare_broker
             .mqtt
             .retained_store()
             .get(topic)
@@ -397,13 +413,16 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         assert_eq!(got.payload.as_ref(), expected.as_bytes());
     }
 
-    // Verify PS metrics recorded retirement on Broker 1 and activation on Broker 2.
-    let ps1_snap = b1.ctx.partition_server_metrics();
-    let ps2_snap = b2.ctx.partition_server_metrics();
-    assert!(ps1_snap.ownership_retirements_total >= 1);
-    assert!(ps2_snap.ownership_activations_total >= 2);
+    // Verify PS metrics recorded retirement on the overloaded source and activation on the spare.
+    let ps_hot_snap = hot_broker.ctx.partition_server_metrics();
+    let ps_spare_snap = spare_broker.ctx.partition_server_metrics();
+    assert!(ps_hot_snap.ownership_retirements_total >= 1);
+    assert!(ps_spare_snap.ownership_activations_total >= 2);
     assert!(
-        ps1_snap.shards.iter().all(|s| s.partition_id != moved_pid),
+        ps_hot_snap
+            .shards
+            .iter()
+            .all(|s| s.partition_id != moved_pid),
         "moved range must no longer be hosted on source broker"
     );
 

@@ -1,13 +1,9 @@
-use crate::{
-    DEFAULT_RECEIPT_TTL_MS, OpenMode, PartitionStore, RangeConfig, ShardMetricsSnapshot,
-    WalStorageClass,
-};
+use crate::{OpenMode, PartitionStore, RangeConfig, ShardMetricsSnapshot, WalStorageClass};
 use partition_api::{
     control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
     *,
 };
-use serde::Deserialize;
 use slatedb_wal::ClusterClient;
 use std::{
     collections::BTreeMap,
@@ -26,20 +22,10 @@ use tokio::{
 };
 use uuid::Uuid;
 
-fn default_l0_flush_interval_secs() -> u64 {
-    300
-}
-
-fn default_receipt_ttl_ms() -> u64 {
-    DEFAULT_RECEIPT_TTL_MS
-}
-
-/// Range identity, bounds, generation and object prefix come from PM, not broker TOML.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// In-memory runtime settings for an embedded Partition Server host.
+/// Constructed from broker `[partition]` config after PM enrollment; never deserialized from TOML.
+#[derive(Clone)]
 pub struct HostConfig {
-    /// Unassigned until the embedded broker enrolls this boot with PM.
-    #[serde(default)]
     pub server: Server,
     pub listen: String,
     pub replication_factor: u8,
@@ -49,19 +35,14 @@ pub struct HostConfig {
     /// Periodic dirty-only L0 memtable flush interval in seconds (`0` disables; default `300`).
     /// Keeps `manifest.replay_after_wal_id` advancing well ahead of StreamManager's age-based
     /// retention window without writing empty SSTs for idle shards.
-    #[serde(default = "default_l0_flush_interval_secs")]
     pub l0_flush_interval_secs: u64,
     /// LakeStream storage class for hosted range WAL streams (`journal_s3` default, or `s3`/`memory`).
-    #[serde(default)]
     pub storage_class: WalStorageClass,
     /// Failure domain (AZ / rack) advertised in PS heartbeats for failover target spread.
-    #[serde(default)]
     pub failure_domain: String,
     /// Maximum ranges this host can serve (`0` = default 64).
-    #[serde(default)]
     pub capacity_ranges: u32,
     /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
-    #[serde(default = "default_receipt_ttl_ms")]
     pub receipt_ttl_ms: u64,
 }
 
@@ -180,16 +161,6 @@ impl HostConfig {
     ) -> Result<partition_api::control::WalFenceEvidence> {
         let cfg = self.resolve_range_config(map, a)?;
         PartitionStore::fence_wal(&cfg, cluster, client, writer_token, recovery_floor).await
-    }
-
-    pub async fn load(
-        &self,
-        map: &PartitionMap,
-        a: Assignment,
-        cluster: &str,
-        client: Arc<ClusterClient>,
-    ) -> Result<Loaded> {
-        self.load_managed(map, a, cluster, client, None).await
     }
 
     pub async fn load_managed(
