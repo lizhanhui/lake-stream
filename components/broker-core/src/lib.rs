@@ -37,6 +37,7 @@ use crate::errors::BrokerError;
 use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::metadata::BrokerMetadataStore;
 use crate::metrics::BrokerMetrics;
+use crate::partition::PartitionRuntime;
 use crate::producer::ProducerIdAllocator;
 use crate::publish::PublishRouter;
 use crate::routing::BindingStore;
@@ -74,7 +75,7 @@ pub struct BrokerContext {
     pub log_manager: Arc<PartitionLogManager>,
     /// Internal client; configured for a single local range or PM routing.
     pub kv: Option<broker_kv::PartitionClient>,
-    local_partition: Option<partition::Engine>,
+    partition_runtime: Option<PartitionRuntime>,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,
     pub coordinator: Arc<GroupCoordinator>,
@@ -160,15 +161,22 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
-        let (kv, local_partition) =
-            match partition::start(&config, cluster_client.clone(), options.ps_listener).await {
-                Ok(runtime) => runtime,
-                Err(source) => {
-                    mesh.stop().await;
-                    registry.stop().await;
-                    return Err(source.into());
-                }
-            };
+        let partition_runtime = match PartitionRuntime::start(
+            &config.cluster_id,
+            config.local_kv.as_ref(),
+            config.partition.as_ref(),
+            cluster_client.clone(),
+            options.ps_listener,
+        )
+        .await
+        {
+            Ok(runtime) => runtime,
+            Err(source) => {
+                mesh.stop().await;
+                registry.stop().await;
+                return Err(source.into());
+            }
+        };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
         let publish_router = Arc::new(PublishRouter::new(
@@ -202,8 +210,8 @@ impl BrokerContext {
             bindings,
             atg,
             log_manager,
-            kv,
-            local_partition,
+            kv: partition_runtime.as_ref().map(|runtime| runtime.kv.clone()),
+            partition_runtime,
             sub_router,
             publish_router,
             coordinator,
@@ -232,7 +240,9 @@ impl BrokerContext {
 
     /// Snapshot embedded PartitionServer + per-shard metrics (if this broker hosts ranges).
     pub fn partition_server_metrics(&self) -> Option<partition_server::ServerMetricsSnapshot> {
-        self.local_partition.as_ref().map(|e| e.metrics_snapshot())
+        self.partition_runtime
+            .as_ref()
+            .and_then(PartitionRuntime::metrics_snapshot)
     }
 
     /// Render broker + partition client + embedded PartitionServer Prometheus metrics.
@@ -253,7 +263,7 @@ impl BrokerContext {
             let _ = h.await;
         }
         self.coordinator.stop().await;
-        if let Some(kv) = &self.local_partition
+        if let Some(kv) = &self.partition_runtime
             && let Err(e) = kv.close().await
         {
             warn!("failed to close broker KV: {e}");

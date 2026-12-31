@@ -1,0 +1,420 @@
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use http::{HeaderMap, Method, Uri};
+use serde_json::{Value, json};
+use tokio::sync::{SemaphorePermit, watch};
+use tokio::time::{Instant, sleep_until, timeout};
+
+use crate::auth::Identity;
+use crate::queue::{Queue, Spec, settings};
+use crate::{Error, Result, SqsContext, attributes, codec, now_ms, server};
+
+tokio::task_local! {
+    static ADMISSION:(watch::Receiver<bool>,u64);
+}
+
+// Static grants cannot change without draining the listener. Recheck the two
+// mutable admission conditions before each write, including after payload I/O.
+pub(crate) fn check_admission() -> Result<()> {
+    ADMISSION
+        .try_with(|(health, expires)| {
+            if !*health.borrow() {
+                Err(Error::ServiceUnavailable)
+            } else if now_ms() >= *expires {
+                Err(Error::AccessDenied)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_or(Ok(()))
+}
+
+fn members(action: &str) -> Result<&'static [&'static str]> {
+    match action {
+        "CreateQueue" => Ok(&["QueueName", "Attributes", "tags"]),
+        "GetQueueUrl" => Ok(&["QueueName", "QueueOwnerAWSAccountId"]),
+        "ListQueues" => Ok(&["QueueNamePrefix", "MaxResults", "NextToken"]),
+        "DeleteQueue" | "PurgeQueue" | "ListQueueTags" => Ok(&["QueueUrl"]),
+        "GetQueueAttributes" => Ok(&["QueueUrl", "AttributeNames"]),
+        "SetQueueAttributes" => Ok(&["QueueUrl", "Attributes"]),
+        "TagQueue" => Ok(&["QueueUrl", "Tags"]),
+        "UntagQueue" => Ok(&["QueueUrl", "TagKeys"]),
+        "SendMessage" => Ok(&[
+            "QueueUrl",
+            "MessageBody",
+            "DelaySeconds",
+            "MessageAttributes",
+            "MessageSystemAttributes",
+            "MessageGroupId",
+            "MessageDeduplicationId",
+        ]),
+        "ReceiveMessage" => Ok(&[
+            "QueueUrl",
+            "AttributeNames",
+            "MessageSystemAttributeNames",
+            "MessageAttributeNames",
+            "MaxNumberOfMessages",
+            "VisibilityTimeout",
+            "WaitTimeSeconds",
+            "ReceiveRequestAttemptId",
+        ]),
+        "DeleteMessage" => Ok(&["QueueUrl", "ReceiptHandle"]),
+        "ChangeMessageVisibility" => Ok(&["QueueUrl", "ReceiptHandle", "VisibilityTimeout"]),
+        "SendMessageBatch" | "ChangeMessageVisibilityBatch" | "DeleteMessageBatch" => {
+            Ok(&["QueueUrl", "Entries"])
+        }
+        "ListDeadLetterSourceQueues"
+        | "StartMessageMoveTask"
+        | "ListMessageMoveTasks"
+        | "CancelMessageMoveTask"
+        | "AddPermission"
+        | "RemovePermission" => Err(Error::UnsupportedOperation),
+        _ => Err(Error::InvalidAction),
+    }
+}
+fn shape(action: &str, input: &Value, entry: bool) -> Result<()> {
+    let allowed = members(action)?;
+    for key in input
+        .as_object()
+        .ok_or(Error::InvalidParameterValue)?
+        .keys()
+    {
+        if entry && key == "Id" {
+            continue;
+        }
+        if !allowed.contains(&key.as_str()) || entry && key == "QueueUrl" {
+            return Err(Error::InvalidParameterValue);
+        }
+    }
+    Ok(())
+}
+fn string<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
+    input
+        .get(key)
+        .ok_or(Error::MissingParameter)?
+        .as_str()
+        .ok_or(Error::InvalidParameterValue)
+}
+fn number(input: &Value, key: &str, min: u64, max: u64) -> Result<Option<u64>> {
+    input
+        .get(key)
+        .map(|n| {
+            n.as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or(Error::InvalidParameterValue)
+        })
+        .transpose()
+}
+fn valid_name(name: &str) -> bool {
+    (1..=80).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+fn address<'a>(
+    origin: &str,
+    account: &str,
+    path: &'a str,
+    input: &'a Value,
+    xml: bool,
+) -> Result<&'a str> {
+    let url = match input.get("QueueUrl") {
+        Some(value) => value
+            .as_str()
+            .and_then(|s| s.strip_prefix(origin))
+            .filter(|s| s.starts_with('/'))
+            .ok_or(Error::InvalidAddress)?,
+        None if xml && path != "/" => path,
+        _ => return Err(Error::MissingParameter),
+    };
+    let normalized = url.strip_suffix('/').unwrap_or(url);
+    if path != "/" && path.strip_suffix('/').unwrap_or(path) != normalized {
+        return Err(Error::InvalidAddress);
+    }
+    let (owner, name) = normalized
+        .strip_prefix('/')
+        .and_then(|s| s.split_once('/'))
+        .ok_or(Error::InvalidAddress)?;
+    if owner != account {
+        return Err(Error::AccessDenied);
+    }
+    Ok(name)
+}
+
+impl SqsContext {
+    fn active<'a>(
+        &'a self,
+        id: &'a Identity,
+    ) -> Result<(SemaphorePermit<'a>, SemaphorePermit<'a>)> {
+        check_admission()?;
+        let local = id
+            .limits
+            .active
+            .try_acquire()
+            .map_err(|_| Error::RequestThrottled)?;
+        let global = self
+            .active
+            .try_acquire()
+            .map_err(|_| Error::RequestThrottled)?;
+        Ok((local, global))
+    }
+    pub(crate) async fn handle(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        headers: &HeaderMap,
+        body: &[u8],
+        action: &mut String,
+    ) -> Result<Value> {
+        let identity = self.auth.verify(method, uri, headers, body, now_ms())?;
+        let bytes = body.len() * 2 + uri.path_and_query().map_or(0, |path| path.as_str().len());
+        let _input = identity
+            .limits
+            .inbound
+            .try_acquire_many(bytes as u32)
+            .map_err(|_| Error::RequestThrottled)?;
+        server::account_response(identity.limits.outbound.clone())?;
+        let xml = codec::is_xml(method, headers);
+        if xml && !self.config.enable_query {
+            return Err(Error::UnsupportedOperation);
+        }
+        let (name, input) = codec::decode(method, uri, headers, body)?;
+        let model = members(&name);
+        if model != Err(Error::InvalidAction) {
+            *action = name;
+        }
+        model?;
+        shape(action, &input, false)?;
+        let request = self.dispatch(identity, uri.path(), xml, action, &input);
+        let scope = (self.health.subscribe(), identity.expires_at_ms);
+        timeout(Duration::from_secs(30), ADMISSION.scope(scope, request))
+            .await
+            .map_err(|_| Error::ServiceUnavailable)?
+    }
+    async fn dispatch(
+        &self,
+        id: &Identity,
+        path: &str,
+        xml: bool,
+        action: &str,
+        input: &Value,
+    ) -> Result<Value> {
+        let account = &id.account;
+        let region = &self.config.region;
+        let origin = &self.config.origin;
+        let url = |name: &str| format!("{origin}/{account}/{name}");
+        let named = matches!(action, "GetQueueUrl" | "CreateQueue");
+        if (named || action == "ListQueues") && path != "/" {
+            return Err(Error::InvalidAddress);
+        }
+        if action == "ListQueues" {
+            if !id.allows(action, None) {
+                return Err(Error::AccessDenied);
+            }
+            server::authorized_scope(&format!("arn:aws:sqs:{region}:{account}:*"));
+            let prefix = input
+                .get("QueueNamePrefix")
+                .map(|_| string(input, "QueueNamePrefix"))
+                .transpose()?
+                .unwrap_or("");
+            if !prefix.is_empty() && !valid_name(prefix) {
+                return Err(Error::InvalidParameterValue);
+            }
+            let max = number(input, "MaxResults", 1, 1000)?.map(|v| v as usize);
+            let token = input
+                .get("NextToken")
+                .map(|_| string(input, "NextToken"))
+                .transpose()?;
+            let _permit = self.active(id)?;
+            let (names, next) = self
+                .store
+                .list(account, &id.principal, prefix, max, token, |name| {
+                    id.allows(action, Some(name))
+                })
+                .await?;
+            let mut response = json!({"QueueUrls":names.iter().map(|s|url(s)).collect::<Vec<_>>()});
+            if let Some(next) = next {
+                response["NextToken"] = json!(next)
+            }
+            return Ok(response);
+        }
+        let name = if named {
+            string(input, "QueueName")?
+        } else {
+            address(origin, account, path, input, xml)?
+        };
+        if name.ends_with(".fifo") {
+            return Err(Error::UnsupportedOperation);
+        }
+        if !valid_name(name) {
+            return Err(Error::InvalidParameterValue);
+        }
+        if input
+            .get("QueueOwnerAWSAccountId")
+            .is_some_and(|owner| owner != account)
+            || !id.allows(action, Some(name))
+            || input.get("tags").is_some() && !id.allows("TagQueue", Some(name))
+        {
+            return Err(Error::AccessDenied);
+        }
+        let arn = format!("arn:aws:sqs:{region}:{account}:{name}");
+        server::authorized_scope(&arn);
+        let permit = self.active(id)?;
+        if action == "CreateQueue" {
+            let mut spec = Spec::default();
+            if input.get("Attributes").is_some() {
+                spec.apply(&settings::strings(input, "Attributes")?)?
+            }
+            if input.get("tags").is_some() {
+                spec.tag(settings::strings(input, "tags")?)?
+            }
+            self.store.create(account, name, spec).await?;
+            return Ok(json!({"QueueUrl":url(name)}));
+        }
+        let q = self.store.resolve(account, name).await?;
+        match action {
+            "GetQueueUrl" => return Ok(json!({"QueueUrl":url(name)})),
+            "DeleteQueue" => self.store.delete_queue(&q).await?,
+            "GetQueueAttributes" => return self.store.attributes(&q, input, &arn).await,
+            "SetQueueAttributes" | "TagQueue" | "UntagQueue" => {
+                self.store.update(&q, action, input).await?
+            }
+            "ListQueueTags" => return Ok(json!({"Tags":self.store.current(&q).await?.spec.tags})),
+            "PurgeQueue" => self.store.purge(&q).await?,
+            "ReceiveMessage" => {
+                drop(permit);
+                return self.receive(&q, input, id).await;
+            }
+            _ if action.ends_with("Batch") => {
+                return self.batch(&q, &action[..action.len() - 5], input, id).await;
+            }
+            _ => return self.message(&q, action, input, id).await,
+        }
+        Ok(Value::Null)
+    }
+    async fn receive(&self, q: &Queue, input: &Value, id: &Identity) -> Result<Value> {
+        attributes::validate_selectors(input)?;
+        let max = number(input, "MaxNumberOfMessages", 1, 10)?.unwrap_or(1) as usize;
+        let initial = {
+            let _permit = self.active(id)?;
+            self.store.current(q).await?
+        };
+        let wait = number(input, "WaitTimeSeconds", 0, 20)?.unwrap_or(initial.spec.wait);
+        let visibility = number(input, "VisibilityTimeout", 0, 43200)?;
+        let deadline = Instant::now() + Duration::from_secs(wait);
+        let mut poll = self.store.subscribe(q);
+        let mut health = self.health.subscribe();
+        let mut initial_check = true;
+        loop {
+            // Independent first and final checks: never report a healthy timeout
+            // on another caller's cancelled or failed read.
+            let now = Instant::now();
+            let probe = poll.start_probe(now);
+            if initial_check || probe || now >= deadline {
+                if !initial_check {
+                    self.store.stats.poll_probes.fetch_add(1, Ordering::Relaxed);
+                }
+                initial_check = false;
+                let _permit = self.active(id)?;
+                let guard = self.store.current(q).await?;
+                if guard.generation != q.generation {
+                    return Ok(json!({}));
+                }
+                match self.store.claim(q, input, max, visibility).await {
+                    Err(Error::OverLimit) if wait > 0 => (),
+                    Err(e) => return Err(e),
+                    Ok(messages) if !messages.is_empty() => {
+                        return Ok(json!({"Messages":messages}));
+                    }
+                    Ok(_) => (),
+                }
+                if Instant::now() >= deadline {
+                    return Ok(json!({}));
+                }
+            }
+            let _account_park = id
+                .limits
+                .parked
+                .try_acquire()
+                .map_err(|_| Error::RequestThrottled)?;
+            let _park = self
+                .parked
+                .try_acquire()
+                .map_err(|_| Error::RequestThrottled)?;
+            let wake = deadline.min(poll.next_probe());
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return Err(Error::ServiceUnavailable),
+                _ = health.changed() => return Err(Error::ServiceUnavailable),
+                _ = poll.changes.changed() => {
+                    self.store.stats.notifications.fetch_add(1, Ordering::Relaxed);
+                }
+                _ = sleep_until(wake) => (),
+            }
+        }
+    }
+    async fn message(
+        &self,
+        q: &Queue,
+        action: &str,
+        input: &Value,
+        id: &Identity,
+    ) -> Result<Value> {
+        match action {
+            "SendMessage" => return self.store.send(q, input, &id.principal).await,
+            "DeleteMessage" => {
+                self.store
+                    .ack(q, string(input, "ReceiptHandle")?, None)
+                    .await?
+            }
+            "ChangeMessageVisibility" => {
+                let t =
+                    number(input, "VisibilityTimeout", 0, 43200)?.ok_or(Error::MissingParameter)?;
+                self.store
+                    .ack(q, string(input, "ReceiptHandle")?, Some(t))
+                    .await?
+            }
+            _ => return Err(Error::InvalidAction),
+        }
+        Ok(Value::Null)
+    }
+    async fn batch(&self, q: &Queue, action: &str, input: &Value, id: &Identity) -> Result<Value> {
+        let entries = input["Entries"]
+            .as_array()
+            .ok_or(Error::EmptyBatchRequest)?;
+        if entries.is_empty() {
+            return Err(Error::EmptyBatchRequest);
+        }
+        if entries.len() > 10 {
+            return Err(Error::TooManyEntriesInBatchRequest);
+        }
+        let mut ids = HashSet::new();
+        let mut bytes = 0;
+        for entry in entries {
+            let key = entry["Id"]
+                .as_str()
+                .filter(|s| valid_name(s))
+                .ok_or(Error::InvalidBatchEntryId)?;
+            if !ids.insert(key) {
+                return Err(Error::BatchEntryIdsNotDistinct);
+            }
+            shape(action, entry, true)?;
+            if action == "SendMessage" {
+                bytes += attributes::validate(entry).unwrap_or(0)
+            }
+        }
+        if bytes > 1048576 {
+            return Err(Error::BatchRequestTooLong);
+        }
+        let mut success = Vec::new();
+        let mut failed = Vec::new();
+        for entry in entries {
+            match self.message(q,action,entry,id).await {
+                Ok(mut value)=>{value["Id"]=entry["Id"].clone();success.push(value)}
+                Err(e)=>failed.push(json!({"Id":entry["Id"],"Code":e.code(),"Message":e.message(),"SenderFault":e.status(false)<500})),
+            }
+        }
+        Ok(json!({"Successful":success,"Failed":failed}))
+    }
+}

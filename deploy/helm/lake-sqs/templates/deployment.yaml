@@ -1,0 +1,89 @@
+{{- if .Values.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "lake-sqs.name" . }}
+spec:
+  replicas: {{ .Values.replicas | int }}
+  selector:
+    matchLabels:
+      {{- include "lake-sqs.selector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "lake-sqs.selector" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 40
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: sqs
+          image: {{ .Values.image | quote }}
+          command: ["/app/lake-broker"]
+          args: ["--sqs-only", "--config", "/etc/lake/lake-sqs.toml"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          ports:
+            - { name: sqs, containerPort: {{ .Values.port | int }} }
+            - { name: admin, containerPort: 9810 }
+          livenessProbe:
+            httpGet: { path: /healthz, port: admin }
+          readinessProbe:
+            httpGet: { path: /readyz, port: admin }
+            periodSeconds: 5
+            failureThreshold: 1
+          env:
+            - name: LAKE_PS_RPC_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.rpcSecret | quote }}, key: key }
+            - name: LAKE_SQS_RECEIPT_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.receiptSecret | quote }}, key: key }
+            - name: LAKE_SQS_PAGINATION_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.paginationSecret | quote }}, key: key }
+            {{- with .Values.previousReceiptSecret }}
+            - name: LAKE_SQS_PREVIOUS_RECEIPT_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ . | quote }}, key: key }
+            {{- end }}
+            {{- with .Values.previousPaginationSecret }}
+            - name: LAKE_SQS_PREVIOUS_PAGINATION_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ . | quote }}, key: key }
+            {{- end }}
+            {{- range $index, $identity := .Values.identities }}
+            - name: LAKE_SQS_ACCESS_{{ $index }}
+              valueFrom:
+                secretKeyRef: { name: {{ $identity.secret | quote }}, key: access }
+            - name: LAKE_SQS_SECRET_{{ $index }}
+              valueFrom:
+                secretKeyRef: { name: {{ $identity.secret | quote }}, key: secret }
+            {{- if $identity.sessionToken }}
+            - name: LAKE_SQS_TOKEN_{{ $index }}
+              valueFrom:
+                secretKeyRef: { name: {{ $identity.secret | quote }}, key: token }
+            {{- end }}
+            {{- end }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/lake/lake-sqs.toml, subPath: lake-sqs.toml, readOnly: true }
+            - { name: tls, mountPath: /etc/lake/tls, readOnly: true }
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "lake-sqs.name" . }}
+        - name: tls
+          secret:
+            secretName: {{ .Values.tlsSecret | quote }}
+            defaultMode: 0440
+{{- end }}

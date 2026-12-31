@@ -22,6 +22,7 @@ pub use providers::{
 pub enum ProtocolKind {
     Kafka,
     Mqtt,
+    Sqs,
 }
 
 impl fmt::Display for ProtocolKind {
@@ -29,6 +30,7 @@ impl fmt::Display for ProtocolKind {
         match self {
             Self::Kafka => f.write_str("kafka"),
             Self::Mqtt => f.write_str("mqtt"),
+            Self::Sqs => f.write_str("sqs"),
         }
     }
 }
@@ -142,6 +144,15 @@ pub enum AclResource {
     Topic(String),
     TopicFilter(String),
     Group(String),
+    Queue {
+        account: String,
+        region: String,
+        name: String,
+    },
+    QueueList {
+        account: String,
+        region: String,
+    },
     Cluster,
 }
 
@@ -171,10 +182,64 @@ impl fmt::Display for AclResource {
             Self::Topic(t) => write!(f, "topic:{t}"),
             Self::TopicFilter(tf) => write!(f, "filter:{tf}"),
             Self::Group(g) => write!(f, "group:{g}"),
+            Self::Queue {
+                account,
+                region,
+                name,
+            } => write!(f, "arn:aws:sqs:{region}:{account}:{name}"),
+            Self::QueueList { account, region } => write!(f, "arn:aws:sqs:{region}:{account}:*"),
             Self::Cluster => f.write_str("cluster"),
         }
     }
 }
+
+macro_rules! sqs_actions {
+    ($($action:ident),+ $(,)?) => {
+        /// SQS permission names, independent of Kafka and MQTT operations.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum SqsAction { $($action),+ }
+
+        impl SqsAction {
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$action => stringify!($action)),+ }
+            }
+
+            /// Batch requests require the corresponding single-message permission.
+            pub fn from_action(action: &str) -> Option<Self> {
+                match action {
+                    "SendMessageBatch" => Some(Self::SendMessage),
+                    "DeleteMessageBatch" => Some(Self::DeleteMessage),
+                    "ChangeMessageVisibilityBatch" => Some(Self::ChangeMessageVisibility),
+                    $(stringify!($action) => Some(Self::$action),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+sqs_actions!(
+    CreateQueue,
+    DeleteQueue,
+    GetQueueUrl,
+    GetQueueAttributes,
+    SetQueueAttributes,
+    ListQueues,
+    SendMessage,
+    ReceiveMessage,
+    DeleteMessage,
+    ChangeMessageVisibility,
+    PurgeQueue,
+    TagQueue,
+    UntagQueue,
+    ListQueueTags,
+    ListDeadLetterSourceQueues,
+    AddPermission,
+    RemovePermission,
+    StartMessageMoveTask,
+    CancelMessageMoveTask,
+    ListMessageMoveTasks,
+);
 
 /// Operation checked by an [`Authorizer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -187,6 +252,7 @@ pub enum AclOperation {
     AlterConfigs,
     Describe,
     DescribeConfigs,
+    Sqs(SqsAction),
     All,
 }
 
@@ -201,6 +267,7 @@ impl fmt::Display for AclOperation {
             Self::AlterConfigs => "alter_configs",
             Self::Describe => "describe",
             Self::DescribeConfigs => "describe_configs",
+            Self::Sqs(action) => return write!(f, "sqs:{}", action.as_str()),
             Self::All => "all",
         };
         f.write_str(s)
@@ -393,5 +460,63 @@ impl SecurityServices {
             authorizer: Arc::new(AllowAllAuthorizer),
             audit: Arc::new(LogAuditSink::new(config.audit_log_enabled)),
         })
+    }
+}
+
+#[cfg(test)]
+mod sqs_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sqs_rules_do_not_match_topics_other_scopes_or_other_grants() {
+        let queue = |account: &str| AclResource::Queue {
+            account: account.into(),
+            region: "us-east-1".into(),
+            name: "orders".into(),
+        };
+        let scope = AclResource::QueueList {
+            account: "123456789012".into(),
+            region: "us-east-1".into(),
+        };
+        let orders = queue("123456789012");
+        let delete = AclOperation::Sqs(SqsAction::DeleteMessage);
+        let list = AclOperation::Sqs(SqsAction::ListQueues);
+        let user = Principal::user("reader");
+        let acl = StaticAclAuthorizer::new(
+            false,
+            vec![
+                AclRule::allow(Some("reader"), delete, orders.clone()),
+                AclRule::allow(Some("reader"), list, scope.clone()),
+                AclRule::allow(
+                    Some("reader"),
+                    AclOperation::All,
+                    AclResource::mqtt_topic("*"),
+                ),
+            ],
+        );
+        assert!(acl.authorize(&user, delete, &orders).await.is_allowed());
+        assert!(acl.authorize(&user, list, &scope).await.is_allowed());
+        assert!(!acl.authorize(&user, list, &orders).await.is_allowed());
+        assert!(
+            !acl.authorize(&user, delete, &queue("000000000000"))
+                .await
+                .is_allowed()
+        );
+        assert!(
+            !acl.authorize(&user, AclOperation::Sqs(SqsAction::DeleteQueue), &orders)
+                .await
+                .is_allowed()
+        );
+        assert_eq!(
+            SqsAction::from_action("DeleteMessageBatch"),
+            Some(SqsAction::DeleteMessage)
+        );
+        assert_eq!(SqsAction::from_action("DeleteQueueBatch"), None);
+        assert_eq!(delete.to_string(), "sqs:DeleteMessage");
+        assert_eq!(
+            orders.to_string(),
+            "arn:aws:sqs:us-east-1:123456789012:orders"
+        );
+        assert_eq!(ProtocolKind::Sqs.to_string(), "sqs");
     }
 }

@@ -19,6 +19,7 @@ members = [
     "components/broker-core",
     "components/protocol-kafka",
     "components/protocol-mqtt",
+    "components/protocol-sqs",
 ]
 
 [workspace.dependencies]
@@ -116,6 +117,14 @@ server = { path = "components/server" }
 client = { path = "components/client" }
 rpc = { path = "components/rpc" }
 broker-core = { path = "components/broker-core" }
+protocol-sqs = { path = "components/protocol-sqs" }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+broker-kv = { path = "components/broker-kv" }
+partition-server = { path = "components/partition-server" }
+toml = { workspace = true }
+tokio-util = { workspace = true }
 protocol-kafka = { path = "components/protocol-kafka" }
 protocol-mqtt = { path = "components/protocol-mqtt" }
 partition-api = { path = "components/partition-api" }
@@ -137,7 +146,7 @@ required-features = ["fault-injection"]
 
 [features]
 default = []
-fault-injection = ["common/fault-injection", "protocol-mqtt/fault-injection"]
+fault-injection = ["common/fault-injection", "protocol-mqtt/fault-injection", "protocol-sqs/fault-injection"]
 tracing = [
     "dep:fastrace",
     "fastrace/enable",
@@ -150,6 +159,7 @@ tracing = [
     "extent-node/tracing",
     "broker-core/tracing",
     "protocol-kafka/tracing",
+    "protocol-sqs/tracing",
     "server/tracing",
     "stream-manager/tracing",
 ]
@@ -161,7 +171,6 @@ tikv-jemallocator = { workspace = true }
 protocol-mqtt = { path = "components/protocol-mqtt", features = ["fault-injection"] }
 fail = { version = "0.5.1", features = ["failpoints"] }
 futures-util = { workspace = true }
-tokio-util = { workspace = true }
 sqlx = { workspace = true }
 papaya = { workspace = true }
 hdrhistogram = { workspace = true }
@@ -185,8 +194,6 @@ base64 = { workspace = true }
 aws-lc-rs = { workspace = true }
 tempfile = { workspace = true }
 partition-manager = { path = "components/partition-manager" }
-partition-server = { path = "components/partition-server" }
-broker-kv = { path = "components/broker-kv" }
 
 [[bench]]
 name = "concurrent_multi_stream"
@@ -212,6 +219,10 @@ harness = false
 name = "distributed_kv"
 harness = false
 
+[[bench]]
+name = "sqs_cluster"
+harness = false
+
 [profile.release]
 # Sanitize host/workspace absolute paths from release binaries, debuginfo, and
 # `snafu-virtstack` `Location` traces for reproducibility and privacy (Rust 1.101).
@@ -223,4 +234,3 @@ trim-paths = "object"
 [profile.dev.package.librocksdb-sys]
 opt-level = 2
 debug = false
-

@@ -1,0 +1,228 @@
+{
+  "canonicalModelSha256": "03a40c5bd617d1808699571f4c6b0f31c48cc891b217d01b6e25a421a82b8580",
+  "protocol": "json",
+  "operations": {
+    "AddPermission": {
+      "input": "AWSAccountIds,Actions,Label,QueueUrl",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,OverLimit,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "CancelMessageMoveTask": {
+      "input": "TaskHandle",
+      "output": "ApproximateNumberOfMessagesMoved",
+      "errors": "InvalidAddress,InvalidSecurity,RequestThrottled,ResourceNotFoundException,UnsupportedOperation"
+    },
+    "ChangeMessageVisibility": {
+      "input": "QueueUrl,ReceiptHandle,VisibilityTimeout",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,MessageNotInflight,QueueDoesNotExist,ReceiptHandleIsInvalid,RequestThrottled,UnsupportedOperation"
+    },
+    "ChangeMessageVisibilityBatch": {
+      "input": "Entries,QueueUrl",
+      "output": "Failed,Successful",
+      "errors": "BatchEntryIdsNotDistinct,EmptyBatchRequest,InvalidAddress,InvalidBatchEntryId,InvalidSecurity,QueueDoesNotExist,RequestThrottled,TooManyEntriesInBatchRequest,UnsupportedOperation"
+    },
+    "CreateQueue": {
+      "input": "Attributes,QueueName,tags",
+      "output": "QueueUrl",
+      "errors": "InvalidAddress,InvalidAttributeName,InvalidAttributeValue,InvalidSecurity,QueueDeletedRecently,QueueNameExists,RequestThrottled,UnsupportedOperation"
+    },
+    "DeleteMessage": {
+      "input": "QueueUrl,ReceiptHandle",
+      "output": "",
+      "errors": "InvalidAddress,InvalidIdFormat,InvalidSecurity,QueueDoesNotExist,ReceiptHandleIsInvalid,RequestThrottled,UnsupportedOperation"
+    },
+    "DeleteMessageBatch": {
+      "input": "Entries,QueueUrl",
+      "output": "Failed,Successful",
+      "errors": "BatchEntryIdsNotDistinct,EmptyBatchRequest,InvalidAddress,InvalidBatchEntryId,InvalidSecurity,QueueDoesNotExist,RequestThrottled,TooManyEntriesInBatchRequest,UnsupportedOperation"
+    },
+    "DeleteQueue": {
+      "input": "QueueUrl",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "GetQueueAttributes": {
+      "input": "AttributeNames,QueueUrl",
+      "output": "Attributes",
+      "errors": "InvalidAddress,InvalidAttributeName,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "GetQueueUrl": {
+      "input": "QueueName,QueueOwnerAWSAccountId",
+      "output": "QueueUrl",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "ListDeadLetterSourceQueues": {
+      "input": "MaxResults,NextToken,QueueUrl",
+      "output": "NextToken,queueUrls",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "ListMessageMoveTasks": {
+      "input": "MaxResults,SourceArn",
+      "output": "Results",
+      "errors": "InvalidAddress,InvalidSecurity,RequestThrottled,ResourceNotFoundException,UnsupportedOperation"
+    },
+    "ListQueueTags": {
+      "input": "QueueUrl",
+      "output": "Tags",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "ListQueues": {
+      "input": "MaxResults,NextToken,QueueNamePrefix",
+      "output": "NextToken,QueueUrls",
+      "errors": "InvalidAddress,InvalidSecurity,RequestThrottled,UnsupportedOperation"
+    },
+    "PurgeQueue": {
+      "input": "QueueUrl",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,PurgeQueueInProgress,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "ReceiveMessage": {
+      "input": "AttributeNames,MaxNumberOfMessages,MessageAttributeNames,MessageSystemAttributeNames,QueueUrl,ReceiveRequestAttemptId,VisibilityTimeout,WaitTimeSeconds",
+      "output": "Messages",
+      "errors": "InvalidAddress,InvalidSecurity,KmsAccessDenied,KmsDisabled,KmsInvalidKeyUsage,KmsInvalidState,KmsNotFound,KmsOptInRequired,KmsThrottled,OverLimit,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "RemovePermission": {
+      "input": "Label,QueueUrl",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "SendMessage": {
+      "input": "DelaySeconds,MessageAttributes,MessageBody,MessageDeduplicationId,MessageGroupId,MessageSystemAttributes,QueueUrl",
+      "output": "MD5OfMessageAttributes,MD5OfMessageBody,MD5OfMessageSystemAttributes,MessageId,SequenceNumber",
+      "errors": "InvalidAddress,InvalidMessageContents,InvalidSecurity,KmsAccessDenied,KmsDisabled,KmsInvalidKeyUsage,KmsInvalidState,KmsNotFound,KmsOptInRequired,KmsThrottled,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "SendMessageBatch": {
+      "input": "Entries,QueueUrl",
+      "output": "Failed,Successful",
+      "errors": "BatchEntryIdsNotDistinct,BatchRequestTooLong,EmptyBatchRequest,InvalidAddress,InvalidBatchEntryId,InvalidSecurity,KmsAccessDenied,KmsDisabled,KmsInvalidKeyUsage,KmsInvalidState,KmsNotFound,KmsOptInRequired,KmsThrottled,QueueDoesNotExist,RequestThrottled,TooManyEntriesInBatchRequest,UnsupportedOperation"
+    },
+    "SetQueueAttributes": {
+      "input": "Attributes,QueueUrl",
+      "output": "",
+      "errors": "InvalidAddress,InvalidAttributeName,InvalidAttributeValue,InvalidSecurity,OverLimit,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "StartMessageMoveTask": {
+      "input": "DestinationArn,MaxNumberOfMessagesPerSecond,SourceArn",
+      "output": "TaskHandle",
+      "errors": "InvalidAddress,InvalidSecurity,RequestThrottled,ResourceNotFoundException,UnsupportedOperation"
+    },
+    "TagQueue": {
+      "input": "QueueUrl,Tags",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    },
+    "UntagQueue": {
+      "input": "QueueUrl,TagKeys",
+      "output": "",
+      "errors": "InvalidAddress,InvalidSecurity,QueueDoesNotExist,RequestThrottled,UnsupportedOperation"
+    }
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:9324/",
+      "headers": {
+        "x-amz-target": "AmazonSQS.ListQueues",
+        "content-type": "application/x-amz-json-1.0",
+        "x-amzn-query-mode": "true",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=fixture/20260102/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target;x-amzn-query-mode, Signature=d3476a97b0bd3405bc12f3d0f37af214df58514994ba76d119cffbbe177d303d"
+      },
+      "body": "{}"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:9324/",
+      "headers": {
+        "x-amz-target": "AmazonSQS.SendMessage",
+        "content-type": "application/x-amz-json-1.0",
+        "x-amzn-query-mode": "true",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=fixture/20260102/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target;x-amzn-query-mode, Signature=31ccd2a88ababa3bb18b3ad3758e1d48acb95918709942d85223757031115436"
+      },
+      "body": "{\"QueueUrl\": \"http://127.0.0.1:9324/123456789012/demo\", \"MessageBody\": \"lake + \\u6c34\", \"MessageAttributes\": {\"sample\": {\"DataType\": \"Binary.raw\", \"BinaryValue\": \"AP8=\"}}}"
+    },
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:9324/",
+      "headers": {
+        "x-amz-target": "AmazonSQS.GetQueueUrl",
+        "content-type": "application/x-amz-json-1.0",
+        "x-amzn-query-mode": "true",
+        "x-amz-date": "20260102T030405Z",
+        "authorization": "AWS4-HMAC-SHA256 Credential=fixture/20260102/us-east-1/sqs/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-target;x-amzn-query-mode, Signature=595995dbf29b832b6ea5f922c6eef25f20568e35b1668575c5b6503982e72f9d"
+      },
+      "body": "{\"QueueName\": \"missing\"}"
+    }
+  ],
+  "responses": {
+    "QueueDoesNotExist": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "AWS.SimpleQueueService.NonExistentQueue;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#QueueDoesNotExist\", \"message\": \"example\"}",
+      "sdkCode": "AWS.SimpleQueueService.NonExistentQueue"
+    },
+    "QueueNameExists": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "QueueAlreadyExists;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#QueueNameExists\", \"message\": \"example\"}",
+      "sdkCode": "QueueAlreadyExists"
+    },
+    "ReceiptHandleIsInvalid": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "ReceiptHandleIsInvalid;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#ReceiptHandleIsInvalid\", \"message\": \"example\"}",
+      "sdkCode": "ReceiptHandleIsInvalid"
+    },
+    "PurgeQueueInProgress": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "AWS.SimpleQueueService.PurgeQueueInProgress;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#PurgeQueueInProgress\", \"message\": \"example\"}",
+      "sdkCode": "AWS.SimpleQueueService.PurgeQueueInProgress"
+    },
+    "RequestThrottled": {
+      "status": 400,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "RequestThrottled;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#RequestThrottled\", \"message\": \"example\"}",
+      "sdkCode": "RequestThrottled"
+    },
+    "AccessDenied": {
+      "status": 403,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "AccessDenied;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#AccessDenied\", \"message\": \"example\"}",
+      "sdkCode": "AccessDenied"
+    },
+    "InvalidSignatureException": {
+      "status": 403,
+      "headers": {
+        "x-amzn-requestid": "fixture-id",
+        "x-amzn-query-error": "InvalidSignatureException;Sender"
+      },
+      "body": "{\"__type\": \"com.amazonaws.sqs#InvalidSignatureException\", \"message\": \"example\"}",
+      "sdkCode": "InvalidSignatureException"
+    }
+  },
+  "success": {
+    "ListQueues": "{}",
+    "SendMessage": "{\"MessageId\": \"fixture-message\"}"
+  }
+}

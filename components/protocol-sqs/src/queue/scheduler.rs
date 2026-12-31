@@ -1,0 +1,245 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
+use broker_kv::{Key, PartitionKey, Record, Scan};
+use bytes::Bytes;
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use tokio::time::{Duration, sleep, timeout};
+use uuid::Uuid;
+
+use super::{
+    Guard, Header, Queue, Store,
+    directory::{Cleanup, Name, Phase},
+    keys::{self, Group, row},
+    settings,
+    store::{Version, check, delete, put, retry},
+};
+use crate::{Error, Result};
+
+pub(super) type Checkpoints = BTreeMap<(PartitionKey, u8), Bytes>;
+
+impl Store {
+    pub(crate) async fn purge(&self, q: &Queue) -> Result<()> {
+        retry(|| async {
+            let mut guard = self.guard(q).await?;
+            let g = guard.value.generation;
+            let now = self.now()?;
+            if guard.value.purged.is_some_and(|t| now < t + 60_500) {
+                return Err(Error::PurgeQueueInProgress);
+            }
+            guard.value.purged = Some(now);
+            guard.value.generation += 1;
+            let ops = [
+                put(q.group.key(b"Q"), &guard.value, Some(guard.rev))?,
+                put(q.group.key(row(g + 1, b'H')), &Header::default(), None)?,
+                put(q.group.key(format!("gc/{g}")), &g, None)?,
+            ];
+            self.commit(&ops).await?;
+            self.notify(q.id);
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn update(&self, q: &Queue, action: &str, input: &Value) -> Result<()> {
+        retry(|| async {
+            let mut v = self.guard(q).await?;
+            let now = self.now()?;
+            v.value.floor = v.value.cutoff(now);
+            settings::update(&mut v.value.spec, action, input)?;
+            v.value.floor = v.value.cutoff(now);
+            v.value.modified = now;
+            self.commit(&[put(q.group.key(b"Q"), &v.value, Some(v.rev))?])
+                .await?;
+            self.notify(q.id);
+            Ok(())
+        })
+        .await
+    }
+    pub(crate) async fn attributes(&self, q: &Queue, input: &Value, arn: &str) -> Result<Value> {
+        let Some(names) = input.get("AttributeNames") else {
+            return Ok(json!({}));
+        };
+        let names = names.as_array().ok_or(Error::InvalidParameterValue)?;
+        let guard = self.current(q).await?;
+        let s = guard.spec;
+        let h = self
+            .required::<Header>(q.group.key(row(guard.generation, b'H')))
+            .await?
+            .value;
+        let all = json!({
+            "VisibilityTimeout":s.visibility.to_string(),"DelaySeconds":s.delay.to_string(),"ReceiveMessageWaitTimeSeconds":s.wait.to_string(),
+            "MaximumMessageSize":s.maximum.to_string(),"MessageRetentionPeriod":s.retention.to_string(),"QueueArn":arn,
+            "CreatedTimestamp":(guard.created/1000).to_string(),"LastModifiedTimestamp":(guard.modified/1000).to_string(),
+            "ApproximateNumberOfMessages":h.ready.to_string(),"ApproximateNumberOfMessagesDelayed":h.delayed.to_string(),
+            "ApproximateNumberOfMessagesNotVisible":h.leased.to_string(),"SqsManagedSseEnabled":"false"
+        });
+        let mut out = json!({});
+        for name in names {
+            let key = name.as_str().ok_or(Error::InvalidAttributeName)?;
+            if key == "All" {
+                out = all.clone()
+            } else {
+                out[key] = all.get(key).ok_or(Error::InvalidAttributeName)?.clone()
+            }
+        }
+        Ok(json!({"Attributes":out}))
+    }
+
+    pub(crate) async fn probe(&self, partition: PartitionKey, provision: bool) -> Result<()> {
+        let key = Key {
+            table: self.table,
+            partition,
+            row: b"!sqs/format".as_slice().into(),
+        };
+        let expected = format!("sqs/v1/{}", self.cluster_hash);
+        retry(|| async {
+            let current = self.get::<String>(key.clone()).await?;
+            if current.as_ref().map_or(!provision, |v| v.value != expected) {
+                return Err(Error::ServiceUnavailable);
+            }
+            self.commit(&[put(key.clone(), &expected, current.map(|v| v.rev))?])
+                .await?;
+            if self.required::<String>(key.clone()).await?.value != expected {
+                return Err(Error::ServiceUnavailable);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn retired_generation(&self, q: &Queue) -> Result<()> {
+        let Some((gc, record)) = self.rows(&q.group, b"gc/", None, 1).await?.pop() else {
+            return Ok(());
+        };
+        let old = Version::<u64>::decode(&record)?.value;
+        let guard = self.guard(q).await?;
+        if guard.value.generation <= old {
+            return Err(Error::ServiceUnavailable);
+        }
+        let rows = self
+            .rows(&q.group, &keys::generation(old), None, 64)
+            .await?;
+        let mut ops = vec![check(q.group.key(b"Q"), guard.rev)];
+        if rows.is_empty() {
+            ops.push(delete(gc, record.revision))
+        } else {
+            ops.push(check(gc, record.revision));
+            ops.extend(rows.into_iter().map(|(k, v)| delete(k, v.revision)))
+        }
+        self.commit(&ops).await
+    }
+    async fn retired_queue(&self, dir: &Group, key: Key, mut c: Version<Cleanup>) -> Result<()> {
+        if self.now()? < c.value.due {
+            return Ok(());
+        }
+        let g = dir.queue(c.value.id);
+        let guard = self.required::<Guard>(g.key(b"Q")).await?;
+        if guard.value.open || guard.value.id != c.value.id || guard.value.stream != c.value.stream
+        {
+            return Err(Error::ServiceUnavailable);
+        }
+        let rows = self.rows(&g, b"g", None, 64).await?;
+        if !rows.is_empty() {
+            let mut ops = vec![check(g.key(b"Q"), guard.rev)];
+            ops.extend(rows.into_iter().map(|(k, v)| delete(k, v.revision)));
+            return self.commit(&ops).await;
+        }
+        self.log
+            .reclaim(&self.stream_name(c.value.id), c.value.stream)
+            .await?;
+        c.value.due = self.now()? + 86400000;
+        self.commit(&[put(key, &c.value, Some(c.rev))?]).await
+    }
+    async fn maintain_row(&self, dir: &Group, k: Key, v: Record) -> Result<()> {
+        if k.row.starts_with(b"C/") {
+            return self.retired_queue(dir, k, Version::decode(&v)?).await;
+        }
+        let n = Version::<Name>::decode(&v)?;
+        let name = str::from_utf8(&k.row[2..]).map_err(|_| Error::ServiceUnavailable)?;
+        match n.value.phase {
+            Phase::Creating | Phase::Deleting => self.advance(dir, name, &n).await,
+            Phase::Active => {
+                let q = n.value.queue(dir, name)?;
+                self.log.verify(&self.stream_name(q.id), q.stream).await?;
+                self.retired_generation(&q).await?;
+                self.drain(&q, 16).await
+            }
+            Phase::Tombstone(_) => Ok(()),
+        }
+    }
+
+    // One bounded page per kind and scope per pass. The last logical key is
+    // only a scheduling hint: losing it or moving the range restarts safely.
+    async fn sweep_scope(&self, dir: &Group) -> Result<()> {
+        if self
+            .kv
+            .get(&dir.key(b"A"))
+            .await
+            .map_err(|_| Error::ServiceUnavailable)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        for prefix in [b"N/", b"C/"] {
+            let checkpoint = (dir.partition.clone(), prefix[0]);
+            let after = self.maintenance.lock().unwrap().get(&checkpoint).cloned();
+            let page = self.rows(dir, prefix, after.as_deref(), 16).await?;
+            {
+                let mut bookmarks = self.maintenance.lock().unwrap();
+                if let Some((last, _)) = page.last() {
+                    bookmarks.insert(checkpoint, last.row.clone());
+                } else {
+                    bookmarks.remove(&checkpoint);
+                }
+            }
+            let mut work = FuturesUnordered::new();
+            for (key, record) in page {
+                work.push(self.maintain_row(dir, key, record));
+            }
+            while let Some(result) = work.next().await {
+                if !matches!(result, Ok(()) | Err(Error::Conflict)) {
+                    self.stats.sweep_errors.fetch_add(1, Ordering::Relaxed);
+                    log::warn!("SQS queue maintenance deferred");
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) async fn sweep(&self) -> Result<()> {
+        let mut start = self.prefix.clone();
+        loop {
+            let range = Scan::Range {
+                namespace: keys::DIRECTORY,
+                start: start.into(),
+                end: keys::successor(&self.prefix),
+            };
+            let Some((k, _)) = self.scan(range, 1).await?.pop() else {
+                self.stats
+                    .sweep_finished_ms
+                    .store(self.now()?, Ordering::Relaxed);
+                return Ok(());
+            };
+            start = k.partition.key.to_vec();
+            start.push(0);
+            if k.partition.key.len() != self.prefix.len() + 12 {
+                continue;
+            }
+            let dir = Group {
+                table: self.table,
+                partition: k.partition,
+            };
+            if !matches!(
+                timeout(Duration::from_secs(12), self.sweep_scope(&dir)).await,
+                Ok(Ok(()))
+            ) {
+                self.stats.sweep_errors.fetch_add(1, Ordering::Relaxed);
+                log::warn!("SQS maintenance for one account deferred");
+            }
+            sleep(Duration::from_millis(
+                1 + Uuid::new_v4().as_u128() as u64 % 5,
+            ))
+            .await;
+        }
+    }
+}

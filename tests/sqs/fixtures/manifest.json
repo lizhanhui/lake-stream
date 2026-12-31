@@ -1,0 +1,36 @@
+{
+  "apiVersion": "2012-11-05",
+  "python": {"json": ["1.44.18", "1.44.18"], "query": ["1.28.0", "1.31.0"]},
+  "java": "2.31.68",
+  "js": "3.1200.0",
+  "awsCli": "2.27.49",
+  "referenceSha256": {
+    "aws-sdk-js-v3/main/codegen/sdk-codegen/aws-models/sqs.json": "c331594defdf5dfa77ced780ee8f90561896a822923062c0cfd21cbcd2cfc288",
+    "@aws-sdk/middleware-sdk-sqs@3.972.54/dist-cjs/index.js": "91208ed71b7e15383419252d1b89c74bf85b653bddaecdc7f7595f826efe61ab",
+    "aws-sdk-java-v2/master/services/sqs/src/main/java/software/amazon/awssdk/services/sqs/internal/MessageMD5ChecksumInterceptor.java": "716d236128445df24d51820ee02fb731f7902b677cbcbf73db15393b37d4088d"
+  },
+  "profiles": {
+    "P2": ["CreateQueue", "DeleteQueue", "GetQueueUrl", "ListQueues", "GetQueueAttributes", "SetQueueAttributes"],
+    "P3": ["SendMessage", "ReceiveMessage", "DeleteMessage", "ChangeMessageVisibility", "PurgeQueue"],
+    "P4": ["TagQueue", "UntagQueue", "ListQueueTags", "SendMessageBatch", "DeleteMessageBatch", "ChangeMessageVisibilityBatch"],
+    "P7a": ["ListDeadLetterSourceQueues"],
+    "P7b": ["StartMessageMoveTask", "ListMessageMoveTasks", "CancelMessageMoveTask"],
+    "P8": ["AddPermission", "RemovePermission"]
+  },
+  "standardExceptions": {
+    "CreateQueue": "tags require P4; FIFO and redrive settings are later profiles",
+    "SendMessage,SendMessageBatch": "MessageGroupId requires P4 fairness; MessageDeduplicationId is FIFO-only",
+    "ReceiveMessage": "ReceiveRequestAttemptId is FIFO-only; MessageSystemAttributeNames absent from the old Query SDK",
+    "SetQueueAttributes": "No KMS, managed encryption or high-throughput FIFO; policies require P8",
+    "All": "Profiles describe targets, not implementation status. P5 reuses P4 limits, including 1 MiB messages and 100 attributes."
+  },
+  "errors": {
+    "QueueDoesNotExist": ["AWS.SimpleQueueService.NonExistentQueue", 400, 400],
+    "QueueNameExists": ["QueueAlreadyExists", 400, 400],
+    "ReceiptHandleIsInvalid": ["ReceiptHandleIsInvalid", 400, 404],
+    "PurgeQueueInProgress": ["AWS.SimpleQueueService.PurgeQueueInProgress", 400, 403],
+    "RequestThrottled": ["RequestThrottled", 400, 403],
+    "AccessDenied": ["AccessDenied", 403, 403],
+    "InvalidSignatureException": ["InvalidSignatureException", 403, 403]
+  }
+}
