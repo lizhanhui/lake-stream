@@ -1,8 +1,8 @@
 # SQS acceptance clients
 
-These are **external-cluster tests**, not a bootstrap tool. Use a disposable, pre-provisioned
-SQL-free Lake SQS cluster. No AWS account, public endpoint, MinIO keys, or database fixture is
-needed. Do dependency installation separately. Run acceptance and benchmarks in a test network
+For external gates, use a disposable, pre-provisioned unified broker with SQS enabled.
+Broker startup requires its metadata database; the SDK clients need no SQL credentials,
+AWS account, public endpoint or MinIO keys. Install dependencies separately. Run clients in a network
 that denies public and database egress; the local origin checks are not a network sandbox.
 
 ## Offline contracts
@@ -46,8 +46,8 @@ cargo test --locked -p protocol-sqs --lib live_clock_preflight -- --ignored
 ~~~
 
 For the journaled TLS cluster, use Linux with synchronized time, the JSON Boto3
-pin, strace, openssl and permission to create a loopback-only network namespace.
-Build dependencies before isolation. This run includes a full cluster shutdown
+pin, strace, OpenSSL, Docker with mysql:8.4 and permission to enter a network namespace.
+The runner builds before isolation, starts a disposable MySQL server with networking disabled and runs the binaries in its loopback-only namespace. No external database is used. The three-listener test uses identical queue/topic names, checks both directions of isolation before and after fenced reopen, then drains a parked receive. Recovery includes a full cluster shutdown
 past the PS receipt window and a fenced reassignment, not just a frontend restart.
 Concurrent FIFO sends are checked against publication sequence. An outstanding
 receive attempt and its original handles, group blocking and queue-wide send
@@ -56,9 +56,9 @@ message and routes another after restart, then deletes the source before reading
 both payloads from the target.
 
 ~~~sh
-cargo build --locked -p partition-manager
-cargo test --locked --features fault-injection --test sqs_interop
-unshare --net sh -c 'ip link set lo up && cargo test --offline --locked --features fault-injection --test sqs_interop -- --ignored --nocapture'
+bash tests/sqs/sdk/run-isolated.sh
+# To run only the unified protocol scenario:
+bash tests/sqs/sdk/run-isolated.sh unified_broker_isolates_queues_across_restart
 ~~~
 
 ## Live gates
@@ -155,14 +155,14 @@ An empty poll, an approximate counter or teardown alone never proves removal or 
 Use the Linux prerequisites and PM build above. This test runs without an external endpoint:
 
 ```sh
-unshare --net sh -ec 'ip link set lo up; cargo test --offline --locked --features fault-injection --test sqs_interop -- --ignored --exact distributed_sqs_qualification --nocapture'
+bash tests/sqs/sdk/run-isolated.sh distributed_sqs_qualification
 ```
 
-The first two ten-entry batches stay outstanding while the fixture restarts both brokers,
+The first two ten-entry batches stay outstanding while the fixture restarts the routing peer,
 loses and restores PM quorum, kills the queue's active EN primary, then loses SM quorum.
-Both outages must withdraw readiness on both brokers and return ServiceUnavailable. SM
+Both outages must withdraw SQS readiness on both brokers and return ServiceUnavailable. SM
 loss can terminate the WAL writer; the test stops the cluster and reopens the persisted
-range on a fenced replacement PS at a higher epoch. It checks a flushed object against the
+range on a fenced replacement embedded PS at a higher epoch. It checks a flushed object against the
 original bytes on a fourth EN with an empty journal and drains the original SDK ledger with
 retries off. Object storage here uses the fixture's filesystem backend, not a cloud bucket.
 

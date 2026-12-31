@@ -1,151 +1,117 @@
+use std::fs;
+use std::io;
+
 use broker_core::BrokerContext;
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
+use broker_core::errors::BrokerError;
 use clap::Parser;
-use common::config::load_config_from_file;
+use lake_stream::telemetry;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
+use protocol_mqtt::server::{MqttExtraListeners, bind_configured_extra_listeners};
+use protocol_sqs::SqsServer;
 use tokio::net::TcpListener;
-
-mod sqs;
 
 #[derive(Parser)]
 struct Args {
     #[arg(short, long)]
     config: Option<String>,
-    /// Run only the SQS endpoint and its storage client.
-    #[arg(long, requires = "config", conflicts_with = "partition_host_only")]
-    sqs_only: bool,
-    /// Host partition ranges without starting application protocols.
-    #[arg(long, requires = "config")]
-    partition_host_only: bool,
 }
 
 #[cfg(not(target_env = "msvc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-#[tokio::main]
-async fn main() {
-    let args = Args::parse();
-    if args.sqs_only || args.partition_host_only {
-        let role = if args.sqs_only {
-            sqs::Role::Sqs
-        } else {
-            sqs::Role::Host
-        };
-        let path = args.config.as_deref().expect("clap requires --config");
-        lake_stream::telemetry::init_telemetry("lake-broker", "info", "");
-        let result = sqs::run(role, path).await;
-        lake_stream::telemetry::shutdown_telemetry();
-        if let Err(error) = result {
-            eprintln!("lake-broker: {error}");
-            std::process::exit(1);
-        }
-        return;
-    }
+fn parse_config(text: &str) -> io::Result<BrokerConfig> {
+    // TOML errors may echo raw lines containing credentials.
+    let config: BrokerConfig = toml::from_str(text)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid broker TOML"))?;
+    config.validate_sqs()?;
+    Ok(config)
+}
 
-    let config = match args.config {
-        Some(path) => load_config_from_file::<BrokerConfig>(&path).unwrap_or_else(|e| {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }),
+#[tokio::main]
+async fn main() -> Result<(), BrokerError> {
+    let config = match Args::parse().config {
+        Some(path) => parse_config(&fs::read_to_string(path)?)?,
         None => BrokerConfig::default(),
     };
-
-    lake_stream::telemetry::init_telemetry(
+    telemetry::init_telemetry(
         "lake-broker",
         "info",
         config.otlp_endpoint.as_deref().unwrap_or(""),
     );
+    let result = run(config).await;
+    telemetry::shutdown_telemetry();
+    result
+}
 
+async fn run(config: BrokerConfig) -> Result<(), BrokerError> {
     log::info!("lake-broker starting with config: {:?}", config);
-
-    let kafka_listener = if config.kafka_port > 0 {
-        let l = TcpListener::bind(&config.kafka_bind_addr())
-            .await
-            .unwrap_or_else(|e| {
-                log::error!("failed to bind Kafka TCP listener: {e}");
-                std::process::exit(1);
-            });
-        Some(l)
+    let kafka = if config.kafka_port > 0 {
+        Some(TcpListener::bind(config.kafka_bind_addr()).await?)
     } else {
         None
     };
-
-    let mqtt_listener = if config.mqtt_port > 0 {
-        let l = TcpListener::bind(&config.mqtt_bind_addr())
-            .await
-            .unwrap_or_else(|e| {
-                log::error!("failed to bind MQTT TCP listener: {e}");
-                std::process::exit(1);
-            });
-        Some(l)
+    let mqtt = if config.mqtt_port > 0 {
+        Some(TcpListener::bind(config.mqtt_bind_addr()).await?)
     } else {
         None
     };
-
-    let mqtt_extra_listeners = if mqtt_listener.is_some() {
-        protocol_mqtt::server::bind_configured_extra_listeners(&config)
-            .await
-            .unwrap_or_else(|e| {
-                log::error!("failed to bind MQTT TLS/WS/WSS listener: {e:?}");
-                std::process::exit(1);
-            })
+    let extra = if mqtt.is_some() {
+        bind_configured_extra_listeners(&config).await?
     } else {
-        protocol_mqtt::server::MqttExtraListeners::default()
+        MqttExtraListeners::default()
     };
-
-    let bound_ports = BoundBrokerPorts {
-        kafka_port: kafka_listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or(0),
-        mqtt_port: mqtt_listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or(0),
-        mesh_port: 0,
-    };
-
-    let ctx = BrokerContext::start(config, bound_ports)
-        .await
-        .unwrap_or_else(|e| {
-            log::error!("failed to start BrokerContext: {e:?}");
-            std::process::exit(1);
-        });
-
-    let kafka_server = kafka_listener.map(|l| {
-        KafkaServer::start_with_context(l, ctx.clone()).unwrap_or_else(|e| {
-            log::error!("failed to start KafkaServer: {e:?}");
-            std::process::exit(1);
-        })
-    });
-
-    let mqtt_server = match mqtt_listener {
-        Some(l) => Some(
-            MqttServer::start_with_listeners(l, mqtt_extra_listeners, ctx.clone())
-                .await
-                .unwrap_or_else(|e| {
-                    log::error!("failed to start MqttServer: {e:?}");
-                    std::process::exit(1);
-                }),
-        ),
+    let sqs = match &config.sqs {
+        Some(sqs) => Some(TcpListener::bind(sqs.listen).await?),
         None => None,
     };
-
-    shutdown_signal().await;
-
+    let ports = BoundBrokerPorts {
+        kafka_port: config.kafka_port,
+        mqtt_port: config.mqtt_port,
+        mesh_port: 0,
+    };
+    let ctx = BrokerContext::start(config, ports).await?;
+    let mut kafka_server = None;
+    let mut mqtt_server = None;
+    let mut sqs_server = None;
+    // Use the same teardown path on partial startup and normal shutdown.
+    let result = async {
+        if let Some(listener) = sqs {
+            sqs_server = Some(SqsServer::start_with_context(listener, ctx.clone()).await?);
+        }
+        if let Some(listener) = mqtt {
+            mqtt_server =
+                Some(MqttServer::start_with_listeners(listener, extra, ctx.clone()).await?);
+        }
+        if let Some(listener) = kafka {
+            kafka_server = Some(KafkaServer::start_with_context(listener, ctx.clone())?);
+        }
+        shutdown_signal().await;
+        Ok(())
+    }
+    .await;
     log::info!("shutting down lake-broker...");
-    if let Some(m) = mqtt_server {
-        m.stop().await;
-    }
-    if let Some(k) = kafka_server {
-        k.stop().await;
-    }
+    tokio::join!(
+        async {
+            if let Some(server) = sqs_server {
+                server.stop().await;
+            }
+        },
+        async {
+            if let Some(server) = mqtt_server {
+                server.stop().await;
+            }
+        },
+        async {
+            if let Some(server) = kafka_server {
+                server.stop().await;
+            }
+        },
+    );
     ctx.stop().await;
-    lake_stream::telemetry::shutdown_telemetry();
+    result
 }
 
 async fn shutdown_signal() {
@@ -169,5 +135,26 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => { log::info!("received SIGINT, initiating graceful shutdown"); }
         _ = terminate => { log::info!("received SIGTERM, initiating graceful shutdown"); }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_normal_broker_cli_is_supported() {
+        Args::try_parse_from(["lake-broker", "--config", "broker.toml"]).unwrap();
+        for role in ["--sqs-only", "--partition-host-only"] {
+            assert!(
+                Args::try_parse_from(["lake-broker", role, "--config", "broker.toml"]).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_sqs_configuration_does_not_echo_secrets() {
+        let err = parse_config("[sqs]\nsecret = 'private-value'").unwrap_err();
+        assert_eq!(err.to_string(), "invalid broker TOML");
     }
 }

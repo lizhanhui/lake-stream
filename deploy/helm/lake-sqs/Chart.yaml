@@ -1,6 +1,0 @@
-apiVersion: v2
-name: lake-sqs
-description: TLS SQS endpoint over an existing Lake Stream and partition cluster
-type: application
-version: 0.1.0
-appVersion: "0.32.0"

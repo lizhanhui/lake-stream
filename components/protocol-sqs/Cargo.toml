@@ -10,6 +10,7 @@ tracing = ["dep:fastrace", "fastrace/enable"]
 fault-injection = ["common/fault-injection"]
 
 [dependencies]
+broker-core = { path = "../broker-core" }
 broker-kv = { path = "../broker-kv" }
 client = { path = "../client" }
 common = { path = "../common" }

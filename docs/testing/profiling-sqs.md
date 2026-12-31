@@ -2,7 +2,9 @@
 
 **2026-12-31 (UTC+8) · v0.32.0 · `6207eea1` plus the P9 working tree.** The three-host capacity run is in progress. A separate single-host fault suite passed. Neither result establishes a production capacity envelope.
 
-[Architecture](../design.md#standalone-sqs-endpoint-lake-broker---sqs-only) · [SQS plan](../plan/protocol-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
+> Historical standalone SQS topology. These measurements do not qualify the unified Kafka/MQTT/SQS broker or embedded-host failover.
+
+[Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
 
 ## 1. Three-host topology
 
@@ -13,7 +15,7 @@
 | tx3.dev | 8 vCPU / 15 GiB | SM voter 3, PM voter 3, EN 3 |
 
 - Release binaries, Rust 1.101, JSON Standard queues, Boto3/Botocore 1.44.18 with normal SDK retries, TLS verification and SigV4. A single origin alternates new TLS connections between replicas. This does not guarantee that each operation crosses brokers.
-- The capacity runner adapted the [SQL-free integration fixture](../../tests/sqs/helpers.rs) outside the source tree. Each row starts fresh Raft state and a new cluster. The hosts use private loopback-only network namespaces and SSH forwarding for inter-host RPCs. The coordinator relays traffic between the other nodes. Connection tracing checks for database access. These results include forwarding and tracing overhead; they are **not** direct NIC throughput.
+- The capacity runner adapted the then-current SQL-free integration fixture outside the source tree. Each row starts fresh Raft state and a new cluster. The hosts use private loopback-only network namespaces and SSH forwarding for inter-host RPCs. The coordinator relays traffic between the other nodes. Connection tracing checks for database access. These results include forwarding and tracing overhead; they are **not** direct NIC throughput.
 - RF3 `JournalS3` on separate physical hosts. Each EN uses a private 2 GiB journal on `/data`, depth 16, 2 MiB maximum batch, buffered I/O, 600 s flush interval and 1,800 s flushed-cache TTL. Object directories are host-local filesystems, not shared S3. The run measures the hot path, not recovery after losing access to a host's object directory.
 - PS concurrency 128, one in-flight WAL write, one range. Unlike the six-range KV report, this compares queue fan-out **without scaling out PS hosts**. No SQL, broker mesh or shared Kafka/MQTT deployment participates.
 

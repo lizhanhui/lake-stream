@@ -454,7 +454,7 @@ async fn run_sdk(script: &str, gate: &str) {
              "secret_key_env":"OTHER_SECRET","queue_prefix":"lake-","actions":["ListQueues","ReceiveMessage"]}]
     });
     let config: SqsConfig = serde_json::from_value(fixture).unwrap();
-    config.validate("test").unwrap();
+    crate::validate(&config, "test").unwrap();
     let auth = Auth::load(&config, |name| match name {
         "KEY" => Some(access.clone()),
         "SECRET" => Some(secret.clone()),
@@ -476,7 +476,7 @@ async fn run_sdk(script: &str, gate: &str) {
     };
     context.probe(true).await.unwrap();
     context.set_ready(true);
-    let server = SqsServer::start_with_context(listener, Arc::new(context))
+    let server = SqsServer::start_endpoint(listener, Arc::new(context), None)
         .await
         .unwrap();
     let status = Command::new("python3")

@@ -1,10 +1,18 @@
-# lake-sqs: standalone TLS endpoint
+# SQS on the Lake Stream broker
 
-The chart is **disabled by default**. It installs only a client-only Deployment,
-ClusterIP Service, ConfigMap and NetworkPolicy. It never creates storage, voters,
-Secrets, credentials or format sentinels. Use a dedicated private namespace and
-an enforcing network plugin. This is a bounded qualification setup, not an HA or
-AWS compatibility guarantee. Run commands below from the repository root.
+The chart's **one broker Deployment** runs `lake-broker --config` with SQL
+membership, Kafka, optional MQTT and optional TLS SQS. Enable both
+`broker.enabled` and `broker.sqs.enabled`; leave SQS off until the storage,
+key and encryption checks below pass. SQS settings in this guide are under
+`broker.sqs` unless otherwise noted. This is a bounded qualification setup,
+not an HA or AWS compatibility guarantee. Run commands from the repository root.
+
+The Deployment routes via PartitionManager (PM) to ranges hosted **inside
+normal brokers**. It neither starts a separate partition server nor clones a
+`[partition.host]` identity across replicas. Supply a stable, per-host broker
+configuration for each owner outside this Deployment (section 2). Existing
+owners and managers must be reachable before enabling SQS. Keep the deployment
+private and use an enforcing network plugin.
 
 The endpoint serves **same-account Standard queues** (JSON; optional Query/XML via
 `enableQuery`). FIFO and DLQ routing are independent opt-ins. Asynchronous move
@@ -14,7 +22,7 @@ redelivery for both queue types.
 
 ### FIFO qualification
 
-Set `enableFifo: true` (standalone: `enable_fifo = true` in `[sqs]`) consistently
+Set `enableFifo: true` (broker TOML: `enable_fifo = true` in `[sqs]`) consistently
 on all serving replicas. Use a fresh qualification table and the same P6-capable
 build on all workers. The switch gates client access, not maintenance. Do not
 roll back to a writer that does not understand FIFO records.
@@ -39,7 +47,7 @@ roll back to a writer that does not understand FIFO records.
 
 Use Linux with synchronized time. Test read-only `adjtimex` inside the actual
 container; a blocked syscall, unsynchronized kernel, reported error above 250 ms
-or excessive drift takes the endpoint out of readiness. Fix time synchronization
+or excessive drift fails SQS readiness. Fix time synchronization
 and syscall access before admitting traffic; do not grant clock-setting privileges.
 
 Per broker, each account shares 64 storage requests, 512 parked receives,
@@ -53,7 +61,7 @@ failed publications, replication, WAL and physical retention need separate capac
 ### Dead-letter routing qualification
 
 Use a fresh qualification table and a P7a-capable build on all replicas and
-maintenance workers. Set `enableDlq: true` (standalone: `enable_dlq = true`).
+maintenance workers. Set `enableDlq: true` (broker TOML: `enable_dlq = true`).
 This gates graph configuration and reverse listing. Disabling the switch does
 not detach existing policies or cancel durable work. Detach sources before
 turning it off and never downgrade a writer against this table.
@@ -96,7 +104,11 @@ does not encrypt traffic. Restrict PM administration and protect internal traffi
 independently of the chart. Use distinct least-privilege object-store identities
 for EN and PS, never the request-signing or PS RPC keys.
 
-Create a **fresh** SM and PM group. Example first SM configuration for a bounded
+For a new qualification environment, create a **fresh** SM and PM group.
+The chart's default SQL-backed SM and journal-disabled EN settings do **not**
+meet this profile. Point the broker at preflighted storage as in section 4.
+A separate SQL database for broker membership and metadata is still required;
+use the same broker database across replicas. Example first SM configuration for a bounded
 single-voter exercise (substitute private, reachable addresses throughout):
 
 ~~~toml
@@ -115,7 +127,7 @@ rpc_addr = "10.1.0.10:9800"
 ~~~
 
 Copy [the PM sample](../../../conf/partition-manager.toml) to pm-1.toml; keep
-`metadata_backend = "raft"`, change cluster to `lake-sqs`, listen to
+`metadata_backend = "raft"`, change cluster to `lake-stream-cluster`, listen to
 `10.1.0.20:7900`, raft_addr to `10.1.0.20:7911` and raft_data_dir to
 `/data/pm-1`. Run each in its own container/process:
 
@@ -129,7 +141,7 @@ list within each group and distinct IDs, stable addresses and persistent directo
 per voter. Only the lowest PM voter sets `raft_bootstrap = true` once; change it to
 false on restart. SM automatically initializes from the lowest ID on fresh storage.
 Reopen original directories, never reinitialize after a lost disk. Keep all
-manager peer ports private. PM cluster, host cluster_id and SQS clusterId must match.
+manager peer ports private. PM cluster, owner `cluster_id` and `broker.clusterId` must match.
 
 Run at least three journal-eligible ENs in independent failure domains. Start
 `/app/extent-node --config /config/en-1.toml` and equivalents. Use distinct
@@ -148,9 +160,16 @@ journal_max_batch_bytes = 2097152
 journal_direct_io = true
 ~~~
 
-## 2. Bootstrap the table and start storage-only PS hosts
+## 2. Bootstrap the table and start range-owning brokers
 
-Keep the table dedicated to SQS (20 by default). For a **new, empty** PM only,
+Keep the table dedicated to SQS (20 by default, must be >1). If enabling
+MQTT, provision its retained/Will table 1 separately with full range coverage;
+do not reuse SQS partition IDs, generations or storage prefixes. Keep
+`mqtt_retained_table_id` consistent on every broker, including owners without
+an MQTT listener. Embedded owners require JournalS3 with at least three replicas
+for every non-MQTT range, even when the owner does not serve SQS.
+
+For a **new, empty** PM only,
 submit Bootstrap, Register and Assign in order. The current lsctl has status,
 register and handoff commands but not Bootstrap or Assign. Use PM Execute, not
 Publish. For a one-range exercise, save this as a temporary local
@@ -173,7 +192,7 @@ use uuid::Uuid;
 #[tokio::main]
 async fn main() {
     let pm = Managers {
-        cluster: "lake-sqs".into(),
+        cluster: "lake-stream-cluster".into(),
         endpoints: vec!["10.1.0.20:7900".into()],
     };
     let map = pm.directory().await.unwrap().map;
@@ -209,19 +228,32 @@ to a fresh durable object-store prefix URL, not the binding JSON file. Record
 these values before running `cargo run --locked --example sqs_init` once.
 For multiple ranges submit one ordered, gapless, nonoverlapping half-open cover
 including both outer infinities. Use distinct IDs, generations and prefixes per
-range. Register each stable PS and assign each range at epoch zero. On ambiguous
+range. Register each stable broker partition endpoint and assign each range at epoch zero. On ambiguous
 outcomes stop, inspect PM View/receipts and reconcile with the original request ID,
 revision and change, refreshing only the term. Never rerun initialization blindly.
 
-Set the same protected LAKE_PS_RPC_KEY on hosts and clients. Save ps-1.toml,
-substituting the registered INCARNATION UUID:
+Set the same protected LAKE_PS_RPC_KEY on owners and routing brokers. For each
+owner, start from [the normal broker config](../../../conf/lake-broker.toml).
+Save a separate broker-1.toml, substituting the registered server ID, INCARNATION
+UUID, advertised host and stable endpoint. Inject MYSQL_PASSWORD from a Secret.
+Never share a static host configuration between replicas, including during a
+rolling upgrade. The example serves Kafka and embeds partition hosting; enabling
+SQS or MQTT on owners is independent of serving partition RPC.
 
 ~~~toml
-cluster_id = "lake-sqs"
-sm_addrs = ["10.1.0.10:9800"]
-health_listen = "0.0.0.0:9810"
+cluster_id = "lake-stream-cluster"
+stream_manager_addrs = ["10.1.0.10:9800"]
+bind_ip = "0.0.0.0"
+advertise_host = "10.1.0.41"
+health_port = 9812
+kafka_port = 9092
+mqtt_port = 0
+mesh_port = 9093
+mysql_host = "mysql"
+mysql_user = "lake_broker"
+mysql_database = "lake_stream"
 [partition]
-managers = { cluster = "lake-sqs", endpoints = ["10.1.0.20:7900"] }
+managers = { cluster = "lake-stream-cluster", endpoints = ["10.1.0.20:7900"] }
 rpc_key_env = "LAKE_PS_RPC_KEY"
 timeout_ms = 5000
 [partition.host]
@@ -236,7 +268,7 @@ concurrency = 8
 ~~~
 
 ~~~sh
-/app/lake-broker --partition-host-only --config /config/ps-1.toml
+/app/lake-broker --config /config/broker-1.toml
 /app/lsctl --pm-addr 10.1.0.20:7900 partition status
 ~~~
 
@@ -251,11 +283,12 @@ Never promote on a timeout, reclaim a missing binding or recreate missing storag
 
 ## 3. Preflight, keys and one-time provisioning
 
-Run against copies of **all effective** configuration files before rollout:
+Run against copies of **all effective** storage configurations before rollout.
+Pass only range-owning brokers (including standbys) to `--broker`:
 
 ~~~sh
-chart=deploy/helm/lake-sqs
-python3 "$chart/tests/preflight.py" --sm sm-*.toml --pm pm-*.toml --en en-*.toml --ps ps-*.toml
+chart=deploy/helm/lake-stream
+python3 "$chart/tests/preflight.py" --sm sm-*.toml --pm pm-*.toml --en en-*.toml --broker broker-*.toml
 python3 -B "$chart/tests/render.py"  # Python 3.11+, PyYAML, Helm
 ~~~
 
@@ -281,8 +314,9 @@ keys of at least 32 bytes each, no trailing newline (raw environment strings).
 
 | Values field | Secret keys |
 |---|---|
+| mysql.existingSecret | password (broker database credential) |
 | tlsSecret | tls.crt (PEM chain matching the public origin), tls.key (PEM private key) |
-| rpcSecret | key (same PS RPC key as all hosts) |
+| broker.partition.rpcSecret | key (same PS RPC key as all hosts) |
 | receiptSecret, paginationSecret | key in each separate Secret, shared across all SQS replicas |
 | identities[].secret | access (unique ASCII ID without whitespace, comma or slash), secret (signing key), token only with sessionToken: true |
 
@@ -294,32 +328,69 @@ previousPaginationSecret for verification on all replicas. Then swap active and
 previous and keep the old verification key through the outstanding validity window.
 Use versioned Secret names; in-place changes to environment Secrets need a restart.
 
-On **newly provisioned storage only**, adapt [lake-sqs.toml](../../../conf/lake-sqs.toml)
-with the same addresses, keys, TLS paths, region, origin, grants and acknowledgment
-as the intended release. Keep traffic blocked. Set top-level `provision = true`
-for one supervised `/app/lake-broker --sqs-only --config /config/lake-sqs.toml`
-instance. Wait for /readyz after sentinel initialization per range, then stop that
-process and restore false. The chart never provisions. Missing sentinels on reopen
-are a recovery incident, not a reason to re-enable provisioning.
+On **newly provisioned storage only**, use a normal broker configuration with
+SQL, the same SM and PM addresses, [sqs] settings, keys, TLS paths, grants and
+acknowledgment as the intended release. Keep traffic blocked. Set
+`provision = true` **inside [sqs]** for one supervised
+`/app/lake-broker --config /config/initialize.toml` instance without a host
+identity. Wait for `/readyz/sqs` after sentinel initialization per range, then
+stop that instance and restore false. The Deployment always renders
+`[sqs].provision = false`. Missing sentinels on reopen are a recovery incident,
+not a reason to re-enable provisioning.
 
 ## 4. Deploy dark, qualify, then admit traffic
 
-The network policy assumes same-namespace backing pods labeled
-`lake-sqs-storage=sm|en|pm|ps` respectively on TCP 9800, 9801, 7900 and 7921,
-and CoreDNS labeled k8s-app=kube-dns in kube-system. Supply bare service names
-or IPv4 addresses in smHosts and pmHosts, including all required voters. Confirm
-advertised routes, DNS and CNI enforcement; other policies can add access. Do not
-add blanket egress. Allow trusted same-namespace gateway or test pods with
-`lake-sqs-client=<release>`. Admin HTTP stays off the Service; restrict
-`lake-sqs-monitor=<release>` to private scrapers of /metrics. /healthz is process
-liveness; only /readyz gates traffic. Keep kubelet probe paths reachable.
+For a **fresh release** using the existing, qualified SM and EN pods, adapt this
+site.yaml fragment (never scale down a running storage cluster for this):
 
-Copy values.yaml to site.yaml, fill in the actual immutable image, addresses,
-Secret names and HTTPS origin (include nondefault port, no path), then explicitly
-set enabled and acknowledgeNoSse true. Ensure the TLS passthrough gateway targets
-`sqs-<release>` on the configured Service port with idle/read timeouts **≥35 s**.
-Preserve signed Host, URI, query, headers and body bytes verbatim. No rewriting,
-redirects or signing bypasses.
+~~~yaml
+mysql:
+  host: mysql
+  username: lake_broker
+  existingSecret: lake-broker-db
+streamManager:
+  replicas: 0
+extentNode:
+  replicas: 0
+broker:
+  enabled: true
+  clusterId: lake-stream-cluster
+  smHosts: [sm-1]
+  mqttPort: 0
+  partition:
+    pmHosts: [pm-1]
+    rpcSecret: lake-ps-rpc
+  sqs:
+    enabled: true
+    acknowledgeNoSse: true
+    origin: https://sqs.example.test:9324
+~~~
+
+Select an immutable image, provide actual Secret names and least-privilege
+identities, and set the exact HTTPS origin (include nondefault port, no path).
+Use bare hostnames or IPv4 addresses for all required SM and PM voters. Confirm
+that advertised addresses, DNS, SQL access and CNI enforcement work; other
+policies can add access. Keep the broker Service private (ClusterIP).
+
+- Label same-namespace storage pods `lake-sqs-storage=sm|en|pm|ps` respectively
+  for SM, EN, PM and **range-owning brokers** on TCP 9800, 9801, 7900 and 7921.
+  Permit reciprocal ingress on those pods. Restrict internal SQL, broker mesh
+  (9093) and Kafka forwarding (9092) traffic to the required peers; when owners
+  participate in the same membership, authorize these peers in both directions
+  with site policies. Do not add blanket egress.
+- Set `broker.mqttPort: 1883` only after provisioning table 1. The plaintext
+  MQTT port is restricted to trusted `lake-mqtt-client=<release>` pods. For TLS
+  SQS label trusted gateway or test pods `lake-sqs-client=<release>`. Target
+  `<release>-broker` on the SQS Service port with TLS passthrough and idle/read
+  timeouts **≥35 s**. Preserve signed Host, URI, query, headers and body bytes
+  verbatim. No rewriting, redirects or signing bypasses.
+- `/healthz` is process liveness and `/readyz` is shared broker readiness. Neither
+  establishes SQS availability. Check **each backend's** `/readyz/sqs` on the
+  internal health port (9812) before routing SQS traffic and continuously at the
+  gateway; do not evict healthy Kafka/MQTT endpoints on SQS-only failures. The
+  private `<release>-broker-metrics` Service also exposes this port. Restrict
+  `lake-sqs-monitor=<release>` to trusted checks and scrapers. Keep kubelet probe
+  paths reachable.
 
 ~~~sh
 helm lint --strict "$chart" -f site.yaml

@@ -1,6 +1,10 @@
 //! All persistent state, credentials, listeners and processes belong to one test.
+#[path = "embedded.rs"]
+mod embedded;
 #[path = "faults.rs"]
 mod faults;
+#[path = "unified.rs"]
+mod unified;
 
 use std::array;
 use std::collections::BTreeMap;
@@ -11,11 +15,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use broker_kv::control::{
-    Change, Command as PmCommand, PartitionSpec, PmControlRequest, PmReply, PmRequest, Server,
-};
+use broker_kv::control::{Change, Command as PmCommand, PmControlRequest, PmReply, PmRequest};
 use broker_kv::fb_codec::pm::{decode_control_reply, encode_control_request};
-use broker_kv::{Managers, PartitionId, RangePartition, TableId};
+use broker_kv::{Managers, PartitionId, TableId};
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{ExtentState, NodeState, Offset};
 use tempfile::TempDir;
@@ -59,18 +61,21 @@ pub(super) async fn trace_isolated_run(test: &str) -> bool {
         .unwrap();
     let log = fs::read_to_string(connects).unwrap();
     assert!(log.contains("sin_port=htons("), "no traced connections");
+    assert!(
+        log.contains("htons(3306)"),
+        "expected the loopback broker metadata DB"
+    );
     for line in log.lines() {
+        // mysql_async may probe the container's advertised socket before
+        // using loopback TCP. It must not connect to a host-side database.
+        if line.contains("/var/run/mysqld/lake-") {
+            assert!(line.contains("ENOENT"), "unexpected socket access: {line}");
+        }
         assert!(
-            ![
-                "htons(3306)",
-                "htons(2881)",
-                "htons(2883)",
-                "mysql.sock",
-                "mysqld.sock"
-            ]
-            .iter()
-            .any(|port| line.contains(port)),
-            "database connection attempted: {line}"
+            !["htons(2881)", "htons(2883)", "mysql.sock", "mysqld.sock"]
+                .iter()
+                .any(|port| line.contains(port)),
+            "unexpected database connection: {line}"
         );
     }
     assert!(status.success(), "isolated suite exited with {status}");
@@ -89,7 +94,8 @@ struct Ports {
     pm_peers: [SocketAddr; 3],
     en: [SocketAddr; 3],
     ps: [SocketAddr; 2],
-    ps_health: [SocketAddr; 2],
+    kafka: [SocketAddr; 2],
+    mqtt: [SocketAddr; 2],
     brokers: [SocketAddr; 2],
     health: [SocketAddr; 2],
 }
@@ -112,7 +118,8 @@ impl Ports {
             pm_peers: array::from_fn(&mut reserve),
             en: array::from_fn(&mut reserve),
             ps: array::from_fn(&mut reserve),
-            ps_health: array::from_fn(&mut reserve),
+            kafka: array::from_fn(&mut reserve),
+            mqtt: array::from_fn(&mut reserve),
             brokers: array::from_fn(&mut reserve),
             health: array::from_fn(&mut reserve),
         }
@@ -125,7 +132,6 @@ enum Member {
     Pm(usize),
     Sm(usize),
     En(usize),
-    Host,
     Broker(usize),
 }
 
@@ -135,6 +141,7 @@ pub(super) struct Cluster {
     ports: Ports,
     pub(super) managers: Managers,
     origin: String,
+    single: bool,
     rpc_key: String,
     receipt_key: String,
     pagination_key: String,
@@ -145,7 +152,7 @@ pub(super) struct Cluster {
 impl Cluster {
     pub(super) fn new(origin: String) -> Self {
         let root = TempDir::new().unwrap();
-        for name in ["extents", "range"] {
+        for name in ["extents", "range", "mqtt"] {
             fs::create_dir(root.path().join(name)).unwrap();
         }
         let ports = Ports::allocate();
@@ -159,6 +166,7 @@ impl Cluster {
             ports,
             managers,
             origin,
+            single: false,
             rpc_key: secret(),
             receipt_key: secret(),
             pagination_key: secret(),
@@ -183,8 +191,21 @@ impl Cluster {
                 });
             }
         });
+        cluster.launch().await;
+        cluster
+    }
+
+    pub(super) async fn single_broker() -> Self {
+        let mut cluster = Self::new(String::new());
+        cluster.single = true;
+        cluster.origin = format!("https://{}", cluster.ports.brokers[0]);
+        cluster.launch().await;
+        cluster
+    }
+
+    async fn launch(&mut self) {
         let status = Command::new("openssl")
-            .current_dir(cluster.root.path())
+            .current_dir(self.root.path())
             .args([
                 "req",
                 "-x509",
@@ -206,8 +227,7 @@ impl Cluster {
             .await
             .unwrap();
         assert!(status.success());
-        cluster.boot(true).await;
-        cluster
+        self.boot(true).await;
     }
 
     fn raft_config(&self, kind: &str, index: usize, fresh: bool) -> String {
@@ -301,83 +321,6 @@ journal_direct_io = false
         )
     }
 
-    pub(super) fn base(&self, health: SocketAddr, provision: bool) -> String {
-        format!(
-            r#"
-cluster_id = "{cluster}"
-sm_addrs = {sm:?}
-health_listen = "{health}"
-provision = {provision}
-[partition]
-rpc_key_env = "TEST_PS_KEY"
-timeout_ms = 5000
-[partition.managers]
-cluster = "{cluster}"
-endpoints = {pm:?}
-"#,
-            cluster = self.managers.cluster,
-            sm = self.ports.sm.map(|a| a.to_string()),
-            pm = self.managers.endpoints
-        )
-    }
-
-    fn host_config(&self, server: &Server, fresh: bool) -> String {
-        let index = usize::from(!fresh);
-        let mode = if fresh { "create" } else { "open" };
-        format!(
-            r#"{}
-[partition.host]
-listen = "{}"
-partitions = [{{ id = 1, mode = "{mode}" }}]
-replication_factor = 3
-max_in_flight = 1
-keepalive_ms = 1000
-concurrency = 16
-l0_flush_interval_secs = 0
-storage_class = "journal_s3"
-receipt_ttl_ms = 60000
-[partition.host.server]
-id = {}
-incarnation = "{}"
-endpoint = "{}"
-"#,
-            self.base(self.ports.ps_health[index], false),
-            server.endpoint,
-            server.id,
-            server.incarnation,
-            server.endpoint
-        )
-    }
-
-    fn broker_config(&self, index: usize, provision: bool) -> String {
-        format!(
-            r#"{}
-[sqs]
-enable_fifo = true
-enable_dlq = true
-listen = "{}"
-origin = "{}"
-region = "us-east-1"
-table = 20
-tls_cert = "cert.pem"
-tls_key = "key.pem"
-acknowledge_no_sse = true
-receipt_key_env = "TEST_RECEIPT_KEY"
-pagination_key_env = "TEST_PAGE_KEY"
-[[sqs.identities]]
-account = "123456789012"
-principal = "sdk-reader"
-access_key_env = "LAKE_SQS_ACCESS_KEY_ID"
-secret_key_env = "LAKE_SQS_SECRET_ACCESS_KEY"
-queue_prefix = "lake-"
-actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttributes", "ListQueues", "ListDeadLetterSourceQueues", "DeleteQueue", "PurgeQueue", "SendMessage", "ReceiveMessage", "ChangeMessageVisibility", "DeleteMessage", "TagQueue", "ListQueueTags", "UntagQueue"]
-"#,
-            self.base(self.ports.health[index], provision),
-            self.ports.brokers[index],
-            self.origin
-        )
-    }
-
     fn spawn(&self, binary: &Path, name: &str, mode: &[&str], config: String) -> Child {
         let path = self.root.path().join(format!("{name}.toml"));
         fs::write(&path, config).unwrap();
@@ -390,8 +333,12 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             .kill_on_drop(true);
         if binary == Path::new(BROKER) {
             cmd.env("TEST_PS_KEY", &self.rpc_key);
-        }
-        if mode.contains(&"--sqs-only") {
+            for key in ["MYSQL_USER", "MYSQL_PASSWORD", "MYSQL_DATABASE"] {
+                cmd.env(
+                    key,
+                    env::var_os(key).expect("isolated SQL fixture required"),
+                );
+            }
             cmd.env("TEST_RECEIPT_KEY", &self.receipt_key)
                 .env("TEST_PAGE_KEY", &self.pagination_key)
                 .env("LAKE_SQS_ACCESS_KEY_ID", &self.access_key)
@@ -428,7 +375,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
                 &["--config"],
                 self.en_config(i, self.ports.en[i]),
             ),
-            Member::Broker(_) | Member::Host => unreachable!("separate readiness handshake"),
+            Member::Broker(_) => unreachable!("separate readiness handshake"),
         };
         assert!(self.processes.insert(member, child).is_none());
     }
@@ -494,109 +441,26 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             .await
             .expect("sealed WAL is not readable after journal replay");
         }
-        self.start_host(fresh).await;
-        self.start_frontend(0, fresh).await;
-        self.start_frontend(1, false).await;
-    }
-
-    pub(super) async fn prepare_host(&self, fresh: bool) -> Server {
-        let i = usize::from(!fresh);
-        let server = Server {
-            id: (i + 1) as u64,
-            incarnation: Uuid::new_v4(),
-            endpoint: self.ports.ps[i].to_string(),
-        };
-        let pm = &self.managers;
-        if fresh {
-            let range = RangePartition {
-                id: RANGE,
-                table: TABLE,
-                lower: None,
-                upper: None,
-            };
-            let spec = PartitionSpec {
-                range,
-                generation: Uuid::new_v4(),
-                binding: self.objects("range"),
-                managed_failover: false,
-            };
-            let bootstrap = Change::Bootstrap {
-                table: TABLE,
-                partitions: vec![spec],
-            };
-            execute(pm, bootstrap).await;
-        }
-        execute(pm, Change::Register(server.clone())).await;
-        if fresh {
-            let assign = Change::Assign {
-                partition: RANGE,
-                expected_epoch: 0,
-                server_id: server.id,
-                incarnation: server.incarnation,
-            };
-            execute(pm, assign).await;
-        } else {
-            let prev = pm.directory().await.unwrap().map.routes[&RANGE.0].epoch;
-            let move_range = Change::BeginMove {
-                partition: RANGE,
-                expected_epoch: prev,
-                target: server.id,
-                incarnation: server.incarnation,
-            };
-            execute(pm, move_range).await;
-            let operation = pm.directory().await.unwrap().transfers[&RANGE.0].operation;
-            let fence = Change::ConfirmIsolation {
-                partition: RANGE,
-                operation,
-                source_epoch: prev,
-                wal_evidence: "Previous PS process killed and reaped before restart".into(),
-                manifest_evidence:
-                    "Exclusive fixture-owned object directory; previous owner reaped".into(),
-            };
-            execute(pm, fence).await;
-        }
-        server
-    }
-
-    async fn start_host(&mut self, fresh: bool) {
-        let i = usize::from(!fresh);
         let server = self.prepare_host(fresh).await;
-        let mut ps = self.spawn(
-            Path::new(BROKER),
-            "host",
-            &["--partition-host-only", "--config"],
-            self.host_config(&server, fresh),
-        );
-        wait_ready(&mut ps, self.ports.ps_health[i]).await;
-        timeout(STARTUP, async {
-            while self
-                .managers
-                .directory()
-                .await
-                .unwrap()
-                .map
-                .routes
-                .get(&RANGE.0)
-                .is_none_or(|a| a.incarnation != server.incarnation)
-            {
-                sleep(POLL).await;
+        let host = Self::host_config(&server, fresh);
+        if fresh && self.single {
+            self.reject_weak_owner(&host).await;
+        }
+        self.start_broker(0, &host, fresh).await;
+        if !self.single {
+            if fresh {
+                self.reject_bad_peer().await;
             }
-        })
-        .await
-        .expect("PS did not publish its ready range");
-        assert_eq!(
-            self.managers.directory().await.unwrap().map.routes[&RANGE.0].incarnation,
-            server.incarnation
-        );
-        self.processes.insert(Member::Host, ps);
+            self.start_broker(1, "", false).await;
+        }
     }
 
-    async fn start_frontend(&mut self, index: usize, provision: bool) {
+    async fn start_broker(&mut self, index: usize, host: &str, provision: bool) {
         let mut broker = self.spawn(
             Path::new(BROKER),
             &format!("sqs-{index}"),
-            &["--sqs-only", "--config"],
-            self.broker_config(index, provision),
+            &["--config"],
+            self.broker_config(index, host, provision),
         );
         wait_ready(&mut broker, self.ports.health[index]).await;
         self.processes.insert(Member::Broker(index), broker);
@@ -604,7 +468,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
 
     pub(super) async fn restart_frontend(&mut self) {
         self.kill(Member::Broker(1)).await;
-        self.start_frontend(1, false).await;
+        self.start_broker(1, "", false).await;
     }
 
     async fn kill(&mut self, member: Member) {
@@ -756,7 +620,7 @@ async fn wait_status(child: &mut Child, addr: SocketAddr, expected: &[u8; 12]) {
                 let mut status = [0u8; 12];
                 if stream
                     .write_all(
-                        b"GET /readyz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        b"GET /readyz/sqs HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
                     )
                     .await
                     .is_ok()

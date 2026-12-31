@@ -4,6 +4,9 @@ use common::config::detect_local_ip;
 use common::types::{ExtentPolicy, StorageClass, TimestampType};
 use serde::Deserialize;
 
+pub mod sqs;
+use self::sqs::SqsConfig;
+
 pub const DEFAULT_KAFKA_PORT: u16 = 9092;
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
 pub const DEFAULT_MQTT_TLS_PORT: u16 = 8883;
@@ -39,10 +42,12 @@ pub struct BoundBrokerPorts {
     pub mesh_port: u16,
 }
 
-/// Configuration for a stateless `lake-broker` node (Kafka + MQTT unified broker).
+/// Configuration for a stateless `lake-broker` node (Kafka, MQTT and SQS).
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct BrokerConfig {
+    /// Enable the SQS listener when present.
+    pub sqs: Option<SqsConfig>,
     /// Optional distributed client and embedded partition server.
     pub partition: Option<crate::partition::PartitionConfig>,
     /// Isolated single-range development mode (mutually exclusive with partition).
@@ -208,6 +213,7 @@ pub struct BrokerConfig {
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
+            sqs: None,
             local_kv: None,
             partition: None,
             broker_id: 0,
@@ -412,6 +418,7 @@ impl fmt::Debug for BrokerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BrokerConfig")
             .field("broker_id", &self.broker_id)
+            .field("sqs_listen", &self.sqs.as_ref().map(|sqs| sqs.listen))
             .field("cluster_id", &self.cluster_id)
             .field("bind_ip", &self.bind_ip)
             .field("advertise_host", &self.advertise_host)

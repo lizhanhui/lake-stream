@@ -18,7 +18,8 @@ pub mod security;
 pub mod storage;
 pub mod sub_router;
 
-use std::sync::Arc;
+use std::io;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use client::ClusterClient;
@@ -36,7 +37,7 @@ use crate::coordinator::GroupCoordinator;
 use crate::errors::BrokerError;
 use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::metadata::BrokerMetadataStore;
-use crate::metrics::BrokerMetrics;
+use crate::metrics::{BrokerMetrics, ProtocolHealth};
 use crate::partition::PartitionRuntime;
 use crate::producer::ProducerIdAllocator;
 use crate::publish::PublishRouter;
@@ -56,13 +57,10 @@ pub struct BrokerStartOptions {
     pub ps_listener: Option<TcpListener>,
 }
 
-/// Shared protocol-agnostic runtime context for a stateless `lake-broker` node.
+/// Shared runtime for one `lake-broker`, including optional embedded KV ranges.
 ///
-/// Protocol adapters (`protocol-kafka`, `protocol-mqtt`, and future AMQP/NATS adapters)
-/// hold `Arc<BrokerContext>` symmetrically to share the topic catalog, routing bindings,
-/// `AdaptiveTrieGeneralization`, LakeStream partition log manager, `BrokerMesh`,
-/// `ClusterSubRouter`, `PublishRouter`, MySQL/OceanBase metadata store, consumer group
-/// coordinator, security/audit services, and cluster membership.
+/// Kafka and MQTT share the topic catalog, bindings and publish router. SQS
+/// uses the shared KV and stream clients, not the topic or SQL metadata path.
 pub struct BrokerContext {
     pub config: BrokerConfig,
     pub store: BrokerMetadataStore,
@@ -81,6 +79,7 @@ pub struct BrokerContext {
     pub coordinator: Arc<GroupCoordinator>,
     pub producer_ids: Arc<ProducerIdAllocator>,
     pub metrics: Arc<BrokerMetrics>,
+    sqs_health: OnceLock<Arc<dyn ProtocolHealth>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -161,22 +160,17 @@ impl BrokerContext {
         ));
         let _ = atg.reload().await;
 
-        let partition_runtime = match PartitionRuntime::start(
-            &config.cluster_id,
-            config.local_kv.as_ref(),
-            config.partition.as_ref(),
-            cluster_client.clone(),
-            options.ps_listener,
-        )
-        .await
-        {
-            Ok(runtime) => runtime,
-            Err(source) => {
-                mesh.stop().await;
-                registry.stop().await;
-                return Err(source.into());
-            }
-        };
+        let partition_runtime =
+            match PartitionRuntime::start(&config, cluster_client.clone(), options.ps_listener)
+                .await
+            {
+                Ok(runtime) => runtime,
+                Err(source) => {
+                    mesh.stop().await;
+                    registry.stop().await;
+                    return Err(source.into());
+                }
+            };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
         let publish_router = Arc::new(PublishRouter::new(
@@ -217,6 +211,7 @@ impl BrokerContext {
             coordinator,
             producer_ids,
             metrics,
+            sqs_health: OnceLock::new(),
             shutdown_tx,
             bg_tasks: Mutex::new(Vec::new()),
         });
@@ -238,6 +233,19 @@ impl BrokerContext {
         Ok(ctx)
     }
 
+    pub fn hosted_status(&self) -> Vec<(u64, u64)> {
+        self.partition_runtime
+            .as_ref()
+            .map(PartitionRuntime::hosted_status)
+            .unwrap_or_default()
+    }
+
+    pub fn register_sqs_health(&self, health: Arc<dyn ProtocolHealth>) -> io::Result<()> {
+        self.sqs_health
+            .set(health)
+            .map_err(|_| io::Error::other("SQS already registered"))
+    }
+
     /// Snapshot embedded PartitionServer + per-shard metrics (if this broker hosts ranges).
     pub fn partition_server_metrics(&self) -> Option<partition_server::ServerMetricsSnapshot> {
         self.partition_runtime
@@ -251,6 +259,9 @@ impl BrokerContext {
         let router = self.kv.as_ref().and_then(|kv| kv.router_metrics());
         let server = self.partition_server_metrics();
         metrics::append_partition_prometheus(&mut out, router, server.as_ref());
+        if let Some(sqs) = self.sqs_health.get() {
+            out.push_str(&sqs.metrics());
+        }
         out
     }
 

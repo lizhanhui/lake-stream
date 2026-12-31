@@ -10,7 +10,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, timeout};
 
-use super::{Cluster, Member, POLL, RANGE, STARTUP, TABLE, wait_status};
+use super::{Cluster, Member, POLL, RANGE, STARTUP, wait_status};
 
 impl Cluster {
     pub(crate) async fn qualify(&mut self) {
@@ -30,10 +30,12 @@ impl Cluster {
         assert_eq!(checkpoint.as_deref(), Some("accepted"));
 
         self.restart_frontend().await;
-        self.kill(Member::Broker(0)).await;
-        self.start_frontend(0, false).await;
+        // The owning broker is restarted with a fenced replacement below.
         let pm = [Member::Pm(0), Member::Pm(1)];
         self.lose_quorum(pm).await;
+        timeout(Duration::from_secs(5), self.check_broker_ready())
+            .await
+            .unwrap();
         for voter in pm {
             self.start_member(voter, false);
         }
@@ -95,13 +97,20 @@ expect(('ServiceUnavailable',), b.list_queues)
 
     async fn kill_primary(&mut self) -> (StreamId, ExtentInfo, Bytes) {
         let client = ClusterClient::new(self.ports.sm.map(|a| a.to_string()).to_vec());
-        let directory = self.managers.directory().await.unwrap();
-        let spec = &directory.map.tables[&TABLE.0][0];
-        let wal = format!("partition-{}-{}", RANGE.0, spec.generation);
-        let wal_id = client.describe_stream_by_name(&wal).await.unwrap();
-        // The fresh fixture creates exactly two consecutive streams. Check the
-        // private marker before targeting any replica, not just the numeric ID.
-        let stream = StreamId(wal_id.0 + 1);
+        // This fresh Raft fixture has two KV WALs and one queue. Identify the
+        // payload by its marker rather than assuming any stream creation order.
+        let mut payload = None;
+        for id in 1..=3 {
+            let stream = StreamId(id);
+            let head = client.read(stream, Offset(0), 1).await.unwrap();
+            if head
+                .first()
+                .is_some_and(|r| r.payload.starts_with(b"sqs/v1/marker/"))
+            {
+                assert!(payload.replace(stream).is_none());
+            }
+        }
+        let stream = payload.expect("private queue stream");
         let records = client.read(stream, Offset(0), 21).await.unwrap();
         assert_eq!(records.len(), 21);
         assert!(records[0].payload.starts_with(b"sqs/v1/marker/"));
