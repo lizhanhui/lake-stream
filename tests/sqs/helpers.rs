@@ -31,6 +31,7 @@ use uuid::Uuid;
 const BROKER: &str = env!("CARGO_BIN_EXE_lake-broker");
 const TABLE: TableId = TableId(20);
 const RANGE: PartitionId = PartitionId(1);
+const MQTT_RANGE: PartitionId = PartitionId(2);
 const STARTUP: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(100);
 
@@ -51,7 +52,8 @@ pub(super) async fn trace_isolated_run(test: &str) -> bool {
     let scratch = TempDir::new().unwrap();
     let connects = scratch.path().join("connections");
     let status = Command::new("strace")
-        .args(["-f", "-e", "trace=connect", "-o"])
+        // Separate trace files keep a concurrent connect and its return code on one line.
+        .args(["-ff", "-e", "trace=connect", "-o"])
         .arg(&connects)
         .arg(env::current_exe().unwrap())
         .args(["--exact", test, "--ignored", "--nocapture"])
@@ -59,7 +61,11 @@ pub(super) async fn trace_isolated_run(test: &str) -> bool {
         .status()
         .await
         .unwrap();
-    let log = fs::read_to_string(connects).unwrap();
+    let mut log = String::new();
+    for trace in fs::read_dir(scratch.path()).unwrap() {
+        log.push_str(&fs::read_to_string(trace.unwrap().path()).unwrap());
+        log.push('\n');
+    }
     assert!(log.contains("sin_port=htons("), "no traced connections");
     assert!(
         log.contains("htons(3306)"),
@@ -321,7 +327,7 @@ journal_direct_io = false
         )
     }
 
-    fn spawn(&self, binary: &Path, name: &str, mode: &[&str], config: String) -> Child {
+    fn command(&self, binary: &Path, name: &str, mode: &[&str], config: String) -> Command {
         let path = self.root.path().join(format!("{name}.toml"));
         fs::write(&path, config).unwrap();
         let mut cmd = Command::new(binary);
@@ -344,7 +350,12 @@ journal_direct_io = false
                 .env("LAKE_SQS_ACCESS_KEY_ID", &self.access_key)
                 .env("LAKE_SQS_SECRET_ACCESS_KEY", &self.secret_key);
         }
-        cmd.spawn()
+        cmd
+    }
+
+    fn spawn(&self, binary: &Path, name: &str, mode: &[&str], config: String) -> Child {
+        self.command(binary, name, mode, config)
+            .spawn()
             .unwrap_or_else(|e| panic!("{}: {e}", binary.display()))
     }
 
@@ -442,11 +453,21 @@ journal_direct_io = false
             .expect("sealed WAL is not readable after journal replay");
         }
         let server = self.prepare_host(fresh).await;
-        let host = Self::host_config(&server, fresh);
-        if fresh && self.single {
-            self.reject_weak_owner(&host).await;
-        }
+        let host = Self::host_config(&server);
         self.start_broker(0, &host, fresh).await;
+        // SQS readiness does not wait for the independent MQTT assignment.
+        timeout(STARTUP, async {
+            while !self.managers.directory().await.is_ok_and(|d| {
+                d.map
+                    .routes
+                    .get(&MQTT_RANGE.0)
+                    .is_some_and(|a| a.incarnation == server.incarnation)
+            }) {
+                sleep(POLL).await;
+            }
+        })
+        .await
+        .expect("MQTT range was not published");
         if !self.single {
             if fresh {
                 self.reject_bad_peer().await;

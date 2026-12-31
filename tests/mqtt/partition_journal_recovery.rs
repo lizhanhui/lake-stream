@@ -22,7 +22,7 @@ use partition_api::{
     control::{Change, Command, PartitionSpec, Server},
 };
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, HostedRange, OpenMode};
+use partition_server::HostConfig;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{Packet, ProtocolVersion};
 use serial_test::serial;
@@ -209,10 +209,6 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                 host: Some(HostConfig {
                     server: ps1.clone(),
                     listen: ps1_ep,
-                    partitions: vec![HostedRange {
-                        id: 1,
-                        mode: OpenMode::Create,
-                    }],
                     replication_factor: 2,
                     max_in_flight: 1,
                     keepalive_ms: 200,
@@ -238,6 +234,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     )
     .await
     .unwrap();
+    support::wait_for_grants(&ctx1, &[(1, 1)]).await;
     let mqtt1 = MqttServer::start_with_context(mqtt_l1, ctx1.clone())
         .await
         .unwrap();
@@ -368,7 +365,6 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
                 host: Some(HostConfig {
                     server: ps2.clone(),
                     listen: ps2_ep,
-                    partitions: vec![],
                     replication_factor: 2,
                     max_in_flight: 1,
                     keepalive_ms: 200,
@@ -415,23 +411,10 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     })
     .await;
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    while !pm
-        .view()
-        .await
-        .unwrap()
-        .catalog
-        .map
-        .routes
-        .get(&1)
-        .is_some_and(|a| a.epoch >= 2)
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "fenced recovery to Broker 2 timed out"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    support::wait_for_grants(&ctx2, &[(1, 2)]).await;
+    let catalog = pm.view().await.unwrap().catalog;
+    assert_eq!(catalog.map.routes[&1].epoch, 2);
+    assert_eq!(catalog.map.routes[&1].server_id, ps2.id);
 
     // Verify 100% of independent ledger entries recovered with zero gaps!
     for (topic, expected) in &ledger {

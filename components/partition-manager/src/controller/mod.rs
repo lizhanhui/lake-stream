@@ -113,13 +113,13 @@ struct ObservedServer {
 }
 
 impl ObservedServer {
-    fn load_failure(&self, pending: &Pending) -> Option<&str> {
+    fn load_error(&self, pending: &Pending, state: PsRangeState) -> Option<&str> {
         let assignment = &pending.assignment;
         self.report.ranges.iter().find_map(|range| {
             (range.partition_id == assignment.range.id.0
                 && range.epoch == assignment.epoch
                 && range.operation == Some(pending.operation)
-                && range.state == PsRangeState::Failed)
+                && range.state == state)
                 .then_some(range.error.as_str())
         })
     }
@@ -304,7 +304,7 @@ impl LivenessState {
         {
             return true;
         }
-        if obs.load_failure(pending).is_none() {
+        if obs.load_error(pending, PsRangeState::Failed).is_none() {
             return false;
         }
         let rejection = RejectedTarget {
@@ -343,11 +343,32 @@ pub(crate) fn plan_reconcile_step(
         .retain(|id, _| catalog.map.servers.contains_key(id));
     let placement = Placement::new(catalog, now, hb_timeout);
 
+    // A live claimant can prove the generation needs operator intervention. Do not
+    // rotate the same corrupt store through healthy hosts or occupy recovery slots.
+    let mut blocked = BTreeSet::new();
+    for (&pid, pending) in &catalog.pending {
+        let Some(session) = pending.session else {
+            continue;
+        };
+        let a = &pending.assignment;
+        if s.owner_is_dead(a.server_id, a.incarnation, session, now, hb_timeout) {
+            continue;
+        }
+        if let Some(obs) = s.servers.get(&a.server_id) {
+            if let Some(reason) = obs.load_error(pending, PsRangeState::Blocked) {
+                metrics.set_blocked(pid, format!("provisioning blocked: {reason}"));
+                blocked.insert(pid);
+            } else if obs.load_error(pending, PsRangeState::Failed).is_none() {
+                metrics.clear_blocked(pid);
+            }
+        }
+    }
+
     // Track completed recoveries for duration metrics and prune stale withdrawal timers.
     let unfinished_transfers: BTreeSet<u64> = catalog
         .transfers
         .iter()
-        .filter(|(_, t)| t.recovery.is_none())
+        .filter(|(pid, t)| t.recovery.is_none() && !blocked.contains(*pid))
         .map(|(&pid, _)| pid)
         .collect();
     metrics
@@ -435,8 +456,11 @@ pub(crate) fn plan_reconcile_step(
             continue;
         };
         let transfer = catalog.transfers.get(&pid);
-        if !spec.managed_failover
-            || (transfer.is_none() && !catalog.map.profiles.contains_key(&spec.range.table.0))
+        if blocked.contains(&pid)
+            || !spec.managed_failover
+            || (pending.session.is_none()
+                && transfer.is_none()
+                && !catalog.map.profiles.contains_key(&spec.range.table.0))
         {
             continue;
         }
@@ -484,7 +508,7 @@ pub(crate) fn plan_reconcile_step(
                         obs.report.incarnation == pending.assignment.incarnation
                             && obs.report.session == loader_session
                     })
-                    .and_then(|obs| obs.load_failure(pending));
+                    .and_then(|obs| obs.load_error(pending, PsRangeState::Failed));
                 let dead = !catalog
                     .map
                     .servers

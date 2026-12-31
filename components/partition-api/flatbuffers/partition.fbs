@@ -573,6 +573,7 @@ enum PsRangeStateKind : ubyte {
     Serving = 0,
     Loading = 1,
     Failed = 2,
+    Blocked = 3,
 }
 
 table PsRangeStatusInfo {

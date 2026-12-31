@@ -99,6 +99,7 @@ fn encode_ps_heartbeat<'a>(
                 PsRangeState::Serving => fb::PsRangeStateKind::Serving,
                 PsRangeState::Loading => fb::PsRangeStateKind::Loading,
                 PsRangeState::Failed => fb::PsRangeStateKind::Failed,
+                PsRangeState::Blocked => fb::PsRangeStateKind::Blocked,
             };
             fb::PsRangeStatusInfo::create(
                 fbb,
@@ -141,6 +142,7 @@ fn decode_ps_heartbeat(h: fb::PsHeartbeatInfo<'_>) -> Result<PsHeartbeat> {
                 fb::PsRangeStateKind::Serving => PsRangeState::Serving,
                 fb::PsRangeStateKind::Loading => PsRangeState::Loading,
                 fb::PsRangeStateKind::Failed => PsRangeState::Failed,
+                fb::PsRangeStateKind::Blocked => PsRangeState::Blocked,
                 _ => return Err(invalid("unknown PsRangeStateKind")),
             };
             ranges.push(PsRangeStatus {

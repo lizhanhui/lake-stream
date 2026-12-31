@@ -28,9 +28,7 @@ use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use client::ClusterClient;
 use hdrhistogram::Histogram;
-use partition_server::{
-    GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass,
-};
+use partition_server::{GRANT, HostConfig, PartitionServer, WalStorageClass};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -313,22 +311,14 @@ async fn main() {
                 .filter(|s| !s.is_empty())
                 .map(|s| s.parse().expect("partition id"))
                 .collect();
-            let hosted_ranges: Vec<HostedRange> = part_ids
-                .iter()
-                .map(|&id| HostedRange {
-                    id,
-                    mode: OpenMode::Create,
-                })
-                .collect();
             let srv = Server {
                 id: server_id,
                 incarnation,
                 endpoint: advertise,
             };
             let host_cfg = HostConfig {
-                server: srv.clone(),
+                server: srv,
                 listen: listen.clone(),
-                partitions: hosted_ranges,
                 replication_factor: rf,
                 max_in_flight: wal_in_flight.clamp(1, 5),
                 keepalive_ms: 60_000,

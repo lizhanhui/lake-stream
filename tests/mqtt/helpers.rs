@@ -20,7 +20,7 @@ use partition_api::{
     control::{Change, Command, PartitionSpec, Server},
 };
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, HostedRange, LocalConfig, OpenMode};
+use partition_server::{HostConfig, LocalConfig, OpenMode};
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
@@ -377,14 +377,6 @@ impl UnifiedTestCluster {
                 mqtt_port: mqtt_listener.local_addr().unwrap().port(),
                 mesh_port: 0,
             };
-            let hosted_ids: Vec<HostedRange> = initial_assignments
-                .iter()
-                .filter(|&&(_, b_idx)| b_idx == idx)
-                .map(|&(pid, _)| HostedRange {
-                    id: pid,
-                    mode: OpenMode::Create,
-                })
-                .collect();
             let srv = ps_srv.clone();
             let cfg = BrokerConfig {
                 broker_id: (idx + 1) as i32,
@@ -404,7 +396,9 @@ impl UnifiedTestCluster {
                 atg_generalize_thresholds: atg_thresholds.clone(),
                 local_kv: (kv == TestKv::Local).then(|| LocalConfig {
                     mode: OpenMode::Create,
-                    object_store_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+                    object_store_url: url::Url::from_directory_path(kv_dir.join("local"))
+                        .unwrap()
+                        .to_string(),
                     generation: Uuid::new_v4().to_string(),
                     range: RangePartition {
                         id: PartitionId(1),
@@ -428,7 +422,6 @@ impl UnifiedTestCluster {
                     host: Some(HostConfig {
                         listen: srv.endpoint.clone(),
                         server: srv,
-                        partitions: hosted_ids,
                         replication_factor: 2,
                         max_in_flight: 1,
                         keepalive_ms: 5_000,
@@ -447,11 +440,12 @@ impl UnifiedTestCluster {
                 ports,
                 broker_core::BrokerStartOptions {
                     security: security.clone(),
-                    ps_listener: Some(ps_listener),
+                    ps_listener: (kv != TestKv::Local).then_some(ps_listener),
                 },
             )
             .await
             .expect("start BrokerContext");
+            support::wait_for_initial_grants(&ctx, idx, &initial_assignments).await;
             let kafka = KafkaServer::start_with_context(kafka_listener, ctx.clone())
                 .expect("start KafkaServer");
             let mqtt = MqttServer::start_with_context(mqtt_listener, ctx.clone())
@@ -514,25 +508,19 @@ impl UnifiedTestCluster {
         current_epoch + 1
     }
 
-    pub(crate) async fn wait_partition_epoch(&self, partition_id: u64, target_epoch: u64) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let view = self.pm.view().await.expect("pm view");
-            if view
-                .catalog
-                .map
-                .routes
-                .get(&partition_id)
-                .is_some_and(|a| a.epoch >= target_epoch)
-            {
-                return;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for partition {partition_id} to reach epoch {target_epoch}"
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+    pub(crate) async fn wait_partition_epoch(
+        &self,
+        target: &BrokerContext,
+        partition_id: u64,
+        target_epoch: u64,
+    ) {
+        support::wait_for_grants(target, &[(partition_id, target_epoch)]).await;
+        let view = self.pm.view().await.expect("pm view");
+        let route = &view.catalog.map.routes[&partition_id];
+        let owner = target.partition_identity().expect("target PS identity");
+        assert_eq!(route.epoch, target_epoch);
+        assert_eq!(route.server_id, owner.id);
+        assert_eq!(route.incarnation, owner.incarnation);
     }
 
     pub(crate) fn client_partition_config(&self) -> PartitionConfig {

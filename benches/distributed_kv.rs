@@ -49,9 +49,7 @@ use common::config::{
 use extent_node::ExtentNode;
 use hdrhistogram::Histogram;
 use partition_manager::PartitionManager;
-use partition_server::{
-    GRANT, HostConfig, HostedRange, OpenMode, PartitionServer, WalStorageClass,
-};
+use partition_server::{GRANT, HostConfig, PartitionServer, WalStorageClass};
 use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -382,17 +380,9 @@ async fn main() {
     // Load & activate all ranges on each PS host and grant long-lived serving windows for the run.
     let mut hosted_nodes = Vec::with_capacity(params.servers);
     for (s_idx, (srv, listener)) in servers.into_iter().zip(server_listeners).enumerate() {
-        let hosted_ranges: Vec<HostedRange> = (0..params.ranges)
-            .filter(|r| r % params.servers == s_idx)
-            .map(|r| HostedRange {
-                id: (r + 1) as u64,
-                mode: OpenMode::Create,
-            })
-            .collect();
         let host_cfg = HostConfig {
             server: srv.clone(),
             listen: srv.endpoint.clone(),
-            partitions: hosted_ranges.clone(),
             replication_factor: params.rf,
             max_in_flight: params.wal_in_flight,
             keepalive_ms: 60_000,
@@ -406,13 +396,14 @@ async fn main() {
         let ps = Arc::new(PartitionServer::new(64).unwrap());
         let session = Uuid::new_v4();
 
-        for hr in &hosted_ranges {
+        for idx in (s_idx..params.ranges).step_by(params.servers) {
+            let pid = (idx + 1) as u64;
             let dir_snap = managers.directory().await.unwrap();
-            let pending = dir_snap.pending[&hr.id].clone();
+            let pending = dir_snap.pending[&pid].clone();
             pm_exec(
                 &pm,
                 Change::Claim {
-                    partition: PartitionId(hr.id),
+                    partition: PartitionId(pid),
                     operation: pending.operation,
                     session,
                     incarnation: srv.incarnation,
@@ -431,7 +422,7 @@ async fn main() {
             pm_exec(
                 &pm,
                 Change::Ready {
-                    partition: PartitionId(hr.id),
+                    partition: PartitionId(pid),
                     epoch: pending.assignment.epoch,
                     server_id: srv.id,
                     incarnation: srv.incarnation,

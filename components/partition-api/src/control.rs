@@ -335,6 +335,8 @@ pub enum PsRangeState {
     Serving,
     Loading,
     Failed,
+    /// Inconsistent durable state; moving to another live PS cannot repair this generation.
+    Blocked,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

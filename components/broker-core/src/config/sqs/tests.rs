@@ -12,7 +12,6 @@ timeout_ms = 5000
 [partition.host]
 server = { id = 1, incarnation = "cafebabe-ccdd-4141-a4a4-123456789012", endpoint = "127.0.0.1:7904" }
 listen = "127.0.0.1:7904"
-partitions = [{id = 1, mode = "create"}]
 replication_factor = 3
 max_in_flight = 4
 keepalive_ms = 5000
@@ -43,13 +42,12 @@ fn config(base: &str) -> BrokerConfig {
 fn managed_host_needs_neither_server_identity_nor_load_modes() {
     let managed = HOST
         .lines()
-        .filter(|line| !line.starts_with("server =") && !line.starts_with("partitions ="))
+        .filter(|line| !line.starts_with("server ="))
         .collect::<Vec<_>>()
         .join("\n");
     let cfg = config(&format!("{managed}\n"));
     cfg.validate_sqs().unwrap();
     let host = cfg.partition.unwrap().host.unwrap();
-    assert!(host.partitions.is_empty());
     assert_eq!(host.server.id, 0);
 }
 
@@ -120,5 +118,18 @@ fn local_requires_full_table_and_explicit_sqs_listener() {
     ] {
         let cfg = config(&bad);
         assert!(cfg.validate_sqs().is_err());
+    }
+}
+#[test]
+fn embedded_host_rejects_static_ownership_and_modes() {
+    for removed in [
+        "partitions = []",
+        "partitions = [{id = 1, mode = 'create'}]",
+        "mode = 'open'",
+    ] {
+        assert!(
+            toml::from_str::<BrokerConfig>(&format!("{HOST}{removed}\n")).is_err(),
+            "accepted {removed}"
+        );
     }
 }

@@ -20,12 +20,19 @@ def validate(sm, pm, en, broker):
         url = node.get("object_store_url", "").strip()
         if not url or url.startswith("memory:"):
             raise ValueError("each EN needs durable object storage")
-    hosts = [config.get("partition", {}).get("host", {}) for config in broker]
-    for field in ("id", "incarnation", "endpoint"):
-        values = [host.get("server", {}).get(field) for host in hosts]
-        if not all(values) or len(set(values)) != len(values):
-            raise ValueError(f"range-owning brokers need distinct explicit server {field} values")
-    for host in hosts:
+    endpoints = set()
+    for config in broker:
+        host = config.get("partition", {}).get("host", {})
+        if {"server", "partitions", "mode"}.intersection(host):
+            raise ValueError("use PM enrollment and placement, not static PS identities or ranges")
+        address = config.get("advertise_host", "").strip().lower()
+        bind, _, port = host.get("listen", "").rpartition(":")
+        if address in ("", "0.0.0.0", "::") or not bind or not port.isdecimal() or not 0 < int(port) <= 65535:
+            raise ValueError("each host needs an advertised address and a fixed PS listen port")
+        endpoint = (address, int(port))
+        if endpoint in endpoints:
+            raise ValueError("each broker needs a distinct advertised PS endpoint")
+        endpoints.add(endpoint)
         if host.get("storage_class") != "journal_s3" or host.get("replication_factor", 0) < 3:
             raise ValueError("each range-owning broker needs an explicit JournalS3 WAL and at least three replicas")
 

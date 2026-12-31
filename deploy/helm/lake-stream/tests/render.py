@@ -193,16 +193,19 @@ class RenderTest(unittest.TestCase):
         pm = {"metadata_backend": "raft"}
         nodes = [{"node_id": str(i), "journal_path": "/data/ring", "journal_max_batch_bytes": 2097152,
                   "object_store_url": "s3://example"} for i in range(3)]
-        host = {"server": {"id": 1, "endpoint": "broker-1:7921", "incarnation": "one"},
-                "storage_class": "journal_s3", "replication_factor": 3}
-        ps = {"partition": {"host": host}}
-        validate([sm], [pm], nodes, [ps])
+        host = {"listen": "0.0.0.0:7921", "storage_class": "journal_s3", "replication_factor": 3}
+        ps = {"advertise_host": "broker-1", "partition": {"host": host}}
+        validate([sm], [pm], nodes, [ps, ps | {"advertise_host": "broker-2"}])
+        for change in ({"server": {}}, {"partitions": []}, {"mode": "create"},
+                       {"listen": "0.0.0.0:0"}, {"storage_class": "memory"}, {"replication_factor": 2}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                validate([sm], [pm], nodes, [ps | {"partition": {"host": host | change}}])
         for unsafe in [([sm], [pm], nodes, [ps, ps]),
                        ([sm | {"metadata_retention_secs": 259200}], [pm], nodes, [ps]),
                        ([sm], [{}], nodes, [ps]), ([sm], [pm], nodes[:2], [ps]),
                        ([sm], [pm], nodes + [nodes[0] | {"node_id": "3", "journal_path": ""}], [ps]),
                        ([sm], [pm], nodes + [nodes[0] | {"node_id": "3", "journal_max_batch_bytes": 1052672}], [ps]),
-                       ([sm], [pm], nodes, [{"partition": {"host": host | {"storage_class": "memory"}}}])]:
+                       ([sm], [pm], nodes, [ps | {"advertise_host": ""}])]:
             with self.subTest(unsafe=unsafe), self.assertRaises(ValueError):
                 validate(*unsafe)
 
@@ -210,8 +213,15 @@ class RenderTest(unittest.TestCase):
         from preflight import validate
 
         snippets = re.findall(r"~~~toml\n(.*?)~~~", (CHART / "SQS.md").read_text(), re.S)
-        sm, en, host = map(tomllib.loads, snippets)
-        pm = tomllib.loads((ROOT / "conf/partition-manager.toml").read_text())
+        sm, en, layout, host = map(tomllib.loads, snippets)
+        pm = tomllib.loads((ROOT / "conf/partition-manager.toml").read_text()) | layout
+        table, = pm["tables"]
+        self.assertEqual(table["id"], 20)
+        self.assertEqual(table["ranges"], [{"id": 2}])
+        ps = host["partition"]["host"]
+        self.assertTrue({"server", "partitions", "mode"}.isdisjoint(ps))
+        for key in ("storage_class", "replication_factor"):
+            self.assertEqual(table[key], ps[key])
         validate([sm], [pm], [en | {"node_id": str(i)} for i in range(3)], [host])
         self.assertEqual(host["cluster_id"], host["partition"]["managers"]["cluster"])
         self.assertIn("stream_manager_addrs", host)

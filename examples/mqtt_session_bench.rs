@@ -35,7 +35,7 @@ use partition_api::{
     control::{Change, Command, PartitionSpec, Server},
 };
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, HostedRange, OpenMode};
+use partition_server::HostConfig;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion,
@@ -328,7 +328,8 @@ async fn main() {
     for s in &servers {
         pm_exec(Change::Register(s.clone())).await;
     }
-    for (pid, s_idx) in [(1, 0), (2, 1), (3, 0), (4, 1)] {
+    let assignments = [(1, 0), (2, 1), (3, 0), (4, 1)];
+    for (pid, s_idx) in assignments {
         pm_exec(Change::Assign {
             partition: PartitionId(pid),
             expected_epoch: 0,
@@ -338,33 +339,10 @@ async fn main() {
         .await;
     }
 
-    let mut nodes = Vec::new();
+    let mut brokers = Vec::new();
     for (idx, (srv, ps_listener)) in servers.iter().zip(ps_listeners).enumerate() {
         let mqtt_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mqtt_port = mqtt_l.local_addr().unwrap().port();
-        let hosted = if idx == 0 {
-            vec![
-                HostedRange {
-                    id: 1,
-                    mode: OpenMode::Create,
-                },
-                HostedRange {
-                    id: 3,
-                    mode: OpenMode::Create,
-                },
-            ]
-        } else {
-            vec![
-                HostedRange {
-                    id: 2,
-                    mode: OpenMode::Create,
-                },
-                HostedRange {
-                    id: 4,
-                    mode: OpenMode::Create,
-                },
-            ]
-        };
         let ctx = BrokerContext::start_with_options(
             BrokerConfig {
                 broker_id: (idx + 1) as i32,
@@ -387,7 +365,6 @@ async fn main() {
                     host: Some(HostConfig {
                         server: srv.clone(),
                         listen: srv.endpoint.clone(),
-                        partitions: hosted,
                         replication_factor: 2,
                         max_in_flight: 1,
                         keepalive_ms: 5_000,
@@ -413,6 +390,21 @@ async fn main() {
         )
         .await
         .unwrap();
+        brokers.push((ctx, mqtt_l));
+    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !assignments
+            .iter()
+            .all(|&(id, idx)| brokers[idx].0.hosted_status().contains(&(id, 1)))
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for initial MQTT serving grants");
+
+    let mut nodes = Vec::new();
+    for (ctx, mqtt_l) in brokers {
         let mqtt = MqttServer::start_with_context(mqtt_l, ctx.clone())
             .await
             .unwrap();

@@ -4,8 +4,39 @@
 
 use std::time::Duration;
 
+use broker_core::BrokerContext;
 use stream_manager::metadata::MetadataStore;
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
+
+/// PM can publish a route before the owner has read it back and activated its grant.
+pub async fn wait_for_grants(ctx: &BrokerContext, expected: &[(u64, u64)]) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let active = ctx.hosted_status();
+        if expected.iter().all(|grant| active.contains(grant)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "broker {} waiting for grants {expected:?}, active: {active:?}",
+            ctx.config.broker_id
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+pub async fn wait_for_initial_grants(
+    ctx: &BrokerContext,
+    broker_idx: usize,
+    assignments: &[(u64, usize)],
+) {
+    let expected: Vec<_> = assignments
+        .iter()
+        .filter(|&&(_, owner)| owner == broker_idx)
+        .map(|&(id, _)| (id, 1))
+        .collect();
+    wait_for_grants(ctx, &expected).await;
+}
 
 /// Initialize logging via `logforth`, respecting `RUST_LOG` with fallback to `default_level`.
 pub fn init_logging(default_level: &str) {

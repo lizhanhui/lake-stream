@@ -1,17 +1,15 @@
 use broker_kv::control::{Change, PartitionSpec, Server};
-use broker_kv::{PartitionId, RangePartition, TableId};
+use broker_kv::{RangePartition, TableId};
 use uuid::Uuid;
 
-use super::{Cluster, RANGE, TABLE, execute};
+use super::{Cluster, MQTT_RANGE, RANGE, TABLE, execute};
 
 impl Cluster {
-    pub(super) fn host_config(server: &Server, fresh: bool) -> String {
-        let mode = if fresh { "create" } else { "open" };
+    pub(super) fn host_config(server: &Server) -> String {
         format!(
             r#"
 [partition.host]
 listen = "{}"
-partitions = [{{ id = 1, mode = "{mode}" }}, {{ id = 2, mode = "{mode}" }}]
 replication_factor = 3
 max_in_flight = 1
 keepalive_ms = 1000
@@ -94,10 +92,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
         };
         let pm = &self.managers;
         execute(pm, Change::Register(server.clone())).await;
-        for (table, id, binding) in [
-            (TABLE, RANGE, "range"),
-            (TableId(1), PartitionId(2), "mqtt"),
-        ] {
+        for (table, id, binding) in [(TABLE, RANGE, "range"), (TableId(1), MQTT_RANGE, "mqtt")] {
             if fresh {
                 let range = RangePartition {
                     id,
@@ -124,6 +119,11 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
                     incarnation: server.incarnation,
                 };
                 execute(pm, assign).await;
+                if self.single && id == RANGE {
+                    // The RF2 owner could legitimately claim MQTT. Assign it only
+                    // after the weak process has been reaped.
+                    self.reject_weak_owner(&Self::host_config(&server)).await;
+                }
             } else {
                 let prev = pm.directory().await.unwrap().map.routes[&id.0].epoch;
                 let move_range = Change::BeginMove {

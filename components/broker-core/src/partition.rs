@@ -1,5 +1,5 @@
 //! Shared KV routing and embedded partition server lifecycle.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -13,7 +13,8 @@ use broker_kv::{Error, Managers, PartitionClient, Result, StaleRouteSnafu, Stora
 use client::ClusterClient;
 use common::config::MAX_REPLICATION_FACTOR;
 use partition_server::{
-    GRANT, HostConfig, PartitionServer, PartitionStore, ServerMetricsSnapshot, WalStorageClass,
+    GRANT, HostConfig, ManagedOpen, PartitionServer, PartitionStore, ServerMetricsSnapshot,
+    WalStorageClass,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -169,9 +170,9 @@ impl PartitionRuntime {
         let session = Uuid::new_v4();
         let automatic = host.server == Server::default();
         let directory = if automatic {
-            if !host.partitions.is_empty() || pm.cluster != cluster {
+            if pm.cluster != cluster {
                 return Err(invalid(
-                    "automatic enrollment requires the broker PM cluster and no static ranges",
+                    "automatic enrollment requires the broker PM cluster",
                 ));
             }
             if host.storage_class == WalStorageClass::Memory
@@ -202,77 +203,42 @@ impl PartitionRuntime {
         {
             return Err(invalid("PS registration mismatch"));
         }
-        let host_ready = Arc::new(AtomicBool::new(false));
+        let kv = PartitionClient::routed(
+            pm.clone(),
+            directory.map,
+            Some((host.server.clone(), server.clone())),
+            auth.clone(),
+            cfg.timeout_ms,
+        )?;
         let host_draining = Arc::new(AtomicBool::new(false));
         let supervisor = Arc::new(Supervisor {
             pm: pm.clone(),
-            config: host.clone(),
+            config: host,
             mqtt_table: broker.mqtt_retained_table_id,
             server: server.clone(),
             cluster: cluster.to_owned(),
             client,
             session,
-            ready: host_ready.clone(),
             draining: host_draining.clone(),
             loading_ranges: StdMutex::new(BTreeMap::new()),
             failed_loads: StdMutex::new(BTreeMap::new()),
         });
-        let mut ids = std::collections::BTreeSet::new();
-        for spec in &host.partitions {
-            let p = directory
-                .pending
-                .get(&spec.id)
-                .ok_or_else(|| StaleRouteSnafu.build())?;
-            supervisor.check_durability(p)?;
-            if !ids.insert(spec.id) || !supervisor.mine(p) || p.session.is_some() {
-                return StaleRouteSnafu.fail();
-            }
-        }
+        let listener = server.listen(listener, auth);
         let (stop, rx) = watch::channel(false);
-        let task = tokio::spawn(supervisor.clone().run(rx));
-        let ready = async {
-            for id in ids {
-                supervisor.load(&directory.pending[&id]).await?;
-            }
-            let map = pm.directory().await?.map;
-            PartitionClient::routed(
-                pm.clone(),
-                map,
-                Some((host.server.clone(), server.clone())),
-                auth.clone(),
-                cfg.timeout_ms,
-            )
-        }
-        .await;
-        match ready {
-            Ok(kv) => {
-                let listener = server.listen(listener, auth);
-                // Only advertise target eligibility AFTER initial configured loads and TCP bind succeed.
-                host_ready.store(true, Ordering::Release);
-                let _ =
-                    tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat())
-                        .await;
-                let engine = Engine::Hosted {
-                    identity: host.server,
-                    server,
-                    listener: Mutex::new(Some(listener)),
-                    stop,
-                    draining: host_draining,
-                    supervisor: Mutex::new(Some(task)),
-                };
-                Ok(Some(Self {
-                    kv,
-                    engine: Some(engine),
-                }))
-            }
-            Err(e) => {
-                host_draining.store(true, Ordering::Release);
-                let _ = stop.send(true);
-                let _ = task.await;
-                let _ = server.close().await;
-                Err(e)
-            }
-        }
+        let engine = Engine::Hosted {
+            identity: supervisor.config.server.clone(),
+            server,
+            listener: Mutex::new(Some(listener)),
+            stop,
+            draining: host_draining,
+            supervisor: Mutex::new(Some(tokio::spawn(supervisor.clone().run(rx)))),
+        };
+        // Placement eligibility does not depend on owning any ranges.
+        let _ = tokio::time::timeout(Duration::from_millis(500), supervisor.send_heartbeat()).await;
+        Ok(Some(Self {
+            kv,
+            engine: Some(engine),
+        }))
     }
 }
 
@@ -284,12 +250,11 @@ struct Supervisor {
     cluster: String,
     client: Arc<ClusterClient>,
     session: Uuid,
-    ready: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     /// Actively loading `(partition_id -> (epoch, operation))`.
     loading_ranges: StdMutex<BTreeMap<u64, (u64, Uuid)>>,
-    /// Failed claimed loads `(partition_id -> (epoch, operation, error))` reported in heartbeats.
-    failed_loads: StdMutex<BTreeMap<u64, (u64, Uuid, String)>>,
+    /// Keep failures visible to PM until it supersedes the operation.
+    failed_loads: StdMutex<BTreeMap<u64, PsRangeStatus>>,
 }
 impl Supervisor {
     fn mine(&self, p: &Pending) -> bool {
@@ -311,38 +276,82 @@ impl Supervisor {
         Ok(())
     }
 
+    fn report_failure(&self, p: &Pending, error: Error) {
+        let partition_id = p.assignment.range.id.0;
+        let mut failed = self.failed_loads.lock().unwrap();
+        if failed
+            .get(&partition_id)
+            .is_some_and(|f| f.operation == Some(p.operation))
+        {
+            return;
+        }
+        log::error!("partition load {} failed: {error}", p.operation);
+        let state = match error {
+            Error::Corrupt { .. } => PsRangeState::Blocked,
+            _ => PsRangeState::Failed,
+        };
+        let report = PsRangeStatus {
+            partition_id,
+            epoch: p.assignment.epoch,
+            operation: Some(p.operation),
+            state,
+            error: error.to_string(),
+        };
+        failed.insert(partition_id, report);
+    }
+
     async fn load(&self, p: &Pending) -> Result<()> {
-        self.check_durability(p)?;
         let a = &p.assignment;
         let id = a.range.id.0;
         let session = self.session;
+        let claimed = Pending {
+            session: Some(session),
+            ..p.clone()
+        };
+        let check = |d: &Directory| {
+            d.map.servers.get(&a.server_id) == Some(&self.config.server)
+                && d.pending.get(&id) == Some(&claimed)
+        };
         let claim = Change::Claim {
             partition: a.range.id,
             operation: p.operation,
             session,
             incarnation: a.incarnation,
         };
-        self.pm
-            .reconcile(claim, |d| {
-                let current = d.pending.get(&id).ok_or_else(|| StaleRouteSnafu.build())?;
-                if current.operation != p.operation || current.assignment != *a {
-                    return StaleRouteSnafu.fail();
-                }
-                Ok(current.session == Some(session))
-            })
-            .await?;
-        let check = |d: &Directory| {
-            d.map.servers.get(&a.server_id) == Some(&self.config.server)
-                && d.pending.get(&id).is_some_and(|entry| {
-                    entry.session == Some(session)
-                        && entry.operation == p.operation
-                        && entry.assignment == *a
+        // Only this job can resolve an uncertain Claim. Never start another job
+        // from a directory entry that is already claimed, even by this session.
+        let d = loop {
+            let result = self
+                .pm
+                .reconcile(claim.clone(), |d| {
+                    if check(d) {
+                        Ok(true)
+                    } else if d.pending.get(&id) == Some(p)
+                        && !self.draining.load(Ordering::Acquire)
+                    {
+                        Ok(false)
+                    } else {
+                        StaleRouteSnafu.fail()
+                    }
                 })
+                .await;
+            if !matches!(result, Ok(()) | Err(Error::Unavailable { .. })) {
+                result?;
+            }
+            match self.pm.directory().await {
+                Ok(d) if check(&d) => break d,
+                Ok(d) if d.pending.get(&id) != Some(p) => return StaleRouteSnafu.fail(),
+                Ok(_) | Err(Error::Unavailable { .. })
+                    if !self.draining.load(Ordering::Acquire) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Ok(_) => return StaleRouteSnafu.fail(),
+                Err(e) => return Err(e),
+            }
         };
-        let d = self.pm.directory().await?;
-        if !check(&d) {
-            return StaleRouteSnafu.fail();
-        }
+        // A confirmed creator must finish provisioning even on graceful drain.
+        // Its successor can only recover an existing generation, never create it.
         let spec_managed = d
             .map
             .tables
@@ -353,7 +362,7 @@ impl Supervisor {
             })
             .is_some_and(|s| s.managed_failover);
         let recovery_floor = d.recovery_floors.get(&id).copied().unwrap_or(0);
-        let managed = if (spec_managed || p.fencing) && p.writer_token > 0 {
+        let managed = if spec_managed || p.fencing {
             let pre_fenced = if a.epoch > 1 {
                 let fence = self
                     .config
@@ -374,14 +383,7 @@ impl Supervisor {
                 };
                 self.pm
                     .reconcile(record_fence, |dir| {
-                        let current = dir
-                            .pending
-                            .get(&id)
-                            .ok_or_else(|| StaleRouteSnafu.build())?;
-                        if current.operation != p.operation
-                            || current.session != Some(session)
-                            || current.assignment != *a
-                        {
+                        if !check(dir) {
                             return StaleRouteSnafu.fail();
                         }
                         Ok(dir
@@ -392,14 +394,17 @@ impl Supervisor {
                     })
                     .await?;
                 let fresh = self.pm.directory().await?;
-                if !check(&fresh) {
+                if !check(&fresh)
+                    || fresh.transfers.get(&id).and_then(|t| t.wal_fence.as_ref()) != Some(&fence)
+                    || self.draining.load(Ordering::Acquire)
+                {
                     return StaleRouteSnafu.fail();
                 }
                 Some(fence)
             } else {
                 None
             };
-            Some(partition_server::ManagedOpen {
+            Some(ManagedOpen {
                 writer_token: p.writer_token,
                 recovery_floor,
                 pre_fenced,
@@ -427,7 +432,9 @@ impl Supervisor {
             recovery: loaded.recovery.clone(),
         };
         let granted = |d: &Directory| {
-            d.map.routes.get(&id) == Some(a) && d.sessions.get(&id) == Some(&session)
+            d.map.servers.get(&a.server_id) == Some(&self.config.server)
+                && d.map.routes.get(&id) == Some(a)
+                && d.sessions.get(&id) == Some(&session)
         };
         let grant = || async {
             self.pm
@@ -450,18 +457,24 @@ impl Supervisor {
         // A committed Ready removes the pending entry. Keep the inactive
         // writer until a fresh authoritative read proves or rejects this exact grant.
         let result = loop {
+            if self.draining.load(Ordering::Acquire) {
+                break StaleRouteSnafu.fail();
+            }
             match grant().await {
-                Err(Error::Unavailable { .. })
-                    if self.ready.load(Ordering::Acquire)
-                        && !self.draining.load(Ordering::Acquire) =>
-                {
+                Err(Error::Unavailable { .. }) if !self.draining.load(Ordering::Acquire) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 result => break result,
             }
         };
         match result {
-            Ok(until) => self.server.activate(loaded, until).await,
+            Ok(until) if !self.draining.load(Ordering::Acquire) => {
+                self.server.activate(loaded, until).await
+            }
+            Ok(_) => {
+                loaded.store.close().await?;
+                StaleRouteSnafu.fail()
+            }
             Err(e) => {
                 loaded.store.close().await?;
                 Err(e)
@@ -520,27 +533,20 @@ impl Supervisor {
                 error: String::new(),
             });
         }
-        for (&partition_id, (epoch, op, err)) in self.failed_loads.lock().unwrap().iter() {
-            ranges.push(PsRangeStatus {
-                partition_id,
-                epoch: *epoch,
-                operation: Some(*op),
-                state: PsRangeState::Failed,
-                error: err.clone(),
-            });
-        }
+        ranges.extend(self.failed_loads.lock().unwrap().values().cloned());
         let capacity_ranges = if self.config.capacity_ranges == 0 {
             64
         } else {
             self.config.capacity_ranges
         };
+        let draining = self.draining.load(Ordering::Acquire);
         let report = PsHeartbeat {
             server_id: self.config.server.id,
             incarnation: self.config.server.incarnation,
             session: self.session,
             endpoint: self.config.server.endpoint.clone(),
-            ready: self.ready.load(Ordering::Acquire),
-            draining: self.draining.load(Ordering::Acquire),
+            ready: !draining,
+            draining,
             failure_domain: self.config.failure_domain.clone(),
             storage_class: self.config.storage_class.as_storage_class().as_u8(),
             replication_factor: self.config.replication_factor,
@@ -556,9 +562,9 @@ impl Supervisor {
     /// stores are eligible to report release. Never re-open an expired grant.
     async fn run(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut jobs = tokio::task::JoinSet::new();
-        let mut retired = std::collections::BTreeMap::new();
-        let mut loading = std::collections::BTreeSet::new();
-        let mut releasing = std::collections::BTreeSet::new();
+        let mut retired = BTreeMap::new();
+        let mut loading = BTreeSet::new();
+        let mut releasing = BTreeSet::new();
         let mut flushing = false;
         let mut last_l0_flush = Instant::now();
         let l0_flush_interval = (self.config.l0_flush_interval_secs > 0)
@@ -578,8 +584,8 @@ impl Supervisor {
                     Ok(Work::Released(id)) => {
                         releasing.remove(&id);
                     }
-                    Ok(Work::Loaded(op)) => {
-                        loading.remove(&op);
+                    Ok(Work::Loaded(id)) => {
+                        loading.remove(&id);
                     }
                     Ok(Work::Flushed) => {
                         flushing = false;
@@ -624,10 +630,11 @@ impl Supervisor {
                 continue;
             };
             // Prune resolved failed-load notices once PM has moved past that operation.
-            self.failed_loads.lock().unwrap().retain(|pid, (_, op, _)| {
-                d.pending
-                    .get(pid)
-                    .is_some_and(|p| p.operation == *op && p.session == Some(self.session))
+            self.failed_loads.lock().unwrap().retain(|pid, failure| {
+                d.pending.get(pid).is_some_and(|p| {
+                    Some(p.operation) == failure.operation
+                        && p.session.is_none_or(|s| s == self.session)
+                })
             });
             for (&id, (a, revision)) in &retired {
                 let Some(m) = d.transfers.get(&id) else {
@@ -648,42 +655,39 @@ impl Supervisor {
                     Work::Released(id)
                 });
             }
-            // Startup owns explicit loads, including reopens at epoch > 1.
-            // Keep renewing grants but never claim the same writer twice.
-            if !self.ready.load(Ordering::Acquire) {
-                continue;
+            if self.draining.load(Ordering::Acquire) {
+                break;
             }
             for p in d.pending.values() {
-                if loading.len() >= 2 {
-                    break;
-                }
-                if (p.assignment.epoch == 1
-                    && !d.map.profiles.contains_key(&p.assignment.range.table.0))
-                    || !self.mine(p)
-                    || p.session.is_some()
-                    || self.server.contains(p.assignment.range.id.0)
-                    || !loading.insert(p.operation)
-                {
-                    continue;
-                }
                 let pid = p.assignment.range.id.0;
                 let epoch = p.assignment.epoch;
                 let op = p.operation;
+                if !self.mine(p)
+                    || p.session.is_some()
+                    || self.server.contains(pid)
+                    || loading.contains(&pid)
+                {
+                    continue;
+                }
+                // A rejected destination must not claim a writer or consume a load slot.
+                if let Err(e) = self.check_durability(p) {
+                    self.report_failure(p, e);
+                    continue;
+                }
+                if loading.len() >= 2 {
+                    break;
+                }
+                loading.insert(pid);
+                self.failed_loads.lock().unwrap().remove(&pid);
                 self.loading_ranges.lock().unwrap().insert(pid, (epoch, op));
                 let (this, p) = (self.clone(), p.clone());
                 jobs.spawn(async move {
                     let res = this.load(&p).await;
                     this.loading_ranges.lock().unwrap().remove(&pid);
                     if let Err(e) = res {
-                        log::error!("partition load {} failed: {e}", p.operation);
-                        this.failed_loads
-                            .lock()
-                            .unwrap()
-                            .insert(pid, (epoch, op, e.to_string()));
-                    } else {
-                        this.failed_loads.lock().unwrap().remove(&pid);
+                        this.report_failure(&p, e);
                     }
-                    Work::Loaded(p.operation)
+                    Work::Loaded(pid)
                 });
             }
         }
@@ -695,7 +699,7 @@ impl Supervisor {
 enum Work {
     Drained(broker_kv::Assignment, u64),
     Released(u64),
-    Loaded(Uuid),
+    Loaded(u64),
     Flushed,
     Failed,
 }

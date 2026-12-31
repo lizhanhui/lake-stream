@@ -42,8 +42,6 @@ pub struct HostConfig {
     #[serde(default)]
     pub server: Server,
     pub listen: String,
-    #[serde(default)]
-    pub partitions: Vec<HostedRange>,
     pub replication_factor: u8,
     pub max_in_flight: usize,
     pub keepalive_ms: u64,
@@ -65,13 +63,6 @@ pub struct HostConfig {
     /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
     #[serde(default = "default_receipt_ttl_ms")]
     pub receipt_ttl_ms: u64,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HostedRange {
-    pub id: u64,
-    pub mode: OpenMode,
 }
 
 /// Renewed by authoritative PM reads. A delayed response cannot revive an
@@ -156,16 +147,12 @@ impl HostConfig {
         }) {
             return Err(invalid("PS does not match the committed WAL profile"));
         }
-        let mode = if a.epoch > 1 {
-            OpenMode::Open
-        } else if a.epoch == 1 && profile.is_some() {
-            OpenMode::Create
-        } else {
-            self.partitions
-                .iter()
-                .find(|p| p.id == a.range.id.0)
-                .ok_or_else(|| StaleRouteSnafu.build())?
-                .mode
+        // Only an unclaimed initial assignment can be retargeted at epoch one.
+        // Its writer token may have advanced; a claimed writer's successor always advances epoch.
+        let mode = match a.epoch {
+            0 => return StaleRouteSnafu.fail(),
+            1 => OpenMode::Create,
+            _ => OpenMode::Open,
         };
         Ok(LocalConfig {
             mode,
