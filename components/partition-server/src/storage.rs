@@ -1,5 +1,5 @@
 use super::{PartitionStore, Result, invalid, storage_error};
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, path::Path};
+use object_store::{Error as ObjectError, ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use partition_api::{
     CorruptSnafu, RangePartition, StaleRouteSnafu,
     control::{Recovery, WalFenceEvidence},
@@ -7,7 +7,7 @@ use partition_api::{
 };
 use serde::{Deserialize, Serialize};
 use slatedb_wal::{
-    ClusterClient, Config, LakeWal, StorageClass, StreamId,
+    ClusterClient, Config, LakeWal, StorageClass, StorageError, StreamId,
     slatedb::{
         CompactorBuilder, Db,
         admin::AdminBuilder,
@@ -179,7 +179,9 @@ impl PartitionStore {
             ));
         }
         let _ = config.wal_config(cluster)?;
-        let (store, root, binding_path, db_path) = parse_and_resolve_store(config)?;
+        let (store, prefix) = parse_and_resolve_store(config)?;
+        let root = prefix.join("partition");
+        let db_path = root.clone().join("db");
         let admin = AdminBuilder::new(db_path, store.clone()).build();
         if admin
             .read_manifest(None)
@@ -187,30 +189,26 @@ impl PartitionStore {
             .map_err(storage_error)?
             .is_none()
         {
-            return Err(invalid(
-                "missing database manifest; never recreate on recovery",
-            ));
+            return CorruptSnafu {
+                reason: "missing database manifest; never recreate on recovery",
+            }
+            .fail();
         }
-        let binding = read_and_validate_binding(&store, &binding_path, config, cluster).await?;
+        let binding = read_and_validate_binding(&store, &root, config, cluster).await?;
         let stream = StreamId(binding.stream_id);
-        if client
-            .describe_stream_by_name(&config.stream_name())
-            .await
-            .map_err(storage_error)?
-            != stream
-        {
-            return Err(invalid("recovery stream identity mismatch"));
-        }
-        let _ = root;
+        verify_stream(&client, config, stream).await?;
         let proof = client
             .fence_wal_writer(stream, writer_token, recovery_floor)
             .await
             .map_err(|e| match e {
-                slatedb_wal::StorageError::WriterFenced { .. } => StaleRouteSnafu.build(),
+                StorageError::WriterFenced { .. } => StaleRouteSnafu.build(),
                 other => storage_error(other),
             })?;
         if proof.committed_end == 0 {
-            return Err(invalid("empty recovery WAL"));
+            return CorruptSnafu {
+                reason: "empty recovery WAL",
+            }
+            .fail();
         }
         Ok(WalFenceEvidence {
             stream_id: stream.0,
@@ -244,23 +242,35 @@ impl PartitionStore {
         }
         let mut boundary = None;
         let wal_config = config.wal_config(cluster)?;
-        let (store, root, binding_path, db_path) = parse_and_resolve_store(config)?;
+        let (store, prefix) = parse_and_resolve_store(config)?;
+        let root = prefix.clone().join("partition");
+        let db_path = root.clone().join("db");
         let admin = AdminBuilder::new(db_path.clone(), store.clone()).build();
         let pre_manifest = admin.read_manifest(None).await.map_err(storage_error)?;
-        let exists = pre_manifest.is_some();
 
         let (gate_tx, gate_rx) = watch::channel(managed.is_none());
         let expected_compactor_epoch: Option<u64>;
 
         let wal = match config.mode {
             OpenMode::Create => {
-                if exists {
-                    return Err(invalid("database already exists; use open"));
+                // A missing manifest is not proof of an unused generation. The
+                // exclusive marker below arbitrates concurrent creators after this check.
+                let contents = store
+                    .list_with_delimiter(Some(&prefix))
+                    .await
+                    .map_err(storage_error)?;
+                if pre_manifest.is_some()
+                    || !contents.objects.is_empty()
+                    || !contents.common_prefixes.is_empty()
+                {
+                    return CorruptSnafu {
+                        reason: "generation prefix occupied; reconcile provisioning",
+                    }
+                    .fail();
                 }
-                // Claim the prefix before provisioning. Never adopt an orphaned stream.
                 put_new(
                     &store,
-                    &root.join("provisioning.json"),
+                    &root.clone().join("provisioning.json"),
                     &config.binding(cluster, 0),
                 )
                 .await?;
@@ -278,7 +288,7 @@ impl PartitionStore {
                 };
                 put_new(
                     &store,
-                    &binding_path,
+                    &root.join("binding.json"),
                     &config.binding(cluster, wal.stream_id().0),
                 )
                 .await?;
@@ -288,22 +298,14 @@ impl PartitionStore {
                 let Some(pre) = pre_manifest else {
                     return Err(invalid("missing database manifest; reconcile provisioning"));
                 };
-                let binding =
-                    read_and_validate_binding(&store, &binding_path, config, cluster).await?;
+                let binding = read_and_validate_binding(&store, &root, config, cluster).await?;
                 let stream = StreamId(binding.stream_id);
                 if let Some(m) = &managed {
                     if pre.writer_epoch() >= m.writer_token {
                         return StaleRouteSnafu.fail();
                     }
                     expected_compactor_epoch = Some(pre.compactor_epoch());
-                    if client
-                        .describe_stream_by_name(&config.stream_name())
-                        .await
-                        .map_err(storage_error)?
-                        != stream
-                    {
-                        return Err(invalid("recovery stream identity mismatch"));
-                    }
+                    verify_stream(&client, config, stream).await?;
                     let fence = if let Some(pf) = &m.pre_fenced {
                         if pf.stream_id != stream.0
                             || pf.writer_token != m.writer_token
@@ -318,13 +320,14 @@ impl PartitionStore {
                             .fence_wal_writer(stream, m.writer_token, m.recovery_floor)
                             .await
                             .map_err(|e| match e {
-                                slatedb_wal::StorageError::WriterFenced { .. } => {
-                                    StaleRouteSnafu.build()
-                                }
+                                StorageError::WriterFenced { .. } => StaleRouteSnafu.build(),
                                 other => storage_error(other),
                             })?;
                         if proof.committed_end == 0 {
-                            return Err(invalid("empty recovery WAL"));
+                            return CorruptSnafu {
+                                reason: "empty recovery WAL",
+                            }
+                            .fail();
                         }
                         WalFenceEvidence {
                             stream_id: stream.0,
@@ -360,20 +363,16 @@ impl PartitionStore {
                 } else {
                     expected_compactor_epoch = None;
                     if recover {
-                        if client
-                            .describe_stream_by_name(&config.stream_name())
-                            .await
-                            .map_err(storage_error)?
-                            != stream
-                        {
-                            return Err(invalid("recovery stream identity mismatch"));
-                        }
+                        verify_stream(&client, config, stream).await?;
                         let (previous, current, end) = client
                             .seal_for_recovery(stream)
                             .await
                             .map_err(storage_error)?;
                         if end.0 == 0 {
-                            return Err(invalid("empty recovery WAL"));
+                            return CorruptSnafu {
+                                reason: "empty recovery WAL",
+                            }
+                            .fail();
                         }
                         boundary = Some(Recovery {
                             stream_id: stream.0,
@@ -497,9 +496,7 @@ impl PartitionStore {
     }
 }
 
-fn parse_and_resolve_store(
-    config: &LocalConfig,
-) -> Result<(Arc<dyn ObjectStore>, Path, Path, Path)> {
+fn parse_and_resolve_store(config: &LocalConfig) -> Result<(Arc<dyn ObjectStore>, Path)> {
     let url = url::Url::parse(&config.object_store_url)
         .map_err(|_| invalid("invalid object store URL"))?;
     if !matches!(url.scheme(), "file" | "s3" | "gs" | "az")
@@ -529,36 +526,69 @@ fn parse_and_resolve_store(
         return Err(invalid("a dedicated object prefix is required"));
     }
     let store: Arc<dyn ObjectStore> = store.into();
-    let root = prefix.join("partition");
-    let binding_path = root.clone().join("binding.json");
-    let db_path = root.clone().join("db");
-    Ok((store, root, binding_path, db_path))
+    Ok((store, prefix))
+}
+
+async fn verify_stream(
+    client: &ClusterClient,
+    config: &LocalConfig,
+    stream: StreamId,
+) -> Result<()> {
+    match client.describe_stream_by_name(&config.stream_name()).await {
+        Ok(id) if id == stream => Ok(()),
+        Ok(_) | Err(StorageError::UnknownStream { .. }) => CorruptSnafu {
+            reason: "missing or mismatched recovery stream",
+        }
+        .fail(),
+        Err(e) => Err(storage_error(e)),
+    }
 }
 
 async fn read_and_validate_binding(
     store: &Arc<dyn ObjectStore>,
-    binding_path: &Path,
+    root: &Path,
     config: &LocalConfig,
     cluster: &str,
 ) -> Result<Binding> {
+    let marker = read_binding(store, &root.clone().join("provisioning.json")).await?;
+    if marker != config.binding(cluster, 0) {
+        return CorruptSnafu {
+            reason: "partition provisioning marker mismatch",
+        }
+        .fail();
+    }
+    let binding = read_binding(store, &root.clone().join("binding.json")).await?;
+    if binding != config.binding(cluster, binding.stream_id) {
+        return CorruptSnafu {
+            reason: "partition binding mismatch",
+        }
+        .fail();
+    }
+    Ok(binding)
+}
+
+async fn read_binding(store: &Arc<dyn ObjectStore>, binding_path: &Path) -> Result<Binding> {
     let raw = store
         .get(binding_path)
         .await
-        .map_err(storage_error)?
+        .map_err(|error| match error {
+            ObjectError::NotFound { .. } => CorruptSnafu {
+                reason: "missing provisioning marker or partition binding",
+            }
+            .build(),
+            other => storage_error(other),
+        })?
         .bytes()
         .await
         .map_err(storage_error)?;
-    let binding: Binding = serde_json::from_slice(&raw).map_err(|_| {
+    serde_json::from_slice(&raw).map_err(|_| {
         CorruptSnafu {
             reason: "invalid partition binding",
         }
         .build()
-    })?;
-    if binding != config.binding(cluster, binding.stream_id) {
-        return Err(invalid("partition binding mismatch"));
-    }
-    Ok(binding)
+    })
 }
+
 async fn put_new(store: &Arc<dyn ObjectStore>, key: &Path, binding: &Binding) -> Result<()> {
     let data = serde_json::to_vec(binding).map_err(storage_error)?;
     store
@@ -566,4 +596,57 @@ async fn put_new(store: &Arc<dyn ObjectStore>, key: &Path, binding: &Binding) ->
         .await
         .map_err(storage_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use partition_api::{Error, PartitionId, TableId};
+    use url::Url;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn existing_manifest_cannot_bypass_missing_or_mismatched_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let range = RangePartition {
+            id: PartitionId(1),
+            table: TableId(1),
+            lower: None,
+            upper: None,
+        };
+        let config = LocalConfig {
+            mode: OpenMode::Open,
+            object_store_url: Url::from_directory_path(dir.path()).unwrap().to_string(),
+            generation: Uuid::new_v4().to_string(),
+            range,
+            replication_factor: 3,
+            max_in_flight: 1,
+            keepalive_ms: 500,
+            storage_class: WalStorageClass::JournalS3,
+            receipt_ttl_ms: 0,
+        };
+        let (store, prefix) = parse_and_resolve_store(&config).unwrap();
+        let root = prefix.join("partition");
+        let db = Db::builder(root.clone().join("db"), store.clone())
+            .build()
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let binding = config.binding("test", 42);
+        put_new(&store, &root.clone().join("binding.json"), &binding)
+            .await
+            .unwrap();
+        let client = Arc::new(ClusterClient::new(vec!["127.0.0.1:1".into()]));
+        let fence = || PartitionStore::fence_wal(&config, "test", client.clone(), 2, 0);
+        assert!(
+            matches!(fence().await, Err(Error::Corrupt {reason, ..}) if reason.contains("missing provisioning marker"))
+        );
+        let marker = config.binding("another-cluster", 0);
+        put_new(&store, &root.join("provisioning.json"), &marker)
+            .await
+            .unwrap();
+        assert!(
+            matches!(fence().await, Err(Error::Corrupt {reason, ..}) if reason.contains("marker mismatch"))
+        );
+    }
 }

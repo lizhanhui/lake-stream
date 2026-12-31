@@ -51,12 +51,7 @@ async fn bootstrap(pm: &Managers, change: Change) {
     assert!(matches!(reply, control::PmReply::Outcome(Ok(_))));
 }
 
-async fn broker(pm: &Managers, s: &Server, ids: &[u64], sm: &str, rf: u8) -> Arc<BrokerContext> {
-    let parts = ids
-        .iter()
-        .map(|id| format!(r#"{{ id={id}, mode="create" }}"#))
-        .collect::<Vec<_>>()
-        .join(",");
+async fn broker(pm: &Managers, s: &Server, sm: &str, rf: u8) -> Arc<BrokerContext> {
     let mut cfg: BrokerConfig = toml::from_str(&format!(
         r#"
         broker_id={}
@@ -72,7 +67,6 @@ async fn broker(pm: &Managers, s: &Server, ids: &[u64], sm: &str, rf: u8) -> Arc
         [partition.host]
         server={{id={},incarnation="{}",endpoint="{}"}}
         listen="{}"
-        partitions=[{parts}]
         replication_factor={rf}
         max_in_flight=1
         keepalive_ms=200
@@ -86,6 +80,21 @@ async fn broker(pm: &Managers, s: &Server, ids: &[u64], sm: &str, rf: u8) -> Arc
     BrokerContext::start(cfg, BoundBrokerPorts::default())
         .await
         .unwrap()
+}
+
+async fn wait_for_grants(ctx: &BrokerContext, expected: &[(u64, u64)]) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while ctx.hosted_status() != expected {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "expected grants {expected:?}, got {:?}",
+            ctx.hosted_status()
+        )
+    });
 }
 
 async fn exercise(
@@ -136,8 +145,10 @@ async fn exercise(
         )
         .await;
     }
-    let a = broker(&managers, &servers[0], &[1, 3], sm, rf).await;
-    let b = broker(&managers, &servers[1], &[2], sm, rf).await;
+    let a = broker(&managers, &servers[0], sm, rf).await;
+    let b = broker(&managers, &servers[1], sm, rf).await;
+    wait_for_grants(&a, &[(1, 1), (3, 1)]).await;
+    wait_for_grants(&b, &[(2, 1)]).await;
     let left = a.kv.as_ref().unwrap();
     let right = b.kv.as_ref().unwrap();
     let key = |s| Key::new(table, 1, s, "row");
@@ -252,6 +263,7 @@ async fn exercise(
     };
     bootstrap(&managers, move_to(1, &servers[0])).await;
     let moved = wait_for(&managers, 2).await;
+    wait_for_grants(&a, &[(1, 1), (2, 2), (3, 1)]).await;
     let transfer = &moved.transfers[&2];
     assert!(matches!(
         transfer.exclusion,
@@ -279,6 +291,14 @@ async fn exercise(
     );
     bootstrap(&managers, move_to(2, &servers[2])).await;
     wait_for(&managers, 3).await;
+    // PM publishes Ready before the child activates its local serving grant.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while left.get(&key("g")).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("child did not serve partition 2 at epoch 3");
     let receipt = Uuid::new_v4();
     assert_eq!(
         left.compare_and_set(receipt, key("g"), 2, "survive".into())
@@ -307,6 +327,7 @@ async fn exercise(
     )
     .await;
     let recovered = wait_for(&managers, 4).await;
+    wait_for_grants(&b, &[(2, 4)]).await;
     assert_eq!(
         recovered.transfers[&2].recovery.as_ref().unwrap().revision,
         3
@@ -361,7 +382,7 @@ async fn main() {
             endpoints: vec![args[4].clone()],
         };
         let server: Server = serde_json::from_str(&args[5]).unwrap();
-        let _owner = broker(&managers, &server, &[], &args[2], args[3].parse().unwrap()).await;
+        let _owner = broker(&managers, &server, &args[2], args[3].parse().unwrap()).await;
         std::future::pending::<()>().await;
         return;
     }

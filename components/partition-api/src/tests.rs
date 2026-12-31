@@ -306,6 +306,13 @@ fn pm_failover_changes_and_heartbeat_roundtrip() {
                         state: PsRangeState::Failed,
                         error: "WAL truncated".into(),
                     },
+                    PsRangeStatus {
+                        partition_id: 12,
+                        epoch: 1,
+                        operation: Some(op),
+                        state: PsRangeState::Blocked,
+                        error: "occupied generation".into(),
+                    },
                 ],
             },
         },

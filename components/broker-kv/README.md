@@ -35,9 +35,13 @@ Restart with unchanged settings. Prepare one enrollment intent per boot and reus
 retries, including after an uncertain RPC. After directory discovery, the enrollment budget
 is the PM-advertised heartbeat timeout plus 30 seconds. A live predecessor blocks replacement.
 A competing replacement ends this startup attempt; the client never retries against the winner
-as a new predecessor. A registered PS can have no ranges. For configured tables the supervisor
-claims first assignments before exclusive creation and reopens recovered generations only after
-fencing. See [endpoint replacement](../partition-manager/README.md#automatic-enrollment-and-restart).
+as a new predecessor. A registered PS can have no ranges. The same supervisor loads initial assignments and
+transfers asynchronously, at most two at a time. Hosted range lists and open modes are
+invalid TOML. A bound listener does not imply active grants; wait for the intended routes
+and serving status before starting workloads. A new range needs an exclusive claim and an
+empty generation prefix; a subsequent assignment must recover existing, fenced storage. See [endpoint replacement](../partition-manager/README.md#automatic-enrollment-and-restart).
+Only the original loader retries an uncertain Claim. On graceful shutdown it finishes
+a confirmed initial creation but closes the inactive writer without requesting Ready.
 If the Ready acknowledgement or grant read is lost, the dynamic loader keeps the writer
 inactive and retries until a fresh directory confirms the exact route and session, PM
 supersedes the assignment, or the broker drains. Never recreate missing storage to clear a writer claim.

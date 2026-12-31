@@ -4,6 +4,8 @@
 
 **Safety contract:** A lost heartbeat triggers recovery, not ownership. Withdraw the route, expire old reads, fence the WAL, conditionally claim SlateDB metadata, replay, then publish exactly one owner. If any step lacks proof, keep the range unavailable and report why. No operator confirmation is needed on the proven automatic path.
 
+**First assignment:** The same supervisor handles late placements and recovery. An unclaimed retarget can still create at epoch one with a higher token. A failed claimant is a possible writer even before `Ready`; its successor must fence, never create. See [interrupted provisioning](../../components/partition-manager/README.md#interrupted-provisioning).
+
 **Same-endpoint restart:** A new broker boot enrolls a fresh identity after the predecessor's heartbeat expires and the current leader has observed its full grace period. PM withdraws the predecessor's routes and retains its writer claims for ordinary failover. The replacement is not an owner until its own session claims, fences and publishes the recovered range. See [automatic enrollment](../../components/partition-manager/README.md#automatic-enrollment-and-restart).
 
 ## Automatic Failover Eligibility Criteria
@@ -14,7 +16,7 @@ Automatic PS failover runs **only when all criteria below hold simultaneously**.
 - **PM reconciler enabled:** `[failover] enabled = true` in [`conf/partition-manager.toml`](../../conf/partition-manager.toml) (enabled by default).
 - **Generation enrolled:** `PartitionSpec::managed_failover == true` (enabled by default on newly bootstrapped specs; legacy or opted-out ranges with `managed_failover = false` are never auto-failed-over until enrolled via `lsctl partition set-managed <pid> true`).
 - **Authoritative PM leadership & observation grace:** The reconciler executes only on the authoritative PM leader (MySQL live lease + candidate match, or OpenRaft `ReadIndex`). After any PM leadership change, unseen owners receive a full `heartbeat_timeout_ms` grace period before being declared dead.
-- **Session-exact liveness loss:** The serving owner (or claimed provisional loader) either missed session-scoped `PsHeartbeat`s past `heartbeat_timeout_ms`, restarted with a different `(incarnation, session)` (a fresh boot never masks loss of the prior session), or explicitly reported `PsRangeState::Failed` for its exact `(partition_id, epoch, operation)`.
+- **Session-exact liveness loss:** The serving owner (or claimed provisional loader) either missed session-scoped `PsHeartbeat`s past `heartbeat_timeout_ms`, restarted with a different `(incarnation, session)` (a fresh boot never masks loss of the prior session), or explicitly reported `PsRangeState::Failed` for its exact `(partition_id, epoch, operation)`. A matching `Blocked` report from a live claimant instead signals inconsistent storage; PM reports the reason without spending a recovery slot on repeated failovers.
 - **Serving-grant expiry wait & clock assumption:** After authoritative route withdrawal (`BeginFailover`), PM waits at least `grant_expiry_wait_ms` (default `6000 ms` = `5000 ms` PS serving `GRANT` + `1000 ms` drift margin) before issuing `GrantFencing`, restarting this wait on PM leadership change. Monotonic clock drift between PM and PS hosts must stay within `grant_expiry_wait_ms - 5000 ms`.
 - **Concurrency & backoff guardrails:** Active unfinished recoveries are below `max_concurrent_recoveries` (default `2`), and the partition is outside its per-partition `retry_backoff_ms` window.
 

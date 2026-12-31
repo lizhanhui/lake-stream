@@ -16,7 +16,7 @@ use common::types::{NodeState, StorageClass};
 use extent_node::ExtentNode;
 use partition_api::control::Server;
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, HostedRange, WalStorageClass};
+use partition_server::{HostConfig, WalStorageClass};
 use stream_manager::StreamManager;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
@@ -170,7 +170,6 @@ pub(super) struct PsBrokerConfig<'a> {
     pub(super) broker_id: i32,
     pub(super) srv: Server,
     pub(super) ps_listener: TcpListener,
-    pub(super) partitions: Vec<HostedRange>,
     pub(super) sm_addr: &'a str,
     pub(super) pm_addr: &'a str,
     pub(super) wal_class: WalStorageClass,
@@ -182,7 +181,6 @@ pub(super) async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContex
         broker_id,
         srv,
         ps_listener,
-        partitions,
         sm_addr,
         pm_addr,
         wal_class,
@@ -210,7 +208,6 @@ pub(super) async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContex
             host: Some(HostConfig {
                 server: srv,
                 listen,
-                partitions,
                 replication_factor: 2,
                 max_in_flight: 1,
                 keepalive_ms: 2_000,

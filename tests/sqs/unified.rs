@@ -1,8 +1,12 @@
+use std::fs;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
 
 use broker_core::cluster::BROKER_STATE_DEAD;
 use broker_core::config::BrokerConfig;
+use client::ClusterClient;
+use common::errors::StorageError;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
 use kafka_protocol::messages::produce_request::{PartitionProduceData, TopicProduceData};
 use kafka_protocol::messages::{
@@ -13,13 +17,13 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use sqlx::MySqlPool;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 
 use self::kafka_wire::{RawKafkaClient, encode_kafka_batch};
-use super::{BROKER, Cluster, Member, POLL, STARTUP};
+use super::{BROKER, Cluster, Member, POLL, RANGE, STARTUP};
 
 #[path = "../support/kafka_wire.rs"]
 mod kafka_wire;
@@ -28,23 +32,53 @@ impl Cluster {
     pub(super) async fn reject_weak_owner(&self, host: &str) {
         // A remote SQS listener must not be able to provision an RF2 queue
         // through an owner with no local SQS endpoint.
-        let config = self.broker_config(0, host, false);
-        let weak = config
-            .split_once("[sqs]")
-            .unwrap()
-            .0
-            .replace("replication_factor = 3", "replication_factor = 2");
-        let mut child = self.spawn(Path::new(BROKER), "weak-owner", &["--config"], weak);
-        assert!(
-            !timeout(Duration::from_secs(10), child.wait())
-                .await
-                .expect("weak queue owner started")
-                .unwrap()
-                .success()
-        );
+        let before = self.managers.directory().await.unwrap();
+        assert_eq!(before.pending.len(), 1);
+        let pending = &before.pending[&RANGE.0];
+        assert!(pending.session.is_none());
+        let mut config: toml::Table = toml::from_str(&self.broker_config(0, host, false)).unwrap();
+        config.remove("sqs");
+        // MQTT startup needs table coverage, intentionally absent until this probe ends.
+        config["mqtt_port"] = 0.into();
+        config["partition"]["host"]["replication_factor"] = 2.into();
+        let weak = toml::to_string(&config).unwrap();
+        let mut child = self
+            .command(Path::new(BROKER), "weak-owner", &["--config"], weak)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // An empty directory alone could just mean the supervisor hasn't run yet.
+        let failure = format!("partition load {} failed:", pending.operation);
+        let mut logs = BufReader::new(child.stderr.take().unwrap()).lines();
+        timeout(STARTUP, async {
+            while let Some(line) = logs.next_line().await.unwrap() {
+                if line.contains(&failure) && line.contains("JournalS3") {
+                    return;
+                }
+            }
+            panic!("weak owner exited without rejecting the SQS assignment");
+        })
+        .await
+        .expect("no SQS durability rejection from weak owner");
+        child.kill().await.unwrap();
+
         let directory = self.managers.directory().await.unwrap();
         assert!(directory.map.routes.is_empty());
-        assert!(directory.pending.values().all(|p| p.session.is_none()));
+        assert_eq!(directory.map.revision, before.map.revision);
+        assert_eq!(directory.pending, before.pending);
+        assert!(
+            fs::read_dir(self.root.path().join("range"))
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        let wal = format!("partition-{}-{}", RANGE.0, pending.assignment.generation);
+        let client = ClusterClient::new(self.ports.sm.map(|a| a.to_string()).to_vec());
+        let result = client.describe_stream_by_name(&wal).await;
+        assert!(
+            matches!(result, Err(StorageError::UnknownStream { .. })),
+            "expected no SQS WAL, got {result:?}"
+        );
     }
 
     pub(super) async fn reject_bad_peer(&self) {

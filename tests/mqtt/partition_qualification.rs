@@ -397,7 +397,7 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
     };
 
     UnifiedTestCluster::pm_exec(&cluster.pm, change).await;
-    cluster.wait_partition_epoch(moved_pid, 2).await;
+    cluster.wait_partition_epoch(&b2.ctx, moved_pid, 2).await;
 
     // Verify all ledger entries survive intact after load-driven reassignment!
     for (topic, expected) in &ledger {

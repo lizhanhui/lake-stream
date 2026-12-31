@@ -444,6 +444,105 @@ fn configured_placement_checks_profile_on_first_assignment_retarget_and_failover
 }
 
 #[test]
+fn blocked_storage_does_not_rotate_writers_or_starve_other_recoveries() {
+    let (mut catalog, [source, loader, spare], _) = serving_range(TableId(1));
+    let tracker = LivenessTracker::default();
+    let metrics = FailoverMetrics::default();
+    let cfg = FailoverConfig {
+        max_concurrent_recoveries: 1,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    tracker.sync_term(1, start);
+    let now = start + Duration::from_millis(cfg.heartbeat_timeout_ms + 1);
+    let mut report = hb(&loader, Uuid::new_v4(), "", 2, true);
+    tracker.record_heartbeat(1, hb(&spare, Uuid::new_v4(), "", 2, true), now);
+    let table = TableId(20);
+    let partition = PartitionId(20);
+    let spec = PartitionSpec {
+        range: RangePartition {
+            id: partition,
+            table,
+            lower: None,
+            upper: None,
+        },
+        binding: "s3://bucket/blocked".to_owned(),
+        generation: Uuid::new_v4(),
+        managed_failover: true,
+    };
+    let profile = TableProfile {
+        storage_class: 2,
+        replication_factor: 2,
+    };
+    let bootstrap = Change::BootstrapManaged {
+        table,
+        partitions: vec![spec],
+        profile,
+    };
+    apply_ok(&mut catalog, 1, bootstrap);
+    let assign = Change::Assign {
+        partition,
+        expected_epoch: 0,
+        server_id: source.id,
+        incarnation: source.incarnation,
+    };
+    let operation = apply_ok(&mut catalog, 1, assign);
+    let claim = Change::Claim {
+        partition,
+        operation,
+        session: Uuid::new_v4(),
+        incarnation: source.incarnation,
+    };
+    apply_ok(&mut catalog, 1, claim);
+    let begin = Change::BeginFailover {
+        partition,
+        expected_epoch: 1,
+        target: loader.id,
+        incarnation: loader.incarnation,
+    };
+    let operation = apply_ok(&mut catalog, 1, begin);
+    let grant = Change::GrantFencing {
+        partition,
+        operation,
+        source_epoch: 1,
+    };
+    apply_ok(&mut catalog, 1, grant);
+    let claim = Change::Claim {
+        partition,
+        operation,
+        session: report.session,
+        incarnation: loader.incarnation,
+    };
+    apply_ok(&mut catalog, 1, claim);
+    let blocked = PsRangeStatus {
+        partition_id: 20,
+        epoch: 2,
+        operation: Some(operation),
+        state: PsRangeState::Blocked,
+        error: "missing database manifest".into(),
+    };
+    report.ranges.push(blocked);
+    tracker.record_heartbeat(1, report.clone(), now);
+    let plan = |time| plan_reconcile_step(1, &catalog, &tracker, &metrics, &cfg, time);
+    assert!(matches!(
+        plan(now),
+        Some(Change::BeginFailover {
+            partition: PartitionId(10),
+            ..
+        })
+    ));
+    assert!(metrics.snapshot().blocked_partitions[&20].contains("missing database manifest"));
+    assert_eq!(metrics.snapshot().active_recoveries, 0);
+
+    // A delayed report for a prior operation must not block the new writer.
+    report.ranges[0].operation = Some(Uuid::new_v4());
+    tracker.record_heartbeat(1, report, now);
+    assert!(plan(now).is_none());
+    assert!(!metrics.snapshot().blocked_partitions.contains_key(&20));
+    assert_eq!(metrics.snapshot().active_recoveries, 1);
+}
+
+#[test]
 fn pending_transfer_reserves_one_slot_without_blocking_unrelated_first_placement() {
     let (mut catalog, [_, loading, idle], _) = serving_range(TableId(1));
     let transfer = Change::BeginFailover {

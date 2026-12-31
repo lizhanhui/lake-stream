@@ -108,6 +108,26 @@ WAL profile and have free capacity. Otherwise the range stays unassigned; inspec
 `Claim` an unsuccessful assignment can be retargeted. After `Claim` even the first loader
 requires writer fencing on failure.
 
+## Interrupted provisioning
+
+An embedded PS checks that the dedicated generation prefix is empty before conditionally
+creating `partition/provisioning.json`. It then creates the private WAL, records its stream
+ID in `partition/binding.json` and initializes SlateDB. An unclaimed retarget retains
+epoch one even when its writer token increases. Once claimed, no retry may create again.
+
+If a loader fails, inspect the pending operation, claimant session, blocked reason and
+PS log. A live claimant reports `Blocked` for inconsistent storage. PM matches the
+session, epoch and operation and reports the reason instead of cycling through spare
+hosts. That transfer does not occupy an active recovery slot. A lost claimant still
+requires fencing; ordinary retryable load failures can move to a spare as before.
+Keep the range offline and isolate the failed writer. Check the original marker,
+binding, manifest and WAL identity without modifying them. A complete managed generation
+can recover only through a higher-token fenced assignment. An incomplete or conflicting
+generation cannot be adopted. Never delete objects, reset a claim, edit a committed layout
+or fabricate a binding to make the range start. For abandoned **disposable development**
+state, leave the old catalog and prefix isolated and provision a separate fresh PM catalog
+with an unused storage base. PM allocates a new generation; this does not recover old data.
+
 ## Automatic enrollment and restart
 
 Configure an embedded host as in the [broker guide](../broker-kv/README.md#distributed-mode).
@@ -188,7 +208,7 @@ an expiring storage lock: the PM will never replace its claimant on a missed hea
 
 1. Read `View`. Record the current term, map revision, source epoch and target registration.
    Start the target with the same broker cluster, RF and access to the original object prefix
-   and WAL. A registered PS with `partitions = []` can accept incoming transfers.
+   and WAL. An eligible PS can accept transfers even if it currently owns no ranges.
 2. Submit `Execute` with a new request UUID, the current term and expected map revision. Use
    `BeginMove { partition, expected_epoch, target, incarnation }`, with the target ID and its
    registered incarnation. The UUID is the transfer operation ID. Do not submit a new move on

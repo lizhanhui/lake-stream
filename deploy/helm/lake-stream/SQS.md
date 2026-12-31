@@ -129,7 +129,7 @@ rpc_addr = "10.1.0.10:9800"
 Copy [the PM sample](../../../conf/partition-manager.toml) to pm-1.toml; keep
 `metadata_backend = "raft"`, change cluster to `lake-stream-cluster`, listen to
 `10.1.0.20:7900`, raft_addr to `10.1.0.20:7911` and raft_data_dir to
-`/data/pm-1`. Run each in its own container/process:
+`/data/pm-1`. Add the table layout from section 2 before starting PM. Run each in its own container/process:
 
 ~~~sh
 /app/stream-manager --config /config/sm-1.toml
@@ -169,76 +169,26 @@ do not reuse SQS partition IDs, generations or storage prefixes. Keep
 an MQTT listener. Embedded owners require JournalS3 with at least three replicas
 for every non-MQTT range, even when the owner does not serve SQS.
 
-For a **new, empty** PM only,
-submit Bootstrap, Register and Assign in order. The current lsctl has status,
-register and handoff commands but not Bootstrap or Assign. Use PM Execute, not
-Publish. For a one-range exercise, save this as a temporary local
-`examples/sqs_init.rs` under the workspace root and append **only** the
-`async fn bootstrap` function from
-[partition_probe.rs](../../../components/broker-core/examples/partition_probe.rs)
-(it wraps PM Execute with the current term, revision and a request UUID). Capture
-the command ID and expected revision before submission for reconciliation.
-Do not run the full broker probe.
+Declare this layout on every PM voter. Use a fresh shared durable base URL. Keep
+managed failover enabled and retain the same layout across restarts. The leader
+allocates the generation, commits the binding and places the range on a compatible
+embedded PS. No manual Bootstrap, Register or Assign is needed.
 
-~~~rust
-use std::env;
-
-use broker_kv::control::{self, Change, Command, PartitionSpec, Server};
-use broker_kv::{Managers, PartitionId, RangePartition, TableId};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use uuid::Uuid;
-
-#[tokio::main]
-async fn main() {
-    let pm = Managers {
-        cluster: "lake-stream-cluster".into(),
-        endpoints: vec!["10.1.0.20:7900".into()],
-    };
-    let map = pm.directory().await.unwrap().map;
-    assert!(map.tables.is_empty() && map.servers.is_empty());
-    let table = TableId(20);
-    let partition = PartitionId(1);
-    let spec = PartitionSpec {
-        range: RangePartition { id: partition, table, lower: None, upper: None },
-        generation: Uuid::parse_str(&env::var("GENERATION").unwrap()).unwrap(),
-        binding: env::var("PS_PREFIX").unwrap(),
-        managed_failover: true,
-    };
-    let server = Server {
-        id: 1,
-        incarnation: Uuid::parse_str(&env::var("INCARNATION").unwrap()).unwrap(),
-        endpoint: "10.1.0.41:7921".into(),
-    };
-    let init = Change::Bootstrap { table, partitions: vec![spec] };
-    let assign = Change::Assign {
-        partition,
-        expected_epoch: 0,
-        server_id: server.id,
-        incarnation: server.incarnation,
-    };
-    bootstrap(&pm, init).await;
-    bootstrap(&pm, Change::Register(server)).await;
-    bootstrap(&pm, assign).await;
-}
+~~~toml
+[[tables]]
+id = 20
+base_url = "s3://replace-with-dedicated-partition-bucket/sqs"
+storage_class = "journal_s3"
+replication_factor = 3
+[[tables.ranges]]
+id = 2
 ~~~
 
-Export fresh nonzero UUIDs for GENERATION and INCARNATION, and set PS_PREFIX
-to a fresh durable object-store prefix URL, not the binding JSON file. Record
-these values before running `cargo run --locked --example sqs_init` once.
-For multiple ranges submit one ordered, gapless, nonoverlapping half-open cover
-including both outer infinities. Use distinct IDs, generations and prefixes per
-range. Register each stable broker partition endpoint and assign each range at epoch zero. On ambiguous
-outcomes stop, inspect PM View/receipts and reconcile with the original request ID,
-revision and change, refreshing only the term. Never rerun initialization blindly.
-
 Set the same protected LAKE_PS_RPC_KEY on owners and routing brokers. For each
-owner, start from [the normal broker config](../../../conf/lake-broker.toml).
-Save a separate broker-1.toml, substituting the registered server ID, INCARNATION
-UUID, advertised host and stable endpoint. Inject MYSQL_PASSWORD from a Secret.
-Never share a static host configuration between replicas, including during a
-rolling upgrade. The example serves Kafka and embeds partition hosting; enabling
-SQS or MQTT on owners is independent of serving partition RPC.
+host, start from [the normal broker config](../../../conf/lake-broker.toml).
+Use a unique advertised address reachable by peers, not a shared service address.
+Inject MYSQL_PASSWORD from a Secret. The broker enrolls the bound endpoint with PM;
+serving SQS or MQTT is independent of serving partition RPC.
 
 ~~~toml
 cluster_id = "lake-stream-cluster"
@@ -257,9 +207,7 @@ managers = { cluster = "lake-stream-cluster", endpoints = ["10.1.0.20:7900"] }
 rpc_key_env = "LAKE_PS_RPC_KEY"
 timeout_ms = 5000
 [partition.host]
-server = { id = 1, incarnation = "REPLACE_WITH_INCARNATION", endpoint = "10.1.0.41:7921" }
 listen = "0.0.0.0:7921"
-partitions = [{ id = 1, mode = "create" }]
 storage_class = "journal_s3"
 replication_factor = 3
 max_in_flight = 1
@@ -272,10 +220,10 @@ concurrency = 8
 /app/lsctl --pm-addr 10.1.0.20:7900 partition status
 ~~~
 
-Wait for Claim and Ready and check **every** range is published. Create is only
-for unclaimed new assignments. Provide a separately registered standby with
-`partitions = []` for controlled moves. A restart cannot assume the prior session.
-Use `lsctl ... partition move 1 --target 2 --wait` for planned maintenance;
+Wait for Claim and Ready and check **every** range is published and serving.
+An idle, compatible embedded host can accept moves with no range settings. Restart
+with unchanged TOML; PM assigns a new identity and requires fenced recovery.
+Use `lsctl ... partition move 2 --target <eligible-ps-id> --wait` for planned maintenance;
 for failures use managed BeginFailover/GrantFencing with WAL **and** manifest
 evidence, or verified external isolation per the
 [handoff procedure](../../../components/partition-manager/README.md#controlled-handoff).

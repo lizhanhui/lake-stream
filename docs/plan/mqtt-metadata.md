@@ -359,7 +359,7 @@ Convenience cross-shard wrappers (`list_expired_sessions`, `list_will_work`, `li
 ### 7.3 Deployment & Sizing Requirements
 
 - **KV coverage:** Every serving MQTT broker must see uninterrupted range coverage across **`NS 1..=6`** (`covers_mqtt_objects`) on `mqtt_retained_table_id` (default `1`), even when `mqtt_retain_available = false`. Use `[partition]` in clusters and `[local_kv]` only for an isolated single broker.
-- **Range provisioning:** Provision `partition.host.partitions` matching `build_mqtt_bootstrap_ranges(num_hosts, ...)` (8 ranges on 3 hosts, 12 ranges on 5 hosts — 1 `NS_SESSION` + 1 `NS_INDEX` range per PS host).
+- **Range provisioning:** Declare ranges in PM `[[tables.ranges]]` matching `build_mqtt_bootstrap_ranges(num_hosts, ...)` (8 ranges on 3 hosts, 12 ranges on 5 hosts — 1 `NS_SESSION` + 1 `NS_INDEX` range per PS host).
 - **Object store bindings:** `partition-server`'s `parse_and_resolve_store` forwards scheme-scoped environment variables (`AWS_*` for `s3://`, `GOOGLE_*`/`SERVICE_ACCOUNT` for `gs://`, `AZURE_*`/`MSI_ENDPOINT` for `az://`) via `object_store::parse_url_opts`; never embed credentials in binding URLs.
 - **Concurrency sizing:** Set `HostConfig::concurrency >= 512` (`2048` recommended for 100k+ scale bursts; hard cap `4096`) on Partition Servers hosting `NS_SESSION` / `NS_INDEX` so bursty Will/session workloads coalesce inside `PartitionStore`'s group-commit queue (`GROUP_COMMIT_QUEUE_CAP = 1024`).
 - **ExtentNode `JournalS3` batch limit:** `JournalS3`'s local disk journal caps single-record batch payloads at `1,052,640` bytes (~1 MiB); outbound inflight payloads between `512 KiB` and `1 MiB` exercise chunked `NS_SESSION` `K` rows while remaining compatible with `JournalS3`.

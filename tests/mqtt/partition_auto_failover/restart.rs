@@ -1,12 +1,16 @@
+use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_kv::{Key, Mutation};
 use common::config::{PartitionRangeConfig, PartitionTableConfig, PartitionWalClass};
-use partition_api::TableId;
-use partition_api::control::{Change, Exclusion, PmReply, PmRequest, Server, TransferKind};
+use partition_api::control::{
+    Change, Exclusion, PartitionSpec, PmReply, PmRequest, Server, TransferKind,
+};
 use partition_api::fb_codec::pm::{decode_control_reply, decode_control_request};
+use partition_api::{PartitionId, RangePartition, TableId};
 use partition_manager::{Catalog, PartitionManager};
 use partition_server::WalStorageClass;
 use serial_test::serial;
@@ -21,21 +25,49 @@ use super::fixtures::{
     PsBrokerConfig, failover_config, start_en_pair, start_failover_pm, start_isolated_raft_sm,
     start_ps_broker,
 };
+use super::{bind_ps_server, pm_exec};
 use crate::helpers::ensure_test_ps_rpc_key;
 
-// Let Ready commit, then lose the grant readback while heartbeats still succeed.
-async fn lose_grant_read(listener: TcpListener, target: String, lost: oneshot::Sender<()>) {
-    let mut lost = Some(lost);
+fn layout(root: &Path) -> PartitionTableConfig {
+    PartitionTableConfig {
+        id: 1,
+        base_url: Url::from_directory_path(root.join("kv"))
+            .unwrap()
+            .to_string(),
+        storage_class: PartitionWalClass::JournalS3,
+        replication_factor: 2,
+        ranges: vec![PartitionRangeConfig {
+            id: 1,
+            lower: None,
+            upper: None,
+        }],
+    }
+}
+
+enum Fault {
+    LoseReplies(oneshot::Sender<()>),
+    PauseClaim(oneshot::Sender<()>, oneshot::Receiver<()>),
+}
+
+async fn pm_proxy(listener: TcpListener, target: String, fault: Fault) {
+    let mut fault = Some(fault);
     let mut ready = false;
+    let mut lost_claim = false;
+    let mut drop_claim_read = false;
     while let Ok((mut incoming, _)) = listener.accept().await {
         let size = incoming.read_u32().await.unwrap();
         let mut data = vec![0; size as usize];
         incoming.read_exact(&mut data).await.unwrap();
         let request = decode_control_request(&data).unwrap().request;
+        if drop_claim_read && matches!(request, PmRequest::Directory { .. }) {
+            drop_claim_read = false;
+            continue;
+        }
         if ready
             && matches!(request, PmRequest::Directory { .. })
-            && let Some(tx) = lost.take()
+            && let Some(Fault::LoseReplies(tx)) = fault.take()
         {
+            assert!(lost_claim && !drop_claim_read);
             tx.send(()).unwrap();
             continue;
         }
@@ -46,13 +78,29 @@ async fn lose_grant_read(listener: TcpListener, target: String, lost: oneshot::S
         data.resize(size as usize, 0);
         upstream.read_exact(&mut data).await.unwrap();
         if let PmRequest::Publish { command, .. } = request
-            && matches!(command.change, Change::Ready { .. })
             && matches!(
                 decode_control_reply(&data).unwrap(),
                 PmReply::Outcome(Ok(_))
             )
         {
-            ready = true;
+            match command.change {
+                Change::Ready { .. } => ready = true,
+                // Commit Claim, then lose both its reply and the next readback.
+                Change::Claim { .. }
+                    if matches!(fault, Some(Fault::LoseReplies(_))) && !lost_claim =>
+                {
+                    lost_claim = true;
+                    drop_claim_read = true;
+                    continue;
+                }
+                Change::Claim { .. } if matches!(fault, Some(Fault::PauseClaim(..))) => {
+                    if let Some(Fault::PauseClaim(claimed, resume)) = fault.take() {
+                        claimed.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                }
+                _ => {}
+            }
         }
         incoming.write_u32(size).await.unwrap();
         incoming.write_all(&data).await.unwrap();
@@ -70,7 +118,6 @@ async fn start_owner(
         broker_id: 1,
         srv: Server::default(),
         ps_listener,
-        partitions: vec![],
         sm_addr,
         pm_addr,
         wal_class: WalStorageClass::JournalS3,
@@ -104,19 +151,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     let tmp = tempfile::tempdir().unwrap();
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "restart", true).await;
-    let table = PartitionTableConfig {
-        id: 1,
-        base_url: Url::from_directory_path(tmp.path().join("kv"))
-            .unwrap()
-            .to_string(),
-        storage_class: PartitionWalClass::JournalS3,
-        replication_factor: 2,
-        ranges: vec![PartitionRangeConfig {
-            id: 1,
-            lower: None,
-            upper: None,
-        }],
-    };
+    let table = layout(tmp.path());
     let failover = failover_config();
     let grant_wait = Duration::from_millis(failover.grant_expiry_wait_ms);
     let (pm, pm_addr, pm_task) = start_failover_pm(tmp.path(), failover, vec![table]).await;
@@ -126,7 +161,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap().to_string();
     let (lost, read_lost) = oneshot::channel();
-    let proxy_task = tokio::spawn(lose_grant_read(proxy, pm_addr.clone(), lost));
+    let proxy_task = tokio::spawn(pm_proxy(proxy, pm_addr.clone(), Fault::LoseReplies(lost)));
     let (first, before) = start_owner(listener, &sm_addr, &proxy_addr, &pm).await;
     timeout(Duration::from_secs(1), read_lost)
         .await
@@ -207,6 +242,246 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
 
     second.stop().await;
     pm_task.abort();
+    pm.stop().await.unwrap();
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
+    ensure_test_ps_rpc_key();
+    let tmp = tempfile::tempdir().unwrap();
+    let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
+    let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "late", true).await;
+    let (pm, pm_addr, task) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
+    let (first, _unused) = bind_ps_server(1).await;
+    pm_exec(&pm, Change::Register(first.clone())).await;
+    let cfg = PsBrokerConfig {
+        broker_id: 1,
+        srv: Server::default(),
+        ps_listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        sm_addr: &sm_addr,
+        pm_addr: &pm_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-b",
+    };
+    let ctx = start_ps_broker(cfg).await;
+    assert!(ctx.hosted_status().is_empty());
+    let target = ctx.partition_identity().unwrap();
+    let partition = PartitionId(1);
+    let table = TableId(1);
+    let range = RangePartition {
+        id: partition,
+        table,
+        lower: None,
+        upper: None,
+    };
+    let spec = PartitionSpec {
+        range,
+        generation: Uuid::new_v4(),
+        binding: Url::from_directory_path(tmp.path().join("late"))
+            .unwrap()
+            .to_string(),
+        managed_failover: true,
+    };
+    let bootstrap = Change::Bootstrap {
+        table,
+        partitions: vec![spec],
+    };
+    pm_exec(&pm, bootstrap).await;
+    let assign = Change::Assign {
+        partition,
+        expected_epoch: 0,
+        server_id: first.id,
+        incarnation: first.incarnation,
+    };
+    pm_exec(&pm, assign).await;
+    let operation = pm.view().await.unwrap().catalog.pending[&1].operation;
+    let retarget = Change::RetargetPending {
+        partition,
+        operation,
+        expected_target: first.id,
+        new_target: target.id,
+        new_incarnation: target.incarnation,
+    };
+    pm_exec(&pm, retarget).await;
+    timeout(Duration::from_secs(10), async {
+        while ctx.hosted_status() != [(1, 1)] {
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("late epoch-one assignment did not activate");
+    let catalog = pm.view().await.unwrap().catalog;
+    assert_eq!(catalog.writer_tokens[&1], 2);
+    assert_eq!(catalog.map.routes[&1].epoch, 1);
+    assert_eq!(catalog.map.routes[&1].server_id, target.id);
+    let key = Key::new(table, 1, "late", "row");
+    ctx.kv
+        .as_ref()
+        .unwrap()
+        .put(Uuid::new_v4(), key, "value".into())
+        .await
+        .unwrap();
+    ctx.stop().await;
+    task.abort();
+    pm.stop().await.unwrap();
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
+    ensure_test_ps_rpc_key();
+    let tmp = tempfile::tempdir().unwrap();
+    let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
+    let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "blocked", true).await;
+    let table = layout(tmp.path());
+    let (pm, pm_addr, task) = start_failover_pm(tmp.path(), failover_config(), vec![table]).await;
+    let spec = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(specs) = pm.view().await.unwrap().catalog.map.tables.get(&1) {
+                break specs[0].clone();
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let root = Url::parse(&spec.binding)
+        .unwrap()
+        .to_file_path()
+        .unwrap()
+        .join("partition");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("binding.json"), b"orphan").unwrap();
+    let mut addr = "127.0.0.1:0".to_owned();
+    for (epoch, reason) in [
+        (1, "generation prefix occupied"),
+        (2, "missing database manifest"),
+    ] {
+        let ps_listener = TcpListener::bind(&addr).await.unwrap();
+        addr = ps_listener.local_addr().unwrap().to_string();
+        let cfg = PsBrokerConfig {
+            broker_id: 1,
+            srv: Server::default(),
+            ps_listener,
+            sm_addr: &sm_addr,
+            pm_addr: &pm_addr,
+            wal_class: WalStorageClass::JournalS3,
+            domain: "az-a",
+        };
+        let ctx = start_ps_broker(cfg).await;
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let c = pm.view().await.unwrap().catalog;
+                assert!(c.map.routes.is_empty());
+                if let Some(p) = c.pending.get(&1)
+                    && p.session.is_some()
+                    && p.assignment.epoch == epoch
+                    && pm
+                        .failover_metrics()
+                        .blocked_partitions
+                        .get(&1)
+                        .is_some_and(|r| r.contains("provisioning blocked") && r.contains(reason))
+                {
+                    assert_eq!(p.writer_token, epoch);
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing blocked reason: {:?}", pm.failover_metrics()));
+        assert!(ctx.hosted_status().is_empty());
+        assert_eq!(fs::read(root.join("binding.json")).unwrap(), b"orphan");
+        assert!(
+            !root.join("provisioning.json").exists(),
+            "attempted to provision an occupied generation"
+        );
+        ctx.stop().await;
+    }
+    task.abort();
+    pm.stop().await.unwrap();
+    en1.stop().await;
+    en2.stop().await;
+    sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
+    ensure_test_ps_rpc_key();
+    let tmp = tempfile::tempdir().unwrap();
+    let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
+    let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "drain", true).await;
+    let (pm, pm_addr, task) =
+        start_failover_pm(tmp.path(), failover_config(), vec![layout(tmp.path())]).await;
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap().to_string();
+    let (claimed, rx) = oneshot::channel();
+    let (resume, gate) = oneshot::channel();
+    let proxy_task = tokio::spawn(pm_proxy(
+        proxy,
+        pm_addr.clone(),
+        Fault::PauseClaim(claimed, gate),
+    ));
+    let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = ps_listener.local_addr().unwrap();
+    let cfg = PsBrokerConfig {
+        broker_id: 1,
+        srv: Server::default(),
+        ps_listener,
+        sm_addr: &sm_addr,
+        pm_addr: &proxy_addr,
+        wal_class: WalStorageClass::JournalS3,
+        domain: "az-a",
+    };
+    let ctx = start_ps_broker(cfg).await;
+    timeout(Duration::from_secs(10), rx).await.unwrap().unwrap();
+    let stopping = tokio::spawn(async move { ctx.stop().await });
+    // The listener closes after the drain flag is set but before load jobs are joined.
+    let listener = timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(listener) = TcpListener::bind(addr).await {
+                break listener;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    resume.send(()).unwrap();
+    stopping.await.unwrap();
+    proxy_task.abort();
+    let c = pm.view().await.unwrap().catalog;
+    assert!(c.map.routes.is_empty());
+    assert!(c.pending[&1].session.is_some());
+    let root = Url::parse(&c.map.tables[&1][0].binding)
+        .unwrap()
+        .to_file_path()
+        .unwrap()
+        .join("partition");
+    assert!(
+        root.join("binding.json").exists(),
+        "shutdown abandoned the initial claim"
+    );
+    let (owner, recovered) = start_owner(listener, &sm_addr, &pm_addr, &pm).await;
+    assert_eq!(recovered.map.routes[&1].epoch, 2);
+    assert_eq!(
+        recovered.transfers[&1]
+            .wal_fence
+            .as_ref()
+            .unwrap()
+            .writer_token,
+        2
+    );
+    owner.stop().await;
+    task.abort();
     pm.stop().await.unwrap();
     en1.stop().await;
     en2.stop().await;

@@ -43,7 +43,7 @@ use partition_api::{
     control::{Change, Command as PmCommand, PartitionSpec, Server},
 };
 use partition_manager::PartitionManager;
-use partition_server::{HostConfig, HostedRange, OpenMode};
+use partition_server::HostConfig;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::retained::NS_NORMAL;
@@ -320,14 +320,6 @@ impl InteropCluster {
                 mqtt_port: mqtt_listener.local_addr().unwrap().port(),
                 mesh_port: 0,
             };
-            let hosted_ids: Vec<HostedRange> = assignments
-                .iter()
-                .filter(|&&(_, b_idx)| b_idx == idx)
-                .map(|&(pid, _)| HostedRange {
-                    id: pid,
-                    mode: OpenMode::Create,
-                })
-                .collect();
             let srv = ps_srv.clone();
             let mut cfg = BrokerConfig {
                 broker_id: (idx + 1) as i32,
@@ -354,7 +346,6 @@ impl InteropCluster {
                     host: Some(HostConfig {
                         listen: srv.endpoint.clone(),
                         server: srv,
-                        partitions: hosted_ids,
                         replication_factor: 2,
                         max_in_flight: 1,
                         keepalive_ms: 5_000,
@@ -379,6 +370,7 @@ impl InteropCluster {
             )
             .await
             .expect("start BrokerContext");
+            support::wait_for_initial_grants(&ctx, idx, &assignments).await;
             let kafka = KafkaServer::start_with_context(kafka_listener, ctx.clone())
                 .expect("start KafkaServer");
             let mqtt = MqttServer::start_with_context(mqtt_listener, ctx.clone())

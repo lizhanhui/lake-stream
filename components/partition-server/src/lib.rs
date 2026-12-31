@@ -1,8 +1,6 @@
-//! Controlled partition handoff. No automatic takeover.
+//! Range hosting, serving grants and fenced storage recovery.
 mod host;
-pub use host::{
-    GRANT, HostConfig, HostedRange, Loaded, PartitionServer, Retiring, ServerMetricsSnapshot,
-};
+pub use host::{GRANT, HostConfig, Loaded, PartitionServer, Retiring, ServerMetricsSnapshot};
 mod codec;
 mod storage;
 mod store;
