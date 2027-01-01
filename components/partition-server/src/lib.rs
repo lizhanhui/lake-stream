@@ -2,6 +2,7 @@
 mod host;
 pub use host::{GRANT, HostConfig, Loaded, PartitionServer, Retiring, ServerMetricsSnapshot};
 mod codec;
+mod dead_gaps;
 mod storage;
 mod store;
 #[cfg(test)]

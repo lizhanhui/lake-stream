@@ -1,5 +1,6 @@
 use broker_core::errors::BrokerError;
 use broker_kv::{Condition, Error as KvError, Mutation, PageLimit, Query, Scan};
+use bytes::Bytes;
 use uuid::Uuid;
 
 use super::keys::{gen_row_range, purge_marker_key, session_partition, will_decision_key};
@@ -28,6 +29,7 @@ impl SessionStore {
         }
 
         let (start, end) = gen_row_range(generation);
+        let mut cur_start = start.clone();
         let kv = self.client()?;
         let partition = session_partition(client_id);
         let mut deleted_total = 0u64;
@@ -38,7 +40,7 @@ impl SessionStore {
                 table: self.table,
                 scan: Scan::RowRange {
                     partition: partition.clone(),
-                    start: start.clone(),
+                    start: cur_start.clone(),
                     end: end.clone(),
                 },
             };
@@ -64,8 +66,20 @@ impl SessionStore {
                 Err(e) => return Err(e.into()),
             };
             if page.rows.is_empty() {
+                if cur_start > start {
+                    // Dead generations receive no new writes, but re-check once from `start`
+                    // if a concurrent conflict skipped earlier rows before finishing.
+                    cur_start = start.clone();
+                    continue;
+                }
                 break;
             }
+            let next_start = page.rows.last().map(|(k, _)| {
+                let mut next = Vec::with_capacity(k.row.len() + 1);
+                next.extend_from_slice(&k.row);
+                next.push(0);
+                Bytes::from(next)
+            });
             let ops: Vec<Mutation> = page
                 .rows
                 .into_iter()
@@ -73,9 +87,18 @@ impl SessionStore {
                 .collect();
             let count = ops.len() as u64;
             match self.write_with_idempotent_retry(Uuid::new_v4(), &ops).await {
-                Ok(_) => deleted_total += count,
+                Ok(_) => {
+                    deleted_total += count;
+                    if let Some(next) = next_start
+                        && next < end
+                    {
+                        cur_start = next;
+                    } else {
+                        break;
+                    }
+                }
                 Err(KvError::Conflict { .. }) => {
-                    // Concurrent purger already deleted some keys; re-scan from `start`.
+                    // Concurrent purger already deleted some keys; re-scan from `cur_start`.
                     continue;
                 }
                 Err(e) => return Err(e.into()),
