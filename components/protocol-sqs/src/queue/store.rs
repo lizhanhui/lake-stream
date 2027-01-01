@@ -172,4 +172,23 @@ impl Store {
         };
         self.scan(range, items).await
     }
+
+    pub(super) async fn rows_from(
+        &self,
+        group: &Group,
+        prefix: &[u8],
+        start_inclusive: Option<&[u8]>,
+        items: usize,
+    ) -> Result<Vec<(Key, Record)>> {
+        let start = match start_inclusive {
+            Some(row) => Bytes::copy_from_slice(row),
+            None => Bytes::copy_from_slice(prefix),
+        };
+        let range = Scan::RowRange {
+            partition: group.partition.clone(),
+            start,
+            end: keys::successor(prefix),
+        };
+        self.scan(range, items).await
+    }
 }

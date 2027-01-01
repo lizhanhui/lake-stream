@@ -320,6 +320,8 @@ impl Store {
         let size = size as u64;
         // Decline a full queue before appending, then enforce again in the
         // publication CAS. Storage shares follow the directory quota slots.
+        let coord = self.coordinator(q.id);
+        let epoch_before = coord.commit_epoch.load(Ordering::Acquire);
         let header = self.required::<Header>(q.group.key(row(g, b'H'))).await?;
         if size > self.max_live_bytes.saturating_sub(header.value.live_bytes) {
             return Err(Error::OverLimit);
@@ -351,11 +353,17 @@ impl Store {
                 size,
                 delay,
             };
-            self.commit_standard_sends(q, g, started, vec![item], Some(initial), Some(header))
-                .await?;
+            self.commit_standard_sends(
+                q,
+                g,
+                started,
+                vec![item],
+                Some(initial),
+                Some((epoch_before, header)),
+            )
+            .await?;
             return Ok(response);
         }
-        let coord = self.coordinator(q.id);
         let _lock = coord.commit_lock.lock().await;
         let seed_guard = StdMutex::new(Some(initial));
         retry(|| async {
@@ -428,10 +436,44 @@ impl Store {
             d.ops
                 .push(put(q.group.key(index(g, b'T', sent, id)), &id, None)?);
             d.finish(self).await?;
+            coord.note_commit();
             self.stats.published.fetch_add(1, Ordering::Relaxed);
             Ok(out)
         })
         .await
+    }
+
+    async fn scan_ready_tenant(
+        &self,
+        q: &Queue,
+        g: u64,
+        tenant: &str,
+        max: usize,
+    ) -> Result<Vec<(Key, broker_kv::Record)>> {
+        let coord = self.coordinator(q.id);
+        let prefix = by_tenant(g, b'R', tenant);
+        let floor = coord.floors.lock().unwrap().get_ready(g, tenant);
+        let mut rows = if floor > 0 {
+            let start = [prefix.as_slice(), &floor.to_be_bytes()].concat();
+            self.rows_from(&q.group, &prefix, Some(&start), max).await?
+        } else {
+            self.rows(&q.group, &prefix, None, max).await?
+        };
+        if rows.is_empty() && floor > 0 {
+            coord.floors.lock().unwrap().reset_ready(g, tenant);
+            rows = self.rows(&q.group, &prefix, None, max).await?;
+        }
+        if let Some((first_key, _)) = rows.first()
+            && let Some(bytes) = first_key.row.get(prefix.len()..prefix.len() + 8)
+            && let Ok(arr) = <[u8; 8]>::try_from(bytes)
+        {
+            coord
+                .floors
+                .lock()
+                .unwrap()
+                .advance_ready(g, tenant, u64::from_be_bytes(arr));
+        }
+        Ok(rows)
     }
 
     async fn candidates(
@@ -443,7 +485,7 @@ impl Store {
     ) -> Result<Vec<(Key, u64, Uuid)>> {
         let turns = match prefetched_turns {
             Some(rows) => rows,
-            None => self.rows(&q.group, &row(g, b'P'), None, max).await?,
+            None => self.scan_with_floor(q, g, b'P', max, true).await?,
         };
         if turns.is_empty() {
             return Ok(Vec::new());
@@ -452,10 +494,11 @@ impl Store {
             .iter()
             .map(|(_, v)| Version::<String>::decode(v).map(|t| t.value))
             .collect::<Result<Vec<_>>>()?;
-        let ready_lists = try_join_all(tenants.iter().map(|tenant| {
-            let prefix = by_tenant(g, b'R', tenant);
-            async move { self.rows(&q.group, &prefix, None, max).await }
-        }))
+        let ready_lists = try_join_all(
+            tenants
+                .iter()
+                .map(|tenant| self.scan_ready_tenant(q, g, tenant, max)),
+        )
         .await?;
         let mut buckets = Vec::with_capacity(ready_lists.len());
         for ready in ready_lists {
@@ -588,15 +631,49 @@ impl Store {
             } else {
                 self.erase(&mut d, m, v.rev).await?
             }
-            d.finish(self).await
+            d.finish(self).await?;
+            coord.note_commit();
+            if visibility.is_some() {
+                coord
+                    .floors
+                    .lock()
+                    .unwrap()
+                    .reset_tag(guard.value.generation, b'V');
+            }
+            Ok(())
         })
         .await
     }
 
+    async fn scan_with_floor(
+        &self,
+        q: &Queue,
+        g: u64,
+        tag: u8,
+        items: usize,
+        expect_non_empty: bool,
+    ) -> Result<Vec<(Key, broker_kv::Record)>> {
+        let coord = self.coordinator(q.id);
+        let prefix = row(g, tag);
+        let floor = coord.floors.lock().unwrap().get_tag(g, tag);
+        let mut rows = if floor > 0 {
+            let start = [prefix.as_slice(), &floor.to_be_bytes()].concat();
+            self.rows_from(&q.group, &prefix, Some(&start), items)
+                .await?
+        } else {
+            self.rows(&q.group, &prefix, None, items).await?
+        };
+        if rows.is_empty() && floor > 0 && expect_non_empty {
+            coord.floors.lock().unwrap().reset_tag(g, tag);
+            rows = self.rows(&q.group, &prefix, None, items).await?;
+        }
+        Ok(rows)
+    }
+
     /// Check `T`, `D`, and `V` timer heads concurrently (up to `max_timers` rows per scan),
-    /// skipping empty indices based on `h`. When `prefetch_turns` is `Some(max)`, also overlaps
-    /// the Standard `P` scan into the same network round-trip so the common non-due claim path
-    /// pays zero extra RTTs.
+    /// skipping empty indices based on `h` and seeking past deleted SlateDB tombstones via
+    /// monotonic per-queue scan floors. When `prefetch_turns` is `Some(max)`, also overlaps
+    /// the Standard `P` scan into the same network round-trip.
     pub(super) async fn check_timers_and_prefetch_turns(
         &self,
         q: &Queue,
@@ -616,33 +693,74 @@ impl Store {
         let need_v = h.leased > 0;
         let t_fut = async {
             if need_t {
-                self.rows(&q.group, &row(g, b'T'), None, scan_n).await
+                self.scan_with_floor(q, g, b'T', scan_n, true).await
             } else {
                 Ok(Vec::new())
             }
         };
         let d_fut = async {
             if need_d {
-                self.rows(&q.group, &row(g, b'D'), None, scan_n).await
+                self.scan_with_floor(q, g, b'D', scan_n, true).await
             } else {
                 Ok(Vec::new())
             }
         };
         let v_fut = async {
             if need_v {
-                self.rows(&q.group, &row(g, b'V'), None, scan_n).await
+                self.scan_with_floor(q, g, b'V', scan_n, true).await
             } else {
                 Ok(Vec::new())
             }
         };
         let p_fut = async {
             if let Some(max) = prefetch_turns {
-                Ok(Some(self.rows(&q.group, &row(g, b'P'), None, max).await?))
+                Ok(Some(
+                    self.scan_with_floor(q, g, b'P', max, h.ready > 0).await?,
+                ))
             } else {
                 Ok(None)
             }
         };
         let (t_rows, d_rows, v_rows, turns) = tokio::try_join!(t_fut, d_fut, v_fut, p_fut)?;
+
+        // Update monotonic tombstone-skipping scan floors safely bounded by clock sync margin.
+        let coord = self.coordinator(q.id);
+        {
+            let mut floors = coord.floors.lock().unwrap();
+            let safe_now = now.saturating_sub(1_000);
+            for (tag, needed, rows) in [
+                (b'T', need_t, &t_rows),
+                (b'D', need_d, &d_rows),
+                (b'V', need_v, &v_rows),
+            ] {
+                if !needed {
+                    floors.advance_tag(g, tag, safe_now);
+                    continue;
+                }
+                let p_len = row(g, tag).len();
+                if let Some((first_key, _)) = rows.first()
+                    && let Some(bytes) = first_key.row.get(p_len..p_len + 8)
+                    && let Ok(arr) = <[u8; 8]>::try_from(bytes)
+                {
+                    let first_ts = u64::from_be_bytes(arr);
+                    floors.advance_tag(g, tag, first_ts.min(safe_now));
+                } else {
+                    floors.advance_tag(g, tag, safe_now);
+                }
+            }
+            if let Some(p_rows) = &turns
+                && let Some((first_key, _)) = p_rows.first()
+            {
+                let p_len = row(g, b'P').len();
+                if let Some(bytes) = first_key.row.get(p_len..p_len + 8)
+                    && let Ok(arr) = <[u8; 8]>::try_from(bytes)
+                {
+                    let first_turn = u64::from_be_bytes(arr);
+                    floors.advance_tag(g, b'P', first_turn.saturating_sub(65));
+                }
+            }
+        }
+
         for (tag, rows) in [(b'T', t_rows), (b'D', d_rows), (b'V', v_rows)] {
             if rows.is_empty() {
                 continue;
@@ -738,6 +856,7 @@ impl Store {
         }
         if applied > 0 {
             d.finish(self).await?;
+            self.coordinator(q.id).note_commit();
             self.stats
                 .timers
                 .fetch_add(applied as u64, Ordering::Relaxed);

@@ -1,5 +1,8 @@
-use std::collections::HashSet;
-use std::sync::{Mutex as StdMutex, atomic::Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Mutex as StdMutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -14,6 +17,94 @@ use crate::{Error, Result, attributes};
 
 const MAX_COALESCED_SEND_MSGS: usize = 64;
 const MAX_COALESCED_DELETE_MSGS: usize = 48;
+const MAX_TRACKED_TENANT_FLOORS: usize = 256;
+
+/// Monotonic lower-bound scan cursors for a queue generation so `SCAN T/D/V/P/R`
+/// seek directly past deleted SlateDB memtable tombstones in O(1) time.
+#[derive(Default)]
+pub(super) struct ScanFloors {
+    generation: u64,
+    pub(super) t_ts: u64,
+    pub(super) d_ts: u64,
+    pub(super) v_ts: u64,
+    pub(super) p_turn: u64,
+    pub(super) r_orders: HashMap<String, u64>,
+}
+
+impl ScanFloors {
+    fn ensure_gen(&mut self, generation: u64) {
+        if self.generation != generation {
+            *self = Self {
+                generation,
+                ..Self::default()
+            };
+        }
+    }
+
+    pub(super) fn get_tag(&self, generation: u64, tag: u8) -> u64 {
+        if self.generation != generation {
+            return 0;
+        }
+        match tag {
+            b'T' => self.t_ts,
+            b'D' => self.d_ts,
+            b'V' => self.v_ts,
+            b'P' => self.p_turn,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn advance_tag(&mut self, generation: u64, tag: u8, floor: u64) {
+        self.ensure_gen(generation);
+        let slot = match tag {
+            b'T' => &mut self.t_ts,
+            b'D' => &mut self.d_ts,
+            b'V' => &mut self.v_ts,
+            b'P' => &mut self.p_turn,
+            _ => return,
+        };
+        if floor > *slot {
+            *slot = floor;
+        }
+    }
+
+    pub(super) fn reset_tag(&mut self, generation: u64, tag: u8) {
+        if self.generation != generation {
+            return;
+        }
+        match tag {
+            b'T' => self.t_ts = 0,
+            b'D' => self.d_ts = 0,
+            b'V' => self.v_ts = 0,
+            b'P' => self.p_turn = 0,
+            _ => {}
+        }
+    }
+
+    pub(super) fn get_ready(&self, generation: u64, tenant: &str) -> u64 {
+        if self.generation != generation {
+            return 0;
+        }
+        self.r_orders.get(tenant).copied().unwrap_or(0)
+    }
+
+    pub(super) fn advance_ready(&mut self, generation: u64, tenant: &str, floor: u64) {
+        self.ensure_gen(generation);
+        if self.r_orders.len() >= MAX_TRACKED_TENANT_FLOORS && !self.r_orders.contains_key(tenant) {
+            self.r_orders.clear();
+        }
+        let slot = self.r_orders.entry(tenant.to_string()).or_insert(0);
+        if floor > *slot {
+            *slot = floor;
+        }
+    }
+
+    pub(super) fn reset_ready(&mut self, generation: u64, tenant: &str) {
+        if self.generation == generation {
+            self.r_orders.remove(tenant);
+        }
+    }
+}
 
 pub(crate) struct SendItem {
     pub(super) id: Uuid,
@@ -37,16 +128,22 @@ struct PendingDelete {
 }
 
 /// Per-queue broker-local coordinator that eliminates in-broker CAS thundering herds
-/// on hot queues and coalesces concurrent Standard sends and deletes into single
-/// atomic KV `Decision` commits.
+/// on hot queues, tracks monotonic commit epochs to avoid stale cached headers,
+/// maintains O(1) tombstone-skipping scan floors, and coalesces concurrent Standard
+/// sends and deletes into single atomic KV `Decision` commits.
 #[derive(Default)]
 pub(crate) struct QueueCoordinator {
     pub(super) commit_lock: AsyncMutex<()>,
+    pub(super) commit_epoch: AtomicU64,
+    pub(super) floors: StdMutex<ScanFloors>,
     pending_sends: StdMutex<Vec<PendingSend>>,
     pending_deletes: StdMutex<Vec<PendingDelete>>,
 }
 
 impl QueueCoordinator {
+    pub(super) fn note_commit(&self) {
+        self.commit_epoch.fetch_add(1, Ordering::Release);
+    }
     fn drain_sends(&self) -> Vec<PendingSend> {
         let mut queue = self.pending_sends.lock().unwrap();
         if queue.is_empty() {
@@ -94,7 +191,7 @@ impl Store {
         started: Instant,
         items: Vec<SendItem>,
         initial_guard: Option<Version<Guard>>,
-        initial_header: Option<Version<Header>>,
+        initial_header: Option<(u64, Version<Header>)>,
     ) -> Result<()> {
         let coord = self.coordinator(q.id);
         let (tx, mut rx) = oneshot::channel();
@@ -109,7 +206,10 @@ impl Store {
             return result;
         }
         let mut seed_guard = initial_guard;
-        let mut seed_header = initial_header;
+        // Only reuse pre-append Header if no other commit ran on this queue while we appended/waited.
+        let mut seed_header = initial_header.and_then(|(epoch, h)| {
+            (coord.commit_epoch.load(Ordering::Acquire) == epoch).then_some(h)
+        });
         loop {
             let wave = coord.drain_sends();
             if wave.is_empty() {
@@ -120,6 +220,7 @@ impl Store {
                 .await;
             match wave_res {
                 Ok(()) => {
+                    coord.note_commit();
                     for req in wave {
                         let _ = req.reply.send(Ok(()));
                     }
@@ -130,6 +231,9 @@ impl Store {
                     for req in wave {
                         let single = [req];
                         let r = self.commit_send_wave(q, &single, None, None).await;
+                        if r.is_ok() {
+                            coord.note_commit();
+                        }
                         let [req] = single;
                         let _ = req.reply.send(r);
                     }
@@ -249,6 +353,9 @@ impl Store {
                 break;
             }
             let res = self.commit_delete_wave(q, &wave, seed_guard.take()).await;
+            if res.is_ok() {
+                coord.note_commit();
+            }
             for req in wave {
                 let _ = req.reply.send(res);
             }
@@ -405,6 +512,8 @@ impl Store {
         }
         // Check aggregate quota once before appending. If full, fall back to per-entry
         // so any prefix that fits still succeeds.
+        let coord = self.coordinator(q.id);
+        let epoch_before = coord.commit_epoch.load(Ordering::Acquire);
         let pre_header = match self
             .required::<Header>(q.group.key(super::row(g, b'H')))
             .await
@@ -474,7 +583,7 @@ impl Store {
                 started,
                 send_items,
                 Some(initial_guard),
-                Some(pre_header),
+                Some((epoch_before, pre_header)),
             )
             .await
         {
