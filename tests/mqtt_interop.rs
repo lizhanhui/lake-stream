@@ -171,6 +171,9 @@ impl InteropCluster {
                 // GitHub runner; the resulting failover stalls MQTT CONNACK past
                 // the Paho client's read deadline. Match the production default.
                 heartbeat_interval_ms: 5_000,
+                // Debug-mode JournalS3 RWF_DSYNC/fsync on shared GitHub runners
+                // can exceed the 500ms LAN default and fail SlateDB's WAL.
+                replication_timeout_ms: 3_000,
                 flush_interval_secs: 600,
                 object_storage: ObjectStorageConfig {
                     object_store_url: extents_url.clone(),

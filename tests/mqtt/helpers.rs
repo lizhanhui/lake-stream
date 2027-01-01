@@ -231,6 +231,7 @@ impl UnifiedTestCluster {
                 metrics_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 heartbeat_interval_ms: 500,
+                replication_timeout_ms: 3_000,
                 flush_interval_secs: 600,
                 object_storage: ObjectStorageConfig {
                     object_store_url: extents_url.clone(),
