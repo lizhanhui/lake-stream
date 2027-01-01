@@ -30,7 +30,7 @@ use crate::metadata::BrokerMetadataStore;
 pub const BROKER_STATE_ALIVE: u8 = 1;
 pub const BROKER_STATE_DEAD: u8 = 2;
 
-/// Descriptor of a live stateless `lake-broker` node.
+/// Descriptor of a live stateless `broker` node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrokerNodeInfo {
     pub broker_id: i32,
@@ -323,7 +323,7 @@ impl BrokerRegistry {
         *registry.bg_task.lock() = Some(handle);
 
         info!(
-            "registered lake-broker id={} at {} (kafka={}, mqtt={}, mesh={}, incarnation={})",
+            "registered broker id={} at {} (kafka={}, mqtt={}, mesh={}, incarnation={})",
             local.broker_id,
             local.host,
             local.kafka_port,

@@ -33,7 +33,7 @@ pub struct ProduceEnqueueGate {
     pub release: oneshot::Sender<()>,
 }
 
-/// Complete list of Kafka API keys & version ranges advertised by `lake-broker`.
+/// Complete list of Kafka API keys & version ranges advertised by `broker`.
 ///
 /// Includes `InitProducerId` (v0..v5) for out-of-the-box Kafka 3.0+/4.x idempotent producers
 /// backed by native Primary `ExtentNode` sequence/epoch deduplication. Caps `Produce` at v12
@@ -119,7 +119,7 @@ impl KafkaRequest {
     }
 }
 
-/// Typed body enum over all 20 Kafka APIs handled by `lake-broker`.
+/// Typed body enum over all 20 Kafka APIs handled by `broker`.
 pub enum KafkaRequestBody {
     ApiVersions,
     Metadata(MetadataRequest),

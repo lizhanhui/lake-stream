@@ -150,7 +150,7 @@ Every `run` writes to `--out`:
 - `results.json`: Schema-versioned (`schema_version = 1`) run record with git SHA/branch/dirty state, cluster metadata, per-case metrics, and invariants.
 - `report.md`: Release-note-ready Markdown tables aligned with `docs/testing/*.md`.
 - `comparison.md` & `comparison.json`: Emitted when `--baseline` is supplied.
-- `logs/<suite>-<backend>-<case>/`: Downloaded `stream-manager`, `extent-node`, `lake-broker`, and benchmark driver logs for post-mortem debugging.
+- `logs/<suite>-<backend>-<case>/`: Downloaded `stream-manager`, `extent-node`, `broker`, and benchmark driver logs for post-mortem debugging.
 
 ## Verifying Harness Changes
 

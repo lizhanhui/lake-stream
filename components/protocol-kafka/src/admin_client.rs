@@ -64,7 +64,7 @@ pub struct KafkaAdminClient {
 }
 
 impl KafkaAdminClient {
-    /// Connect to the first reachable `lake-broker` Kafka TCP address in `broker_addrs`.
+    /// Connect to the first reachable `broker` Kafka TCP address in `broker_addrs`.
     pub async fn connect_any(broker_addrs: &[String], timeout: Duration) -> Result<Self, String> {
         if broker_addrs.is_empty() {
             return Err("no broker addresses provided".to_string());
@@ -86,7 +86,7 @@ impl KafkaAdminClient {
             }
         }
         Err(format!(
-            "failed to connect to lake-broker ({}): {}",
+            "failed to connect to broker ({}): {}",
             broker_addrs.join(", "),
             last_err.unwrap_or_else(|| "unknown error".to_string())
         ))

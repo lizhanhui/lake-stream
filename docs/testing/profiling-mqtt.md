@@ -22,7 +22,7 @@
 
 ### B. Single-Host Loopback Harness (`examples/mqtt_session_bench.rs`)
 
-- 2 unified `lake-broker` pods + 4 KV ranges across `NS 1..=6` + RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, verifying zero-SQL session lifecycle, chunked 4 MiB inflight, and rapid takeover without inter-host RTT.
+- 2 unified `broker` pods + 4 KV ranges across `NS 1..=6` + RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, verifying zero-SQL session lifecycle, chunked 4 MiB inflight, and rapid takeover without inter-host RTT.
 
 ---
 
@@ -81,7 +81,7 @@ All 7 workloads (**B1–B7**) completed with **0 errors (`0.00%`)** on both `Jou
 | Role | Host | IP | Specs | Services |
 | --- | --- | --- | --- | --- |
 | Control Plane | `mgr.cloud` | `172.17.48.4` | 4 vCPU AMD EPYC 9K65, 7.4 GiB RAM, 200 GiB `/data` | MySQL 8.4, StreamManager (`:9800`, Raft), PartitionManager (`:7900`, Raft) |
-| Broker + Storage Nodes (5×) | `en1..en5.cloud` | `172.17.0.{9,15,4,5,3}` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC, 196 GiB `/data` | 5× `extent-node` (`az-1..az-5`, `max_memory_bytes = 12 GiB`, Tencent COS `ap-shanghai`), 5× `lake-broker` (`MQTT :1883`, `mesh :19093`, `max_connections = 100000`, `mysql_max_connections = 20`, embedded PS hosting 2 ranges/host = 10 ranges covering `NS 1..=6`, RF=3) |
+| Broker + Storage Nodes (5×) | `en1..en5.cloud` | `172.17.0.{9,15,4,5,3}` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC, 196 GiB `/data` | 5× `extent-node` (`az-1..az-5`, `max_memory_bytes = 12 GiB`, Tencent COS `ap-shanghai`), 5× `broker` (`MQTT :1883`, `mesh :19093`, `max_connections = 100000`, `mysql_max_connections = 20`, embedded PS hosting 2 ranges/host = 10 ranges covering `NS 1..=6`, RF=3) |
 | Client Driver | `en6.cloud` | `172.17.0.2` | 8 vCPU Intel Xeon 6981E-C, 30 GiB RAM, 4 Gbps NIC | `mqtt_cluster_bench` (`run` B1–B7 & `scale` B8–B11) and `emqx/emqtt-bench 0.6.4` (`ulimit -n 524288`, `net.ipv4.ip_local_port_range="1025 65534"`, `ERL_MAX_PORTS=524288`) |
 
 - Inter-host ICMP RTT from `en6.cloud`: **`0.136–0.248 ms`** to `en1..en5.cloud`, **`1.161 ms`** to `mgr.cloud`.
@@ -607,7 +607,7 @@ Back-to-back comparison of `d7d1d6cb` (**BEFORE**) vs `3caf362e` (**AFTER**) on 
 
 ### 6-Node Cloud Run (`en1..en6.cloud`, 14 PM-Managed Ranges, `c1.cloud` Dedicated Client, `3caf362e`)
 
-Expanded server group to 6 unified `lake-broker` + `extent-node` hosts (`en1..en6.cloud`, 14 ranges matching `build_mqtt_bootstrap_ranges(6, ...)`: 1 cold NS 1..3 + 6 `NS_SESSION` + 1 `NS_SHARE_CURSOR` + 6 `NS_INDEX`, RF=3, COS), driven from dedicated `2C2G` client host `c1.cloud` (~1.1 ms cross-subnet RTT). **`0` errors**, **`0` epoch mismatches**, **`0` corrupt records**, **`1,000` B6a purge rows deleted**, and exact 12-consumer `$share` balance `[50×12]` across all 6 brokers:
+Expanded server group to 6 unified `broker` + `extent-node` hosts (`en1..en6.cloud`, 14 ranges matching `build_mqtt_bootstrap_ranges(6, ...)`: 1 cold NS 1..3 + 6 `NS_SESSION` + 1 `NS_SHARE_CURSOR` + 6 `NS_INDEX`, RF=3, COS), driven from dedicated `2C2G` client host `c1.cloud` (~1.1 ms cross-subnet RTT). **`0` errors**, **`0` epoch mismatches**, **`0` corrupt records**, **`1,000` B6a purge rows deleted**, and exact 12-consumer `$share` balance `[50×12]` across all 6 brokers:
 
 | Workload (`6 Brokers`, `14 Ranges`, `RF=3`, `c1.cloud` Client) | `JournalS3` (RF=3) | `S3` (RF=3) |
 | --- | ---: | ---: |
@@ -639,7 +639,7 @@ For deployments where **RF=3 synchronous cross-AZ quorum replication + durable S
 
 ## 2H. Shared Host-Level Foyer Hybrid SSD Cache Cloud Runs (2027-01-01, `888a537a`)
 
-Measured after switching `partition-server` SlateDB to a **shared host-level Foyer `SplitCache`** (`128 MiB` in-memory `FoyerCache` for `Index`/`Filters` + `512 MiB` RAM / `4 GiB` `/data` NVMe SSD `FoyerHybridCache` for `Data` blocks via `partition.slatedb.cache_dir`, `BlockCachePolicy` warming `SR(0)` data blocks, parallel `multi_get_at` & wave prefetch, `ScanOptions::cache_blocks = true`) across **6 unified `lake-broker` + `extent-node` hosts** (`en1..en6.cloud`, 12 PM-managed `TableId(1)` MQTT ranges covering `NS 1..=6` co-hosted alongside 13 SQS ranges on `TableId(20)`, RF=3, Tencent COS `ap-shanghai`), driven remotely from `c1.cloud` (~1.1 ms cross-subnet RTT).
+Measured after switching `partition-server` SlateDB to a **shared host-level Foyer `SplitCache`** (`128 MiB` in-memory `FoyerCache` for `Index`/`Filters` + `512 MiB` RAM / `4 GiB` `/data` NVMe SSD `FoyerHybridCache` for `Data` blocks via `partition.slatedb.cache_dir`, `BlockCachePolicy` warming `SR(0)` data blocks, parallel `multi_get_at` & wave prefetch, `ScanOptions::cache_blocks = true`) across **6 unified `broker` + `extent-node` hosts** (`en1..en6.cloud`, 12 PM-managed `TableId(1)` MQTT ranges covering `NS 1..=6` co-hosted alongside 13 SQS ranges on `TableId(20)`, RF=3, Tencent COS `ap-shanghai`), driven remotely from `c1.cloud` (~1.1 ms cross-subnet RTT).
 
 | Workload (`6 Unified Brokers`, `12 MQTT Ranges`, `RF=3`, `c1 -> en1..en6`) | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p99 / max (ms) | `S3` ops/s (MiB/s) | `S3` p50 / p99 / max (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -664,7 +664,7 @@ Measured after switching `partition-server` SlateDB to a **shared host-level Foy
 
 ## 2I. Pipelined Group Commit (`max_in_flight = 4`) + `POOL_LANES = 8` Cloud Runs (2027-01-01)
 
-Re-measured after pipelining `PartitionStore` group commit (`max_in_flight = 4` with FIFO durability reaper) and raising `broker-kv` `POOL_LANES = 8` across **6 unified `lake-broker` hosts** (`en1..en6.cloud`, 12 MQTT ranges `NS 1..=6`, RF=3, Foyer NVMe `cache_dir`, driven from `c1.cloud`):
+Re-measured after pipelining `PartitionStore` group commit (`max_in_flight = 4` with FIFO durability reaper) and raising `broker-kv` `POOL_LANES = 8` across **6 unified `broker` hosts** (`en1..en6.cloud`, 12 MQTT ranges `NS 1..=6`, RF=3, Foyer NVMe `cache_dir`, driven from `c1.cloud`):
 
 | Workload (`6 Unified Brokers`, `12 MQTT Ranges`, `max_in_flight=4`) | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p99 / max (ms) | `S3` ops/s (MiB/s) | `S3` p50 / p99 / max (ms) |
 | --- | ---: | ---: | ---: | ---: |
@@ -725,7 +725,7 @@ Running on real multi-host Silo S3 + fast RF=3 `S3` replication surfaced two pro
 
 ```sh
 cargo build --release --locked \
-  --bin stream-manager --bin extent-node --bin lake-broker \
+  --bin stream-manager --bin extent-node --bin broker \
   --example mqtt_cluster_bench
 cargo build --release --locked -p partition-manager --bin partition-manager
 ```
@@ -738,10 +738,10 @@ cargo run --release --locked --example mqtt_session_bench
 
 ### 3-Host Cluster Benchmark
 
-1. Deploy `extent-node` and `lake-broker` to `tx2.dev` and `tx3.dev`; inject `MYSQL_PASSWORD`, `LAKE_PS_RPC_KEY`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` via environment variables (never hardcode credentials).
+1. Deploy `extent-node` and `broker` to `tx2.dev` and `tx3.dev`; inject `MYSQL_PASSWORD`, `LAKE_PS_RPC_KEY`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY` via environment variables (never hardcode credentials).
 2. Start MySQL, `stream-manager` (`:9800`), and `partition-manager` (`:7900`) on `tx.dev`, declaring the shared `[[tables]]` layout for MQTT `TableId(1)` (`NS 1..=6`, `storage_class = "journal_s3"` or `"s3"`, `replication_factor = 3`) in `partition-manager.toml` with `failover.enabled = true`.
 3. Start one `extent-node` per host (`az-1`/`az-2`/`az-3`), each pointing `s3_endpoint` at its own local Silo S3.
-4. Start `lake-broker` on all 3 hosts with flat `[partition]` (`manager_addrs`, `port`, `rpc_key_env = "LAKE_PS_RPC_KEY"`, `storage_class`, `replication_factor = 3`, `concurrency = 2048`). Each broker automatically enrolls its embedded PS with PM, receives its assigned ranges, and exposes `:9812/readyz`. *(Historical runs recorded above used the pre-cutover `mqtt_cluster_bench bootstrap` manual-registration path.)*
+4. Start `broker` on all 3 hosts with flat `[partition]` (`manager_addrs`, `port`, `rpc_key_env = "LAKE_PS_RPC_KEY"`, `storage_class`, `replication_factor = 3`, `concurrency = 2048`). Each broker automatically enrolls its embedded PS with PM, receives its assigned ranges, and exposes `:9812/readyz`. *(Historical runs recorded above used the pre-cutover `mqtt_cluster_bench bootstrap` manual-registration path.)*
 5. Execute the benchmark driver:
    ```sh
    mqtt_cluster_bench run \

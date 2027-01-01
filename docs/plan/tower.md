@@ -75,7 +75,7 @@ Create a clean `security` subsystem (all files `< 400` lines) owned by `BrokerCo
   - `AllowAllAuthorizer` and `StaticAclAuthorizer` — explicit-deny-overrides-allow rule evaluator supporting exact and MQTT `+`/`#` wildcard matching across Kafka & MQTT namespaces.
   - `LogAuditSink` — emits structured audit logs (`target: "lake_broker::audit"`) for admin mutations, authN failures, and authZ denials (avoiding per-message hot-path log storms), plus `NoopAuditSink` and `MemoryAuditSink`.
 - **Clean breaking config & bootstrap cleanup:**
-  - Replace `mqtt_allow_anonymous` in [`components/broker-core/src/config.rs`](../../components/broker-core/src/config.rs) (and [`conf/lake-broker.toml`](../../conf/lake-broker.toml)) with unified `allow_anonymous: bool` (default `true`) + `audit_log_enabled: bool` (default `true`).
+  - Replace `mqtt_allow_anonymous` in [`components/broker-core/src/config.rs`](../../components/broker-core/src/config.rs) (and [`conf/lake-broker.toml`](../../conf/broker.toml)) with unified `allow_anonymous: bool` (default `true`) + `audit_log_enabled: bool` (default `true`).
   - Replace `BrokerContext::start_with_kv` with a single `BrokerStartOptions { kv: Option<Arc<dyn KvStore>>, security: Option<Arc<SecurityServices>> }` passed to `BrokerContext::start_with_options(config, bound_ports, opts)` (keeping `BrokerContext::start(config, bound_ports)` as the thin production default).
 
 ---

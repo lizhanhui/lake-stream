@@ -130,7 +130,7 @@ with an unused storage base. PM allocates a new generation; this does not recove
 
 ## Automatic enrollment and restart
 
-Every `lake-broker` runs an embedded Partition Server configured via the flat `[partition]`
+Every `broker` runs an embedded Partition Server configured via the flat `[partition]`
 section described in the [broker guide](../broker-kv/README.md#broker-configuration) (both
 single-voter PM + one broker and multi-broker clusters use this exact path).
 The cluster-scoped `Enroll` RPC supplies a per-boot incarnation, a separate session, the PS endpoint

@@ -1,6 +1,6 @@
 # Broker KV — fixed-range partition client
 
-Every `lake-broker` runs a mandatory embedded Partition Server (PS) and a routed
+Every `broker` runs a mandatory embedded Partition Server (PS) and a routed
 `PartitionClient` (`BrokerContext::kv`), independent of enabled Kafka, MQTT, or
 SQS listeners. There is no client-only mode, public KV API, or local-data import.
 See the [partition layer plan](../../docs/plan/partition-layer.md).
@@ -37,7 +37,7 @@ Keep both endpoints on a trusted private network. Synchronize clocks for deadlin
 - **Single-voter PM + one broker:** Uses the exact same distributed enrollment, placement, and
   fenced recovery path as a multi-broker cluster. Start one Raft PM voter (`conf/partition-manager.toml`)
   declaring the needed `[[tables]]` (for example MQTT table `1` and/or SQS table `20`), then start
-  `lake-broker --config conf/lake-broker.toml`. On restart with unchanged TOML, PM retires the old
+  `broker --config conf/broker.toml`. On restart with unchanged TOML, PM retires the old
   PS identity, waits the full serving grant plus margin, and fences the WAL and manifest before
   activating epoch 2.
 - **Multiple brokers sharing layouts:** Give every broker the same `cluster_id`, `manager_addrs`,

@@ -208,14 +208,14 @@ def render_extent_node_toml(
     return "\n".join(lines) + "\n"
 
 
-def render_lake_broker_toml(
+def render_broker_toml(
     inv: ClusterInventory,
     host: HostSpec,
     backend: str,
     profile: ClusterProfile,
     database_name: str,
 ) -> str:
-    """Render ``lake-broker.toml`` without embedding any secrets."""
+    """Render ``broker.toml`` without embedding any secrets."""
     sm_addrs = inv.sm_addrs(backend)
     pm_addrs = inv.pm_addrs()
     mysql_max = profile.mysql_max_connections or inv.mysql.max_connections
@@ -235,7 +235,7 @@ def render_lake_broker_toml(
         f"mysql_host = {_toml_str(inv.mysql.host)}",
         f"mysql_port = {inv.mysql.port}",
         f"mysql_user = {_toml_str(inv.mysql.username)}",
-        # mysql_password intentionally omitted; lake-broker reads MYSQL_PASSWORD env var.
+        # mysql_password intentionally omitted; broker reads MYSQL_PASSWORD env var.
         f"mysql_database = {_toml_str(database_name)}",
         f"mysql_max_connections = {mysql_max}",
         "auto_create_topics_enable = true",

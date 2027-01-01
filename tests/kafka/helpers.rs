@@ -88,7 +88,7 @@ impl TestCluster {
             };
             let server = KafkaServer::start(b_cfg)
                 .await
-                .expect("failed to start lake-broker");
+                .expect("failed to start broker");
             brokers.push(Some(server));
         }
 

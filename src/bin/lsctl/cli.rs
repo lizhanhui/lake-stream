@@ -83,7 +83,7 @@ pub(crate) struct Cli {
     )]
     pub(crate) pm_addr: String,
 
-    /// lake-broker Kafka TCP address(es) for `binding` commands, comma-separated for failover.
+    /// broker Kafka TCP address(es) for `binding` commands, comma-separated for failover.
     #[arg(
         short = 'b',
         long = "broker-addr",

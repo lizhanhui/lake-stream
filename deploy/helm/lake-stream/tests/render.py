@@ -41,8 +41,8 @@ def render(**broker):
     entrypoint, = [d["data"]["entrypoint.sh"] for d in docs if d["kind"] == "ConfigMap"
                    and d["metadata"]["name"] == name + "-entrypoint"]
     # Execute only the config generation in a subshell, redirecting its output to stdout.
-    generation, launch = entrypoint.split("} > /tmp/lake-broker.toml")
-    if launch.strip() != "exec /app/lake-broker --config /tmp/lake-broker.toml":
+    generation, launch = entrypoint.split("} > /tmp/broker.toml")
+    if launch.strip() != "exec /app/broker --config /tmp/broker.toml":
         raise AssertionError(launch)
     result = subprocess.run(["bash", "-c", generation + "}"], check=True, text=True,
                             env={"POD_IP": "10.0.0.1", "MYSQL_PASSWORD": 'a"b'}, capture_output=True)
@@ -52,7 +52,9 @@ def render(**broker):
 class RenderTest(unittest.TestCase):
     def test_disabled(self):
         helm("lint", {"enabled": False})
-        self.assertNotIn("lake-broker", helm("template", {"enabled": False}))
+        disabled = helm("template", {"enabled": False})
+        self.assertNotIn("app.kubernetes.io/component: broker", disabled)
+        self.assertNotIn("/app/broker", disabled)
         cfg, pod, container, service, policy = render()
         self.assertEqual(cfg["mqtt_port"], 0)
         self.assertEqual(cfg["stream_manager_addrs"], ["release-name-stream-manager:9800"])
@@ -138,7 +140,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(sqs["listen"], "0.0.0.0:9443")
         self.assertFalse(sqs["development_http"])
         self.assertTrue(sqs["acknowledge_no_sse"])
-        self.assertEqual(container["name"], "lake-broker")
+        self.assertEqual(container["name"], "broker")
         ports = {p["name"]: p["containerPort"] for p in container["ports"]}
         self.assertEqual({p["targetPort"]: p["port"] for p in service["ports"]},
                          {"kafka": 9092, "mqtt": 1883, "sqs": 9443})

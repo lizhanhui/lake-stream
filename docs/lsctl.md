@@ -1,6 +1,6 @@
 # `lsctl` CLI Usage Guide
 
-`lsctl` is Lake Stream's cluster administration CLI. It speaks Lake Stream's native FlatBuffers TCP wire protocols directly to **Stream Manager** (`--sm-addr`), **Partition Manager** (`--pm-addr`), and **`lake-broker`** Kafka Admin (`--broker-addr`) with no HTTP health port or extra daemon required — supporting cluster inspection, scheduled `ExtentNode` decommissioning, stream repair, MQTT-to-Kafka binding management, and manual KV Partition Layer failover/recovery.
+`lsctl` is Lake Stream's cluster administration CLI. It speaks Lake Stream's native FlatBuffers TCP wire protocols directly to **Stream Manager** (`--sm-addr`), **Partition Manager** (`--pm-addr`), and **`broker`** Kafka Admin (`--broker-addr`) with no HTTP health port or extra daemon required — supporting cluster inspection, scheduled `ExtentNode` decommissioning, stream repair, MQTT-to-Kafka binding management, and manual KV Partition Layer failover/recovery.
 
 ---
 
@@ -55,7 +55,7 @@ All global flags can be placed before or after the subcommand:
 |---|---|---|---|---|
 | `--sm-addr <ADDRS>` | `-s` | `LS_SM_ADDR` | `127.0.0.1:9800` | Stream Manager TCP address(es). Accepts comma-separated addresses for automatic multi-SM failover (e.g., `10.0.0.1:9800,10.0.0.2:9800`). |
 | `--pm-addr <ADDRS>` | `-p` | `LS_PM_ADDR` | `127.0.0.1:7900` | Partition Manager TCP address(es) for `partition` commands. Accepts comma-separated addresses for failover; healthy PM followers forward transparently to the PM leader. |
-| `--broker-addr <ADDRS>` | `-b` | `LS_BROKER_ADDR` | `127.0.0.1:9092` | `lake-broker` Kafka TCP address(es) for `binding` commands. Accepts comma-separated addresses for failover. |
+| `--broker-addr <ADDRS>` | `-b` | `LS_BROKER_ADDR` | `127.0.0.1:9092` | `broker` Kafka TCP address(es) for `binding` commands. Accepts comma-separated addresses for failover. |
 | `--timeout-ms <MS>` | — | — | `10000` | Per-RPC request timeout in milliseconds. |
 | `--output <FORMAT>` | `-o` | — | `table` | Output format: `table` (human-readable) or `json` (machine-readable). |
 | `--help` | `-h` | — | — | Print help and examples for `lsctl` or any subcommand. |
@@ -271,7 +271,7 @@ lsctl partition set-managed 1 false
 
 #### `partition register-server <SERVER_ID> <ENDPOINT> [--incarnation <UUID>]`
 
-Explicit PM admin operation (`Change::Register`) to register a manually administered Partition Server identity. Normal `lake-broker` processes enroll automatically via `[partition]` (never put server ID or incarnation in `lake-broker` TOML), and manual registrations are not eligible for automatic endpoint replacement. Generates a random UUIDv4 when `--incarnation` is omitted.
+Explicit PM admin operation (`Change::Register`) to register a manually administered Partition Server identity. Normal `broker` processes enroll automatically via `[partition]` (never put server ID or incarnation in `broker` TOML), and manual registrations are not eligible for automatic endpoint replacement. Generates a random UUIDv4 when `--incarnation` is omitted.
 
 ```bash
 lsctl partition register-server 4 10.0.0.14:7980
@@ -339,7 +339,7 @@ export LS_PM_ADDR="pm-1.internal:7900,pm-2.internal:7900,pm-3.internal:7900"
 # 1. Inspect partitions, registered PS hosts, and any in-flight transfer/pending state
 lsctl partition status
 
-# 2. (Manual-admin only) Normal lake-broker pods auto-enroll and appear in `partition status`;
+# 2. (Manual-admin only) Normal broker pods auto-enroll and appear in `partition status`;
 #    only use `register-server` for explicitly administered non-automatic registrations
 lsctl -o json partition register-server 4 10.0.0.14:7980
 

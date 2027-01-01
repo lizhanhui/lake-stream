@@ -41,7 +41,7 @@ async fn main() -> Result<(), BrokerError> {
         }
     };
     telemetry::init_telemetry(
-        "lake-broker",
+        "broker",
         "info",
         config.otlp_endpoint.as_deref().unwrap_or(""),
     );
@@ -52,7 +52,7 @@ async fn main() -> Result<(), BrokerError> {
 
 async fn run(config: BrokerConfig) -> Result<(), BrokerError> {
     config.validate()?;
-    log::info!("lake-broker starting with config: {:?}", config);
+    log::info!("broker starting with config: {:?}", config);
     let ps = TcpListener::bind(config.partition.bind_addr(&config.bind_ip)).await?;
     let kafka = if config.kafka_port > 0 {
         Some(TcpListener::bind(config.kafka_bind_addr()).await?)
@@ -102,7 +102,7 @@ async fn run(config: BrokerConfig) -> Result<(), BrokerError> {
         Ok(())
     }
     .await;
-    log::info!("shutting down lake-broker...");
+    log::info!("shutting down broker...");
     ctx.begin_drain();
     tokio::join!(
         async {
@@ -155,11 +155,9 @@ mod tests {
 
     #[test]
     fn only_the_normal_broker_cli_is_supported() {
-        Args::try_parse_from(["lake-broker", "--config", "broker.toml"]).unwrap();
+        Args::try_parse_from(["broker", "--config", "broker.toml"]).unwrap();
         for role in ["--sqs-only", "--partition-host-only"] {
-            assert!(
-                Args::try_parse_from(["lake-broker", role, "--config", "broker.toml"]).is_err()
-            );
+            assert!(Args::try_parse_from(["broker", role, "--config", "broker.toml"]).is_err());
         }
     }
 
@@ -197,7 +195,7 @@ mod tests {
 
     #[test]
     fn shipped_broker_config_parses_and_validates() {
-        let cfg = parse_config(include_str!("../../conf/lake-broker.toml")).unwrap();
+        let cfg = parse_config(include_str!("../../conf/broker.toml")).unwrap();
         assert_eq!(cfg.cluster_id, "lake-stream-cluster");
         assert_eq!(cfg.partition.manager_addrs, vec!["127.0.0.1:7900"]);
         assert_eq!(cfg.partition.port, 7921);

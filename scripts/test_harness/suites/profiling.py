@@ -5,7 +5,7 @@ Orchestrates:
 - ``pipeline_append`` (Loopback E2E RF=2 Memory)
 - ``pipeline_append_cluster`` (Single-stream cross-host S3 matrix)
 - ``concurrent_multi_stream_cluster`` (Multi-stream cross-host S3 matrix)
-- ``kafka_cluster`` (``confluent-kafka`` via stateless ``lake-broker``)
+- ``kafka_cluster`` (``confluent-kafka`` via stateless ``broker``)
 """
 
 from __future__ import annotations
@@ -142,7 +142,7 @@ PROFILING_SCENARIOS: tuple[ProfilingScenario, ...] = (
         duration_secs=30,
         env_overrides={"BENCH_STREAMS": "9", "BENCH_WRITERS": "2", "BENCH_PIPELINE": "16", "BENCH_MAX_EXTENT_MB": "32"},
     ),
-    # Kafka cluster benchmarks via lake-broker
+    # Kafka cluster benchmarks via broker
     ProfilingScenario(
         "KAFKA_UNBATCHED_PRODUCE",
         "Kafka 1p RF=3 S3 unbatched produce (4p, pipe=16, 1B batch)",
@@ -483,7 +483,7 @@ class ProfilingSuite(SuiteRunner):
 
     @classmethod
     def required_bins(cls) -> tuple[str, ...]:
-        return ("stream-manager", "partition-manager", "extent-node", "lake-broker", "lsctl")
+        return ("stream-manager", "partition-manager", "extent-node", "broker", "lsctl")
 
     @classmethod
     def required_benches(cls) -> tuple[tuple[str | None, str], ...]:

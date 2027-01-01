@@ -61,7 +61,7 @@ pub struct BrokerStartOptions {
     pub ps_listener: Option<TcpListener>,
 }
 
-/// Shared runtime for one `lake-broker`, including its embedded Partition Server and routed KV client.
+/// Shared runtime for one `broker`, including its embedded Partition Server and routed KV client.
 ///
 /// Kafka and MQTT share the topic catalog, bindings and publish router. SQS
 /// uses the shared KV and stream clients, not the topic or SQL metadata path.

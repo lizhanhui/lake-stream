@@ -58,7 +58,7 @@ impl KafkaServer {
     }
 
     /// Start the Kafka TCP protocol listener over a shared [`BrokerContext`] owned by the caller
-    /// (used by unified multi-protocol `lake-broker` running Kafka + MQTT symmetrically).
+    /// (used by unified multi-protocol `broker` running Kafka + MQTT symmetrically).
     pub fn start_with_context(
         listener: TcpListener,
         ctx: Arc<BrokerContext>,
@@ -78,7 +78,7 @@ impl KafkaServer {
         let in_flight_byte_semaphore = Arc::new(Semaphore::new(max_in_flight_kib));
 
         info!(
-            "lake-broker Kafka TCP server listening on {addr} (broker_id={}, max_connections={max_connections})",
+            "broker Kafka TCP server listening on {addr} (broker_id={}, max_connections={max_connections})",
             ctx.registry.local().broker_id
         );
 
@@ -162,7 +162,7 @@ impl KafkaServer {
             let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 warn!(
-                    "lake-broker shutdown drain timed out with {} active connection(s)",
+                    "broker shutdown drain timed out with {} active connection(s)",
                     self.ctx.metrics.active_connections.load(Ordering::Relaxed)
                 );
                 break;

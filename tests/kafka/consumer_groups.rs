@@ -42,7 +42,7 @@ use crate::support;
 /// - KIP-394 `MEMBER_ID_REQUIRED` + concurrent 2-member `JoinGroup` / `SyncGroup` rebalance
 /// - `Heartbeat`, `OffsetCommit`, `OffsetFetch`, `DescribeGroups`, `ListGroups`
 /// - `LeaveGroup` triggering `REBALANCE_IN_PROGRESS` for remaining member
-/// - Seamless coordinator failover when stopping the owning `lake-broker` pod
+/// - Seamless coordinator failover when stopping the owning `broker` pod
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
@@ -468,7 +468,7 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
 }
 
 /// Regression test for Kubernetes `Deployment` + shared VIP mode (`KB-008`):
-/// - Two stateless `lake-broker` pods both advertise the same virtual VIP (`kafka.vip.local:9092`)
+/// - Two stateless `broker` pods both advertise the same virtual VIP (`kafka.vip.local:9092`)
 ///   in `Metadata` and `FindCoordinator`, while registering their own internal addresses in MySQL.
 /// - Consumer 1 connects to Broker 0 while Consumer 2 connects to Broker 1 (simulating L4 VIP load
 ///   balancing landing on different pods!).

@@ -58,7 +58,7 @@ fn queue_storage_is_independent_of_the_broker_topic_path() {
 
 #[tokio::test]
 async fn broker_has_no_standalone_roles() {
-    let result = Command::new(env!("CARGO_BIN_EXE_lake-broker"))
+    let result = Command::new(env!("CARGO_BIN_EXE_broker"))
         .arg("--help")
         .output()
         .await

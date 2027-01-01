@@ -212,12 +212,12 @@ metadata:
   name: {{ .Release.Name }}-broker
   labels:
     {{- include "lake-stream.labels" . | nindent 4 }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
 spec:
   podSelector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: lake-broker
+      app.kubernetes.io/component: broker
   policyTypes:
     - Ingress
     - Egress
@@ -242,7 +242,7 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: lake-broker
+              app.kubernetes.io/component: broker
       ports:
         - protocol: TCP
           port: {{ .Values.broker.meshPort }}
@@ -334,7 +334,7 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ .Release.Name }}
-              app.kubernetes.io/component: lake-broker
+              app.kubernetes.io/component: broker
       ports:
         - protocol: TCP
           port: {{ .Values.broker.partition.port }}
