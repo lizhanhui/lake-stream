@@ -1,6 +1,6 @@
 # Distributed SQS — Performance and recovery report
 
-**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`3caf362e`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–9 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud`), and 6-server × 4-client cloud (`en1..en6.cloud` + `c1..c4.cloud` + `mgr.cloud` MySQL + COS) Rust `aws-sdk-sqs` sweeps.
+**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`4162db71`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–10 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud`), and 6-server × 4-client cloud (`en1..en6.cloud` + `c1..c4.cloud` + `mgr.cloud` MySQL + COS) Rust `aws-sdk-sqs` sweeps for both `JournalS3` and `S3` storage classes.
 
 [Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
 
@@ -203,8 +203,9 @@ Measured on the same **6-server (`en1..en6.cloud`, 13 ranges) × 4-client (`c1..
 | **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s) | `73,759.2 msg/s` (`240w`, `72.0 MiB/s`) | **`113,974.5 msg/s` (`111.3 MiB/s`)** (`1,382,670` msgs, send **`7.9–9.1 ms`**, **`0` err**) | **`+54.5%`** |
 | **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline, 12s) | `280 MiB/s` (5-node `R7`, 1 NIC) | **`6,819.8 msg/s` (`426.2 MiB/s` / `~6.82 Gbps` TLS)** (`106,450` msgs = `6.5 GiB`, `0` unrec) | **`+52%`**, saturates 4× client NICs |
 | **S2** | `192q, 192w (4×48), 10e, 1 KiB` (50/50 pipeline, 15s) | `33,539.2 msg/s` | `14,233.3 msg/s` (`896,540` msgs, `0` err; see note*) | *producer-heavy backlog* |
+| **S2b** | `192q, 320w (4×80), 10e, 1 KiB` (50/50 pipeline, 15s) | — | `7,850.6 msg/s` (`555,750` msgs; L0 flush stall under `l0_flush_interval_secs = 0`) | *see note** |
 
 - **PS CAS conflicts**: `2,720` conflicts across `1,165,296` PS writes (**`0.233%`**) over >3M SQS messages; server CPU stayed `24–63%` across `en1..en6.cloud`.
-- *Note on `S2`: under `S3`, `SendMessageBatch` (`~7.0 ms`) runs ~2.2× faster than `ReceiveMessage + DeleteMessageBatch` (`~15.5 ms`), so a 50/50 producer/consumer split generated ~60k msg/s ingress during the 15 s window (`896k` messages) and built a ~500k-message backlog that triggered synchronous SlateDB L0 flush stalls during drain (`l0_flush_interval_secs = 0`). Production `S3` SQS deployments should balance consumer concurrency (`~2:1` consumers:producers) and keep periodic L0 flushing enabled (`partition.l0_flush_interval_secs > 0`).*
+- *Note on `S2` / `S2b`: under `S3`, `SendMessageBatch` (`~7.0 ms`) runs ~2.2× faster than `ReceiveMessage + DeleteMessageBatch` (`~15.5 ms`), so a 50/50 producer/consumer split generated ~60k msg/s ingress during the 15 s window (`896k` messages) and built a ~500k-message backlog that triggered synchronous SlateDB L0 flush stalls during drain (`l0_flush_interval_secs = 0`). Production `S3` SQS deployments should balance consumer concurrency (`~2:1` consumers:producers) and keep periodic dirty-only L0 flushing enabled (`partition.l0_flush_interval_secs = 30–60` for high-churn clusters, or the `300` s default).*
 
 

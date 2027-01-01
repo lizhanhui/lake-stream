@@ -621,6 +621,20 @@ Expanded server group to 6 unified `lake-broker` + `extent-node` hosts (`en1..en
 | **B6a / B6b / B6c**: Clean Start / Churn / 6-Broker Takeover | `22.54 ms` / `152.8 ops/s` / **`83.6 ops/s`** (`60` takeovers) | `12.59 ms` / `327.2 ops/s` / `89.2 ops/s` (`60` takeovers) |
 | **B7**: 768 KiB chunked inflight | pub `71.0 ms`, restore `20.4 ms` | pub `67.6 ms`, restore `14.8 ms` |
 
+### `StorageClass::S3` vs `JournalS3` Summary (Cloud RF=3, `4162db71`)
+
+For deployments where **RF=3 synchronous cross-AZ quorum replication + durable S3/COS flush** meets durability requirements (no hot-path local disk WAL fsync), `StorageClass::S3` delivers **1.5×–6.3×** higher throughput and **2×–6×** lower latency across MQTT workloads (confirmed on a dedicated `S3`-only 6-node run with EN journaling disabled: `B3b 46,741.8 ops/s`, `B3d 7,565.5 ops/s`, `B4a 6,633.5 ops/s`, 4-client concurrent `B1` Will burst `4,660.6 ops/s`, all `0` errors):
+
+| Workload | 5-Node Intra-Subnet (`en1..5`, `en6` 0.25 ms RTT, 12r) `JournalS3` → **`S3`** | 6-Node Cross-Subnet (`en1..6`, `c1` 1.1 ms RTT, 14r) `JournalS3` → **`S3`** |
+| --- | ---: | ---: |
+| **B1**: 288-client Will burst | `3,146` → **`4,705 ops/s`** (`1.50×`, p99 `57.3 ms`) | `3,618` → **`5,432 ops/s`** (`1.50×`, p99 `48.2 ms`) |
+| **B2a**: Cross-broker QoS 1 (1-thread) | `393` (`1.99 ms`) → **`1,123 ops/s`** (**`0.41 ms`**, `2.86×`) | `277` (`2.75 ms`) → **`468 ops/s`** (`1.41 ms`, `1.69×`) |
+| **B3b**: Persistent QoS 1 (`64w`, 1 KiB) | `22,801` (`2.71 ms`) → **`143,492–145,843 ops/s`** (**`0.42 ms`**, **`6.3×`**) | `19,272` (`3.28 ms`) → **`46,742 ops/s`** (`1.39 ms`, `2.43×`) |
+| **B3d**: Persistent QoS 2 (`32w`, 1 KiB) | `3,252` (`7.92 ms`) → **`12,493 ops/s`** (**`2.45 ms`**, **`3.84×`**) | `2,705` (`12.69 ms`) → **`7,566 ops/s`** (`4.28 ms`, `2.80×`) |
+| **B4a**: Cross-broker Retained PUB (`16w`) | `2,612` (`5.65 ms`) → **`10,598 ops/s`** (**`1.43 ms`**, **`4.06×`**) | `2,330` (`6.28 ms`) → **`6,808 ops/s`** (`2.14 ms`, `2.92×`) |
+| **B5**: `$share` QoS 1 balanced | `344` → **`628 ops/s`** (`1.83×`) `[60×10]` | `274` → **`370 ops/s`** (`1.35×`) `[50×12]` |
+| **B6b**: Persistent SUB+UNSUB churn | `430` (`2.20 ms`) → **`668 ops/s`** (`1.43 ms`, `1.55×`) | `153` (`6.25 ms`) → **`327 ops/s`** (`2.98 ms`, `2.14×`) |
+
 ---
 
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
