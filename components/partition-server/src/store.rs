@@ -2,7 +2,7 @@ use super::{
     DEFAULT_RECEIPT_TTL_MS, codec,
     dead_gaps::DeadGapIndex,
     group_commit::{
-        GROUP_COMMIT_QUEUE_CAP, GroupCommitContext, WriteRequest, run_group_commit_loop,
+        GROUP_COMMIT_QUEUE_CAP, GroupCommitContext, WriteRequest, spawn_group_commit_pipeline,
     },
     storage_error,
 };
@@ -20,7 +20,8 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 /// Lock-free per-range metrics snapshot (no raw topic labels).
@@ -103,13 +104,14 @@ impl Drop for PendingGuard<'_> {
 ///   durability through an ordered FIFO reaper (`max_in_flight = 1..=5`).
 pub struct PartitionStore {
     db: Arc<Db>,
-    write_tx: mpsc::Sender<WriteRequest>,
+    write_tx: RwLock<Option<mpsc::Sender<WriteRequest>>>,
+    shutdown_tx: watch::Sender<bool>,
+    leader_handle: Mutex<Option<JoinHandle<()>>>,
+    reaper_handle: Mutex<Option<JoinHandle<()>>>,
     close_lock: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
     durable_revision: Arc<AtomicU64>,
     durable_tx: Arc<watch::Sender<u64>>,
-    in_flight_writes: Arc<AtomicU64>,
-    drain_notify: Arc<Notify>,
     pub(crate) grant: Option<Arc<RwLock<Instant>>>,
     grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
     instance: Uuid,
@@ -161,6 +163,34 @@ impl PartitionStore {
         receipt_ttl_ms: u64,
         max_in_flight: usize,
     ) -> Result<Self> {
+        Self::from_db_inner(
+            db,
+            range,
+            receipt_ttl_ms,
+            max_in_flight,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn from_db_with_test_hook(
+        db: Db,
+        range: RangePartition,
+        max_in_flight: usize,
+        hook: crate::group_commit::TestDurabilityHook,
+    ) -> Result<Self> {
+        Self::from_db_inner(db, range, DEFAULT_RECEIPT_TTL_MS, max_in_flight, Some(hook)).await
+    }
+
+    async fn from_db_inner(
+        db: Db,
+        range: RangePartition,
+        receipt_ttl_ms: u64,
+        max_in_flight: usize,
+        #[cfg(test)] test_durability_hook: Option<crate::group_commit::TestDurabilityHook>,
+    ) -> Result<Self> {
         if receipt_ttl_ms == 0 {
             let _ = db.close().await;
             return Err(invalid("receipt_ttl_ms must be > 0"));
@@ -188,8 +218,7 @@ impl PartitionStore {
         let durable_revision = Arc::new(AtomicU64::new(revision));
         let (durable_tx, _) = watch::channel(revision);
         let durable_tx = Arc::new(durable_tx);
-        let in_flight_writes = Arc::new(AtomicU64::new(0));
-        let drain_notify = Arc::new(Notify::new());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let grant_cell = Arc::new(RwLock::new(None));
         let (write_tx, write_rx) = mpsc::channel(GROUP_COMMIT_QUEUE_CAP);
 
@@ -200,25 +229,27 @@ impl PartitionStore {
             receipt_ttl_ms,
             max_in_flight: max_in_flight.clamp(1, 5),
             closed: Arc::clone(&closed),
+            shutdown_rx,
             durable_revision: Arc::clone(&durable_revision),
             durable_tx: Arc::clone(&durable_tx),
-            in_flight_writes: Arc::clone(&in_flight_writes),
-            drain_notify: Arc::clone(&drain_notify),
             grant_cell: Arc::clone(&grant_cell),
             metrics: Arc::clone(&metrics),
             dead_gaps: Arc::clone(&dead_gaps),
+            #[cfg(test)]
+            test_durability_hook,
         };
-        tokio::spawn(run_group_commit_loop(write_rx, commit_ctx));
+        let (leader_handle, reaper_handle) = spawn_group_commit_pipeline(write_rx, commit_ctx);
 
         Ok(Self {
             db,
-            write_tx,
+            write_tx: RwLock::new(Some(write_tx)),
+            shutdown_tx,
+            leader_handle: Mutex::new(Some(leader_handle)),
+            reaper_handle: Mutex::new(Some(reaper_handle)),
             close_lock: Arc::new(Mutex::new(())),
             closed,
             durable_revision,
             durable_tx,
-            in_flight_writes,
-            drain_notify,
             grant: None,
             grant_cell,
             instance: Uuid::new_v4(),
@@ -327,9 +358,17 @@ impl PartitionStore {
     pub async fn close(&self) -> Result<()> {
         let _guard = self.close_lock.lock().await;
         self.closed.store(true, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
         self.durable_tx.send_modify(|_| {});
-        while self.in_flight_writes.load(Ordering::Acquire) > 0 {
-            self.drain_notify.notified().await;
+        // Stop new admissions, join the wave leader (draining any active `db.write()` and
+        // closing `reaper_tx`), then join the FIFO reaper (draining every submitted wave's
+        // `await_durable()`), BEFORE closing SlateDB.
+        let _ = self.write_tx.write().unwrap().take();
+        if let Some(handle) = self.leader_handle.lock().await.take() {
+            let _ = handle.await;
+        }
+        if let Some(handle) = self.reaper_handle.lock().await.take() {
+            let _ = handle.await;
         }
         self.db.close().await.map_err(storage_error)
     }
@@ -376,17 +415,22 @@ impl Partition for PartitionStore {
                 })
                 .sum::<usize>();
         let _pending = PendingGuard::new(&self.metrics, batch_bytes);
+        let tx = self
+            .write_tx
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| ClosedSnafu.build())?;
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.write_tx
-            .send(WriteRequest {
-                prepared,
-                ops: ops.to_vec(),
-                batch_bytes,
-                wal_delta_bytes,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| ClosedSnafu.build())?;
+        tx.send(WriteRequest {
+            prepared,
+            ops: ops.to_vec(),
+            batch_bytes,
+            wal_delta_bytes,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| ClosedSnafu.build())?;
         reply_rx.await.map_err(|_| ClosedSnafu.build())?
     }
 

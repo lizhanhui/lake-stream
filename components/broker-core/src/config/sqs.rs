@@ -44,6 +44,10 @@ fn default_table() -> u32 {
     20
 }
 
+fn default_enable_owner_affinity() -> bool {
+    true
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SqsConfig {
@@ -71,6 +75,9 @@ pub struct SqsConfig {
     pub enable_fifo: bool,
     #[serde(default)]
     pub enable_dlq: bool,
+    /// Enable single-hop HMAC-authenticated owner-broker forwarding for queue-scoped SQS actions (default `true`).
+    #[serde(default = "default_enable_owner_affinity")]
+    pub enable_owner_affinity: bool,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     pub acknowledge_no_sse: bool,

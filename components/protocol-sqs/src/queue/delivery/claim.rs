@@ -433,17 +433,11 @@ impl Store {
                         return Ok(ClaimOutcome::Ready(Some(Vec::new())));
                     }
                 }
-                // For 1-attempt DLQs, keep pre-commit payload reads so a transient ExtentNode read
-                // outage cannot increment receive_count into an immediate DLQ redrive. For all other
-                // queues, commit the lease first and read immutable payloads AFTER releasing
-                // `coord.commit_lock`, cutting queue lock hold time by 25-40%.
-                let pre_read_payloads = guard
-                    .value
-                    .spec
-                    .policies
-                    .route
-                    .as_ref()
-                    .is_some_and(|r| r.max_receive_count <= 1);
+                // For ALL DLQ-enabled queues, keep pre-commit payload reads so transient ExtentNode
+                // read failures can never consume DLQ delivery attempts or trigger premature redrive.
+                // For non-DLQ queues, commit the lease first and read immutable payloads AFTER
+                // releasing `coord.commit_lock`, cutting queue lock hold time by 25-40%.
+                let pre_read_payloads = guard.value.spec.policies.route.is_some();
                 let preloaded: Option<Vec<Value>> = if pre_read_payloads && !chosen.is_empty() {
                     Some(self.read_payloads(q, &chosen).await?)
                 } else {

@@ -114,6 +114,14 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    pub(crate) fn id(&self) -> Uuid {
+        self.id
+    }
+
+    pub(crate) fn partition_key(&self) -> &broker_kv::PartitionKey {
+        &self.group.partition
+    }
+
     pub(crate) fn fifo(&self) -> bool {
         self.name.ends_with(".fifo")
     }
@@ -196,16 +204,20 @@ impl Store {
             .cloned()
     }
 
-    pub(crate) fn cached_partition_key(
+    pub(crate) fn cached_queue_info(
         &self,
         account: &str,
         name: &str,
-    ) -> Option<broker_kv::PartitionKey> {
+    ) -> Option<(Uuid, u64, broker_kv::PartitionKey)> {
         self.resolved_names
             .lock()
             .unwrap()
             .get(&(account.into(), name.into()))
-            .map(|q| q.group.partition.clone())
+            .map(|q| (q.id, q.generation, q.group.partition.clone()))
+    }
+
+    pub(crate) fn evict_queue_cache(&self, account: &str, name: &str) {
+        self.evict_queue_name(account, name);
     }
 
     pub(crate) fn kv(&self) -> &PartitionClient {

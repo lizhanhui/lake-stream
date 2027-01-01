@@ -170,6 +170,33 @@ fn broker(broker_id: i32, kafka_port: u16) -> BrokerNodeInfo {
 }
 
 #[test]
+fn sqs_affinity_peer_resolution_requires_remote_enabled_listener_with_mesh_port() {
+    let mut ps_only = broker(2, 0);
+    ps_only.ps_endpoint = "10.0.0.2:7921".into();
+    ps_only.sqs_enabled = false;
+
+    let mut no_mesh = broker(3, 0);
+    no_mesh.ps_endpoint = "10.0.0.3:7921".into();
+    no_mesh.sqs_enabled = true;
+    no_mesh.mesh_port = 0;
+
+    let mut peer = broker(4, 0);
+    peer.host = "10.0.0.4".into();
+    peer.mesh_port = 9093;
+    peer.ps_endpoint = "10.0.0.4:7921".into();
+    peer.sqs_enabled = true;
+
+    let live = [broker(1, 0), ps_only, no_mesh, peer];
+    assert_eq!(find_sqs_affinity_peer(&live, 1, "10.0.0.2:7921"), None);
+    assert_eq!(find_sqs_affinity_peer(&live, 1, "10.0.0.3:7921"), None);
+    assert_eq!(find_sqs_affinity_peer(&live, 4, "10.0.0.4:7921"), None);
+    assert_eq!(
+        find_sqs_affinity_peer(&live, 1, "10.0.0.4:7921"),
+        Some((4, "10.0.0.4:9093".to_string()))
+    );
+}
+
+#[test]
 fn kafka_eligibility_excludes_disabled_nodes_from_discovery_and_affinity() {
     let live = [broker(1, 0), broker(2, 9092), broker(3, 0)];
     let kafka = KafkaBrokers::new(&live);

@@ -85,9 +85,9 @@ impl SqsServer {
             let peer_ctx = context.clone();
             broker
                 .sqs_peer_rpc()
-                .register_handler(Arc::new(move |payload| {
+                .register_handler(Arc::new(move |payload, deadline_ms| {
                     let ctx = peer_ctx.clone();
-                    Box::pin(async move { ctx.handle_forwarded(payload).await })
+                    Box::pin(async move { ctx.handle_forwarded(payload, deadline_ms).await })
                 }));
         }
         let worker = tokio::spawn(run(listener, tls, context.clone(), broker));
@@ -175,7 +175,7 @@ async fn run(
     // Leave 16 MiB of the 256 MiB budget for maintenance; requests cannot starve replies.
     let endpoint = Arc::new(Endpoint {
         inbound: Semaphore::new(crate::INBOUND),
-        outbound: Arc::new(Semaphore::new(context.config.max_outbound_bytes)),
+        outbound: context.outbound.clone(),
         context: context.clone(),
     });
     let mut workers = JoinSet::new();
@@ -412,6 +412,35 @@ pub(crate) fn authorized_scope(scope: &str) {
 pub(crate) fn account_response(pool: Arc<Semaphore>) -> Result<()> {
     let _ = REQUEST.try_with(|state| state.account.replace(Some(pool)));
     reserve_response(4096)
+}
+
+/// Run a forwarded peer-RPC handler inside a real `REQUEST` response-reservation scope
+/// backed by both the executing broker's global and account outbound byte budgets.
+pub(crate) async fn scope_forwarded_response<F: std::future::Future>(
+    global_outbound: Arc<Semaphore>,
+    account_outbound: Arc<Semaphore>,
+    fut: F,
+) -> F::Output {
+    let state = RequestState::new(global_outbound);
+    state.account.replace(Some(account_outbound));
+    REQUEST.scope(state, fut).await
+}
+
+/// True when the current HTTP request scope has at least `min_bytes` available in both
+/// global and account outbound response budgets (prevents forwarding a ReceiveMessage when
+/// the ingress broker lacks headroom to buffer the returned payload).
+pub(crate) fn has_outbound_headroom(min_bytes: usize) -> bool {
+    REQUEST
+        .try_with(|state| {
+            let global_ok = state.pool.available_permits() >= min_bytes;
+            let acct_ok = state
+                .account
+                .borrow()
+                .as_ref()
+                .is_none_or(|a| a.available_permits() >= min_bytes);
+            global_ok && acct_ok
+        })
+        .unwrap_or(true)
 }
 
 // A speculative retry reuses the previous high-water reservation, not a second allocation.

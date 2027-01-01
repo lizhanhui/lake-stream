@@ -5,6 +5,7 @@ mod clock;
 mod codec;
 mod dispatch;
 mod errors;
+mod forward;
 mod queue;
 mod server;
 
@@ -109,6 +110,7 @@ pub struct SqsContext {
     health: watch::Sender<bool>,
     active: Semaphore,
     parked: Semaphore,
+    outbound: Arc<Semaphore>,
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -190,6 +192,7 @@ impl SqsContext {
         let context = Self {
             active: Semaphore::new(config.max_active_requests),
             parked: Semaphore::new(PARKED),
+            outbound: Arc::new(Semaphore::new(config.max_outbound_bytes)),
             config,
             auth,
             provider,

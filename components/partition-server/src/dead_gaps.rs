@@ -37,25 +37,11 @@ pub(crate) struct DeadGapIndex {
     inner: Mutex<State>,
 }
 
-pub(crate) struct OwnedWriteGapGuard {
+pub(crate) struct WriteGapGuard {
     index: Option<Arc<DeadGapIndex>>,
 }
 
-impl Drop for OwnedWriteGapGuard {
-    fn drop(&mut self) {
-        if let Some(index) = self.index.take() {
-            let mut state = index.inner.lock().unwrap();
-            state.in_flight_puts = state.in_flight_puts.saturating_sub(1);
-            bump_seq(&mut state.seq);
-        }
-    }
-}
-
-pub(crate) struct WriteGapGuard<'a> {
-    index: Option<&'a DeadGapIndex>,
-}
-
-impl Drop for WriteGapGuard<'_> {
+impl Drop for WriteGapGuard {
     fn drop(&mut self) {
         if let Some(index) = self.index.take() {
             let mut state = index.inner.lock().unwrap();
@@ -145,21 +131,10 @@ impl DeadGapIndex {
         state.gaps.insert(merged_start, merged_end);
     }
 
-    /// Owned variant of [`Self::begin_write`] that can move into a pipelined
-    /// durability-reaper wave and drop only after `await_durable()` completes.
-    pub(crate) fn begin_write_owned(self: &Arc<Self>, put_keys: &[Bytes]) -> OwnedWriteGapGuard {
-        let guard = self.begin_write(put_keys);
-        let active = guard.index.is_some();
-        std::mem::forget(guard);
-        OwnedWriteGapGuard {
-            index: active.then(|| Arc::clone(self)),
-        }
-    }
-
     /// Punch every `Put` key out of recorded dead gaps BEFORE submitting a wave to
-    /// SlateDB, and hold `in_flight_puts > 0` until the returned guard drops after
+    /// SlateDB, and hold `in_flight_puts > 0` until the returned owned guard drops after
     /// `await_durable()`. Pure-delete waves (`put_keys.is_empty()`) are a no-op.
-    pub(crate) fn begin_write(&self, put_keys: &[Bytes]) -> WriteGapGuard<'_> {
+    pub(crate) fn begin_write(self: &Arc<Self>, put_keys: &[Bytes]) -> WriteGapGuard {
         if put_keys.is_empty() {
             return WriteGapGuard { index: None };
         }
@@ -182,7 +157,9 @@ impl DeadGapIndex {
                 }
             }
         }
-        WriteGapGuard { index: Some(self) }
+        WriteGapGuard {
+            index: Some(Arc::clone(self)),
+        }
     }
 }
 
@@ -205,7 +182,7 @@ mod tests {
 
     #[test]
     fn coalesces_adjacent_gaps_and_punches_out_puts() {
-        let idx = DeadGapIndex::default();
+        let idx = Arc::new(DeadGapIndex::default());
         let (s0, a0) =
             idx.snapshot_and_advance(Bytes::from_static(b"a"), &Bytes::from_static(b"z"));
         assert_eq!(a0, Bytes::from_static(b"a"));
@@ -244,7 +221,7 @@ mod tests {
 
     #[test]
     fn stale_scan_cannot_record_over_concurrent_put() {
-        let idx = DeadGapIndex::default();
+        let idx = Arc::new(DeadGapIndex::default());
         let (s0, _) = idx.snapshot_and_advance(Bytes::from_static(b"a"), &Bytes::from_static(b"z"));
         // Concurrent Put starts and finishes before scan records.
         {

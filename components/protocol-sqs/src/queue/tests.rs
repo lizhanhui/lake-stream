@@ -4,7 +4,7 @@ mod fifo;
 use std::future;
 use std::sync::{
     Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Duration;
 
@@ -29,6 +29,7 @@ struct Log {
     hold_offset: Option<u64>,
     appended: Notify,
     release: Notify,
+    fail_reads: AtomicBool,
 }
 
 #[async_trait]
@@ -49,6 +50,9 @@ impl PayloadLog for Log {
         Ok(Pointer::new(stream, offset, 1, b"test"))
     }
     async fn read(&self, _: u64, _: Uuid, _: u64, _: Uuid, p: &Pointer) -> Result<Value> {
+        if self.fail_reads.load(Ordering::Acquire) {
+            return Err(Error::ServiceUnavailable);
+        }
         self.data
             .lock()
             .unwrap()
@@ -473,6 +477,7 @@ async fn run_sdk(script: &str, gate: &str) {
         health: watch::channel(false).0,
         active: Semaphore::new(128),
         parked: Semaphore::new(1024),
+        outbound: Arc::new(Semaphore::new(112 * 1024 * 1024)),
         shutdown: CancellationToken::new(),
     };
     context.probe(true).await.unwrap();
@@ -607,4 +612,318 @@ async fn a_large_account_does_not_delay_other_scopes_or_lose_its_place() {
     let counts = s.attributes(&queues[16], &attrs, "queue").await.unwrap();
     assert_eq!(counts["Attributes"]["ApproximateNumberOfMessages"], "1");
     ps.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn dlq_payload_read_failure_preserves_delivery_attempts_at_threshold_three() {
+    let settings = Settings {
+        compactor_options: None,
+        garbage_collector_options: None,
+        flush_interval: Some(Duration::from_millis(1)),
+        ..Default::default()
+    };
+    let db = Db::builder("sqs_dlq_read_fail", Arc::new(InMemory::new()))
+        .with_settings(settings)
+        .build()
+        .await
+        .unwrap();
+    let range = RangePartition {
+        id: PartitionId(1),
+        table: TableId(20),
+        lower: None,
+        upper: None,
+    };
+    let ps = Arc::new(PartitionStore::from_db(db, range).await.unwrap());
+    let now = Arc::new(AtomicU64::new(2_000_000_000));
+    let time = now.clone();
+    let log = Arc::new(Log::default());
+    let s = Store::new(
+        PartitionClient::direct(ps.clone()),
+        log.clone(),
+        TableId(20),
+        "test",
+        "us-east-1",
+        Arc::new(move || Ok(time.load(Ordering::SeqCst))),
+        Tokens::test(),
+    );
+
+    // Create DLQ target and routed source with maxReceiveCount = 3.
+    s.create(ACCOUNT, "dlq-target", Spec::default())
+        .await
+        .unwrap();
+    let mut src_spec = Spec::default();
+    let mut attrs = settings::Strings::new();
+    attrs.insert(
+        "RedrivePolicy".into(),
+        format!(
+            "{{\"deadLetterTargetArn\":\"arn:aws:sqs:us-east-1:{ACCOUNT}:dlq-target\",\"maxReceiveCount\":3}}"
+        ),
+    );
+    src_spec.apply(&attrs).unwrap();
+    s.create(ACCOUNT, "dlq-src", src_spec).await.unwrap();
+    let src = s.resolve(ACCOUNT, "dlq-src").await.unwrap();
+    let dlq = s.resolve(ACCOUNT, "dlq-target").await.unwrap();
+
+    s.send(&src, &json!({"MessageBody": "precious"}), "u")
+        .await
+        .unwrap();
+
+    // Inject 4 consecutive payload read failures (exceeding maxReceiveCount=3).
+    // Pre-commit payload read must ensure zero receive attempts are consumed.
+    log.fail_reads.store(true, Ordering::Release);
+    let recv_input = json!({
+        "AttributeNames": ["ApproximateReceiveCount"],
+        "MaxNumberOfMessages": 1,
+        "VisibilityTimeout": 1
+    });
+    for _ in 0..4 {
+        let err = s
+            .poll_claim(&src, &recv_input, 1, Some(1), true)
+            .await
+            .unwrap_err();
+        assert_eq!(err, Error::ServiceUnavailable);
+        now.fetch_add(2_000, Ordering::SeqCst);
+    }
+
+    // Clear read failure: message must still be on `src` at ApproximateReceiveCount == "1",
+    // NOT redriven to `dlq`.
+    log.fail_reads.store(false, Ordering::Release);
+    let msgs = s
+        .poll_claim(&src, &recv_input, 1, Some(30), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["Body"], "precious");
+    assert_eq!(msgs[0]["Attributes"]["ApproximateReceiveCount"], "1");
+
+    let dlq_msgs = s
+        .poll_claim(&dlq, &recv_input, 1, Some(30), true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(dlq_msgs.is_empty());
+    ps.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn forwarded_handler_enforces_account_and_outbound_limits_and_identity_guards() {
+    use broker_core::config::sqs::{IdentityConfig, SqsConfig};
+    use broker_core::sqs_peer::SqsRpcReply;
+    use tokio::sync::{Semaphore, watch};
+    use tokio_util::sync::CancellationToken;
+
+    use crate::auth::Auth;
+    use crate::forward::ForwardedRequest;
+    use crate::server::Metrics;
+    use crate::{AllowAllProvider, SqsContext};
+
+    let (store, _now, ps) = open().await;
+    store
+        .create("111111111111", "q1", Spec::default())
+        .await
+        .unwrap();
+    store
+        .create("222222222222", "q2", Spec::default())
+        .await
+        .unwrap();
+    let q1 = store.resolve("111111111111", "q1").await.unwrap();
+    let q2 = store.resolve("222222222222", "q2").await.unwrap();
+    store
+        .send(&q1, &json!({"MessageBody": "hello-q1"}), "p1")
+        .await
+        .unwrap();
+
+    let id_cfg = |acct: &str, ak_env: &str, sk_env: &str| IdentityConfig {
+        account: acct.into(),
+        principal: format!("p-{acct}"),
+        access_key_env: ak_env.into(),
+        secret_key_env: sk_env.into(),
+        token_env: None,
+        not_before_ms: None,
+        expires_at_ms: None,
+        queue_prefix: String::new(),
+        actions: vec![
+            "SendMessage".into(),
+            "ReceiveMessage".into(),
+            "DeleteMessage".into(),
+        ],
+    };
+    let make_ctx = |enable_affinity: bool, s: Store| {
+        let cfg = SqsConfig {
+            provision: false,
+            listen: "127.0.0.1:9324".parse().unwrap(),
+            origin: "http://127.0.0.1:9324".into(),
+            region: "us-east-1".into(),
+            table: 20,
+            max_in_flight: 1000,
+            max_live_bytes: 1024 * 1024,
+            max_active_requests: 16,
+            max_outbound_bytes: 16 * 1024 * 1024,
+            development_http: true,
+            enable_query: false,
+            enable_fifo: false,
+            enable_dlq: false,
+            enable_owner_affinity: enable_affinity,
+            tls_cert: None,
+            tls_key: None,
+            acknowledge_no_sse: true,
+            receipt_key_env: "R".into(),
+            pagination_key_env: "P".into(),
+            previous_receipt_key_envs: Vec::new(),
+            previous_pagination_key_envs: Vec::new(),
+            identities: vec![
+                id_cfg("111111111111", "AK1", "SK1"),
+                id_cfg("222222222222", "AK2", "SK2"),
+            ],
+        };
+        let auth = Auth::load(&cfg, |k| match k {
+            "AK1" => Some("AKIA1111111111111111".into()),
+            "SK1" => Some("secret111111111111111111111111111111".into()),
+            "AK2" => Some("AKIA2222222222222222".into()),
+            "SK2" => Some("secret222222222222222222222222222222".into()),
+            _ => None,
+        })
+        .unwrap();
+        let (health_tx, _) = watch::channel(true);
+        SqsContext {
+            active: Semaphore::new(cfg.max_active_requests),
+            parked: Semaphore::new(64),
+            outbound: Arc::new(Semaphore::new(cfg.max_outbound_bytes)),
+            config: cfg,
+            auth,
+            provider: Arc::new(AllowAllProvider),
+            store: s,
+            peer_rpc: None,
+            metrics: Metrics::default(),
+            shutdown: CancellationToken::new(),
+            health: health_tx,
+        }
+    };
+
+    let ctx = make_ctx(true, store);
+    let far_future = crate::now_ms() + 60_000;
+
+    // 1. Stale queue UUID (queue name reuse) must be rejected BEFORE execution.
+    let stale_req = ForwardedRequest {
+        account: "111111111111".into(),
+        principal: "p-111111111111".into(),
+        queue_name: "q1".into(),
+        expected_queue_id: Uuid::new_v4(),
+        expected_generation: q1.generation,
+        action: "SendMessage".into(),
+        xml: false,
+        input: json!({"MessageBody": "should-not-commit"}),
+        expires_at_ms: far_future,
+    };
+    let reply = ctx
+        .handle_forwarded(
+            bytes::Bytes::from(serde_json::to_vec(&stale_req).unwrap()),
+            far_future,
+        )
+        .await;
+    assert_eq!(reply, SqsRpcReply::RejectedBeforeExecution);
+
+    // 2. Saturate Account 1's active limit -> Account 1 throttled, Account 2 still succeeds!
+    let acct1 = ctx.auth.account_limits("111111111111").unwrap();
+    let acct1_cap = acct1.active.available_permits() as u32;
+    let _held_acct1 = acct1.active.try_acquire_many(acct1_cap).unwrap();
+
+    let send_a1 = ForwardedRequest {
+        account: "111111111111".into(),
+        principal: "p-111111111111".into(),
+        queue_name: "q1".into(),
+        expected_queue_id: q1.id(),
+        expected_generation: q1.generation,
+        action: "SendMessage".into(),
+        xml: false,
+        input: json!({"MessageBody": "blocked"}),
+        expires_at_ms: far_future,
+    };
+    let r_a1 = ctx
+        .handle_forwarded(
+            bytes::Bytes::from(serde_json::to_vec(&send_a1).unwrap()),
+            far_future,
+        )
+        .await;
+    assert!(
+        matches!(r_a1, SqsRpcReply::Completed(b) if std::str::from_utf8(&b).unwrap().contains("RequestThrottled"))
+    );
+
+    let send_a2 = ForwardedRequest {
+        account: "222222222222".into(),
+        principal: "p-222222222222".into(),
+        queue_name: "q2".into(),
+        expected_queue_id: q2.id(),
+        expected_generation: q2.generation,
+        action: "SendMessage".into(),
+        xml: false,
+        input: json!({"MessageBody": "ok-a2"}),
+        expires_at_ms: far_future,
+    };
+    let r_a2 = ctx
+        .handle_forwarded(
+            bytes::Bytes::from(serde_json::to_vec(&send_a2).unwrap()),
+            far_future,
+        )
+        .await;
+    assert!(
+        matches!(r_a2, SqsRpcReply::Completed(b) if std::str::from_utf8(&b).unwrap().contains("MessageId"))
+    );
+    drop(_held_acct1);
+
+    // 3. Exhaust Account 1's outbound byte budget -> ReceiveMessage rejected BEFORE committing lease!
+    let out_cap = acct1.outbound.available_permits() as u32;
+    let _held_out = acct1.outbound.try_acquire_many(out_cap).unwrap();
+    let recv_a1 = ForwardedRequest {
+        account: "111111111111".into(),
+        principal: "p-111111111111".into(),
+        queue_name: "q1".into(),
+        expected_queue_id: q1.id(),
+        expected_generation: q1.generation,
+        action: "ReceiveMessage".into(),
+        xml: false,
+        input: json!({"AttributeNames": ["ApproximateReceiveCount"], "MaxNumberOfMessages": 1, "VisibilityTimeout": 30}),
+        expires_at_ms: far_future,
+    };
+    let r_out = ctx
+        .handle_forwarded(
+            bytes::Bytes::from(serde_json::to_vec(&recv_a1).unwrap()),
+            far_future,
+        )
+        .await;
+    assert!(
+        matches!(r_out, SqsRpcReply::Completed(b) if std::str::from_utf8(&b).unwrap().contains("RequestThrottled"))
+    );
+    drop(_held_out);
+
+    // After freeing outbound budget, the unleased message is received at ApproximateReceiveCount == "1".
+    let r_ok = ctx
+        .handle_forwarded(
+            bytes::Bytes::from(serde_json::to_vec(&recv_a1).unwrap()),
+            far_future,
+        )
+        .await;
+    let SqsRpcReply::Completed(bytes) = r_ok else {
+        panic!("expected Completed receive reply");
+    };
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        parsed["Ok"]["Messages"][0]["Attributes"]["ApproximateReceiveCount"],
+        "1"
+    );
+
+    // 4. Disabled affinity switch rejects forwarded requests before execution.
+    let (store_off, _, ps_off) = open().await;
+    let ctx_off = make_ctx(false, store_off);
+    let r_off = ctx_off
+        .handle_forwarded(
+            bytes::Bytes::from(serde_json::to_vec(&recv_a1).unwrap()),
+            far_future,
+        )
+        .await;
+    assert_eq!(r_off, SqsRpcReply::RejectedBeforeExecution);
+
+    ps.close().await.unwrap();
+    ps_off.close().await.unwrap();
 }
