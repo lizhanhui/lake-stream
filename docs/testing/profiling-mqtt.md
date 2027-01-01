@@ -577,19 +577,65 @@ all 5 brokers:
 
 ---
 
+## 2G. Universal `PartitionStore::DeadGapIndex` & O(N) Generation Purge Cloud Runs (2027-01-01, `3caf362e`)
+
+Eliminated SlateDB memtable tombstone scan amplification universally at the `PartitionStore` engine layer (`components/partition-server/src/dead_gaps.rs`, `store.rs`) and replaced $O(N^2/B)$ prefix-restart scanning in `SessionStore::purge_generation` (`components/protocol-mqtt/src/session_store/purge.rs`) with monotonic $O(N)$ cursor advancement.
+
+### Controlled 5-Node Cloud A/B (`en1..en5.cloud`, 12 PM-Managed Ranges, `en6.cloud` Driver, RF=3, COS)
+
+Back-to-back comparison of `d7d1d6cb` (**BEFORE**) vs `3caf362e` (**AFTER**) on identical 5-node cloud hardware (`en1..en5.cloud`, 3-voter Raft SM/PM, Direct I/O journal, `partition.concurrency = 512`):
+
+- **15,000-row dead-generation purge stress (`3 sessions × 5,000 subs`)**:
+  - `JournalS3` (RF=3): `0.216 s` (`69,482 rows/s`) → **`0.163 s` (`92,249 rows/s`, `+32.8%`, `-24.5%` wall)**
+  - `S3` (RF=3): `0.216 s` (`69,303 rows/s`) → **`0.163 s` (`91,840 rows/s`, `+32.5%`, `-24.5%` wall)**
+
+| Workload (`5 Brokers`, `12 Ranges`, `RF=3`) | `JournalS3` BEFORE | `JournalS3` AFTER (`3caf362e`) | `S3` BEFORE | `S3` AFTER (`3caf362e`) |
+| --- | ---: | ---: | ---: | ---: |
+| **B1**: 288-client Will burst | `2,952.3 ops/s` (`65.7 ms`) | **`3,145.6 ops/s`** (`+6.5%`, `62.8 ms`) | `4,052.7 ops/s` (p99 `69.3 ms`) | **`4,705.3 ops/s`** (`+16.1%`, p99 `57.3 ms`) |
+| **B2a / B2b**: Cross-broker QoS 1 | `434.1 ops/s` (`1.76 / 1.87 ms`) | `393.0 ops/s` (`1.99 / 2.10 ms`) | `1,104.4 ops/s` (`0.44 / 0.54 ms`) | **`1,123.0 ops/s`** (`0.41 / 0.52 ms`) |
+| **B3a**: Persistent QoS 1 (32w, 1 KiB) | `11,641.3 ops/s` (`2.64 ms`) | **`12,111.1 ops/s`** (`+4.0%`, `2.52 ms`) | `84,649.6 ops/s` (`0.35 ms`) | `76,057.9 ops/s` (`0.34 ms`, `4/760k` err) |
+| **B3b**: Persistent QoS 1 (64w, 1 KiB) | `22,385.5 ops/s` (`2.78 ms`) | **`22,801.2 ops/s`** (`+1.9%`, `2.71 ms`) | `145,843.2 ops/s` (`142.4 MiB/s`) | `143,492.1 ops/s` (`140.1 MiB/s`, `0` err) |
+| **B3c**: Persistent QoS 2 (16w, 1 KiB) | `1,175.6 ops/s` (`13.06 ms`) | `1,171.2 ops/s` (`13.26 ms`) | `6,968.3 ops/s` (`2.32 ms`) | **`7,239.4 ops/s`** (`+3.9%`, `2.18 ms`) |
+| **B3d**: Persistent QoS 2 (32w, 1 KiB) | `2,388.7 ops/s` (`13.63 ms`) | **`3,252.2 ops/s`** (`+36.1%`, `7.92 ms`) | `11,885.3 ops/s` (`2.73 ms`) | **`12,493.2 ops/s`** (`+5.1%`, `2.45 ms`) |
+| **B4a**: Retained PUB (16w, 1 KiB) | `2,502.9 ops/s` (`5.94 ms`) | **`2,611.6 ops/s`** (`+4.3%`, `5.65 ms`) | `10,668.4 ops/s` (`1.43 ms`) | `10,598.0 ops/s` (`1.43 ms`) |
+| **B4b**: Wildcard Retained SUB `factory/#` | `90.3 ops/s` (`10.80 ms`) | `83.6 ops/s` (`11.62 ms`) | `50.2 ops/s` (`18.64 ms`) | **`51.0 ops/s`** (`18.66 ms`) |
+| **B5**: `$share` QoS 1 (10 consumers) | `316.2 ops/s` `[60×10]` | **`343.7 ops/s`** (`+8.7%`) `[60×10]` | `624.7 ops/s` `[60×10]` | **`627.7 ops/s`** `[60×10]` |
+| **B6a**: O(1) Clean Start (1k old subs) | `19.79 ms` | `19.89 ms` | `11.21 ms` | `11.31 ms` |
+| **B6b**: SUB+UNSUB churn | `430.9 ops/s` (`2.21 ms`) | `429.6 ops/s` (`2.20 ms`) | `641.1 ops/s` (`1.46 ms`) | **`667.8 ops/s`** (`+4.2%`, `1.43 ms`) |
+| **B6c**: Takeover storm (60 steps) | `67.4 ops/s` (`14.80 ms`) | **`70.6 ops/s`** (`+4.7%`, `14.13 ms`) | `110.7 ops/s` (`8.97 ms`) | `105.6 ops/s` (`9.41 ms`) |
+| **B7**: 768 KiB chunked inflight | pub `72.8 ms`, restore `14.1 ms` | pub **`68.3 ms`**, restore `15.8 ms` | pub `64.1 ms`, restore `9.03 ms` | pub **`63.5 ms`**, restore **`8.39 ms`** |
+
+### 6-Node Cloud Run (`en1..en6.cloud`, 14 PM-Managed Ranges, `c1.cloud` Dedicated Client, `3caf362e`)
+
+Expanded server group to 6 unified `lake-broker` + `extent-node` hosts (`en1..en6.cloud`, 14 ranges matching `build_mqtt_bootstrap_ranges(6, ...)`: 1 cold NS 1..3 + 6 `NS_SESSION` + 1 `NS_SHARE_CURSOR` + 6 `NS_INDEX`, RF=3, COS), driven from dedicated `2C2G` client host `c1.cloud` (~1.1 ms cross-subnet RTT). **`0` errors**, **`0` epoch mismatches**, **`0` corrupt records**, **`1,000` B6a purge rows deleted**, and exact 12-consumer `$share` balance `[50×12]` across all 6 brokers:
+
+| Workload (`6 Brokers`, `14 Ranges`, `RF=3`, `c1.cloud` Client) | `JournalS3` (RF=3) | `S3` (RF=3) |
+| --- | ---: | ---: |
+| **B1**: 288-client Will burst | **`3,618.3 ops/s`** (p50 `61.0 ms`, p99 `75.8 ms`) | **`5,432.0 ops/s`** (p50 `33.2 ms`, p99 `48.2 ms`) |
+| **B2a / B2b**: Cross-broker QoS 1 | `277.3 ops/s` (`2.75 / 3.15 ms`) | `468.3 ops/s` (`1.41 / 1.78 ms`) |
+| **B3a**: Persistent QoS 1 (32w, 1 KiB) | `9,638.5 ops/s` (p50 `3.10 ms`, p99 `6.63 ms`) | `23,293.3 ops/s` (p50 `1.39 ms`, p99 `1.75 ms`) |
+| **B3b**: Persistent QoS 1 (64w, 1 KiB) | **`19,272.3 ops/s`** (`18.82 MiB/s`, p99 `6.83 ms`) | **`45,635.9 ops/s`** (`44.57 MiB/s`, p50 `1.39 ms`) |
+| **B3c / B3d**: Persistent QoS 2 (16w / 32w, 1 KiB) | `1,417.7` / **`2,704.5 ops/s`** (p50 `11.78 / 12.69 ms`) | `3,819.9` / **`7,317.4 ops/s`** (p50 `4.22 / 4.28 ms`) |
+| **B4a / B4b**: Retained PUB (16w) / Wildcard SUB `factory/#` | `2,330.2` / `86.9 ops/s` | `6,807.9` / **`195.2 ops/s`** (p50 **`4.92 ms`**) |
+| **B5**: `$share` QoS 1 (12 consumers) | `274.1 ops/s` `[50×12]` | `369.6 ops/s` `[50×12]` |
+| **B6a / B6b / B6c**: Clean Start / Churn / 6-Broker Takeover | `22.54 ms` / `152.8 ops/s` / **`83.6 ops/s`** (`60` takeovers) | `12.59 ms` / `327.2 ops/s` / `89.2 ops/s` (`60` takeovers) |
+| **B7**: 768 KiB chunked inflight | pub `71.0 ms`, restore `20.4 ms` | pub `67.6 ms`, restore `14.8 ms` |
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
-2 brokers, 4 KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `HostConfig::concurrency = 512`, `0.00%` errors:
+2 brokers, 4 PM-managed KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `partition.concurrency = 512`, `0.00%` errors (updated at `3caf362e`):
 
 | Workload | Throughput | p50 | p99 | Notes |
 | --- | ---: | ---: | ---: | --- |
-| **W1:** 128-client Will `CONNECT` + `DISCONNECT` burst | 1,058.3 ops/s | 107.65 ms | 120.58 ms | `0` `0x88`, `0` MySQL `1213` deadlocks |
-| **W2a:** Persistent QoS 1 `PUBLISH` -> `PUBACK` (1 KiB) | 3,395.9 ops/s | 0.14 ms | 0.28 ms | Single-client pipelined loopback |
-| **W2b:** Persistent QoS 2 4-way handshake (1 KiB) | 81.3 ops/s | 9.60 ms | 37.60 ms | Sequential 1-thread RF=2 `JournalS3` |
-| **W3a:** O(1) `Clean Start` (1,000 old subs) | 1 op | 33.95 ms | 33.95 ms | 1,000 old rows purged asynchronously |
-| **W3b:** Persistent `SUB` + `UNSUB` pair churn | 168.8 pairs/s | 5.15 ms | 14.89 ms | Zero SQL |
-| **W4:** Hot `ClientID` rapid cross-broker takeover storm | 71.0 ops/s | 13.84 ms | 23.38 ms | `0` errors |
-| **W5:** 4 MiB chunked outbound QoS 1 inflight (8 × 512 KiB `K`) | 1 op | write `83.75 ms` | restore `59.95 ms` | Cross-broker redelivery + `PUBACK` |
+| **W1:** 128-client Will `CONNECT` + `DISCONNECT` burst | **1,340.7 ops/s** | 86.21 ms | 95.10 ms | `0` `0x88`, `0` MySQL `1213` deadlocks |
+| **W2a:** Persistent QoS 1 `PUBLISH` -> `PUBACK` (1 KiB) | **3,091.1 ops/s** | 0.15 ms | 0.33 ms | Single-client pipelined loopback |
+| **W2b:** Persistent QoS 2 4-way handshake (1 KiB) | **114.2 ops/s** | 7.90 ms | 22.13 ms | Sequential 1-thread RF=2 `JournalS3` |
+| **W3a:** O(1) `Clean Start` (1,000 old subs) | 1 op | 20.96 ms | 20.96 ms | 1,000 old rows purged asynchronously |
+| **W3b:** Persistent `SUB` + `UNSUB` pair churn | **202.9 pairs/s** | 4.53 ms | 9.22 ms | Zero SQL |
+| **W4:** Hot `ClientID` rapid cross-broker takeover storm | **81.4 ops/s** | 11.78 ms | 21.18 ms | `0` errors |
+| **W5:** 4 MiB chunked outbound QoS 1 inflight (8 × 512 KiB `K`) | 1 op | write **65.83 ms** | restore 61.96 ms | Cross-broker redelivery + `PUBACK` |
 
 ---
 
