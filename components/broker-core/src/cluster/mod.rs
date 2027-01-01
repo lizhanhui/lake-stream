@@ -40,7 +40,7 @@ pub struct BrokerNodeInfo {
     pub mesh_port: u16,
     /// Embedded PartitionServer advertised endpoint (`host:ps_port`), matching PM `Server.endpoint`.
     pub ps_endpoint: String,
-    /// Whether this broker hosts an active SQS listener supporting `sqs_affinity_v1` forwarding.
+    /// Whether this broker hosts an active SQS listener.
     pub sqs_enabled: bool,
     pub rack: String,
     pub incarnation_id: u64,
@@ -345,14 +345,25 @@ impl BrokerRegistry {
             return None;
         }
         let guard = self.live.read();
-        guard
-            .iter()
-            .find(|b| {
-                b.broker_id != self.local.broker_id && b.sqs_enabled && b.ps_endpoint == ps_endpoint
-            })
-            .and_then(|b| b.mesh_addr().map(|addr| (b.broker_id, addr)))
+        find_sqs_affinity_peer(&guard, self.local.broker_id, ps_endpoint)
     }
+}
 
+/// Pure selection helper for resolving a remote SQS-enabled peer by PS endpoint.
+pub fn find_sqs_affinity_peer(
+    live: &[BrokerNodeInfo],
+    local_broker_id: i32,
+    ps_endpoint: &str,
+) -> Option<(i32, String)> {
+    if ps_endpoint.is_empty() {
+        return None;
+    }
+    live.iter()
+        .find(|b| b.broker_id != local_broker_id && b.sqs_enabled && b.ps_endpoint == ps_endpoint)
+        .and_then(|b| b.mesh_addr().map(|addr| (b.broker_id, addr)))
+}
+
+impl BrokerRegistry {
     pub fn cluster_id(&self) -> &str {
         &self.cluster_id
     }

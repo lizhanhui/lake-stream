@@ -38,6 +38,7 @@ pub(crate) struct Auth {
     authority: String,
     region: String,
     keys: HashMap<String, (Credentials, Identity)>,
+    accounts: HashMap<String, Arc<AccountLimits>>,
     signing_keys: RwLock<HashMap<(String, [u8; 8]), hmac::Key>>,
 }
 
@@ -188,12 +189,19 @@ impl Auth {
                 return Err(invalid);
             }
         }
+        let accounts: HashMap<String, Arc<AccountLimits>> =
+            limits.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
         Ok(Self {
             authority,
             region: config.region.clone(),
             keys,
+            accounts,
             signing_keys: RwLock::default(),
         })
+    }
+
+    pub(crate) fn account_limits(&self, account: &str) -> Option<Arc<AccountLimits>> {
+        self.accounts.get(account).cloned()
     }
 
     fn signing_key(&self, access: &str, secret: &str, day: [u8; 8]) -> hmac::Key {

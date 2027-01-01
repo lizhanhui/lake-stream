@@ -14,11 +14,12 @@ use slatedb_wal::slatedb::{
     Db, WriteBatch, WriteHandle,
     config::{DurabilityLevel, PutOptions, ReadOptions, Ttl},
 };
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 
 use super::{
     codec,
-    dead_gaps::{DeadGapIndex, OwnedWriteGapGuard},
+    dead_gaps::{DeadGapIndex, WriteGapGuard},
     storage_error,
     store::{ShardMetrics, check_grant, now_ms},
 };
@@ -35,28 +36,15 @@ pub(crate) struct WriteRequest {
     pub(crate) reply: oneshot::Sender<Result<u64>>,
 }
 
-pub(crate) struct InFlightWriteGuard {
-    in_flight: Arc<AtomicU64>,
-    drain_notify: Arc<Notify>,
-}
-
-impl InFlightWriteGuard {
-    pub(crate) fn new(in_flight: Arc<AtomicU64>, drain_notify: Arc<Notify>) -> Self {
-        in_flight.fetch_add(1, Ordering::AcqRel);
-        Self {
-            in_flight,
-            drain_notify,
-        }
-    }
-}
-
-impl Drop for InFlightWriteGuard {
-    fn drop(&mut self) {
-        if self.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.drain_notify.notify_waiters();
-        }
-    }
-}
+#[cfg(test)]
+pub(crate) type TestDurabilityHook = Arc<
+    dyn Fn(
+            u64,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = std::result::Result<(), String>> + Send>,
+        > + Send
+        + Sync,
+>;
 
 pub(crate) struct GroupCommitContext {
     pub(crate) db: Arc<Db>,
@@ -64,26 +52,35 @@ pub(crate) struct GroupCommitContext {
     pub(crate) receipt_ttl_ms: u64,
     pub(crate) max_in_flight: usize,
     pub(crate) closed: Arc<AtomicBool>,
+    pub(crate) shutdown_rx: watch::Receiver<bool>,
     pub(crate) durable_revision: Arc<AtomicU64>,
     pub(crate) durable_tx: Arc<watch::Sender<u64>>,
-    pub(crate) in_flight_writes: Arc<AtomicU64>,
-    pub(crate) drain_notify: Arc<Notify>,
     pub(crate) grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
     pub(crate) metrics: Arc<ShardMetrics>,
     pub(crate) dead_gaps: Arc<DeadGapIndex>,
+    #[cfg(test)]
+    pub(crate) test_durability_hook: Option<TestDurabilityHook>,
 }
 
 struct PendingDurableWave {
     handle: WriteHandle,
-    gap_guard: OwnedWriteGapGuard,
-    _inflight_guard: InFlightWriteGuard,
+    gap_guard: WriteGapGuard,
     _pipeline_permit: OwnedSemaphorePermit,
     waiters: Vec<(oneshot::Sender<Result<u64>>, u64, u64)>,
+    deferred_errors: Vec<(oneshot::Sender<Result<u64>>, Error)>,
     highest_rev: u64,
     accepted_count: u64,
     total_batch_bytes: u64,
     write_started: Instant,
     grant: Option<Arc<RwLock<Instant>>>,
+}
+
+enum ReaperItem {
+    Wave(PendingDurableWave),
+    /// Conflicts / receipt mismatches that observed speculative (not-yet-durable)
+    /// MemTable state from earlier in-flight waves; released only after all prior
+    /// waves in FIFO order become durable (or converted to `Storage` if a prior wave failed).
+    DeferredErrors(Vec<(oneshot::Sender<Result<u64>>, Error)>),
 }
 
 async fn read_memory(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
@@ -105,39 +102,76 @@ fn decode_memory_meta(raw: Option<&Bytes>) -> Result<Option<(u64, Option<u64>)>>
     }
 }
 
-pub(crate) async fn run_group_commit_loop(
-    mut rx: mpsc::Receiver<WriteRequest>,
+/// Spawn the coupled Wave Leader and FIFO Durability Reaper tasks, returning both
+/// `JoinHandle`s so `PartitionStore::close` can deterministically drain and join both
+/// before closing SlateDB.
+pub(crate) fn spawn_group_commit_pipeline(
+    rx: mpsc::Receiver<WriteRequest>,
     ctx: GroupCommitContext,
-) {
-    let GroupCommitContext {
-        db,
-        mut next_revision,
-        receipt_ttl_ms,
-        max_in_flight,
-        closed,
-        durable_revision,
-        durable_tx,
-        in_flight_writes,
-        drain_notify,
-        grant_cell,
-        metrics,
-        dead_gaps,
-    } = ctx;
-
-    let pipeline_depth = max_in_flight.clamp(1, 5);
+) -> (JoinHandle<()>, JoinHandle<()>) {
+    let pipeline_depth = ctx.max_in_flight.clamp(1, 5);
     let pipeline_slots = Arc::new(Semaphore::new(pipeline_depth));
-    let (reaper_tx, reaper_rx) = mpsc::channel::<PendingDurableWave>(pipeline_depth);
-    let reaper_closed = Arc::clone(&closed);
-    let reaper_durable_rev = Arc::clone(&durable_revision);
-    let reaper_durable_tx = Arc::clone(&durable_tx);
-    let reaper_metrics = Arc::clone(&metrics);
-    tokio::spawn(run_durability_reaper(
+    let (reaper_tx, reaper_rx) = mpsc::channel::<ReaperItem>(pipeline_depth.saturating_mul(2) + 8);
+
+    let reaper_closed = Arc::clone(&ctx.closed);
+    let reaper_durable_rev = Arc::clone(&ctx.durable_revision);
+    let reaper_durable_tx = Arc::clone(&ctx.durable_tx);
+    let reaper_metrics = Arc::clone(&ctx.metrics);
+    #[cfg(test)]
+    let test_hook = ctx.test_durability_hook.clone();
+
+    let reaper_handle = tokio::spawn(run_durability_reaper(
         reaper_rx,
         reaper_closed,
         reaper_durable_rev,
         reaper_durable_tx,
         reaper_metrics,
+        #[cfg(test)]
+        test_hook,
     ));
+    let leader_handle = tokio::spawn(run_group_commit_loop(rx, ctx, pipeline_slots, reaper_tx));
+    (leader_handle, reaper_handle)
+}
+
+async fn recv_or_shutdown(
+    rx: &mut mpsc::Receiver<WriteRequest>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> Option<WriteRequest> {
+    if *shutdown_rx.borrow() {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        res = shutdown_rx.changed() => {
+            if res.is_err() || *shutdown_rx.borrow() {
+                None
+            } else {
+                rx.recv().await
+            }
+        }
+        req = rx.recv() => req,
+    }
+}
+
+async fn run_group_commit_loop(
+    mut rx: mpsc::Receiver<WriteRequest>,
+    ctx: GroupCommitContext,
+    pipeline_slots: Arc<Semaphore>,
+    reaper_tx: mpsc::Sender<ReaperItem>,
+) {
+    let GroupCommitContext {
+        db,
+        mut next_revision,
+        receipt_ttl_ms,
+        closed,
+        mut shutdown_rx,
+        durable_revision,
+        durable_tx,
+        grant_cell,
+        metrics,
+        dead_gaps,
+        ..
+    } = ctx;
 
     let receipt_put_options = PutOptions {
         ttl: Ttl::ExpireAfterMillis(receipt_ttl_ms),
@@ -146,30 +180,37 @@ pub(crate) async fn run_group_commit_loop(
 
     while let Some(first) = match carry.take() {
         Some(req) => Some(req),
-        None => rx.recv().await,
+        None => recv_or_shutdown(&mut rx, &mut shutdown_rx).await,
     } {
+        if closed.load(Ordering::Acquire) || *shutdown_rx.borrow() {
+            let _ = first.reply.send(ClosedSnafu.fail());
+            break;
+        }
         let grant = grant_cell.read().unwrap().clone();
         if check_grant(grant.as_ref()).is_err() {
             let _ = first.reply.send(StaleRouteSnafu.fail());
             continue;
         }
-        if closed.load(Ordering::Acquire) {
-            let _ = first.reply.send(ClosedSnafu.fail());
-            continue;
-        }
 
         // Acquire a pipeline slot BEFORE gathering the wave so requests arriving while
-        // all `pipeline_depth` WAL waves are in flight coalesce into the next wave!
-        // At `pipeline_depth == 1`, this behaves identically to classic zero-linger
-        // single-inflight group commit; at `2..=5`, wave N+1 overlaps prefetch + CAS +
-        // MemTable write with wave N's ExtentNode WAL durability wait.
-        let Ok(pipeline_permit) = Arc::clone(&pipeline_slots).acquire_owned().await else {
-            let _ = first.reply.send(ClosedSnafu.fail());
-            continue;
+        // all `pipeline_depth` WAL waves are in flight coalesce into the next wave.
+        let pipeline_permit = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed(), if !*shutdown_rx.borrow() => {
+                let _ = first.reply.send(ClosedSnafu.fail());
+                break;
+            }
+            permit = Arc::clone(&pipeline_slots).acquire_owned() => match permit {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = first.reply.send(ClosedSnafu.fail());
+                    break;
+                }
+            }
         };
-        if closed.load(Ordering::Acquire) {
+        if closed.load(Ordering::Acquire) || *shutdown_rx.borrow() {
             let _ = first.reply.send(ClosedSnafu.fail());
-            continue;
+            break;
         }
 
         let mut wave = vec![first];
@@ -200,13 +241,12 @@ pub(crate) async fn run_group_commit_loop(
         let mut staged_receipts: HashMap<Bytes, ([u8; 32], u64)> = HashMap::new();
         let mut waiters: Vec<(oneshot::Sender<Result<u64>>, u64, u64)> =
             Vec::with_capacity(wave.len());
+        let mut deferred_errors: Vec<(oneshot::Sender<Result<u64>>, Error)> = Vec::new();
         let mut highest_rev = next_revision;
         let mut total_batch_bytes = 0u64;
         let mut accepted_count = 0u64;
 
         // Prefetch all unique receipt and conditional keys across the wave in parallel.
-        // This task is the sole writer to `db`, so `read_memory` observes all prior
-        // pipelined MemTable mutations deterministically.
         let mut prefetch_keys: Vec<Bytes> = Vec::new();
         let mut seen_keys: HashSet<Bytes> = HashSet::new();
         for req in &wave {
@@ -226,6 +266,15 @@ pub(crate) async fn run_group_commit_loop(
             prefetched.insert(k, res.map_err(|e| e.to_string()));
         }
 
+        let mut reply_or_defer =
+            |reply: oneshot::Sender<Result<u64>>, err: Error, speculative: bool| {
+                if speculative {
+                    deferred_errors.push((reply, err));
+                } else {
+                    let _ = reply.send(Err(err));
+                }
+            };
+
         for req in wave {
             if check_grant(grant.as_ref()).is_err() {
                 let _ = req.reply.send(StaleRouteSnafu.fail());
@@ -236,10 +285,14 @@ pub(crate) async fn run_group_commit_loop(
                 continue;
             }
 
+            let has_undurable_state =
+                durable_revision.load(Ordering::Acquire) < next_revision || accepted_count > 0;
+
             // 1. Receipt dedup (check staged wave first, then prefetched MemTable/LSM).
             if let Some(&(saved_digest, saved_rev)) = staged_receipts.get(&req.prepared.receipt) {
                 if saved_digest != req.prepared.digest {
-                    let _ = req.reply.send(RequestMismatchSnafu.fail());
+                    // Depends on staged receipt in current wave -> MUST defer until durable.
+                    reply_or_defer(req.reply, RequestMismatchSnafu.build(), true);
                 } else {
                     metrics
                         .idempotent_replays_total
@@ -269,7 +322,8 @@ pub(crate) async fn run_group_commit_loop(
                     let expired = saved.len() == 8 && saved.get_u64() <= now;
                     if !expired {
                         if saved_digest.as_ref() != req.prepared.digest {
-                            let _ = req.reply.send(RequestMismatchSnafu.fail());
+                            let speculative = saved_rev > durable_revision.load(Ordering::Acquire);
+                            reply_or_defer(req.reply, RequestMismatchSnafu.build(), speculative);
                             continue;
                         }
                         let dur = durable_revision.clone();
@@ -299,14 +353,14 @@ pub(crate) async fn run_group_commit_loop(
             }
 
             // 2. Evaluate all conditions atomically against `staged_overlay` + prefetched state.
-            let mut conflict: Option<usize> = None;
+            let mut conflict: Option<(usize, bool)> = None;
             let mut storage_err: Option<Error> = None;
             for (index, (op, key)) in req.ops.iter().zip(&req.prepared.keys).enumerate() {
                 if matches!(op.condition, Condition::Any) {
                     continue;
                 }
-                let current = match staged_overlay.get(key) {
-                    Some(entry) => *entry,
+                let (current, from_staged) = match staged_overlay.get(key) {
+                    Some(entry) => (*entry, true),
                     None => {
                         let meta = match prefetched.get(key) {
                             Some(Ok(raw)) => decode_memory_meta(raw.as_ref()),
@@ -317,7 +371,7 @@ pub(crate) async fn run_group_commit_loop(
                             },
                         };
                         match meta {
-                            Ok(entry) => entry,
+                            Ok(entry) => (entry, false),
                             Err(e) => {
                                 storage_err = Some(e);
                                 break;
@@ -340,7 +394,13 @@ pub(crate) async fn run_group_commit_loop(
                     }
                 };
                 if !allowed {
-                    conflict = Some(index);
+                    // Any conflict observed while undurable writes are in flight (or against
+                    // staged state in this wave) must wait for durability before reporting.
+                    let depends_on_speculative = from_staged
+                        || current
+                            .is_some_and(|(r, _)| r > durable_revision.load(Ordering::Acquire))
+                        || has_undurable_state;
+                    conflict = Some((index, depends_on_speculative));
                     break;
                 }
             }
@@ -348,9 +408,13 @@ pub(crate) async fn run_group_commit_loop(
                 let _ = req.reply.send(Err(err));
                 continue;
             }
-            if let Some(index) = conflict {
+            if let Some((index, depends_on_speculative)) = conflict {
                 metrics.conflicts_total.fetch_add(1, Ordering::Relaxed);
-                let _ = req.reply.send(ConflictSnafu { index }.fail());
+                reply_or_defer(
+                    req.reply,
+                    ConflictSnafu { index }.build(),
+                    depends_on_speculative,
+                );
                 continue;
             }
 
@@ -395,13 +459,22 @@ pub(crate) async fn run_group_commit_loop(
         }
 
         if accepted_count == 0 {
+            if !deferred_errors.is_empty()
+                && let Err(mpsc::error::SendError(ReaperItem::DeferredErrors(errs))) = reaper_tx
+                    .send(ReaperItem::DeferredErrors(deferred_errors))
+                    .await
+            {
+                for (reply, _) in errs {
+                    let _ = reply.send(ClosedSnafu.fail());
+                }
+            }
             continue;
         }
         merged_batch.put(codec::REVISION, highest_rev.to_be_bytes());
 
         // Punch every Put key out of `dead_gaps` BEFORE submitting to SlateDB and hold
-        // the owned guard until after `await_durable()` in the FIFO durability reaper.
-        let gap_guard = dead_gaps.begin_write_owned(&put_keys);
+        // the guard until after `await_durable()` in the FIFO durability reaper.
+        let gap_guard = dead_gaps.begin_write(&put_keys);
 
         // 4. Submit merged WriteBatch to SlateDB (updates MemTable + enqueues 1 WAL frame).
         let write_started = Instant::now();
@@ -419,117 +492,199 @@ pub(crate) async fn run_group_commit_loop(
                         .fail(),
                     );
                 }
+                for (reply, _) in deferred_errors {
+                    let _ = reply.send(
+                        StorageSnafu {
+                            message: msg.clone(),
+                        }
+                        .fail(),
+                    );
+                }
                 continue;
             }
         };
 
-        // 5. Hand off to the ordered FIFO durability reaper holding both `InFlightWriteGuard`
-        //    (so `PartitionStore::close` drains all pipelined waves) and `pipeline_permit`.
+        // 5. Hand off to the ordered FIFO durability reaper.
         let pending = PendingDurableWave {
             handle,
             gap_guard,
-            _inflight_guard: InFlightWriteGuard::new(
-                Arc::clone(&in_flight_writes),
-                Arc::clone(&drain_notify),
-            ),
             _pipeline_permit: pipeline_permit,
             waiters,
+            deferred_errors,
             highest_rev,
             accepted_count,
             total_batch_bytes,
             write_started,
             grant,
         };
-        if let Err(mpsc::error::SendError(failed)) = reaper_tx.send(pending).await {
+        if let Err(mpsc::error::SendError(ReaperItem::Wave(failed))) =
+            reaper_tx.send(ReaperItem::Wave(pending)).await
+        {
             closed.store(true, Ordering::Release);
             durable_tx.send_modify(|_| {});
             for (reply, _, _) in failed.waiters {
                 let _ = reply.send(ClosedSnafu.fail());
             }
+            for (reply, _) in failed.deferred_errors {
+                let _ = reply.send(ClosedSnafu.fail());
+            }
         }
+    }
+
+    // Reject any remaining queued or carried requests cleanly on shutdown.
+    if let Some(req) = carry.take() {
+        let _ = req.reply.send(ClosedSnafu.fail());
+    }
+    rx.close();
+    while let Some(req) = rx.recv().await {
+        let _ = req.reply.send(ClosedSnafu.fail());
     }
 }
 
 async fn run_durability_reaper(
-    mut rx: mpsc::Receiver<PendingDurableWave>,
+    mut rx: mpsc::Receiver<ReaperItem>,
     closed: Arc<AtomicBool>,
     durable_revision: Arc<AtomicU64>,
     durable_tx: Arc<watch::Sender<u64>>,
     metrics: Arc<ShardMetrics>,
+    #[cfg(test)] test_hook: Option<TestDurabilityHook>,
 ) {
     let mut fatal_error: Option<String> = None;
 
-    while let Some(wave) = rx.recv().await {
-        let PendingDurableWave {
-            handle,
-            gap_guard,
-            _inflight_guard,
-            _pipeline_permit,
-            waiters,
-            highest_rev,
-            accepted_count,
-            total_batch_bytes,
-            write_started,
-            grant,
-        } = wave;
-
-        if let Some(msg) = &fatal_error {
-            // Fail closed on every queued wave after an earlier WAL durability failure.
-            for (reply, _, _) in waiters {
-                let _ = reply.send(
-                    StorageSnafu {
-                        message: msg.clone(),
+    while let Some(item) = rx.recv().await {
+        match item {
+            ReaperItem::DeferredErrors(errs) => {
+                for (reply, err) in errs {
+                    if let Some(msg) = &fatal_error {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
+                    } else {
+                        let _ = reply.send(Err(err));
                     }
-                    .fail(),
-                );
+                }
             }
-            drop(gap_guard);
-            continue;
-        }
+            ReaperItem::Wave(wave) => {
+                let PendingDurableWave {
+                    handle,
+                    gap_guard,
+                    _pipeline_permit,
+                    waiters,
+                    deferred_errors,
+                    highest_rev,
+                    accepted_count,
+                    total_batch_bytes,
+                    write_started,
+                    grant,
+                } = wave;
 
-        if let Err(e) = handle.await_durable().await {
-            closed.store(true, Ordering::Release);
-            durable_tx.send_modify(|_| {});
-            let msg = e.to_string();
-            for (reply, _, _) in waiters {
-                let _ = reply.send(
-                    StorageSnafu {
-                        message: msg.clone(),
+                if let Some(msg) = &fatal_error {
+                    for (reply, _, _) in waiters {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
                     }
-                    .fail(),
-                );
-            }
-            fatal_error = Some(msg);
-            drop(gap_guard);
-            continue;
-        }
+                    for (reply, _) in deferred_errors {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
+                    }
+                    drop(gap_guard);
+                    continue;
+                }
 
-        let durable_us = write_started.elapsed().as_micros() as u64;
-        drop(gap_guard);
-        metrics
-            .writes_total
-            .fetch_add(accepted_count, Ordering::Relaxed);
-        metrics
-            .write_bytes_total
-            .fetch_add(total_batch_bytes, Ordering::Relaxed);
-        metrics
-            .await_durable_us_total
-            .fetch_add(durable_us, Ordering::Relaxed);
-        metrics.await_durable_count.fetch_add(1, Ordering::Relaxed);
-        metrics
-            .await_durable_max_us
-            .fetch_max(durable_us, Ordering::Relaxed);
-        metrics
-            .current_revision
-            .fetch_max(highest_rev, Ordering::AcqRel);
-        durable_revision.fetch_max(highest_rev, Ordering::AcqRel);
-        durable_tx.send_modify(|r| *r = (*r).max(highest_rev));
-        let grant_ok = check_grant(grant.as_ref());
-        for (reply, rev, _) in waiters {
-            let _ = reply.send(match &grant_ok {
-                Ok(()) => Ok(rev),
-                Err(_) => StaleRouteSnafu.fail(),
-            });
+                #[cfg(test)]
+                if let Some(hook) = &test_hook
+                    && let Err(msg) = hook(highest_rev).await
+                {
+                    closed.store(true, Ordering::Release);
+                    durable_tx.send_modify(|_| {});
+                    for (reply, _, _) in waiters {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
+                    }
+                    for (reply, _) in deferred_errors {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
+                    }
+                    fatal_error = Some(msg);
+                    drop(gap_guard);
+                    continue;
+                }
+
+                if let Err(e) = handle.await_durable().await {
+                    closed.store(true, Ordering::Release);
+                    durable_tx.send_modify(|_| {});
+                    let msg = e.to_string();
+                    for (reply, _, _) in waiters {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
+                    }
+                    for (reply, _) in deferred_errors {
+                        let _ = reply.send(
+                            StorageSnafu {
+                                message: msg.clone(),
+                            }
+                            .fail(),
+                        );
+                    }
+                    fatal_error = Some(msg);
+                    drop(gap_guard);
+                    continue;
+                }
+
+                let durable_us = write_started.elapsed().as_micros() as u64;
+                drop(gap_guard);
+                metrics
+                    .writes_total
+                    .fetch_add(accepted_count, Ordering::Relaxed);
+                metrics
+                    .write_bytes_total
+                    .fetch_add(total_batch_bytes, Ordering::Relaxed);
+                metrics
+                    .await_durable_us_total
+                    .fetch_add(durable_us, Ordering::Relaxed);
+                metrics.await_durable_count.fetch_add(1, Ordering::Relaxed);
+                metrics
+                    .await_durable_max_us
+                    .fetch_max(durable_us, Ordering::Relaxed);
+                metrics
+                    .current_revision
+                    .fetch_max(highest_rev, Ordering::AcqRel);
+                durable_revision.fetch_max(highest_rev, Ordering::AcqRel);
+                durable_tx.send_modify(|r| *r = (*r).max(highest_rev));
+                let grant_ok = check_grant(grant.as_ref());
+                for (reply, rev, _) in waiters {
+                    let _ = reply.send(match &grant_ok {
+                        Ok(()) => Ok(rev),
+                        Err(_) => StaleRouteSnafu.fail(),
+                    });
+                }
+                for (reply, err) in deferred_errors {
+                    let _ = reply.send(Err(err));
+                }
+            }
         }
     }
 }
@@ -559,3 +714,7 @@ pub(crate) async fn wait_durable_inner(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "group_commit_tests.rs"]
+mod tests;
