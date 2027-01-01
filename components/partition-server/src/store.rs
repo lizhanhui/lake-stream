@@ -1,12 +1,13 @@
 use super::{DEFAULT_RECEIPT_TTL_MS, codec, dead_gaps::DeadGapIndex, storage_error};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use futures_util::future::{join_all, try_join_all};
 use partition_api::*;
 use slatedb_wal::slatedb::{
     Db, WriteBatch,
     config::{DurabilityLevel, FlushOptions, FlushType, PutOptions, ReadOptions, ScanOptions, Ttl},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -175,11 +176,11 @@ async fn read_memory(db: &Db, key: &[u8]) -> Result<Option<Bytes>> {
     db.get_with_options(key, &opts).await.map_err(storage_error)
 }
 
-async fn get_memory_meta(db: &Db, key: &[u8]) -> Result<Option<(u64, Option<u64>)>> {
-    match read_memory(db, key).await? {
+fn decode_memory_meta(raw: Option<&Bytes>) -> Result<Option<(u64, Option<u64>)>> {
+    match raw {
         Some(raw) => {
-            let rev = codec::decode_revision(&raw)?;
-            let exp = codec::decode_expiry(&raw)?;
+            let rev = codec::decode_revision(raw)?;
+            let exp = codec::decode_expiry(raw)?;
             Ok(Some((rev, exp)))
         }
         None => Ok(None),
@@ -267,6 +268,28 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
         let mut total_batch_bytes = 0u64;
         let mut accepted_count = 0u64;
 
+        // Prefetch all unique receipt and conditional keys across the wave in parallel.
+        // This task is the sole writer to `db`, so snapshotting before sequential CAS
+        // evaluation preserves exact ordering while eliminating sequential cold-block stalls.
+        let mut prefetch_keys: Vec<Bytes> = Vec::new();
+        let mut seen_keys: HashSet<Bytes> = HashSet::new();
+        for req in &wave {
+            if seen_keys.insert(req.prepared.receipt.clone()) {
+                prefetch_keys.push(req.prepared.receipt.clone());
+            }
+            for (op, key) in req.ops.iter().zip(&req.prepared.keys) {
+                if !matches!(op.condition, Condition::Any) && seen_keys.insert(key.clone()) {
+                    prefetch_keys.push(key.clone());
+                }
+            }
+        }
+        let prefetched_vals = join_all(prefetch_keys.iter().map(|k| read_memory(&db, k))).await;
+        let mut prefetched: HashMap<Bytes, std::result::Result<Option<Bytes>, String>> =
+            HashMap::with_capacity(prefetch_keys.len());
+        for (k, res) in prefetch_keys.into_iter().zip(prefetched_vals) {
+            prefetched.insert(k, res.map_err(|e| e.to_string()));
+        }
+
         for req in wave {
             if check_grant(grant.as_ref()).is_err() {
                 let _ = req.reply.send(StaleRouteSnafu.fail());
@@ -277,7 +300,7 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
                 continue;
             }
 
-            // 1. Receipt dedup (check staged wave first, then MemTable/LSM).
+            // 1. Receipt dedup (check staged wave first, then prefetched MemTable/LSM).
             if let Some(&(saved_digest, saved_rev)) = staged_receipts.get(&req.prepared.receipt) {
                 if saved_digest != req.prepared.digest {
                     let _ = req.reply.send(RequestMismatchSnafu.fail());
@@ -289,7 +312,12 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
                 }
                 continue;
             }
-            match read_memory(&db, &req.prepared.receipt).await {
+            let receipt_val = match prefetched.get(&req.prepared.receipt) {
+                Some(Ok(v)) => Ok(v.clone()),
+                Some(Err(msg)) => Err(storage_error(msg)),
+                None => read_memory(&db, &req.prepared.receipt).await,
+            };
+            match receipt_val {
                 Ok(Some(mut saved)) => {
                     if saved.len() != 48 && saved.len() != 40 {
                         let _ = req.reply.send(
@@ -334,7 +362,7 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
                 }
             }
 
-            // 2. Evaluate all conditions atomically against `staged_overlay` + MemTable.
+            // 2. Evaluate all conditions atomically against `staged_overlay` + prefetched state.
             let mut conflict: Option<usize> = None;
             let mut storage_err: Option<Error> = None;
             for (index, (op, key)) in req.ops.iter().zip(&req.prepared.keys).enumerate() {
@@ -343,13 +371,23 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
                 }
                 let current = match staged_overlay.get(key) {
                     Some(entry) => *entry,
-                    None => match get_memory_meta(&db, key).await {
-                        Ok(entry) => entry,
-                        Err(e) => {
-                            storage_err = Some(e);
-                            break;
+                    None => {
+                        let meta = match prefetched.get(key) {
+                            Some(Ok(raw)) => decode_memory_meta(raw.as_ref()),
+                            Some(Err(msg)) => Err(storage_error(msg)),
+                            None => match read_memory(&db, key).await {
+                                Ok(raw) => decode_memory_meta(raw.as_ref()),
+                                Err(e) => Err(e),
+                            },
+                        };
+                        match meta {
+                            Ok(entry) => entry,
+                            Err(e) => {
+                                storage_err = Some(e);
+                                break;
+                            }
                         }
-                    },
+                    }
                 };
                 let is_live = |entry: Option<(u64, Option<u64>)>| {
                     entry.filter(|(_, exp)| exp.is_none_or(|e| e > now))
@@ -781,16 +819,25 @@ impl PartitionStore {
             .reads_total
             .fetch_add(keys.len() as u64, Ordering::Relaxed);
         self.check_open()?;
-        let mut result = Vec::with_capacity(keys.len());
-        let mut bytes = 0;
+        let mut encoded = Vec::with_capacity(keys.len());
         for key in keys {
-            let k = codec::key_bytes(key, &self.range)?;
-            let record = self.get_durable_at(&k, now).await?;
+            encoded.push(codec::key_bytes(key, &self.range)?);
+        }
+        let result = if encoded.len() <= 1 {
+            let mut out = Vec::with_capacity(encoded.len());
+            if let Some(k) = encoded.first() {
+                out.push(self.get_durable_at(k, now).await?);
+            }
+            out
+        } else {
+            try_join_all(encoded.iter().map(|k| self.get_durable_at(k, now))).await?
+        };
+        let mut bytes = 0usize;
+        for record in &result {
             bytes += record.as_ref().map_or(0, |r| r.value.len());
             if bytes > 4 * 1024 * 1024 {
                 return Err(invalid("multi-get response exceeds 4 MiB"));
             }
-            result.push(record);
         }
         Ok(result)
     }
@@ -841,6 +888,7 @@ impl PartitionStore {
         pos.resume = scan_start.clone();
         let opts = ScanOptions {
             durability_filter: DurabilityLevel::Remote,
+            cache_blocks: true,
             ..Default::default()
         };
         let mut iter = self

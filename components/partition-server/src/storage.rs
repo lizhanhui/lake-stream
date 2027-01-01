@@ -1,4 +1,4 @@
-use super::{PartitionStore, Result, invalid, storage_error};
+use super::{PartitionStore, Result, cache::SingleFlightCache, invalid, storage_error};
 use object_store::{Error as ObjectError, ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use partition_api::{
     CorruptSnafu, RangePartition, StaleRouteSnafu,
@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use slatedb_wal::{
     ClusterClient, Config, LakeWal, StorageClass, StorageError, StreamId,
     slatedb::{
-        CompactorBuilder, Db,
+        BlockCachePolicy, CacheTarget, CompactorBuilder, Db,
         admin::AdminBuilder,
-        config::{CompactorOptions, CompressionCodec, EpochClaim, Settings},
+        config::{
+            CompactionWorkerOptions, CompactorOptions, CompressionCodec, EpochClaim, Settings,
+        },
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -477,17 +479,35 @@ impl PartitionStore {
 
         config.slatedb.validate()?;
         let sdb = &config.slatedb;
+        let compactor_worker_opts = CompactionWorkerOptions {
+            compactions_poll_interval: Duration::from_millis(sdb.compactor_poll_interval_ms),
+            max_concurrent_compactions: sdb.max_concurrent_compactions,
+            ..CompactionWorkerOptions::default()
+        };
         let compactor_opts = CompactorOptions {
             poll_interval: Duration::from_millis(sdb.compactor_poll_interval_ms),
             max_concurrent_compactions: sdb.max_concurrent_compactions,
+            worker: Some(compactor_worker_opts),
             ..CompactorOptions::default()
         };
+        // Keep data blocks warm when L0 SSTs compact into SR(0) so cold-key guards
+        // (e.g. queue `Q`) and Bloom false-positives do not stall on object-store GETs.
+        let block_cache_policy = BlockCachePolicy::default().with_compaction_output_targets(&[
+            CacheTarget::data::<&[u8], _>(..),
+            CacheTarget::Index,
+            CacheTarget::Filters,
+        ]);
+        let db_cache = Arc::new(SingleFlightCache::default_split());
+        // Build Bloom filters even on small periodic-flush SSTs so `Condition::Absent`
+        // and receipt-dedup lookups skip non-matching SSTs without reading data blocks.
+        const MIN_FILTER_KEYS: u32 = 64;
         let mut builder = if let Some(expected_compactor) = expected_compactor_epoch {
             let settings = Settings {
                 garbage_collector_options: None,
                 compactor_options: None,
                 flush_interval: None,
                 compression_codec: Some(CompressionCodec::Lz4),
+                min_filter_keys: MIN_FILTER_KEYS,
                 l0_sst_size_bytes: sdb.l0_sst_size_bytes,
                 max_wal_flushes_before_l0_flush: sdb.max_wal_flushes_before_l0_flush,
                 l0_max_ssts: sdb.l0_max_ssts,
@@ -507,6 +527,7 @@ impl PartitionStore {
                 garbage_collector_options: None,
                 flush_interval: None,
                 compression_codec: Some(CompressionCodec::Lz4),
+                min_filter_keys: MIN_FILTER_KEYS,
                 l0_sst_size_bytes: sdb.l0_sst_size_bytes,
                 max_wal_flushes_before_l0_flush: sdb.max_wal_flushes_before_l0_flush,
                 l0_max_ssts: sdb.l0_max_ssts,
@@ -522,6 +543,8 @@ impl PartitionStore {
             builder = builder.with_epoch_claim(EpochClaim::AssignIfGreater(m.writer_token));
         }
         let db = builder
+            .with_db_cache(db_cache, 0)
+            .with_block_cache_policy(block_cache_policy)
             .with_wal_writer(Box::new(wal))
             .build()
             .await
