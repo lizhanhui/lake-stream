@@ -1,4 +1,4 @@
-use super::{DEFAULT_RECEIPT_TTL_MS, codec, storage_error};
+use super::{DEFAULT_RECEIPT_TTL_MS, codec, dead_gaps::DeadGapIndex, storage_error};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use partition_api::*;
 use slatedb_wal::slatedb::{
@@ -143,6 +143,7 @@ pub struct PartitionStore {
     instance: Uuid,
     range: RangePartition,
     metrics: Arc<ShardMetrics>,
+    dead_gaps: Arc<DeadGapIndex>,
 }
 
 fn check_grant(grant: Option<&Arc<RwLock<Instant>>>) -> Result<()> {
@@ -196,6 +197,7 @@ struct GroupCommitContext {
     drain_notify: Arc<Notify>,
     grant_cell: Arc<RwLock<Option<Arc<RwLock<Instant>>>>>,
     metrics: Arc<ShardMetrics>,
+    dead_gaps: Arc<DeadGapIndex>,
 }
 
 async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupCommitContext) {
@@ -210,6 +212,7 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
         drain_notify,
         grant_cell,
         metrics,
+        dead_gaps,
     } = ctx;
     let receipt_put_options = PutOptions {
         ttl: Ttl::ExpireAfterMillis(receipt_ttl_ms),
@@ -255,6 +258,7 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
         };
 
         let mut merged_batch = WriteBatch::new();
+        let mut put_keys: Vec<Bytes> = Vec::new();
         let mut staged_overlay: HashMap<Bytes, Option<(u64, Option<u64>)>> = HashMap::new();
         let mut staged_receipts: HashMap<Bytes, ([u8; 32], u64)> = HashMap::new();
         let mut waiters: Vec<(oneshot::Sender<Result<u64>>, u64, u64)> =
@@ -389,6 +393,7 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
             for (op, key) in req.ops.into_iter().zip(req.prepared.keys) {
                 match op.action {
                     MutationAction::Put(v) => {
+                        put_keys.push(key.clone());
                         staged_overlay.insert(key.clone(), Some((revision, op.expires_at_ms)));
                         merged_batch.put_bytes(key, codec::encode(&v, revision, op.expires_at_ms));
                     }
@@ -419,6 +424,11 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
             continue;
         }
         merged_batch.put(codec::REVISION, highest_rev.to_be_bytes());
+
+        // Punch every Put key out of `dead_gaps` BEFORE submitting to SlateDB and hold
+        // the guard until after `await_durable()` so no concurrent scan can skip or
+        // cache over an active or newly committed Put.
+        let gap_guard = dead_gaps.begin_write(&put_keys);
 
         // 4. Submit merged WriteBatch to SlateDB (updates MemTable + queues 1 WAL frame).
         let write_started = Instant::now();
@@ -464,6 +474,7 @@ async fn run_group_commit_loop(mut rx: mpsc::Receiver<WriteRequest>, ctx: GroupC
             continue;
         }
         let durable_us = write_started.elapsed().as_micros() as u64;
+        drop(gap_guard);
         metrics
             .writes_total
             .fetch_add(accepted_count, Ordering::Relaxed);
@@ -561,6 +572,7 @@ impl PartitionStore {
         let grant_cell = Arc::new(RwLock::new(None));
         let (write_tx, write_rx) = mpsc::channel(GROUP_COMMIT_QUEUE_CAP);
 
+        let dead_gaps = Arc::new(DeadGapIndex::default());
         let commit_ctx = GroupCommitContext {
             db: Arc::clone(&db),
             next_revision: revision,
@@ -572,6 +584,7 @@ impl PartitionStore {
             drain_notify: Arc::clone(&drain_notify),
             grant_cell: Arc::clone(&grant_cell),
             metrics: Arc::clone(&metrics),
+            dead_gaps: Arc::clone(&dead_gaps),
         };
         tokio::spawn(run_group_commit_loop(write_rx, commit_ctx));
 
@@ -589,6 +602,7 @@ impl PartitionStore {
             instance: Uuid::new_v4(),
             range,
             metrics,
+            dead_gaps,
         })
     }
 
@@ -815,22 +829,43 @@ impl PartitionStore {
                 read_time,
             },
         };
+        let (gap_seq, scan_start) = self
+            .dead_gaps
+            .snapshot_and_advance(pos.resume.clone(), &span.end);
+        if scan_start >= span.end {
+            return Ok(Page {
+                rows: Vec::new(),
+                next: None,
+            });
+        }
+        pos.resume = scan_start.clone();
         let opts = ScanOptions {
             durability_filter: DurabilityLevel::Remote,
             ..Default::default()
         };
         let mut iter = self
             .db
-            .scan_with_options(pos.resume.clone()..span.end.clone(), &opts)
+            .scan_with_options(scan_start.clone()..span.end.clone(), &opts)
             .await
             .map_err(storage_error)?;
         let mut rows = Vec::new();
         let mut remaining = limit.bytes;
+        let mut first_entry_seen = false;
         // Bound examined entries even when a prefix consists entirely of expired records.
         for _ in 0..codec::MAX_KEYS {
             let Some(kv) = iter.next().await.map_err(storage_error)? else {
+                if !first_entry_seen {
+                    self.dead_gaps.record(gap_seq, scan_start, span.end.clone());
+                }
                 return Ok(Page { rows, next: None });
             };
+            if !first_entry_seen {
+                first_entry_seen = true;
+                if kv.key > scan_start {
+                    self.dead_gaps
+                        .record(gap_seq, scan_start.clone(), kv.key.clone());
+                }
+            }
             if let Some(record) = codec::decode(kv.value, pos.read_time)? {
                 let key = ordered::decode(kv.key.clone())?;
                 let cost = kv.key.len() + record.value.len() + 17;
