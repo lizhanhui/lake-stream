@@ -77,7 +77,26 @@ struct PageToken {
 }
 
 impl Store {
-    pub(crate) async fn resolve(&self, account: &str, name: &str) -> Result<Queue> {
+    pub(crate) async fn resolve_with_guard(
+        &self,
+        account: &str,
+        name: &str,
+    ) -> Result<(Queue, Version<Guard>)> {
+        // Fast path: if an active Name binding is cached, validating its Guard on the
+        // queue's own range (`open == true` + matching id/stream/marker) proves the
+        // queue is still Active without touching the Directory shard.
+        if let Some(mut cached) = self.cached_queue(account, name) {
+            match self.guard(&cached).await {
+                Ok(guard) => {
+                    cached.generation = guard.value.generation;
+                    self.verify_stream_cached(&cached).await?;
+                    return Ok((cached, guard));
+                }
+                Err(_) => {
+                    self.evict_queue_name(account, name);
+                }
+            }
+        }
         let dir = self.directory(account);
         let entry = self
             .get::<Name>(dir.key(format!("N/{name}")))
@@ -87,13 +106,20 @@ impl Store {
         match entry.phase {
             Phase::Active => {
                 let mut q = entry.queue(&dir, name)?;
-                q.generation = self.guard(&q).await?.value.generation;
-                self.log.verify(&self.stream_name(q.id), q.stream).await?;
-                Ok(q)
+                let guard = self.guard(&q).await?;
+                q.generation = guard.value.generation;
+                self.verify_stream_cached(&q).await?;
+                self.cache_queue(account, name, &q);
+                Ok((q, guard))
             }
             Phase::Tombstone(_) => Err(Error::QueueDoesNotExist),
             _ => Err(Error::ServiceUnavailable),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn resolve(&self, account: &str, name: &str) -> Result<Queue> {
+        self.resolve_with_guard(account, name).await.map(|(q, _)| q)
     }
     pub(crate) async fn create(&self, account: &str, name: &str, spec: Spec) -> Result<Queue> {
         let dir = self.directory(account);
@@ -295,6 +321,13 @@ impl Store {
     }
 
     pub(crate) async fn delete_queue(&self, q: &Queue) -> Result<()> {
+        self.invalidate_stream_cache(q.id, q.stream);
+        self.evict_coordinator(q.id);
+        if let Some(account) = q.dir.partition.key.strip_prefix(self.prefix.as_slice())
+            && let Ok(account) = std::str::from_utf8(account)
+        {
+            self.evict_queue_name(account, &q.name);
+        }
         let dir = &q.dir;
         let key = dir.key(format!("N/{}", q.name));
         retry(|| async {

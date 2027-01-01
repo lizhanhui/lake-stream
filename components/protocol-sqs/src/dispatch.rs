@@ -9,7 +9,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::auth::Identity;
 use crate::queue::settings::{self, valid_name, valid_queue_name};
-use crate::queue::{Policies, Queue, Spec};
+use crate::queue::{Guard, Policies, Queue, Spec, Version};
 use crate::{Error, Result, SqsContext, attributes, codec, now_ms, server};
 
 tokio::task_local! {
@@ -316,7 +316,7 @@ impl SqsContext {
             self.store.create(account, name, spec).await?;
             return Ok(json!({"QueueUrl":url(name)}));
         }
-        let q = self.store.resolve(account, name).await?;
+        let (q, guard) = self.store.resolve_with_guard(account, name).await?;
         match action {
             "ListDeadLetterSourceQueues" => {
                 let max = number(input, "MaxResults", 1, 1000)?.map(|n| n as usize);
@@ -341,32 +341,37 @@ impl SqsContext {
             "SetQueueAttributes" | "TagQueue" | "UntagQueue" => {
                 self.store.update(&q, action, input).await?
             }
-            "ListQueueTags" => return Ok(json!({"Tags":self.store.current(&q).await?.spec.tags})),
+            "ListQueueTags" => return Ok(json!({"Tags":guard.value.spec.tags})),
             "PurgeQueue" => self.store.purge(&q).await?,
             "ReceiveMessage" => {
                 drop(permit);
-                return self.receive(&q, input, id).await;
+                return self.receive(&q, guard, input, id).await;
             }
             _ if action.ends_with("Batch") => {
-                return self.batch(&q, &action[..action.len() - 5], input, id).await;
+                return self
+                    .batch(&q, guard, &action[..action.len() - 5], input, id)
+                    .await;
             }
-            _ => return self.message(&q, action, input, id).await,
+            _ => return self.message(&q, Some(guard), action, input, id).await,
         }
         Ok(Value::Null)
     }
-    async fn receive(&self, q: &Queue, input: &Value, id: &Identity) -> Result<Value> {
+    async fn receive(
+        &self,
+        q: &Queue,
+        initial: Version<Guard>,
+        input: &Value,
+        id: &Identity,
+    ) -> Result<Value> {
         attributes::validate_selectors(input, q.fifo())?;
         let max = number(input, "MaxNumberOfMessages", 1, 10)?.unwrap_or(1) as usize;
-        let initial = {
-            let _permit = self.active(id)?;
-            self.store.current(q).await?
-        };
-        let wait = number(input, "WaitTimeSeconds", 0, 20)?.unwrap_or(initial.spec.wait);
+        let wait = number(input, "WaitTimeSeconds", 0, 20)?.unwrap_or(initial.value.spec.wait);
         let visibility = number(input, "VisibilityTimeout", 0, 43200)?;
         let deadline = Instant::now() + Duration::from_secs(wait);
         let mut poll = self.store.subscribe(q);
         let mut health = self.health.subscribe();
         let mut initial_check = true;
+        let mut seed_guard = Some(initial);
         loop {
             // Independent first and final checks: never report a healthy timeout
             // on another caller's cancelled or failed read.
@@ -388,7 +393,14 @@ impl SqsContext {
                 let _permit = self.active(id)?;
                 match self
                     .store
-                    .poll_claim(q, input, max, visibility, now >= deadline)
+                    .poll_claim_with_guard(
+                        q,
+                        seed_guard.take(),
+                        input,
+                        max,
+                        visibility,
+                        now >= deadline,
+                    )
                     .await
                 {
                     Err(Error::OverLimit) if wait > 0 => {
@@ -425,29 +437,42 @@ impl SqsContext {
     async fn message(
         &self,
         q: &Queue,
+        initial_guard: Option<Version<Guard>>,
         action: &str,
         input: &Value,
         id: &Identity,
     ) -> Result<Value> {
         match action {
-            "SendMessage" => return self.store.send(q, input, &id.principal).await,
+            "SendMessage" => {
+                return self
+                    .store
+                    .send_with_guard(q, initial_guard, input, &id.principal)
+                    .await;
+            }
             "DeleteMessage" => {
                 self.store
-                    .ack(q, string(input, "ReceiptHandle")?, None)
+                    .ack_with_guard(q, initial_guard, string(input, "ReceiptHandle")?, None)
                     .await?
             }
             "ChangeMessageVisibility" => {
                 let t =
                     number(input, "VisibilityTimeout", 0, 43200)?.ok_or(Error::MissingParameter)?;
                 self.store
-                    .ack(q, string(input, "ReceiptHandle")?, Some(t))
+                    .ack_with_guard(q, initial_guard, string(input, "ReceiptHandle")?, Some(t))
                     .await?
             }
             _ => return Err(Error::InvalidAction),
         }
         Ok(Value::Null)
     }
-    async fn batch(&self, q: &Queue, action: &str, input: &Value, id: &Identity) -> Result<Value> {
+    async fn batch(
+        &self,
+        q: &Queue,
+        guard: Version<Guard>,
+        action: &str,
+        input: &Value,
+        id: &Identity,
+    ) -> Result<Value> {
         let entries = input["Entries"]
             .as_array()
             .ok_or(Error::EmptyBatchRequest)?;
@@ -459,6 +484,7 @@ impl SqsContext {
         }
         let mut ids = HashSet::new();
         let mut bytes = 0;
+        let mut send_sizes = Vec::with_capacity(entries.len());
         for entry in entries {
             let key = entry["Id"]
                 .as_str()
@@ -469,18 +495,52 @@ impl SqsContext {
             }
             shape(action, entry, true)?;
             if action == "SendMessage" {
-                bytes += attributes::validate(entry, q.fifo()).unwrap_or(0)
+                let validated = attributes::validate(entry, q.fifo());
+                if let Ok(sz) = validated {
+                    bytes += sz;
+                }
+                send_sizes.push(validated);
             }
         }
         if bytes > 1048576 {
             return Err(Error::BatchRequestTooLong);
         }
+        let outcomes: Vec<Result<Value>> = match action {
+            "SendMessage" => {
+                self.store
+                    .send_batch(q, guard, entries, &send_sizes, &id.principal)
+                    .await
+            }
+            "DeleteMessage" => {
+                let handles: Vec<Result<&str>> = entries
+                    .iter()
+                    .map(|entry| string(entry, "ReceiptHandle"))
+                    .collect();
+                self.store.delete_batch(q, guard, &handles).await
+            }
+            _ => {
+                let mut out = Vec::with_capacity(entries.len());
+                let mut seed = Some(guard);
+                for entry in entries {
+                    out.push(self.message(q, seed.take(), action, entry, id).await);
+                }
+                out
+            }
+        };
         let mut success = Vec::new();
         let mut failed = Vec::new();
-        for entry in entries {
-            match self.message(q,action,entry,id).await {
-                Ok(mut value)=>{value["Id"]=entry["Id"].clone();success.push(value)}
-                Err(e)=>failed.push(json!({"Id":entry["Id"],"Code":e.code(),"Message":e.message(),"SenderFault":e.status(false)<500})),
+        for (entry, outcome) in entries.iter().zip(outcomes) {
+            match outcome {
+                Ok(mut value) => {
+                    value["Id"] = entry["Id"].clone();
+                    success.push(value);
+                }
+                Err(e) => failed.push(json!({
+                    "Id": entry["Id"],
+                    "Code": e.code(),
+                    "Message": e.message(),
+                    "SenderFault": e.status(false) < 500
+                })),
             }
         }
         Ok(json!({"Successful":success,"Failed":failed}))

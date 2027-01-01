@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -5,8 +7,8 @@ use bytes::Bytes;
 use client::ClusterClient;
 use common::errors::StorageError;
 use common::types::{
-    ENTRY_HEADER_SIZE, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId, StreamRecord,
-    TimestampType,
+    ENTRY_HEADER_SIZE, ExtentInfo, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId,
+    StreamRecord, TimestampType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +41,19 @@ pub(crate) trait PayloadLog: Send + Sync {
         id: Uuid,
         data: &Value,
     ) -> Result<Pointer>;
+    async fn append_batch(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        items: &[(Uuid, &Value)],
+    ) -> Result<Vec<Pointer>> {
+        let mut out = Vec::with_capacity(items.len());
+        for &(id, data) in items {
+            out.push(self.append(stream, queue, generation, id, data).await?);
+        }
+        Ok(out)
+    }
     async fn read(
         &self,
         stream: u64,
@@ -138,7 +153,7 @@ fn stream_id(stream: u64) -> Result<StreamId> {
     Ok(StreamId(id))
 }
 
-fn private_queue(name: &str) -> Result<Uuid> {
+pub(super) fn private_queue(name: &str) -> Result<Uuid> {
     let path = name
         .strip_prefix("sqs/v1/")
         .and_then(|p| p.strip_suffix("/0"))
@@ -181,22 +196,19 @@ fn valid_position(requested: u64, base: u64, span: u32, committed_end: u64) -> b
 
 /// Only an empty active primary at the origin authorizes a marker write.
 /// Missing data, including a trimmed marker, is never evidence of emptiness.
-async fn read_one(
+async fn read_one_from_extent(
     client: &ClusterClient,
     stream: StreamId,
+    extent: &ExtentInfo,
     offset: u64,
     length: usize,
 ) -> Result<Option<StreamRecord>> {
-    let extent = client
-        .seek_extent(stream, Offset(offset))
-        .await
-        .map_err(|_| Error::ServiceUnavailable)?;
     if extent.start_offset > offset || length > MAX_RECORD_BYTES {
         return Err(Error::ServiceUnavailable);
     }
     let max_bytes = (length + ENTRY_HEADER_SIZE) as u32;
     let (mut records, hwm, _, primary) = client
-        .read_extent_bounded(stream, &extent, Offset(offset), 1, max_bytes)
+        .read_extent_bounded(stream, extent, Offset(offset), 1, max_bytes)
         .await
         .map_err(|_| Error::ServiceUnavailable)?;
     let end = committed_end(extent.state, extent.end_offset, hwm.0, primary)?;
@@ -210,6 +222,19 @@ async fn read_one(
         None if offset == 0 && end == 0 && extent.state == ExtentState::Mutable => Ok(None),
         _ => Err(Error::ServiceUnavailable),
     }
+}
+
+async fn read_one(
+    client: &ClusterClient,
+    stream: StreamId,
+    offset: u64,
+    length: usize,
+) -> Result<Option<StreamRecord>> {
+    let extent = client
+        .seek_extent(stream, Offset(offset))
+        .await
+        .map_err(|_| Error::ServiceUnavailable)?;
+    read_one_from_extent(client, stream, &extent, offset, length).await
 }
 
 async fn verify_marker(client: &ClusterClient, stream: StreamId, expected: Bytes) -> Result<()> {
@@ -331,6 +356,65 @@ impl PayloadLog for ClusterClient {
         ))
     }
 
+    async fn append_batch(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        items: &[(Uuid, &Value)],
+    ) -> Result<Vec<Pointer>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (id, data) = items[0];
+            return Ok(vec![
+                PayloadLog::append(self, stream, queue, generation, id, data).await?,
+            ]);
+        }
+        let target = stream_id(stream)?;
+        let mut encoded = Vec::with_capacity(items.len());
+        for &(id, data) in items {
+            encoded.push(encode(queue, generation, id, data)?);
+        }
+        let mut out = Vec::with_capacity(encoded.len());
+        let mut start = 0;
+        while start < encoded.len() {
+            let mut end = start;
+            let mut batch_bytes = 0usize;
+            while end < encoded.len() {
+                let next_bytes = encoded[end].len() + ENTRY_HEADER_SIZE;
+                if end > start && batch_bytes + next_bytes > MAX_RECORD_BYTES {
+                    break;
+                }
+                batch_bytes += next_bytes;
+                end += 1;
+            }
+            let slice = &encoded[start..end];
+            let result = timeout(IO_TIMEOUT, self.append_batch(target, slice))
+                .await
+                .map_err(|_| Error::ServiceUnavailable)?
+                .map_err(|_| Error::ServiceUnavailable)?;
+            if result.entry_count as usize != slice.len()
+                || result.offset_span != result.entry_count
+                || result.base_offset.0 == 0
+                || result.base_offset.0 < result.trim_offset
+            {
+                return Err(Error::ServiceUnavailable);
+            }
+            for (i, payload) in slice.iter().enumerate() {
+                out.push(Pointer::new(
+                    stream,
+                    result.base_offset.0 + i as u64,
+                    result.timestamp_ms,
+                    payload,
+                ));
+            }
+            start = end;
+        }
+        Ok(out)
+    }
+
     async fn read(
         &self,
         stream: u64,
@@ -389,6 +473,171 @@ impl PayloadLog for ClusterClient {
             return Err(Error::ServiceUnavailable);
         }
         Ok(())
+    }
+}
+
+const MAX_CACHED_STREAMS: usize = 4096;
+const MAX_CACHED_EXTENTS_PER_STREAM: usize = 8;
+
+/// Wraps [`ClusterClient`] with a bounded per-stream [`ExtentInfo`] cache so steady-state
+/// SQS payload reads avoid an SM `seek_extent` RPC per message. Any read miss, rollover,
+/// or EN failure evicts the cached entry and falls back to fresh SM seeking.
+pub(crate) struct CachedPayloadLog {
+    inner: Arc<ClusterClient>,
+    extents: Mutex<HashMap<StreamId, Vec<ExtentInfo>>>,
+}
+
+impl CachedPayloadLog {
+    pub(crate) fn new(inner: Arc<ClusterClient>) -> Self {
+        Self {
+            inner,
+            extents: Mutex::default(),
+        }
+    }
+
+    fn lookup(&self, stream: StreamId, offset: u64) -> Option<ExtentInfo> {
+        let map = self.extents.lock().unwrap();
+        let list = map.get(&stream)?;
+        list.iter()
+            .rev()
+            .find(|e| {
+                e.start_offset <= offset
+                    && (e.state == ExtentState::Mutable || offset < e.end_offset)
+            })
+            .cloned()
+    }
+
+    fn insert(&self, stream: StreamId, extent: ExtentInfo) {
+        let mut map = self.extents.lock().unwrap();
+        if map.len() >= MAX_CACHED_STREAMS && !map.contains_key(&stream) {
+            map.clear();
+        }
+        let list = map.entry(stream).or_default();
+        if let Some(slot) = list.iter_mut().find(|e| e.extent_id == extent.extent_id) {
+            *slot = extent;
+        } else {
+            if list.len() >= MAX_CACHED_EXTENTS_PER_STREAM {
+                list.remove(0);
+            }
+            list.push(extent);
+        }
+    }
+
+    fn evict_extent(&self, stream: StreamId, extent_id: u32) {
+        let mut map = self.extents.lock().unwrap();
+        if let Some(list) = map.get_mut(&stream) {
+            list.retain(|e| e.extent_id != extent_id);
+        }
+    }
+
+    fn evict_stream(&self, stream: StreamId) {
+        self.extents.lock().unwrap().remove(&stream);
+    }
+}
+
+#[async_trait]
+impl PayloadLog for CachedPayloadLog {
+    async fn provision(
+        &self,
+        name: &str,
+        queue: Uuid,
+        operation: Uuid,
+        bound: Option<u64>,
+    ) -> Result<u64> {
+        self.inner.provision(name, queue, operation, bound).await
+    }
+
+    async fn append(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        id: Uuid,
+        data: &Value,
+    ) -> Result<Pointer> {
+        PayloadLog::append(self.inner.as_ref(), stream, queue, generation, id, data).await
+    }
+
+    async fn append_batch(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        items: &[(Uuid, &Value)],
+    ) -> Result<Vec<Pointer>> {
+        PayloadLog::append_batch(self.inner.as_ref(), stream, queue, generation, items).await
+    }
+
+    async fn read(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        id: Uuid,
+        pointer: &Pointer,
+    ) -> Result<Value> {
+        let target = stream_id(stream)?;
+        if pointer.stream != stream
+            || pointer.offset == 0
+            || pointer.span != 1
+            || pointer.length > MAX_RECORD_BYTES
+        {
+            return Err(Error::ServiceUnavailable);
+        }
+        // Fast path: reuse cached ExtentInfo directly against EN (0 SM RPCs).
+        if let Some(cached) = self.lookup(target, pointer.offset) {
+            if let Ok(Ok(Some(record))) = timeout(
+                IO_TIMEOUT,
+                read_one_from_extent(&self.inner, target, &cached, pointer.offset, pointer.length),
+            )
+            .await
+                && let Ok(data) = pointer.decode(stream, queue, generation, id, &record)
+            {
+                return Ok(data);
+            }
+            self.evict_extent(target, cached.extent_id);
+        }
+        // Cold / fallback path: seek via SM, refresh cache, and retry on rollover/failover.
+        let read = async {
+            for delay_ms in [0, 5, 20] {
+                if delay_ms != 0 {
+                    sleep(Duration::from_millis(delay_ms)).await;
+                }
+                if let Ok(extent) = self.inner.seek_extent(target, Offset(pointer.offset)).await
+                    && let Ok(Some(record)) = read_one_from_extent(
+                        &self.inner,
+                        target,
+                        &extent,
+                        pointer.offset,
+                        pointer.length,
+                    )
+                    .await
+                    && let Ok(data) = pointer.decode(stream, queue, generation, id, &record)
+                {
+                    self.insert(target, extent);
+                    return Some(data);
+                }
+            }
+            None
+        };
+        if let Ok(Some(data)) = timeout(IO_TIMEOUT, read).await {
+            return Ok(data);
+        }
+        log::error!(
+            "SQS live payload missing or unverifiable after bounded reads; refusing delivery"
+        );
+        Err(Error::ServiceUnavailable)
+    }
+
+    async fn verify(&self, name: &str, stream: u64) -> Result<()> {
+        self.inner.verify(name, stream).await
+    }
+
+    async fn reclaim(&self, name: &str, stream: u64) -> Result<()> {
+        if let Ok(target) = stream_id(stream) {
+            self.evict_stream(target);
+        }
+        self.inner.reclaim(name, stream).await
     }
 }
 

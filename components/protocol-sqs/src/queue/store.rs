@@ -1,8 +1,9 @@
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use broker_kv::{Condition, Error as KvError, Key, Mutation, PageLimit, Query, Record, Scan};
 use bytes::Bytes;
+use futures_util::future::try_join_all;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -13,9 +14,9 @@ use super::{
 };
 use crate::{Error, Result};
 
-pub(super) struct Version<T> {
-    pub value: T,
-    pub rev: u64,
+pub(crate) struct Version<T> {
+    pub(crate) value: T,
+    pub(crate) rev: u64,
 }
 impl<T: DeserializeOwned> Version<T> {
     pub fn decode(r: &Record) -> Result<Self> {
@@ -61,13 +62,16 @@ impl Store {
 }
 
 pub(super) async fn retry<T, F: Future<Output = Result<T>> + Send>(f: impl Fn() -> F) -> Result<T> {
-    for i in 0..12 {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for i in 0..32u32 {
+        crate::dispatch::check_admission()?;
         match f().await {
             Err(Error::Conflict) => {
-                sleep(Duration::from_millis(
-                    1 + Uuid::new_v4().as_u128() as u64 % (1 << i.min(5)),
-                ))
-                .await
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let jitter = Uuid::new_v4().as_u128() as u64 % (1 << i.min(5));
+                sleep(Duration::from_millis(1 + jitter)).await;
             }
             result => return result,
         }
@@ -84,6 +88,12 @@ impl Store {
             .as_ref()
             .map(Version::decode)
             .transpose()
+    }
+    pub(super) async fn get_many<T: DeserializeOwned>(
+        &self,
+        keys: impl IntoIterator<Item = Key>,
+    ) -> Result<Vec<Option<Version<T>>>> {
+        try_join_all(keys.into_iter().map(|k| self.get::<T>(k))).await
     }
     pub(super) async fn required<T: DeserializeOwned>(&self, key: Key) -> Result<Version<T>> {
         self.get(key).await?.ok_or(Error::Conflict)

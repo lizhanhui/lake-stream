@@ -154,7 +154,7 @@ impl SqsContext {
         };
         let mut store = Store::new(
             kv,
-            client,
+            Arc::new(queue::CachedPayloadLog::new(client)),
             TableId(config.table),
             &cluster_id,
             &config.region,
