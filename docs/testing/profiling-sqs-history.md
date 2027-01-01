@@ -1,6 +1,6 @@
 # Distributed SQS — Profiling History & Optimization Progression
 
-This archive preserves historical SQS benchmark runs (standalone three-host baseline, unified three-host direct-NIC run, 5-node cloud Boto3 & Rust ceiling sweeps, and earlier 6-server × 4-client cloud runs) that have been superseded by newer measurements. For the **latest cloud host test suite results**, see [docs/testing/profiling-sqs.md](profiling-sqs.md).
+This archive preserves historical SQS benchmark runs (standalone three-host baseline, unified three-host direct-NIC run, 5-node cloud Boto3 & Rust ceiling sweeps, earlier 6-server × 4-client cloud runs, `opt-5`, and the Foyer hybrid-cache validation) that have been superseded by newer measurements. For the **latest cloud host test suite results**, see [docs/testing/profiling-sqs.md](profiling-sqs.md).
 
 ---
 
@@ -162,3 +162,39 @@ Enabled `StorageClass::S3` (RF=3 synchronous cross-AZ quorum replication + durab
 
 - **PS CAS conflicts**: `2,720` conflicts across `1,165,296` PS writes (**`0.233%`**) over >3M SQS messages; server CPU stayed `24–63%`.
 - *Note on `S2` / `S2b`: under `S3`, `SendMessageBatch` (`~7.0 ms`) runs ~2.2× faster than `ReceiveMessage + DeleteMessageBatch` (`~15.5 ms`), so a 50/50 split built a ~500k-message backlog and triggered synchronous SlateDB L0 flush stalls during drain (`l0_flush_interval_secs = 0`), motivating the `opt-4` `SlateDbConfig` and `--producer-pct` work.*
+
+---
+
+## 7. 6-server × 4-client `opt-5` cloud measurements
+
+All `S3` runs below executed consecutively on **one cumulative cluster** (`~3.11M` total messages across **20 `L0 -> SR(0)` SlateDB compactions** on `en1..en6`, `l0_flush_interval_secs = 30`). Cluster tuning matched `opt-5`: `max_in_flight = 1`, host-level Foyer cache, and `sqs.max_active_requests = 512`.
+
+| Run | Workload (`c1..c4` → `en1..en6`, 13 ranges) | `JournalS3` (RF=3) | `S3` (RF=3) `opt-5` | Delta vs `opt-4` `S3` |
+| --- | --- | ---: | ---: | --- |
+| **S0** | 1 broker, `1q, 1w, 10e, 1 KiB` (drain, 2k msgs, `opt-4`) | `707.0 msg/s` (send `5.83`, recv `4.26`, del `3.54 ms`) | **`1,201.7 msg/s`** (send `2.75`, recv `2.97`, del `2.33 ms`, max `7.3 ms`, `0` err) | baseline |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline 50/50, 12s) | `6,982.4 msg/s` (`104,183` msgs, send `10.4–10.7`, recv `7.6–8.1`, del `6.7–6.9 ms`, max `60.6 ms`, `0` err) | **`10,819.8 msg/s`** (`217,399` msgs, send `4.8–5.1`, recv `5.9–6.3`, del `4.3–4.7 ms`, max `66.6 ms`, `0` err) | `+0.6%` (`S3` **`+55.0%`** vs `JournalS3`) |
+| **S2-bal** | `192q, 240w (4×60), 10e, 1 KiB` (pipeline 33/67, 15s) | `33,880.2 msg/s` (`513,180` msgs, send `14.2–15.3`, recv `14.2–16.2`, del `11.1–12.3 ms`, max `117–133 ms`, `0` err) | **`44,747.1 msg/s`** (`678,350` msgs, send `7.5–8.9`, recv `9.5–10.7`, del `6.8–7.9 ms`, **max `107–290 ms`**, `0` err, `0` unrec) | **`+136.7%` (`2.37×`)**, **`~15×` lower max** (`S3` **`+32.1%`** vs `JournalS3`) |
+| **S2b-bal** | `192q, 360w (4×90), 10e, 1 KiB` (pipeline 33/67, 15s) | — | **`43,251.0 msg/s`** (`656,040` msgs, send `7.9–12.6`, recv `9.6–14.1`, del `6.7–11.1 ms`, **max `231–326 ms`**, `0` err, `0` unrec) | **`+115.9%` (`2.16×`)**, **`73×` lower max** (`23.8 s → 326 ms`) |
+| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline 33/67, 12s) | — | **`8,729.8 msg/s` (`545.62 MiB/s` / `~8.7 Gbps` TLS)** (`106,680` msgs, send `14.8–15.2`, recv `14.0–14.8`, del `5.4–5.7 ms`, max `230–400 ms`, `0` err) | **`+36.6%`** (`399.5 → 545.6 MiB/s`) |
+| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s, cumulative) | `96,785.5 msg/s` (`94.52 MiB/s`, `1,166,450` msgs, send p50 `21.8–32.9`, p99 `76.8–86.0`, max `108–114 ms`, `0` err) | **`120,047.1 msg/s` (`117.24 MiB/s`)** (`1,450,200` msgs, send p50 `11.0–12.3`, p99 `137–141`, **max `175–177 ms`**, `0` err, after 3.11M msgs & 20 compactions) | **`+40.6%`** (`S3` **`+24.0%`** vs `JournalS3`) |
+
+- **Elimination of `S3` compaction stalls**: in `opt-4`, `BlockCachePolicy::default()` omitted `Data` blocks from compaction output (`SR(0)`), `MokaCache` lacked single-flight `fetch_*` deduplication, `PartitionStore::scan_at` disabled `cache_blocks`, and `run_group_commit_loop` / `multi_get_at` performed sequential key lookups. Fixing all five in `opt-5` eliminated the `2–23.8 s` COS compaction tail completely (`max <= 326 ms` across 20 `L0 -> SR(0)` compactions) and restored `S3` to **`+24%` to `+55%`** ahead of `JournalS3` across every workload.
+
+---
+
+## 8. Shared host-level Foyer hybrid SSD cache validation (`888a537a`, `/data` NVMe)
+
+Re-verified after replacing per-range Moka + `SingleFlightCache` with a **shared host-level Foyer `SplitCache`** owned by `PartitionServer` (`128 MiB` in-memory `FoyerCache` for `Index`/`Filters` + `512 MiB` RAM / `4 GiB` `/data` NVMe SSD `FoyerHybridCache` for `Data` blocks via `partition.slatedb.cache_dir`, scoped by `db_cache_id = range.id.0`):
+
+| Run | Workload (`c1..c4` → `en1..en6`, 13 ranges `0x5350`/`0x5351`) | `JournalS3` (Foyer SSD, 12 compactions) | `S3` (Foyer SSD, 25 compactions, co-hosted w/ MQTT) | Notes |
+| --- | --- | ---: | ---: | --- |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline 50/50, 12s) | **`6,557.3 msg/s`** (`max 40–53 ms`, `0` err) | **`10,080.6 msg/s`** (`max 47–60 ms`, `0` err) | Parity with `opt-5` Moka |
+| **S2-bal** | `192q, 240w (4×60), 10e, 1 KiB` (pipeline 33/67, 15s) | **`32,241.5 msg/s`** (`max 142–179 ms`, `0` err) | **`44,854.7 msg/s`** (`43.80 MiB/s`, `max 130–220 ms`, `0` err) | Beats `opt-5` Moka (`44.7k`) |
+| **S2b-bal** | `192q, 360w (4×90), 10e, 1 KiB` (pipeline 33/67, 15s) | — | **`36,811.0 msg/s`** (`35.95 MiB/s`, `0` err, `0` unrec) | Co-hosted w/ 12 MQTT ranges |
+| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline 33/67, 12s) | — | **`10,018.4 msg/s` (`626.15 MiB/s` / `~10.0 Gbps` TLS)** | **`+14.8%`** vs `opt-5` (`545.6 MiB/s`) |
+| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s, cumulative) | **`98,175.7 msg/s`** (`95.87 MiB/s`, `max 141–153 ms`, `0` err) | **`98,717.5 msg/s`** (`96.40 MiB/s`, `0` err) | `JournalS3` **`+1.4%`** vs `opt-5` (`96.8k`) |
+
+- **Local SSD tier persistence on graceful shutdown**:
+  - `S3` (co-hosted MQTT + SQS, 25 SlateDB compactions): all 6 brokers flushed **`230.0 – 348.7 MB` per host (`1.67 GB` total)** to `/data` NVMe in **`144.6 – 223.4 ms`** (`65M – 145M` on disk).
+  - `JournalS3` (SQS-only, 12 SlateDB compactions): all 6 brokers flushed **`133.7 – 235.8 MB` per host (`1.21 GB` total)** to `/data` NVMe in **`96.3 – 162.8 ms`** with zero Direct I/O journal contention (`98.2k msg/s`, `max 141–153 ms`).
+
