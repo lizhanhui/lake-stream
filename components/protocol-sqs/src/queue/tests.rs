@@ -749,59 +749,54 @@ async fn forwarded_handler_enforces_account_and_outbound_limits_and_identity_gua
             "DeleteMessage".into(),
         ],
     };
-    let make_ctx = |enable_affinity: bool, s: Store| {
-        let cfg = SqsConfig {
-            provision: false,
-            listen: "127.0.0.1:9324".parse().unwrap(),
-            origin: "http://127.0.0.1:9324".into(),
-            region: "us-east-1".into(),
-            table: 20,
-            max_in_flight: 1000,
-            max_live_bytes: 1024 * 1024,
-            max_active_requests: 16,
-            max_outbound_bytes: 16 * 1024 * 1024,
-            development_http: true,
-            enable_query: false,
-            enable_fifo: false,
-            enable_dlq: false,
-            enable_owner_affinity: enable_affinity,
-            tls_cert: None,
-            tls_key: None,
-            acknowledge_no_sse: true,
-            receipt_key_env: "R".into(),
-            pagination_key_env: "P".into(),
-            previous_receipt_key_envs: Vec::new(),
-            previous_pagination_key_envs: Vec::new(),
-            identities: vec![
-                id_cfg("111111111111", "AK1", "SK1"),
-                id_cfg("222222222222", "AK2", "SK2"),
-            ],
-        };
-        let auth = Auth::load(&cfg, |k| match k {
-            "AK1" => Some("AKIA1111111111111111".into()),
-            "SK1" => Some("secret111111111111111111111111111111".into()),
-            "AK2" => Some("AKIA2222222222222222".into()),
-            "SK2" => Some("secret222222222222222222222222222222".into()),
-            _ => None,
-        })
-        .unwrap();
-        let (health_tx, _) = watch::channel(true);
-        SqsContext {
-            active: Semaphore::new(cfg.max_active_requests),
-            parked: Semaphore::new(64),
-            outbound: Arc::new(Semaphore::new(cfg.max_outbound_bytes)),
-            config: cfg,
-            auth,
-            provider: Arc::new(AllowAllProvider),
-            store: s,
-            peer_rpc: None,
-            metrics: Metrics::default(),
-            shutdown: CancellationToken::new(),
-            health: health_tx,
-        }
+    let cfg = SqsConfig {
+        provision: false,
+        listen: "127.0.0.1:9324".parse().unwrap(),
+        origin: "http://127.0.0.1:9324".into(),
+        region: "us-east-1".into(),
+        table: 20,
+        max_in_flight: 1000,
+        max_live_bytes: 1024 * 1024,
+        max_active_requests: 16,
+        max_outbound_bytes: 16 * 1024 * 1024,
+        development_http: true,
+        enable_query: false,
+        enable_fifo: false,
+        enable_dlq: false,
+        tls_cert: None,
+        tls_key: None,
+        acknowledge_no_sse: true,
+        receipt_key_env: "R".into(),
+        pagination_key_env: "P".into(),
+        previous_receipt_key_envs: Vec::new(),
+        previous_pagination_key_envs: Vec::new(),
+        identities: vec![
+            id_cfg("111111111111", "AK1", "SK1"),
+            id_cfg("222222222222", "AK2", "SK2"),
+        ],
     };
-
-    let ctx = make_ctx(true, store);
+    let auth = Auth::load(&cfg, |k| match k {
+        "AK1" => Some("AKIA1111111111111111".into()),
+        "SK1" => Some("secret111111111111111111111111111111".into()),
+        "AK2" => Some("AKIA2222222222222222".into()),
+        "SK2" => Some("secret222222222222222222222222222222".into()),
+        _ => None,
+    })
+    .unwrap();
+    let (health_tx, _) = watch::channel(true);
+    let ctx = SqsContext {
+        active: Semaphore::new(cfg.max_active_requests),
+        parked: Semaphore::new(64),
+        outbound: Arc::new(Semaphore::new(cfg.max_outbound_bytes)),
+        config: cfg,
+        auth,
+        provider: Arc::new(AllowAllProvider),
+        store,
+        peer_rpc: None,
+        metrics: Metrics::default(),
+        shutdown: CancellationToken::new(),
+        health: health_tx,
+    };
     let far_future = crate::now_ms() + 60_000;
 
     // 1. Stale queue UUID (queue name reuse) must be rejected BEFORE execution.
@@ -913,17 +908,5 @@ async fn forwarded_handler_enforces_account_and_outbound_limits_and_identity_gua
         "1"
     );
 
-    // 4. Disabled affinity switch rejects forwarded requests before execution.
-    let (store_off, _, ps_off) = open().await;
-    let ctx_off = make_ctx(false, store_off);
-    let r_off = ctx_off
-        .handle_forwarded(
-            bytes::Bytes::from(serde_json::to_vec(&recv_a1).unwrap()),
-            far_future,
-        )
-        .await;
-    assert_eq!(r_off, SqsRpcReply::RejectedBeforeExecution);
-
     ps.close().await.unwrap();
-    ps_off.close().await.unwrap();
 }

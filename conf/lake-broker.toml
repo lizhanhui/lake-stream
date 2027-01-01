@@ -197,7 +197,6 @@ atg_max_extent_capacity = 16777216      # 16 MiB
 # enable_query = false
 # enable_fifo = false
 # enable_dlq = false
-# enable_owner_affinity = true      # Single-hop HMAC peer forwarding to PS range owner (false disables)
 # tls_cert = "/etc/lake/tls/tls.crt"
 # tls_key = "/etc/lake/tls/tls.key"
 # # Set true only after reviewing the lack of SQS-managed encryption and storage controls.

@@ -146,9 +146,6 @@ impl SqsContext {
         input: &Value,
         expires_at_ms: u64,
     ) -> Option<Result<Value>> {
-        if !self.config.enable_owner_affinity {
-            return None;
-        }
         let peer_rpc = self.peer_rpc.as_ref()?;
         // Early zero-allocation cutoff BEFORE cloning `input` or serializing JSON.
         if matches!(action, "SendMessage" | "SendMessageBatch")
@@ -209,7 +206,7 @@ impl SqsContext {
 
     /// Execute an already-authenticated single-hop forwarded SQS request locally on the owner broker.
     pub(crate) async fn handle_forwarded(&self, payload: Bytes, deadline_ms: u64) -> SqsRpcReply {
-        if !self.config.enable_owner_affinity || !self.ready() || self.shutdown.is_cancelled() {
+        if !self.ready() || self.shutdown.is_cancelled() {
             return SqsRpcReply::RejectedBeforeExecution;
         }
         let Ok(req) = serde_json::from_slice::<ForwardedRequest>(&payload) else {
