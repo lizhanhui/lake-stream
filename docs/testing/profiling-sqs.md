@@ -1,8 +1,8 @@
 # Distributed SQS — Performance and recovery report
 
-**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`4162db71`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–10 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud`), and 6-server × 4-client cloud (`en1..en6.cloud` + `c1..c4.cloud` + `mgr.cloud` MySQL + COS) Rust `aws-sdk-sqs` sweeps for both `JournalS3` and `S3` storage classes.
+**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`5ca10ec2`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–11 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud`), and 6-server × 4-client cloud (`en1..en6.cloud` + `c1..c4.cloud` + `mgr.cloud` MySQL + COS) Rust `aws-sdk-sqs` sweeps for both `JournalS3` and `S3` storage classes through `opt-4`.
 
-[Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
+[Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SQS optimization plan](../plan/opt-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
 
 ## 1. Historical standalone three-host topology (`6207eea1`)
 
@@ -220,19 +220,27 @@ Implemented Workstreams A and B from `docs/plan/opt-sqs.md`:
 5. **Cached daily AWS SigV4 HMAC-SHA256 signing keys** (`Auth::fast_signature` in `auth/mod.rs`).
 6. **Configurable `[sqs]` admission limits** (`max_active_requests`, `max_outbound_bytes`), JSON-aware `Message::charge()`, and `--producer-pct` in `examples/sqs_cluster_bench.rs`.
 
-### 6-Server (`en1..en6`) × 4-Client (`c1..c4`) Cloud Results (`l0_flush_interval_secs = 30`, tuned `[partition.slatedb]`, `max_active_requests = 512`, `max_outbound_bytes = 256 MiB`)
+### 6-Server (`en1..en6`) × 4-Client (`c1..c4`) Cloud Results (`opt-4`, `5ca10ec2`)
+
+Evaluated on the same 6× `8C32G` server (`13` PM-managed ranges on `TableId(20)`) × 4× `2C2G` client (4 distinct SQS accounts) cloud cluster with Tencent COS, full TLS + SigV4, `partition.l0_flush_interval_secs = 30`, `sqs.max_active_requests = 512`, `sqs.max_outbound_bytes = 268435456` (`256 MiB`), and `[partition.slatedb]` (`l0_sst_size_bytes = 64 MiB`, `max_wal_flushes_before_l0_flush = 65536`, `l0_max_ssts = 48`, `l0_max_ssts_per_key = 32`, `l0_flush_parallelism = 8`, `max_unflushed_bytes = 1 GiB`, `compactor_poll_interval_ms = 250`, `max_concurrent_compactions = 8`):
 
 | Run | Workload (`c1..c4` → `en1..en6`, 13 ranges) | `JournalS3` (RF=3) `opt-4` | `S3` (RF=3) `opt-4` | Key Improvement vs Pre-`opt-4` |
 | --- | --- | ---: | ---: | --- |
-| **S0** | 1 broker, `1q, 1w, 10e, 1 KiB` (drain, 2k msgs) | `707.0 msg/s` (send `5.83`, recv **`4.26`**, del **`3.54 ms`**) | **`1,201.7 msg/s`** (send **`2.75`**, recv **`2.97`**, del **`2.33 ms`**, `0` err) | `S3` **`+40.5%`**, recv **`-36%`**, del **`-34%`** |
-| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline 50/50, 12s) | **`6,859.1 msg/s`** (`0` err, CPU **`31–38%`**) | **`10,751.4 msg/s`** (`218,183` msgs, send `4.7`, recv `5.7`, del `4.2 ms`, `0` err) | `S3` `+6.7%`, `JournalS3` CPU **`-16%`** |
-| **S2-bal** | `192q, 240w (4×60), 10e, 1 KiB` (pipeline 33/67, 15s) | **`37,580.9 msg/s`** (`569,020` msgs, **`0` err**, **`max = 96–117 ms`**) | `18,906.1 msg/s` (`381,400` msgs, `0` err, `2–4 s` COS flush tail*) | `JournalS3` **`+12%`** (`33.5k → 37.6k`), **0 drain tail** |
-| **S2b-bal** | `192q, 360w (4×90), 10e, 1 KiB` (pipeline 33/67, 15s) | — | `20,036.5 msg/s` (`630,530` msgs, **`0` err**, `0` unrec) | `2.55×` vs `opt-3` `S2b` (`7,851 msg/s`, `0` err vs `650` unrec) |
-| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s) | **`103,123.5 msg/s` (`100.7 MiB/s`)** (`1,242,210` msgs, **`0` err**, **`max = 97–107 ms`**) | `85,384.5 msg/s` (`1,145,020` msgs, **`0` err**, after 3.4M cumulative msgs) | `JournalS3` **`+39.8%`** (`73.8k → 103.1k`), **`28×` lower max latency** |
-| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline 33/67, 12s) | — | **`6,391.5 msg/s` (`399.5 MiB/s` / `~6.4 Gbps` TLS)** (`85,950` msgs, `0` unrec) | Clean 4-NIC throughput |
+| **S0** | 1 broker, `1q, 1w, 10e, 1 KiB` (drain, 2k msgs) | `707.0 msg/s` (send `5.83`, recv **`4.26`**, del **`3.54 ms`**) | **`1,201.7 msg/s`** (send **`2.75`**, recv **`2.97`**, del **`2.33 ms`**, max `7.3 ms`, `0` err) | `S3` **`+40.5%`**, recv **`-36%`**, del **`-34%`** |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline 50/50, 12s) | **`6,859.1 msg/s`** (`101,990` msgs, send `10.7`, recv `7.9`, del `6.8 ms`, `0` err, CPU **`31–38%`**) | **`10,751.4 msg/s`** (`218,183` msgs, send `4.7–4.9`, recv `5.7–5.9`, del `4.2–4.4 ms`, `0` err, CPU `46–71%`) | `S3` `+6.7%`, `JournalS3` CPU **`-16%`** |
+| **S2-50/50** | `192q, 192w (4×48), 10e, 1 KiB` (pipeline 50/50, 15s) | — | `10,788.8 msg/s` (`992,730` msgs, send `7.7–11.2`, recv `14.3–17.7`, del `5.4–7.7 ms`, `0` err, `0` unrec) | `0` err, producer-heavy backlog (`993k` msgs) |
+| **S2-bal** | `192q, 240w (4×60), 10e, 1 KiB` (pipeline 33/67, 15s) | **`37,580.9 msg/s`** (`569,020` msgs, send `15.0–16.4`, recv `15.1–18.0`, del `11.1–12.8 ms`, **`max = 96–117 ms`**, **`0` err**, CPU `39–49%`) | `18,906.1 msg/s` (`381,400` msgs, send `6.2–6.5`, recv `7.7–8.0`, del `5.3–5.6 ms`, `0` err, `2–4 s` COS flush tail*) | `JournalS3` **`+12%`** (`33.5k → 37.6k`), **0 drain tail**; `S3` `+75%` vs 50/50 |
+| **S2b-bal** | `192q, 360w (4×90), 10e, 1 KiB` (pipeline 33/67, 15s) | — | `20,036.5 msg/s` (`630,530` msgs, send `9.3–11.3`, recv `11.0–13.1`, del `8.1–9.9 ms`, **`0` err**, `0` unrec) | **`2.55×`** vs `opt-3` `S2b` (`7,851 msg/s`, `0` err vs `650` unrec) |
+| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s) | **`103,123.5 msg/s` (`100.7 MiB/s`)** (`1,242,210` msgs, send p50 `28–32 ms`, p99 `68–77 ms`, **`max = 97–107 ms`**, **`0` err**, CPU `32–39%`) | `85,384.5 msg/s` (`1,145,020` msgs, send p50 `7.3–9.1 ms`, **`0` err**, after 3.4M cumulative msgs) | `JournalS3` **`+39.8%`** (`73.8k → 103.1k`), **`28×` lower max latency** |
+| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline 33/67, 12s) | — | **`6,391.5 msg/s` (`399.5 MiB/s` / `~6.4 Gbps` TLS)** (`85,950` msgs, send `14.4`, recv `13.9`, del `5.1 ms`, `0` unrec) | Clean 4-NIC saturation |
 
-- **PS CAS conflicts (`S3` cumulative across 3.4M messages)**: `3,922` conflicts across `1,382,500` PS writes (**`0.284%`**).
+- **PS CAS conflicts (`S3` cumulative across 3.4M messages)**: `3,922` conflicts across `1,382,500` PS writes (**`0.284%`**), `10,147,142` total PS reads.
 - **Isolated P9 fault & recovery qualification (`bash tests/sqs/sdk/run-isolated.sh`)**: all **6/6** tests passed (`0` failures, `0` retries), with the 40-message timer sample further improved to **`816.22 ms` p99** (`749.99 ms` p50).
 - *Observation on `S3` periodic multi-second tail (`S2`/`S2b`): while `JournalS3` achieved `37.6k msg/s` full pipeline and `103.1k msg/s` durable send-only with flat `~100 ms` max latency, `S3` running 6 consecutive tests on one cluster (~3.4M cumulative messages with `l0_flush_interval_secs = 30`) still exhibited synchronous multi-second stalls (`2–23 s`) when `flush_dirty_memtables()` and SlateDB compaction uploaded accumulated SSTs to Tencent COS simultaneously.*
+- **Balanced pipeline reproduction**: pass `--producer-pct 33` (2:1 consumer:producer split) to `examples/sqs_cluster_bench`:
+  ```sh
+  sqs_cluster_bench --endpoints ... --mode pipeline --queues 48 --workers 60 \
+    --batch 10 --size 1024 --duration-secs 15 --producer-pct 33 --skip-id-set
+  ```
 
 
