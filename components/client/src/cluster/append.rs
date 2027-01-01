@@ -158,10 +158,14 @@ impl ClusterClient {
                         break;
                     }
                 }
-                Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
+                Err(
+                    e @ (StorageError::EpochSealed { .. }
+                    | StorageError::SealRequired { .. }
+                    | StorageError::ReplicationTimeout { .. }),
+                ) => {
                     // Connection is healthy. Describe first: a successor published
-                    // within a few milliseconds is used directly, and only a route
-                    // that stays put pays for sm.seal() (#10).
+                    // within a few milliseconds (e.g. by HealReplica on QuorumTimeout)
+                    // is used directly, and only a route that stays put pays for sm.seal() (#10).
                     let dl = *recovery_sm_deadline
                         .get_or_insert_with(|| Instant::now() + self.request_timeout);
                     let (advanced, seal_err) = self
@@ -324,7 +328,11 @@ impl ClusterClient {
                         break;
                     }
                 }
-                Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
+                Err(
+                    e @ (StorageError::EpochSealed { .. }
+                    | StorageError::SealRequired { .. }
+                    | StorageError::ReplicationTimeout { .. }),
+                ) => {
                     let dl = *recovery_sm_deadline
                         .get_or_insert_with(|| Instant::now() + self.request_timeout);
                     let (advanced, seal_err) = self
@@ -505,7 +513,11 @@ impl ClusterClient {
                         break;
                     }
                 }
-                Err(e @ (StorageError::EpochSealed { .. } | StorageError::SealRequired { .. })) => {
+                Err(
+                    e @ (StorageError::EpochSealed { .. }
+                    | StorageError::SealRequired { .. }
+                    | StorageError::ReplicationTimeout { .. }),
+                ) => {
                     let dl = *recovery_sm_deadline
                         .get_or_insert_with(|| Instant::now() + self.request_timeout);
                     let (advanced, seal_err) = self
@@ -561,3 +573,7 @@ impl ClusterClient {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "append_tests.rs"]
+mod tests;
