@@ -14,7 +14,7 @@ Prior optimization rounds already landed and verified on the 5- and 6-node cloud
 
 ### Remaining Bottlenecks Exposed by `StorageClass::S3`
 
-In our 6-server (`en1..en6.cloud`) × 4-client (`c1..c4.cloud`) cloud benchmarks (`docs/testing/profiling-sqs.md` §§8–10), switching from `JournalS3` to `StorageClass::S3` (RF=3) accelerated MQTT QoS 1 by **6.3×** (`22.8k → 145.8k ops/s`) and raw KV puts by **5.6×** (`22.5k → 125.8k ops/s`), yet accelerated SQS by only **+22% to +55%**:
+In our 6-server (`en1..en6.cloud`) × 4-client (`c1..c4.cloud`) cloud benchmarks (`docs/testing/profiling-sqs-history.md` §§4–6), switching from `JournalS3` to `StorageClass::S3` (RF=3) accelerated MQTT QoS 1 by **6.3×** (`22.8k → 145.8k ops/s`) and raw KV puts by **5.6×** (`22.5k → 125.8k ops/s`), yet accelerated SQS by only **+22% to +55%**:
 
 - Single-client batched drain (`S0`): `703 → 855 msg/s` (`+21.6%`, send `5.25 → 3.50 ms`, recv `4.86 → 4.61 ms`, del `3.82 → 3.54 ms`)
 - Single-entry pipeline (`S1`, 192w): `6,693 → 10,078 msg/s` (`+50.6%`, broker CPU `52–64%`)
