@@ -3,9 +3,9 @@
 // -----------------------------------------------------------------------------
 
 use broker_core::errors::BrokerError;
-use broker_kv::{Key, PartitionKey, TableId};
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::StreamId;
+use partition_client::{Key, PartitionKey, TableId};
 use uuid::Uuid;
 
 use crate::client_hash::{client_bucket_key_bytes, parse_client_bucket_key};

@@ -1,8 +1,8 @@
 use broker_core::errors::{BrokerError, MessageTooLargeSnafu};
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::{Condition, Error as KvError, Mutation, PageLimit};
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::StreamId;
+use partition_client::{Condition, Error as KvError, Mutation, PageLimit};
 use uuid::Uuid;
 
 use crate::retained::{MAX_WAL_FRAME_BYTES, RetainedIntent};

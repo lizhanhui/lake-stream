@@ -15,13 +15,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use broker_kv::{Key, Mutation, PartitionClient};
 use client::{AppendEntryInput, ClusterClient};
 use common::config::{ExtentNodeConfig, FailoverConfig};
 use common::types::{ExtentPolicy, StorageClass, TimestampType};
 use extent_node::ExtentNode;
 use partition_api::control::{Change, Command, Exclusion, PartitionSpec, Server};
 use partition_api::{Assignment, PartitionId, PartitionKey, RangePartition, TableId};
+use partition_client::{Key, Mutation, PartitionClient};
 use partition_manager::PartitionManager;
 use partition_server::{HostConfig, ManagedOpen, WalStorageClass};
 use serial_test::serial;

@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use broker_core::cluster::BROKER_STATE_DEAD;
 use broker_core::config::BrokerConfig;
-use broker_kv::control::{Change, PmReply, Rejection};
 use client::ClusterClient;
 use common::errors::StorageError;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
@@ -16,6 +15,7 @@ use kafka_protocol::messages::{
 };
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
+use partition_client::control::{Change, PmReply, Rejection};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
 use sqlx::MySqlPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

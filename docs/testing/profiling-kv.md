@@ -1,8 +1,8 @@
 # Distributed Broker KV — Performance & Profiling Report
 
-**Complete · 2026-12-24 UTC+8 · `v0.28.0` (`e361279`).** Measures and profiles the partition KV data plane (`broker-kv` -> `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster and single-host loopback harnesses.
+**Complete · 2026-12-24 UTC+8 · `v0.28.0` (`e361279`).** Measures and profiles the partition KV data plane (`partition-client` -> `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster and single-host loopback harnesses.
 
-[Partition layer plan](../plan/partition-layer.md) · [Broker KV README](../../components/broker-kv/README.md) · [SlateDB WAL README](../../components/slatedb-wal/README.md) · [Kafka cluster matrix](profiling-kafka-throughput.md) · [MQTT cluster report](profiling-mqtt.md)
+[Partition layer plan](../plan/partition-layer.md) · [Broker KV README](../../components/partition-client/README.md) · [SlateDB WAL README](../../components/slatedb-wal/README.md) · [Kafka cluster matrix](profiling-kafka-throughput.md) · [MQTT cluster report](profiling-mqtt.md)
 
 ## 1. Test Topologies
 
@@ -284,7 +284,7 @@ Measured after switching `partition-server` SlateDB from per-range Moka to a **s
 
 ## 5D. Pipelined Group Commit (`max_in_flight = 4`) + `POOL_LANES = 8` Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01)
 
-Re-measured after pipelining `PartitionStore::run_group_commit_loop` (`max_in_flight = 4` with FIFO durability reaper) and widening `broker-kv` `POOL_LANES` from `4` to `8` on the same 6-node Foyer NVMe cluster (`6 ranges`, `RF=3`, `64w`, `0.00%` errors, `0` retries, `0` warm PM refreshes):
+Re-measured after pipelining `PartitionStore::run_group_commit_loop` (`max_in_flight = 4` with FIFO durability reaper) and widening `partition-client` `POOL_LANES` from `4` to `8` on the same 6-node Foyer NVMe cluster (`6 ranges`, `RF=3`, `64w`, `0.00%` errors, `0` retries, `0` warm PM refreshes):
 
 | Workload (`6 Ranges`, `6 Unified Brokers`, `RF=3`, `64w`, `max_in_flight=4`) | `JournalS3` ops/s (MB/s) | `JournalS3` p50 / p99 / max ms | `S3` ops/s (MB/s) | `S3` p50 / p99 / max ms |
 | --- | ---: | ---: | ---: | ---: |

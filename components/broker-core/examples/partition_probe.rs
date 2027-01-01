@@ -12,7 +12,7 @@ use broker_core::{
     config::{BoundBrokerPorts, BrokerConfig},
     partition::PartitionConfig,
 };
-use broker_kv::{
+use partition_client::{
     Error, Key, Managers, PageLimit, PartitionClient, PartitionId, PartitionKey, Query,
     RangePartition, Scan, TableId,
     control::{self, Change, Command, PartitionSpec, Rejection, Server},

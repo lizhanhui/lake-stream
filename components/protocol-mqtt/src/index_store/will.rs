@@ -3,8 +3,8 @@
 use std::collections::HashSet;
 
 use broker_core::errors::{BrokerError, InternalSnafu};
-use broker_kv::{Condition, Error as KvError, Key, Mutation};
 use bytes::{BufMut, Bytes, BytesMut};
+use partition_client::{Condition, Error as KvError, Key, Mutation};
 use uuid::Uuid;
 
 use crate::client_hash::{

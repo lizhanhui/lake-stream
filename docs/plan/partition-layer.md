@@ -26,7 +26,7 @@ log for each lookup or relying on the RAM of the broker that served the publishe
 | Authority | Current Responsibility |
 |---|---|
 | `PartitionLogManager` and Lake Stream | Ordered message publication, fetch and delivery offsets. |
-| Partition Server and SlateDB (`broker-kv`, `NS 1..=6`) | All mutable MQTT protocol state: retained messages (`NS 1..=2`), Will bodies/progress (`NS 3`), per-`ClientID` sessions/subscriptions/cursors/floors/chunked inflight/QoS 2/Will decisions (`NS 4`), `$share` cursors (`NS 5`), and secondary discovery/wake queues (`NS 6`), plus per-group revisions and bounded idempotency receipts. |
+| Partition Server and SlateDB (`partition-client`, `NS 1..=6`) | All mutable MQTT protocol state: retained messages (`NS 1..=2`), Will bodies/progress (`NS 3`), per-`ClientID` sessions/subscriptions/cursors/floors/chunked inflight/QoS 2/Will decisions (`NS 4`), `$share` cursors (`NS 5`), and secondary discovery/wake queues (`NS 6`), plus per-group revisions and bounded idempotency receipts. |
 | PM metadata backend | PS sessions, partition map, assignments and transitions. Separate MySQL/OceanBase schema or independent OpenRaft group with RocksDB. |
 | Broker SQL (`broker-core`) | Broker membership (`broker_node`, `broker_incarnation_death`), topic catalog, ATG, exchanges/bindings, tier-2 broker routes (`broker_sub_route`, `broker_shared_sub_route`), authentication/authorization, and Kafka consumer groups (M7). Zero `broker_mqtt_*` tables remain. |
 | Object storage | SlateDB SSTs and manifests (resolved via scheme-scoped env vars in `parse_url_opts`) and Lake Stream's own extent objects, in separate namespaces. |
@@ -41,7 +41,7 @@ writes, fallback reads or permanent SQL/KV backend switches.
 ```text
 lake-broker: MQTT and other protocol front ends
     |-- PartitionLogManager ---------------------------> message streams
-    |-- broker-kv: partition client + cached map
+    |-- partition-client: partition client + cached map
             |-- lookup / refresh ----------------------> Partition Manager
             |                                               | PM metadata
             +-- direct call or internal RPC                 | SQL OR Raft
@@ -117,7 +117,7 @@ reopen before L0 publication preserves acknowledged operations without replaying
 ### M1.5 — Partition model and engine boundary
 
 - Introduce `partition-api` and the ordered tuple codec. Move the M1 executor, codecs and binding
-  lifecycle into `partition-server` as `PartitionStore`. Keep `broker-kv` as the internal client.
+  lifecycle into `partition-server` as `PartitionStore`. Keep `partition-client` as the internal client.
 - Validate range membership and scope conditional batches and receipts to one logical partition
   key. Verify the cluster, generation and range against the stored binding before opening the WAL.
 
@@ -308,7 +308,7 @@ range. The PM decides which PS may serve it. SM manages stream placement, not KV
 | Component | Responsibility | Initial deployment |
 |---|---|---|
 | `components/partition-api` | Shared IDs, range and key definitions, FlatBuffers RPC schema (`partition.fbs`, `"LPKV"`), HMAC framing, operation identity, `snafu-virtstack` errors and versioning. No database or protocol dependencies. | Library |
-| `components/broker-kv` | Client API, map cache, routing, bounded scan coordination, retries, per-PS persistent TCP connection pooling and local/remote dispatch. | In `lake-broker` |
+| `components/partition-client` | Client API, map cache, routing, bounded scan coordination, retries, per-PS persistent TCP connection pooling and local/remote dispatch. | In `lake-broker` |
 | `components/partition-server` | PS sessions, assignments, per-range `PartitionStore` instances, persistent FlatBuffers RPC handlers, admission, recovery and resource budgets. | Embedded in `lake-broker` |
 | `components/partition-manager` | Table catalog, PS membership, partition map, leases, assignment state machine, scheduler and reconciliation (`PartitionManager` + `PartitionManagerConfig`). | Independent PM binary with multiple candidates and one active controller |
 | `components/slatedb-wal` | Per-generation committed log, ordered durability, replay, producer keepalive and conservative retention. | Library used by each `PartitionStore` |
@@ -512,7 +512,7 @@ sharing only after reference tracking and cleanup are specified.
 
 **M1.5 implementation:** [ordered partition API](../../components/partition-api/src/lib.rs),
 [local engine](../../components/partition-server/src/store.rs) and
-[broker client and recovery instructions](../../components/broker-kv/README.md). The client serves
+[broker client and recovery instructions](../../components/partition-client/README.md). The client serves
 one externally isolated local range.
 
 **M2.1 implementation:** [Partition Manager](../../components/partition-manager/README.md) (`PartitionManager`)
@@ -523,11 +523,11 @@ leader change does not change the serving PS.
 
 **M2.2 implementation:** [broker wiring](../../components/broker-core/src/partition.rs),
 [range host](../../components/partition-server/src/host.rs) and
-[cached client](../../components/broker-kv/src/router.rs). PS data-plane RPCs use FlatBuffers
+[cached client](../../components/partition-client/src/router.rs). PS data-plane RPCs use FlatBuffers
 ([`partition.fbs`](../../components/partition-api/flatbuffers/partition.fbs)) framed with
 domain-separated HMAC-SHA256 over persistent pooled TCP connections (4 lanes per PS endpoint,
 transparent read reconnect on idle socket drop, and `snafu-virtstack` virtual stack traces across
-`partition-api`, `partition-server`, `broker-kv`, `partition-manager` and `broker-core`).
+`partition-api`, `partition-server`, `partition-client`, `partition-manager` and `broker-core`).
 Distributed scans visit one intersecting range per page. A warm request does not call PM.
 
 **M3 implementation:** [controlled handoff](../../components/partition-manager/README.md#controlled-handoff)

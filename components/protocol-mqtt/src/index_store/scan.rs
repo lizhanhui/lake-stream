@@ -3,8 +3,8 @@
 use std::future::Future;
 
 use broker_core::errors::{BrokerError, InternalSnafu};
-use broker_kv::{Error as KvError, Key, PageLimit, PartitionClient, Query, Record, Scan};
 use bytes::Bytes;
+use partition_client::{Error as KvError, Key, PageLimit, PartitionClient, Query, Record, Scan};
 use tokio::task::JoinSet;
 
 use crate::client_hash::INDEX_SHARD_COUNT;
@@ -34,7 +34,7 @@ impl IndexStore {
                     Some(Ok((s, Ok(val)))) => results.push((s, val)),
                     Some(Ok((_, Err(e)))) => return Err(e),
                     Some(Err(e)) if e.is_cancelled() => {
-                        return Err(broker_kv::UnavailableSnafu.build().into());
+                        return Err(partition_client::UnavailableSnafu.build().into());
                     }
                     Some(Err(e)) => {
                         return InternalSnafu {
@@ -54,7 +54,7 @@ impl IndexStore {
                 Ok((s, Ok(val))) => results.push((s, val)),
                 Ok((_, Err(e))) => return Err(e),
                 Err(e) if e.is_cancelled() => {
-                    return Err(broker_kv::UnavailableSnafu.build().into());
+                    return Err(partition_client::UnavailableSnafu.build().into());
                 }
                 Err(e) => {
                     return InternalSnafu {
@@ -119,7 +119,7 @@ impl IndexStore {
                 Err(KvError::StaleCursor { .. }) => {
                     restarts += 1;
                     if restarts > MAX_STALE_CURSOR_RESTARTS {
-                        return Err(broker_kv::StaleCursorSnafu.build().into());
+                        return Err(partition_client::StaleCursorSnafu.build().into());
                     }
                     cursor = None;
                     if let Some(prev) = &last_key {

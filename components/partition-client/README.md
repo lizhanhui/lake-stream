@@ -1,4 +1,4 @@
-# Broker KV — fixed-range partition client
+# Partition Client — fixed-range partition client
 
 Every `broker` runs a mandatory embedded Partition Server (PS) and a routed
 `PartitionClient` (`BrokerContext::kv`), independent of enabled Kafka, MQTT, or
@@ -108,9 +108,9 @@ producer expiry. Each store serializes commands; keep WAL replay ahead of Stream
 From the workspace root with the normal Lake Stream build prerequisites:
 
 ```sh
-cargo test --locked -p partition-api -p partition-server -p broker-kv -p broker-core -p slatedb-wal
+cargo test --locked -p partition-api -p partition-server -p partition-client -p broker-core -p slatedb-wal
 cargo build --release --locked --bin stream-manager --bin extent-node
-cargo build --locked -p broker-kv --example kv_probe
+cargo build --locked -p partition-client --example kv_probe
 python3 components/slatedb-wal/tests/local_cluster.py --rf 3 --kv-probe target/debug/examples/kv_probe
 ```
 

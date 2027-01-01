@@ -1,6 +1,6 @@
 use broker_core::errors::BrokerError;
-use broker_kv::{Condition, Error as KvError, Mutation, PageLimit, Query, Scan};
 use bytes::Bytes;
+use partition_client::{Condition, Error as KvError, Mutation, PageLimit, Query, Scan};
 use uuid::Uuid;
 
 use super::keys::{gen_row_range, purge_marker_key, session_partition, will_decision_key};
@@ -59,7 +59,7 @@ impl SessionStore {
                 Err(KvError::StaleCursor { .. }) => {
                     restarts += 1;
                     if restarts > MAX_STALE_CURSOR_RESTARTS {
-                        return Err(broker_kv::StaleCursorSnafu.build().into());
+                        return Err(partition_client::StaleCursorSnafu.build().into());
                     }
                     continue;
                 }

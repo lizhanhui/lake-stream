@@ -15,11 +15,13 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use broker_kv::control::{Change, Command as PmCommand, PmControlRequest, PmReply, PmRequest};
-use broker_kv::fb_codec::pm::{decode_control_reply, encode_control_request};
-use broker_kv::{Managers, PartitionId, TableId};
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{ExtentState, NodeState, Offset};
+use partition_client::control::{
+    Change, Command as PmCommand, PmControlRequest, PmReply, PmRequest,
+};
+use partition_client::fb_codec::pm::{decode_control_reply, encode_control_request};
+use partition_client::{Managers, PartitionId, TableId};
 use tempfile::TempDir;
 use tokio::io::{self, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};

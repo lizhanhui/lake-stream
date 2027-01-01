@@ -599,7 +599,6 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "base64 0.23.1",
- "broker-kv",
  "bytes",
  "client",
  "common",
@@ -612,6 +611,7 @@ dependencies = [
  "mysql_async",
  "papaya",
  "parking_lot 0.13.0",
+ "partition-client",
  "partition-server",
  "quanta",
  "refinery",
@@ -624,23 +624,6 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "urlencoding",
- "uuid",
-]
-
-[[package]]
-name = "broker-kv"
-version = "0.33.0"
-dependencies = [
- "async-trait",
- "bytes",
- "client",
- "common",
- "futures-util",
- "partition-api",
- "partition-server",
- "serde",
- "tokio",
- "url",
  "uuid",
 ]
 
@@ -2564,7 +2547,6 @@ dependencies = [
  "aws-smithy-http-client",
  "base64 0.23.1",
  "broker-core",
- "broker-kv",
  "bytes",
  "clap",
  "clap_complete",
@@ -2593,6 +2575,7 @@ dependencies = [
  "papaya",
  "parking_lot 0.13.0",
  "partition-api",
+ "partition-client",
  "partition-manager",
  "partition-server",
  "protocol-kafka",
@@ -3491,6 +3474,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "partition-client"
+version = "0.33.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "client",
+ "common",
+ "futures-util",
+ "partition-api",
+ "partition-server",
+ "serde",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "partition-manager"
 version = "0.33.0"
 dependencies = [
@@ -3773,13 +3773,13 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "broker-core",
- "broker-kv",
  "bytes",
  "common",
  "log",
  "lru 0.19.2",
  "object_store",
  "parking_lot 0.13.0",
+ "partition-client",
  "partition-server",
  "rustls",
  "rustls-pki-types",
@@ -3803,7 +3803,6 @@ dependencies = [
  "aws-sigv4",
  "base64 0.23.1",
  "broker-core",
- "broker-kv",
  "bytes",
  "chrono",
  "ciborium",
@@ -3819,6 +3818,7 @@ dependencies = [
  "log",
  "md-5",
  "object_store",
+ "partition-client",
  "partition-server",
  "quick-xml",
  "rustls",

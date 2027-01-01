@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::{Partition, PartitionId};
 use object_store::memory::InMemory;
+use partition_client::{Partition, PartitionId};
 use partition_server::PartitionStore;
 use slatedb_wal::slatedb::{Db, config::Settings};
 
@@ -236,7 +236,7 @@ fn admission_checks_larger_retained_group_including_absolute_expiry() {
 
 #[tokio::test]
 async fn lost_stage_claim_and_cleanup_replies_replay_identical_requests() {
-    use broker_kv::{Cursor, Page, PageLimit, Query, Record, UnknownOutcomeSnafu};
+    use partition_client::{Cursor, Page, PageLimit, Query, Record, UnknownOutcomeSnafu};
     use std::sync::Mutex;
 
     struct LoseFirstReply {
@@ -246,10 +246,10 @@ async fn lost_stage_claim_and_cleanup_replies_replay_identical_requests() {
 
     #[async_trait::async_trait]
     impl Partition for LoseFirstReply {
-        async fn get(&self, key: &Key) -> broker_kv::Result<Option<Record>> {
+        async fn get(&self, key: &Key) -> partition_client::Result<Option<Record>> {
             self.db.get(key).await
         }
-        async fn multi_get(&self, keys: &[Key]) -> broker_kv::Result<Vec<Option<Record>>> {
+        async fn multi_get(&self, keys: &[Key]) -> partition_client::Result<Vec<Option<Record>>> {
             self.db.multi_get(keys).await
         }
         async fn scan(
@@ -257,10 +257,10 @@ async fn lost_stage_claim_and_cleanup_replies_replay_identical_requests() {
             query: Query,
             limit: PageLimit,
             cursor: Option<Cursor>,
-        ) -> broker_kv::Result<Page> {
+        ) -> partition_client::Result<Page> {
             self.db.scan(query, limit, cursor).await
         }
-        async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> broker_kv::Result<u64> {
+        async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> partition_client::Result<u64> {
             let rev = self.db.write_batch(id, ops).await?;
             let mut pending = self.pending.lock().unwrap();
             if let Some(original) = pending.take() {

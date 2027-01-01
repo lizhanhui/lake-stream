@@ -1,5 +1,5 @@
-use broker_kv::{Key, PartitionKey, TableId};
 use bytes::Bytes;
+use partition_client::{Key, PartitionKey, TableId};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 

@@ -6,11 +6,11 @@ use std::time::Duration;
 use broker_core::BrokerContext;
 use broker_core::config::BrokerConfig;
 use broker_core::errors::{BrokerError, InvalidConfigSnafu};
-use broker_kv::{
+use bytes::{BufMut, Bytes, BytesMut};
+use partition_client::{
     Condition, Error as KvError, Key, Mutation, PartitionClient, PartitionKey, RangePartition,
     TableId, UnavailableSnafu, ordered,
 };
-use bytes::{BufMut, Bytes, BytesMut};
 use uuid::Uuid;
 
 use crate::client_hash::client_bucket_key_bytes;
@@ -249,7 +249,7 @@ impl WillStore {
             Err(e) => return Err(e.into()),
         };
         log::debug!(
-            "staged MQTT Will {id} in broker-kv table={} namespace={NS_WILL}: body and Pending progress at revision {revision}",
+            "staged MQTT Will {id} in partition-client table={} namespace={NS_WILL}: body and Pending progress at revision {revision}",
             self.table.0,
         );
         Ok(())

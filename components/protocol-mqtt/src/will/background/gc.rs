@@ -116,7 +116,7 @@ impl WillCoordinator {
                             if matches!(
                                 e,
                                 BrokerError::Partition {
-                                    source: broker_kv::Error::Unavailable { .. },
+                                    source: partition_client::Error::Unavailable { .. },
                                     ..
                                 }
                             ) {
@@ -231,7 +231,7 @@ impl WillCoordinator {
                         if matches!(
                             e,
                             BrokerError::Partition {
-                                source: broker_kv::Error::Unavailable { .. },
+                                source: partition_client::Error::Unavailable { .. },
                                 ..
                             }
                         ) {

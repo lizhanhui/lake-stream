@@ -1,7 +1,7 @@
 use std::sync::atomic::Ordering;
 
 use broker_core::errors::{BrokerError, InternalSnafu};
-use broker_kv::{Condition, Error as KvError, Mutation};
+use partition_client::{Condition, Error as KvError, Mutation};
 use uuid::Uuid;
 
 use super::{

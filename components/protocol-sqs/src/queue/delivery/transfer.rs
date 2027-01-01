@@ -2,7 +2,7 @@
 //! Nothing here requires a transaction across groups, or a surviving PS receipt.
 use std::sync::atomic::Ordering;
 
-use broker_kv::{Condition, Mutation};
+use partition_client::{Condition, Mutation};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

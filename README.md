@@ -17,7 +17,7 @@ Traditional message brokers and transactional KV stores rely on cloud block stor
   ┌──────────┐ Kafka  │   ┌────────────────────────┐   ┌──────────────┐   ┌──────────────┐  │   ┌────────┐
   │  Kafka   │───────►│   │         broker         │──►│   Stream     │   │    Extent    │  │   │        │
   │  Client  │  :9092 │   │ Kafka + MQTT + SQS +   │   │   Manager    │──►│    Node(s)   ├──┼──►│  S3    │
-  └──────────┘        │   │ Mesh + broker-kv +     │   │ (MySQL/Raft) │   │ (in-memory + │  │   │ (SSTs, │
+  └──────────┘        │   │ Mesh+partition-client+ │   │ (MySQL/Raft) │   │ (in-memory + │  │   │ (SSTs, │
   ┌──────────┐ MQTT   │   │ mandatory embedded PS  │   └──────▲───────┘   │  JournalS3)  │  │   │ extents│
   │  MQTT    │───────►│   │ (SlateDB: MQTT/SQS KV) │          │           └──────▲───────┘  │   │  cold) │
   │  Client  │  :1883 │   └───┬────────────┬───────┘──► streams + WALs ──────────┤          │   └───▲────┘

@@ -6,9 +6,9 @@
 
 use broker_core::errors::BrokerError;
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::{Condition, Error as KvError, Mutation};
 use bytes::Bytes;
 use common::types::StreamId;
+use partition_client::{Condition, Error as KvError, Mutation};
 use uuid::Uuid;
 
 use crate::retained::MAX_WAL_FRAME_BYTES;

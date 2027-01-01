@@ -744,11 +744,11 @@ async fn cross_node_takeover_retained_wildcards_qos2_dedup_wills_and_shared_subs
     let new_rev = ss
         .write_once(
             uuid::Uuid::new_v4(),
-            &[broker_kv::Mutation::put(
+            &[partition_client::Mutation::put(
                 protocol_mqtt::session_store::root_key(ss.table(), "orphan-client"),
                 kv_root.encode().unwrap(),
             )
-            .when(broker_kv::Condition::Revision(kv_rev))],
+            .when(partition_client::Condition::Revision(kv_rev))],
         )
         .await
         .unwrap();

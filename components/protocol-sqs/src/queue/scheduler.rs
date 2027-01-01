@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
-use broker_kv::{Key, PartitionKey, Record, Scan};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use partition_client::{Key, PartitionKey, Record, Scan};
 use serde_json::{Value, json};
 use tokio::time::{Duration, sleep, timeout};
 use uuid::Uuid;

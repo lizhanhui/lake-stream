@@ -3,7 +3,7 @@
 //! Every per-`ClientID` record—session root (`b"s"`), Will lifecycle decisions
 //! (`b"w" || will_id`), generation purge tombstones (`b"x" || gen`), and generation-scoped
 //! child rows (`b"g" || gen || {S,C,F,I,K,Q}`)—shares one `(TableId, NS_SESSION, client_id)`
-//! atomic group in `broker-kv`.
+//! atomic group in `partition-client`.
 //!
 //! No KV TTL is set on any `NS_SESSION` row: lifecycle transitions, session expiry, Will
 //! decisions, and generation cleanup are strictly driven by explicit revision-fenced CAS.
@@ -12,11 +12,11 @@ use std::sync::Arc;
 
 use broker_core::BrokerContext;
 use broker_core::errors::{BrokerError, InternalSnafu, InvalidConfigSnafu, MessageTooLargeSnafu};
-use broker_kv::{
+use bytes::{BufMut, Bytes, BytesMut};
+use partition_client::{
     Error as KvError, Key, Mutation, MutationAction, PageLimit, PartitionClient, Query, Record,
     Scan, TableId, ordered,
 };
-use bytes::{BufMut, Bytes, BytesMut};
 use uuid::Uuid;
 
 use crate::retained::MAX_WAL_FRAME_BYTES;
@@ -203,7 +203,7 @@ impl SessionStore {
     /// can inspect `Conflict { index }` and `UnknownOutcome`.
     pub async fn write_once(&self, op_id: Uuid, ops: &[Mutation]) -> Result<u64, KvError> {
         if preflight_batch(ops).is_err() {
-            return Err(broker_kv::InvalidSnafu {
+            return Err(partition_client::InvalidSnafu {
                 reason: "session KV batch exceeds WAL frame or key limit",
             }
             .build());
@@ -211,7 +211,7 @@ impl SessionStore {
         let kv = self
             .kv
             .as_ref()
-            .ok_or_else(|| broker_kv::UnavailableSnafu.build())?;
+            .ok_or_else(|| partition_client::UnavailableSnafu.build())?;
         kv.write_batch(op_id, ops).await
     }
 
@@ -222,7 +222,7 @@ impl SessionStore {
         ops: &[Mutation],
     ) -> Result<u64, KvError> {
         if preflight_batch(ops).is_err() {
-            return Err(broker_kv::InvalidSnafu {
+            return Err(partition_client::InvalidSnafu {
                 reason: "session KV batch exceeds WAL frame or key limit",
             }
             .build());
@@ -230,7 +230,7 @@ impl SessionStore {
         let kv = self
             .kv
             .as_ref()
-            .ok_or_else(|| broker_kv::UnavailableSnafu.build())?;
+            .ok_or_else(|| partition_client::UnavailableSnafu.build())?;
         match kv.write_batch(op_id, ops).await {
             Err(KvError::UnknownOutcome { .. }) => kv.write_batch(op_id, ops).await,
             other => other,
@@ -332,7 +332,7 @@ impl SessionStore {
                 Err(KvError::StaleCursor { .. }) => {
                     restarts += 1;
                     if restarts > MAX_STALE_CURSOR_RESTARTS {
-                        return Err(broker_kv::StaleCursorSnafu.build().into());
+                        return Err(partition_client::StaleCursorSnafu.build().into());
                     }
                     cursor = None;
                 }

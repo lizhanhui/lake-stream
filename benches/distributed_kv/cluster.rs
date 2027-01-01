@@ -1,11 +1,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use broker_kv::{
-    Managers, PartitionClient, PartitionId, PartitionKey, RangePartition,
-    control::{Change, Command, PartitionSpec, PsHeartbeat, Server},
-    rpc::Auth,
-};
 use client::ClusterClient;
 use common::config::{
     ExtentNodeConfig, FailoverConfig, MetadataBackendKind, ObjectStorageConfig, PartitionBound,
@@ -13,6 +8,11 @@ use common::config::{
     RaftConfig, RaftPeerConfig, StreamManagerConfig,
 };
 use extent_node::ExtentNode;
+use partition_client::{
+    Managers, PartitionClient, PartitionId, PartitionKey, RangePartition,
+    control::{Change, Command, PartitionSpec, PsHeartbeat, Server},
+    rpc::Auth,
+};
 use partition_manager::PartitionManager;
 use partition_server::{GRANT, HostConfig, ManagedOpen, PartitionServer, WalStorageClass};
 use stream_manager::StreamManager;

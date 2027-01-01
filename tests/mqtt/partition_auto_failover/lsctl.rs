@@ -1,9 +1,9 @@
 use std::time::Duration;
 
-use broker_kv::{Key, Mutation};
 use common::config::FailoverConfig;
 use partition_api::control::{Change, PartitionSpec};
 use partition_api::{PartitionId, RangePartition, TableId};
+use partition_client::{Key, Mutation};
 use partition_server::WalStorageClass;
 use serial_test::serial;
 use tokio::net::TcpListener;

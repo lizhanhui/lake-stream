@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use broker_core::errors::{BrokerError, InternalSnafu};
-use broker_kv::{Condition, Error as KvError, Mutation};
 use common::types::StreamId;
+use partition_client::{Condition, Error as KvError, Mutation};
 use uuid::Uuid;
 
 use super::decisions::{
@@ -495,7 +495,7 @@ impl MqttStateStore {
                         tokio::time::sleep(Duration::from_millis(5 << attempt.min(3))).await;
                         continue;
                     }
-                    return Err(broker_kv::ConflictSnafu { index }.build().into());
+                    return Err(partition_client::ConflictSnafu { index }.build().into());
                 }
                 Err(KvError::UnknownOutcome { .. }) => {
                     if let Some(m) = &self.metrics {
@@ -510,7 +510,7 @@ impl MqttStateStore {
                     {
                         cur_rev
                     } else {
-                        return Err(broker_kv::UnknownOutcomeSnafu.build().into());
+                        return Err(partition_client::UnknownOutcomeSnafu.build().into());
                     }
                 }
                 Err(e) => return Err(e.into()),

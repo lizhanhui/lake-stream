@@ -2,8 +2,8 @@
 
 use broker_core::errors::{BrokerError, InternalSnafu};
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::{Condition, Key, Mutation};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use partition_client::{Condition, Key, Mutation};
 
 const ROW_GENERATION: &[u8] = b"v";
 pub(super) const GENERATION_V1: &[u8] = &[1];

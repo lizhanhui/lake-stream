@@ -8,9 +8,9 @@
 //!   `"00".."1d"`), which divides evenly across 2, 3, 5, 6, 10, 15, and 30 PartitionServer hosts
 //!   while keeping background discovery scan fan-out bounded.
 
-use broker_kv::control::PartitionSpec;
-use broker_kv::{PartitionId, PartitionKey, RangePartition, TableId};
 use bytes::{BufMut, Bytes, BytesMut};
+use partition_client::control::PartitionSpec;
+use partition_client::{PartitionId, PartitionKey, RangePartition, TableId};
 use uuid::Uuid;
 
 use crate::index_store::{NS_INDEX, NS_SHARE_CURSOR};

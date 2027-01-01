@@ -1,4 +1,4 @@
-//! Pure `broker-kv` MQTT state facade (`MqttStateStore`) with ZERO direct SQL / MySQL dependency.
+//! Pure `partition-client` MQTT state facade (`MqttStateStore`) with ZERO direct SQL / MySQL dependency.
 //!
 //! - `NS_SESSION = 4` ([`SessionStore`]): authoritative per-ClientID session root, Will decisions,
 //!   generation purge tombstones, subscriptions, cursors, filter floors, outbound QoS 1/2 inflight

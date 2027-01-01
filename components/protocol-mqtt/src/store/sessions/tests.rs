@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use broker_kv::{PartitionClient, PartitionId, RangePartition, TableId};
 use common::types::StreamId;
 use object_store::memory::InMemory;
+use partition_client::{PartitionClient, PartitionId, RangePartition, TableId};
 use partition_server::PartitionStore;
 use slatedb_wal::slatedb::{Db, config::Settings};
 use uuid::Uuid;

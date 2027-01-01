@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use broker_core::errors::BrokerError;
-use broker_kv::{Condition, Error as KvError, Key, Mutation, PageLimit};
 use common::types::StreamId;
+use partition_client::{Condition, Error as KvError, Key, Mutation, PageLimit};
 use uuid::Uuid;
 
 use crate::retained::MAX_WAL_FRAME_BYTES;

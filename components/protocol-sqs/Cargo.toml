@@ -11,7 +11,7 @@ fault-injection = ["common/fault-injection"]
 
 [dependencies]
 broker-core = { path = "../broker-core" }
-broker-kv = { path = "../broker-kv" }
+partition-client = { path = "../partition-client" }
 client = { path = "../client" }
 common = { path = "../common" }
 fastrace = { workspace = true, optional = true }

@@ -1,6 +1,6 @@
 //! Finite FIFO replay records live outside message generations. A purge keeps
 //! send deduplication and invalidates old attempts without reusing their IDs.
-use broker_kv::Key;
+use partition_client::Key;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};

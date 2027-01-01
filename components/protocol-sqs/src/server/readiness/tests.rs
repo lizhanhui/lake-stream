@@ -1,7 +1,7 @@
 use std::time::{Duration, UNIX_EPOCH};
 
-use broker_kv::control::{PartitionMap, PartitionSpec, Pending, Server};
-use broker_kv::{Assignment, PartitionId, RangePartition, TableId};
+use partition_client::control::{PartitionMap, PartitionSpec, Pending, Server};
+use partition_client::{Assignment, PartitionId, RangePartition, TableId};
 
 use uuid::Uuid;
 

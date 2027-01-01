@@ -9,11 +9,11 @@ use broker_core::errors::{BrokerError, InternalSnafu, MessageTooLargeSnafu};
 use broker_core::metrics::BrokerMetrics;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::TopicFilter;
-use broker_kv::{
-    Condition, Cursor, Error as KvError, Mutation, PartitionClient, Record, UnavailableSnafu,
-};
 use bytes::Bytes;
 use log::debug;
+use partition_client::{
+    Condition, Cursor, Error as KvError, Mutation, PartitionClient, Record, UnavailableSnafu,
+};
 use uuid::Uuid;
 
 use super::codec::{

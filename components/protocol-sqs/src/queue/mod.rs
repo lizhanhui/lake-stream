@@ -15,7 +15,7 @@ mod tests;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use broker_kv::{PartitionClient, TableId};
+use partition_client::{PartitionClient, TableId};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
@@ -118,7 +118,7 @@ impl Queue {
         self.id
     }
 
-    pub(crate) fn partition_key(&self) -> &broker_kv::PartitionKey {
+    pub(crate) fn partition_key(&self) -> &partition_client::PartitionKey {
         &self.group.partition
     }
 
@@ -208,7 +208,7 @@ impl Store {
         &self,
         account: &str,
         name: &str,
-    ) -> Option<(Uuid, u64, broker_kv::PartitionKey)> {
+    ) -> Option<(Uuid, u64, partition_client::PartitionKey)> {
         self.resolved_names
             .lock()
             .unwrap()

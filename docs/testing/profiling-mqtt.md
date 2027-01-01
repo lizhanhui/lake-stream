@@ -1,6 +1,6 @@
 # Distributed Zero-SQL MQTT Broker — Performance & Profiling Report
 
-**Complete · 2026-12-30 UTC+8 · `v0.32.0` (`opt/mqtt-memory-usage`).** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `broker-kv` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`), a 6-host Tencent Cloud VPC + COS cluster (`mgr.cloud`, `en1..en6.cloud`), and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
+**Complete · 2026-12-30 UTC+8 · `v0.32.0` (`opt/mqtt-memory-usage`).** Measures and validates the unified zero-SQL MQTT broker (`protocol-mqtt` + `broker-core` + `partition-client` + embedded `partition-server` -> SlateDB + `slatedb-wal` -> LakeStream `JournalS3` / `S3`) across a real 3-host Linux cluster (`tx.dev`, `tx2.dev`, `tx3.dev`), a 6-host Tencent Cloud VPC + COS cluster (`mgr.cloud`, `en1..en6.cloud`), and a single-host loopback harness (`examples/mqtt_session_bench.rs`).
 
 [Zero-SQL MQTT metadata](../plan/mqtt-metadata.md) · [Per-connection memory plan](../plan/opt-mqtt-memory.md) · [Partition layer](../plan/partition-layer.md) · [KV cluster report](profiling-kv.md) · [Kafka cluster matrix](profiling-kafka-throughput.md)
 
@@ -289,8 +289,8 @@ Background sweep throttling measured in this pass: `SHARD_SCAN_CONCURRENCY = 4`,
 ### High-Connection-Scale Suite (`B8–B11`: 100,000 Live Clients, RF=3 S3, 0 Errors)
 
 12-range hashed layout, `HostConfig::concurrency = 2048`, `sql_index_sync_errors_total = 0`
-(`561` total before), `lake_broker_kv_overloaded_retries_total = 0`,
-`lake_ps_throttled_overloaded_total = 0`, `lake_broker_kv_stale_route_retries_total = 50` across
+(`561` total before), `lake_partition_client_overloaded_retries_total = 0`,
+`lake_ps_throttled_overloaded_total = 0`, `lake_partition_client_stale_route_retries_total = 50` across
 all 5 brokers:
 
 | Workload | Before | After | Δ | After p50 / p95 / p99 / max (ms) |
@@ -465,7 +465,7 @@ CPU balanced at `43.7–48.2%`).
 
 ### Idle Background Scan Probe (5 Brokers, 10 s Steady State)
 
-`lake_broker_kv_scan_pages_total` delta measured over 10 s with all brokers ready and no clients:
+`lake_partition_client_scan_pages_total` delta measured over 10 s with all brokers ready and no clients:
 
 | Broker | Pre-coalesced (`424e1ac8`) | Coalesced (`3933e160`) | Reduction |
 | --- | ---: | ---: | ---: |
@@ -664,7 +664,7 @@ Measured after switching `partition-server` SlateDB to a **shared host-level Foy
 
 ## 2I. Pipelined Group Commit (`max_in_flight = 4`) + `POOL_LANES = 8` Cloud Runs (2027-01-01)
 
-Re-measured after pipelining `PartitionStore` group commit (`max_in_flight = 4` with FIFO durability reaper) and raising `broker-kv` `POOL_LANES = 8` across **6 unified `broker` hosts** (`en1..en6.cloud`, 12 MQTT ranges `NS 1..=6`, RF=3, Foyer NVMe `cache_dir`, driven from `c1.cloud`):
+Re-measured after pipelining `PartitionStore` group commit (`max_in_flight = 4` with FIFO durability reaper) and raising `partition-client` `POOL_LANES = 8` across **6 unified `broker` hosts** (`en1..en6.cloud`, 12 MQTT ranges `NS 1..=6`, RF=3, Foyer NVMe `cache_dir`, driven from `c1.cloud`):
 
 | Workload (`6 Unified Brokers`, `12 MQTT Ranges`, `max_in_flight=4`) | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p99 / max (ms) | `S3` ops/s (MiB/s) | `S3` p50 / p99 / max (ms) |
 | --- | ---: | ---: | ---: | ---: |

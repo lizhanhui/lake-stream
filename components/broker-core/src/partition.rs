@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use broker_kv::control::{
-    Change, Directory, Pending, PsHeartbeat, PsRangeState, PsRangeStatus, Server,
-};
-use broker_kv::rpc::{Auth, MAX_TIMEOUT_MS};
-use broker_kv::{Error, Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid};
 use client::ClusterClient;
 use common::config::MAX_REPLICATION_FACTOR;
+use partition_client::control::{
+    Change, Directory, Pending, PsHeartbeat, PsRangeState, PsRangeStatus, Server,
+};
+use partition_client::rpc::{Auth, MAX_TIMEOUT_MS};
+use partition_client::{
+    Error, Managers, PartitionClient, Result, StaleRouteSnafu, StorageSnafu, invalid,
+};
 use partition_server::{
     DEFAULT_RECEIPT_TTL_MS, GRANT, HostConfig, MIN_RECEIPT_TTL_MS, ManagedOpen, PartitionServer,
     ServerMetricsSnapshot, SlateDbConfig, WalStorageClass,
@@ -620,7 +622,7 @@ impl Supervisor {
 
     async fn release(
         &self,
-        a: &broker_kv::Assignment,
+        a: &partition_client::Assignment,
         operation: Uuid,
         revision: u64,
     ) -> Result<()> {
@@ -895,7 +897,7 @@ impl Supervisor {
 }
 
 enum Work {
-    Drained(broker_kv::Assignment, u64),
+    Drained(partition_client::Assignment, u64),
     Released(u64),
     Loaded(u64),
     Flushed,
