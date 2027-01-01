@@ -1,14 +1,15 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::{Mutex as StdMutex, atomic::Ordering};
 
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    Decision, Guard, Message, Queue, Receipt, Replay, State, Store, check, fifo, message, position,
-    replay, retry,
+    Decision, Guard, Header, Message, Queue, Receipt, Replay, State, Store, Version, check, fifo,
+    message, position, replay, retry, row,
 };
 use crate::{Error, Result, attributes, server};
 
@@ -74,11 +75,16 @@ impl Message {
 impl Store {
     async fn read_claim(&self, q: &Queue, m: &Message, budget: usize) -> Result<Value> {
         server::reserve_response(budget)?;
+        self.read_payload(q, m).await
+    }
+
+    async fn read_payload(&self, q: &Queue, m: &Message) -> Result<Value> {
         self.log
             .read(q.stream, q.id, q.generation, m.id, &m.pointer)
             .await
             .inspect_err(|_| {
                 self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
+                self.invalidate_stream_cache(q.id, q.stream);
             })
     }
 
@@ -156,9 +162,23 @@ impl Store {
 
     // None means park again. An empty successful response, including a
     // replayed empty attempt, must never be mistaken for another poll.
+    #[cfg(test)]
     pub(crate) async fn poll_claim(
         &self,
         q: &Queue,
+        input: &Value,
+        max: usize,
+        visibility: Option<u64>,
+        final_check: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        self.poll_claim_with_guard(q, None, input, max, visibility, final_check)
+            .await
+    }
+
+    pub(crate) async fn poll_claim_with_guard(
+        &self,
+        q: &Queue,
+        initial_guard: Option<Version<Guard>>,
         input: &Value,
         max: usize,
         visibility: Option<u64>,
@@ -173,13 +193,53 @@ impl Store {
             return Err(Error::InvalidParameterValue);
         }
         let fingerprint = key.as_ref().map(|_| fingerprint(input, max, visibility));
+        let coord = self.coordinator(q.id);
+        let _lock = coord.commit_lock.lock().await;
+        let seed_guard = StdMutex::new(initial_guard);
         retry(|| async {
-            self.drain(q, 32).await?;
-            let guard = self.guard(q).await?;
+            let cached = seed_guard.lock().unwrap().take();
+            let mut guard = match cached {
+                Some(g) => g,
+                None => self.guard(q).await?,
+            };
+            let mut h = self
+                .required::<Header>(q.group.key(row(guard.value.generation, b'H')))
+                .await?;
+            let mut prefetched_turns = None;
+            let mut drain_budget = 64usize;
+            while drain_budget > 0 {
+                let want_turns = if !q.fifo() && h.value.ready > 0 {
+                    let cap = max.min(self.max_in_flight.saturating_sub(h.value.leased as usize));
+                    (cap > 0).then_some(cap)
+                } else {
+                    None
+                };
+                let (due, turns) = self
+                    .check_timers_and_prefetch_turns(q, &guard, &h.value, drain_budget, want_turns)
+                    .await?;
+                let Some((tag, due_items)) = due else {
+                    prefetched_turns = turns;
+                    break;
+                };
+                let done = self
+                    .execute_due_timers(q, &guard, h, tag, due_items)
+                    .await?;
+                drain_budget = drain_budget.saturating_sub(done.max(1));
+                guard = self.guard(q).await?;
+                h = self
+                    .required::<Header>(q.group.key(row(guard.value.generation, b'H')))
+                    .await?;
+                if drain_budget == 0 {
+                    prefetched_turns = None;
+                }
+            }
             if guard.value.generation != q.generation {
                 return Ok(Some(Vec::new()));
             }
-            let mut d = self.decision(q, &guard).await?;
+            let mut d = Decision::from_header(q, &guard, h);
+            if let Some(turns) = &prefetched_turns {
+                d.record_turn_revs(turns);
+            }
             let old = if let Some(key) = &key {
                 let old = self.get::<Replay<Attempt>>(key.clone()).await?;
                 if let Some(record) = &old
@@ -208,13 +268,21 @@ impl Store {
                 Vec::new()
             } else if q.fifo() {
                 self.fifo_candidates(q, &guard.value, max).await?
+            } else if d.h.value.ready == 0 {
+                Vec::new()
             } else {
-                self.candidates(q, d.g, max).await?
+                self.candidates(q, d.g, max, prefetched_turns).await?
             };
-            let mut selected = Vec::new();
-            let mut budget = 0;
-            for (k, rev, id) in candidates {
-                let record = self.required::<Message>(message(q, d.g, id)).await?;
+            let msg_records = if candidates.is_empty() {
+                Vec::new()
+            } else {
+                let keys = candidates.iter().map(|(_, _, id)| message(q, d.g, *id));
+                self.get_many::<Message>(keys).await?
+            };
+            let mut chosen = Vec::with_capacity(candidates.len());
+            let mut budget = 0usize;
+            for ((k, rev, id), rec) in candidates.into_iter().zip(msg_records) {
+                let record = rec.ok_or(Error::Conflict)?;
                 let m = record.value;
                 let expected = match &m.fifo {
                     Some(meta) if q.fifo() => fifo::membership(d.g, &m, meta.sequence),
@@ -234,7 +302,7 @@ impl Store {
                 {
                     // Never skip over a poison member in a FIFO window. Return
                     // a selected prefix first; only move an unresolved head.
-                    if !selected.is_empty() {
+                    if !chosen.is_empty() {
                         break;
                     }
                     if final_check && let (Some(key), Some(fingerprint)) = (&key, fingerprint) {
@@ -250,13 +318,22 @@ impl Store {
                     return Ok(final_check.then(Vec::new));
                 }
                 let bytes = m.charge(budget);
-                if !selected.is_empty() && bytes > 24 * 1024 * 1024 {
+                if !chosen.is_empty() && bytes > 24 * 1024 * 1024 {
                     break;
                 }
                 budget = bytes;
-                let data = self.read_claim(q, &m, budget).await?;
-                selected.push((m, rev, data));
+                chosen.push((m, rev));
             }
+            if !chosen.is_empty() {
+                server::reserve_response(budget)?;
+            }
+            let payloads =
+                try_join_all(chosen.iter().map(|(m, _)| self.read_payload(q, m))).await?;
+            let selected: Vec<(Message, u64, Value)> = chosen
+                .into_iter()
+                .zip(payloads)
+                .map(|((m, rev), data)| (m, rev, data))
+                .collect();
             if selected.is_empty() {
                 if !final_check {
                     return Ok(None);

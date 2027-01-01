@@ -22,13 +22,20 @@ use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
+use self::delivery::QueueCoordinator;
 use self::keys::Group;
+pub(crate) use self::payload::CachedPayloadLog;
 use self::payload::PayloadLog;
 pub(crate) use self::receipt::Tokens;
 pub(crate) use self::settings::Spec;
 use self::stats::Stats;
-use self::store::Version;
+pub(crate) use self::store::Version;
 use crate::{Error, Result};
+
+const VERIFIED_STREAM_TTL: Duration = Duration::from_secs(30);
+const MAX_VERIFIED_STREAMS: usize = 16_384;
+const MAX_QUEUE_COORDINATORS: usize = 4_096;
+const MAX_RESOLVED_NAMES: usize = 16_384;
 
 pub(crate) struct Store {
     pub(crate) stats: Stats,
@@ -44,6 +51,9 @@ pub(crate) struct Store {
     tokens: Tokens,
     changes: Mutex<HashMap<Uuid, Arc<PollGroup>>>,
     maintenance: Mutex<scheduler::Checkpoints>,
+    verified_streams: Mutex<HashMap<(Uuid, u64), Instant>>,
+    coordinators: Mutex<HashMap<Uuid, Arc<QueueCoordinator>>>,
+    resolved_names: Mutex<HashMap<(String, String), Queue>>,
 }
 
 struct PollGroup {
@@ -153,7 +163,83 @@ impl Store {
             tokens,
             changes: Mutex::default(),
             maintenance: Mutex::default(),
+            verified_streams: Mutex::default(),
+            coordinators: Mutex::default(),
+            resolved_names: Mutex::default(),
         }
+    }
+
+    pub(super) fn cached_queue(&self, account: &str, name: &str) -> Option<Queue> {
+        self.resolved_names
+            .lock()
+            .unwrap()
+            .get(&(account.into(), name.into()))
+            .cloned()
+    }
+
+    pub(super) fn cache_queue(&self, account: &str, name: &str, q: &Queue) {
+        let mut map = self.resolved_names.lock().unwrap();
+        if map.len() >= MAX_RESOLVED_NAMES && !map.contains_key(&(account.into(), name.into())) {
+            map.clear();
+        }
+        map.insert((account.into(), name.into()), q.clone());
+    }
+
+    pub(super) fn evict_queue_name(&self, account: &str, name: &str) {
+        self.resolved_names
+            .lock()
+            .unwrap()
+            .remove(&(account.into(), name.into()));
+    }
+
+    pub(super) async fn verify_stream_cached(&self, q: &Queue) -> Result<()> {
+        let name = self.stream_name(q.id);
+        if payload::private_queue(&name)? != q.id {
+            return Err(Error::ServiceUnavailable);
+        }
+        let now = Instant::now();
+        if let Some(&verified_at) = self.verified_streams.lock().unwrap().get(&(q.id, q.stream))
+            && now.saturating_duration_since(verified_at) < VERIFIED_STREAM_TTL
+        {
+            return Ok(());
+        }
+        self.log.verify(&name, q.stream).await?;
+        let mut cache = self.verified_streams.lock().unwrap();
+        if cache.len() >= MAX_VERIFIED_STREAMS && !cache.contains_key(&(q.id, q.stream)) {
+            cache.retain(|_, ts| now.saturating_duration_since(*ts) < VERIFIED_STREAM_TTL);
+            if cache.len() >= MAX_VERIFIED_STREAMS {
+                cache.clear();
+            }
+        }
+        cache.insert((q.id, q.stream), now);
+        Ok(())
+    }
+
+    pub(super) fn invalidate_stream_cache(&self, queue_id: Uuid, stream: u64) {
+        self.verified_streams
+            .lock()
+            .unwrap()
+            .remove(&(queue_id, stream));
+    }
+
+    pub(super) fn coordinator(&self, queue_id: Uuid) -> Arc<QueueCoordinator> {
+        let mut map = self.coordinators.lock().unwrap();
+        if let Some(c) = map.get(&queue_id) {
+            return Arc::clone(c);
+        }
+        if map.len() >= MAX_QUEUE_COORDINATORS {
+            map.retain(|_, c| Arc::strong_count(c) > 1);
+            if map.len() >= MAX_QUEUE_COORDINATORS {
+                map.clear();
+            }
+        }
+        let coord = Arc::new(QueueCoordinator::default());
+        map.insert(queue_id, Arc::clone(&coord));
+        coord
+    }
+
+    pub(super) fn evict_coordinator(&self, queue_id: Uuid) {
+        self.coordinators.lock().unwrap().remove(&queue_id);
     }
     pub(crate) fn subscribe(&self, q: &Queue) -> Poller {
         let mut watchers = self.changes.lock().unwrap();

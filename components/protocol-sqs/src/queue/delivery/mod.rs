@@ -1,17 +1,21 @@
+mod batch;
 mod claim;
 mod fifo;
 mod replay;
 mod transfer;
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
+use std::sync::{Mutex as StdMutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
 use broker_kv::{Key, Mutation};
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+pub(super) use self::batch::QueueCoordinator;
+use self::batch::SendItem;
 use self::replay::Replay;
 use super::{
     Guard, Header, Queue, Store,
@@ -125,8 +129,27 @@ struct Decision<'a> {
     ops: Vec<Mutation>,
     deltas: BTreeMap<String, (i64, i64, bool)>,
     members: fifo::Changes,
+    turn_revs: BTreeMap<Vec<u8>, u64>,
 }
-impl Decision<'_> {
+impl<'a> Decision<'a> {
+    pub(super) fn from_header(q: &'a Queue, guard: &Version<Guard>, h: Version<Header>) -> Self {
+        Self {
+            q,
+            g: guard.value.generation,
+            h,
+            ops: vec![check(q.group.key(b"Q"), guard.rev)],
+            deltas: BTreeMap::new(),
+            members: BTreeMap::new(),
+            turn_revs: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn record_turn_revs(&mut self, rows: &[(Key, broker_kv::Record)]) {
+        for (k, r) in rows {
+            self.turn_revs.insert(k.row.to_vec(), r.revision);
+        }
+    }
+
     async fn allocate_sequence(&mut self, s: &Store) -> Result<u128> {
         let key = self.q.group.key(b"S");
         let last = s.required::<u128>(key.clone()).await?;
@@ -182,12 +205,23 @@ impl Decision<'_> {
     async fn finish(mut self, s: &Store) -> Result<()> {
         self.schedule_heads(s).await?;
         let group = &self.q.group;
-        for (tenant, (ready, leased, served)) in self.deltas {
-            if (ready, leased) == (0, 0) && !served {
-                continue;
-            }
+        let active_deltas: Vec<(String, (i64, i64, bool))> = self
+            .deltas
+            .into_iter()
+            .filter(|(_, (ready, leased, served))| (*ready, *leased) != (0, 0) || *served)
+            .collect();
+        let tenant_records = if active_deltas.is_empty() {
+            Vec::new()
+        } else {
+            let keys = active_deltas
+                .iter()
+                .map(|(tenant, _)| group.key(by_tenant(self.g, b'F', tenant)));
+            s.get_many::<Tenant>(keys).await?
+        };
+        for ((tenant, (ready, leased, served)), old) in
+            active_deltas.into_iter().zip(tenant_records)
+        {
             let key = group.key(by_tenant(self.g, b'F', &tenant));
-            let old = s.get::<Tenant>(key.clone()).await?;
             let rev = old.as_ref().map(|t| t.rev);
             let mut t = old.map(|t| t.value).unwrap_or_default();
             let before = t.ready;
@@ -200,9 +234,13 @@ impl Decision<'_> {
                 t.turn = self.h.value.next() + t.leased.min(64);
             }
             if before > 0 && (t.ready == 0 || old_turn != t.turn) {
-                let k = group.key(turn(self.g, &tenant, old_turn));
-                let v = s.required::<String>(k.clone()).await?;
-                self.ops.push(delete(k, v.rev));
+                let row_bytes = turn(self.g, &tenant, old_turn);
+                let k = group.key(&row_bytes);
+                let old_rev = match self.turn_revs.get(&row_bytes) {
+                    Some(&rev) => rev,
+                    None => s.required::<String>(k.clone()).await?.rev,
+                };
+                self.ops.push(delete(k, old_rev));
             }
             if t.ready > 0 && (before == 0 || old_turn != t.turn) {
                 self.ops.push(put(
@@ -232,16 +270,20 @@ impl Store {
     async fn decision<'a>(&self, q: &'a Queue, guard: &Version<Guard>) -> Result<Decision<'a>> {
         let g = guard.value.generation;
         let h = self.required(q.group.key(row(g, b'H'))).await?;
-        Ok(Decision {
-            q,
-            g,
-            h,
-            ops: vec![check(q.group.key(b"Q"), guard.rev)],
-            deltas: BTreeMap::new(),
-            members: BTreeMap::new(),
-        })
+        Ok(Decision::from_header(q, guard, h))
     }
+    #[cfg(test)]
     pub(crate) async fn send(&self, q: &Queue, input: &Value, sender: &str) -> Result<Value> {
+        self.send_with_guard(q, None, input, sender).await
+    }
+
+    pub(crate) async fn send_with_guard(
+        &self,
+        q: &Queue,
+        initial_guard: Option<Version<Guard>>,
+        input: &Value,
+        sender: &str,
+    ) -> Result<Value> {
         let size = attributes::validate(input, q.fifo())?;
         let delay = input
             .get("DelaySeconds")
@@ -251,16 +293,19 @@ impl Store {
                     .ok_or(Error::InvalidParameterValue)
             })
             .transpose()?;
-        let initial = self.current(q).await?;
-        if size > initial.spec.maximum {
+        let initial = match initial_guard {
+            Some(g) => g,
+            None => self.guard(q).await?,
+        };
+        if size > initial.value.spec.maximum {
             return Err(Error::InvalidParameterValue);
         }
-        let g = initial.generation;
+        let g = initial.value.generation;
         if g != q.generation {
             return Err(Error::ServiceUnavailable);
         }
         let dedup = if q.fifo() {
-            let key = replay::dedup_id(input, initial.spec.content_dedup)?;
+            let key = replay::dedup_id(input, initial.value.spec.content_dedup)?;
             if let Some(hit) = self
                 .get::<Replay<Value>>(replay::key(q, b'd', &key))
                 .await?
@@ -292,12 +337,33 @@ impl Store {
             .await
             .inspect_err(|_| {
                 self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
+                self.invalidate_stream_cache(q.id, q.stream);
             })?;
         self.stats.appends.fetch_add(1, Ordering::Relaxed);
         let mut response = attributes::sent(input);
         response["MessageId"] = json!(id);
+        if dedup.is_none() {
+            let item = SendItem {
+                id,
+                pointer,
+                sender: sender.into(),
+                tenant: input["MessageGroupId"].as_str().unwrap_or_default().into(),
+                size,
+                delay,
+            };
+            self.commit_standard_sends(q, g, started, vec![item], Some(initial), Some(header))
+                .await?;
+            return Ok(response);
+        }
+        let coord = self.coordinator(q.id);
+        let _lock = coord.commit_lock.lock().await;
+        let seed_guard = StdMutex::new(Some(initial));
         retry(|| async {
-            let guard = self.guard(q).await?;
+            let cached = seed_guard.lock().unwrap().take();
+            let guard = match cached {
+                Some(g) => g,
+                None => self.guard(q).await?,
+            };
             if guard.value.generation != g || started.elapsed() >= Duration::from_secs(30) {
                 return Err(Error::ServiceUnavailable);
             }
@@ -368,12 +434,31 @@ impl Store {
         .await
     }
 
-    async fn candidates(&self, q: &Queue, g: u64, max: usize) -> Result<Vec<(Key, u64, Uuid)>> {
-        let mut buckets = Vec::new();
-        for (_, v) in self.rows(&q.group, &row(g, b'P'), None, max).await? {
-            let tenant = Version::<String>::decode(&v)?.value;
-            let prefix = by_tenant(g, b'R', &tenant);
-            let ready = self.rows(&q.group, &prefix, None, max).await?;
+    async fn candidates(
+        &self,
+        q: &Queue,
+        g: u64,
+        max: usize,
+        prefetched_turns: Option<Vec<(Key, broker_kv::Record)>>,
+    ) -> Result<Vec<(Key, u64, Uuid)>> {
+        let turns = match prefetched_turns {
+            Some(rows) => rows,
+            None => self.rows(&q.group, &row(g, b'P'), None, max).await?,
+        };
+        if turns.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tenants = turns
+            .iter()
+            .map(|(_, v)| Version::<String>::decode(v).map(|t| t.value))
+            .collect::<Result<Vec<_>>>()?;
+        let ready_lists = try_join_all(tenants.iter().map(|tenant| {
+            let prefix = by_tenant(g, b'R', tenant);
+            async move { self.rows(&q.group, &prefix, None, max).await }
+        }))
+        .await?;
+        let mut buckets = Vec::with_capacity(ready_lists.len());
+        for ready in ready_lists {
             if ready.is_empty() {
                 return Err(Error::Conflict);
             }
@@ -417,12 +502,28 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn ack(&self, q: &Queue, handle: &str, visibility: Option<u64>) -> Result<()> {
+        self.ack_with_guard(q, None, handle, visibility).await
+    }
+
+    pub(crate) async fn ack_with_guard(
+        &self,
+        q: &Queue,
+        initial_guard: Option<Version<Guard>>,
+        handle: &str,
+        visibility: Option<u64>,
+    ) -> Result<()> {
         let r: Receipt = self
             .tokens
             .receipt
             .verify(&q.group.partition.key, handle)
             .ok_or(Error::ReceiptHandleIsInvalid)?;
+        if !q.fifo() && visibility.is_none() {
+            return self
+                .commit_standard_deletes(q, vec![r], initial_guard)
+                .await;
+        }
         let stale = || {
             if visibility.is_none() {
                 Ok(())
@@ -430,8 +531,15 @@ impl Store {
                 Err(Error::MessageNotInflight)
             }
         };
+        let coord = self.coordinator(q.id);
+        let _lock = coord.commit_lock.lock().await;
+        let seed_guard = StdMutex::new(initial_guard);
         retry(|| async {
-            let guard = self.guard(q).await?;
+            let cached = seed_guard.lock().unwrap().take();
+            let guard = match cached {
+                Some(g) => g,
+                None => self.guard(q).await?,
+            };
             let mut d = self.decision(q, &guard).await?;
             if d.g != r.generation {
                 return stale();
@@ -485,62 +593,183 @@ impl Store {
         .await
     }
 
-    pub(super) async fn drain(&self, q: &Queue, limit: usize) -> Result<()> {
-        for _ in 0..limit {
-            let guard = self.guard(q).await?;
-            let g = guard.value.generation;
-            let now = self.now()?;
-            let mut found = false;
-            for tag in *b"TDV" {
-                let p = row(g, tag);
-                let Some((key, _)) = self.rows(&q.group, &p, None, 1).await?.pop() else {
-                    continue;
-                };
+    /// Check `T`, `D`, and `V` timer heads concurrently (up to `max_timers` rows per scan),
+    /// skipping empty indices based on `h`. When `prefetch_turns` is `Some(max)`, also overlaps
+    /// the Standard `P` scan into the same network round-trip so the common non-due claim path
+    /// pays zero extra RTTs.
+    pub(super) async fn check_timers_and_prefetch_turns(
+        &self,
+        q: &Queue,
+        guard: &Version<Guard>,
+        h: &Header,
+        max_timers: usize,
+        prefetch_turns: Option<usize>,
+    ) -> Result<(
+        Option<(u8, Vec<(Key, u64, u64)>)>,
+        Option<Vec<(Key, broker_kv::Record)>>,
+    )> {
+        let g = guard.value.generation;
+        let now = self.now()?;
+        let scan_n = if q.fifo() { 1 } else { max_timers.clamp(1, 32) };
+        let need_t = h.ready + h.delayed + h.leased > 0;
+        let need_d = h.delayed > 0;
+        let need_v = h.leased > 0;
+        let t_fut = async {
+            if need_t {
+                self.rows(&q.group, &row(g, b'T'), None, scan_n).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let d_fut = async {
+            if need_d {
+                self.rows(&q.group, &row(g, b'D'), None, scan_n).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let v_fut = async {
+            if need_v {
+                self.rows(&q.group, &row(g, b'V'), None, scan_n).await
+            } else {
+                Ok(Vec::new())
+            }
+        };
+        let p_fut = async {
+            if let Some(max) = prefetch_turns {
+                Ok(Some(self.rows(&q.group, &row(g, b'P'), None, max).await?))
+            } else {
+                Ok(None)
+            }
+        };
+        let (t_rows, d_rows, v_rows, turns) = tokio::try_join!(t_fut, d_fut, v_fut, p_fut)?;
+        for (tag, rows) in [(b'T', t_rows), (b'D', d_rows), (b'V', v_rows)] {
+            if rows.is_empty() {
+                continue;
+            }
+            let p_len = row(g, tag).len();
+            let cutoff = if tag == b'T' {
+                guard.value.cutoff(now)
+            } else {
+                now.saturating_sub(500)
+            };
+            let mut due_items = Vec::new();
+            for (key, rec) in rows {
                 let due = key
                     .row
-                    .get(p.len()..p.len() + 8)
+                    .get(p_len..p_len + 8)
                     .ok_or(Error::ServiceUnavailable)?;
                 let due = u64::from_be_bytes(due.try_into().unwrap());
-                let cutoff = if tag == b'T' {
-                    guard.value.cutoff(now)
-                } else {
-                    now.saturating_sub(500)
-                };
                 if due > cutoff {
-                    continue;
-                }
-                let mut d = self.decision(q, &guard).await?;
-                let id = item_id(&key.row)?;
-                let mut v = self.required::<Message>(message(q, g, id)).await?;
-                let m = &mut v.value;
-                if m.id != id || (tag != b'T' && position(g, m) != key.row) {
-                    return Err(Error::Conflict);
-                }
-                if let State::Moving(id) = m.state {
-                    self.resume_outbox(q, id).await?;
-                    found = true;
                     break;
                 }
-                if m.sent <= guard.value.cutoff(now) {
-                    self.erase(&mut d, m, v.rev).await?
-                } else if tag != b'T' {
-                    d.remove(m, v.rev)?;
-                    m.state = State::Ready(d.h.value.next());
-                    d.insert(m, Some(v.rev))?
-                } else {
-                    return Err(Error::ServiceUnavailable);
-                }
-                d.finish(self).await?;
-                self.stats.timers.fetch_add(1, Ordering::Relaxed);
-                self.stats
-                    .timer_lag_ms
-                    .store(cutoff - due, Ordering::Relaxed);
-                found = true;
+                due_items.push((key, rec.revision, cutoff - due));
+            }
+            if !due_items.is_empty() {
+                return Ok((Some((tag, due_items)), None));
+            }
+        }
+        Ok((None, turns))
+    }
+
+    /// Execute a batch of due timers for one tag (`T`, `D`, or `V`) in a single atomic
+    /// `Decision` commit (up to 32 Standard timers per WAL write, or 1 for FIFO / outbox).
+    pub(super) async fn execute_due_timers(
+        &self,
+        q: &Queue,
+        guard: &Version<Guard>,
+        h: Version<Header>,
+        tag: u8,
+        due_items: Vec<(Key, u64, u64)>,
+    ) -> Result<usize> {
+        let g = guard.value.generation;
+        let now = self.now()?;
+        let cutoff = guard.value.cutoff(now);
+        let ids: Vec<Uuid> = due_items
+            .iter()
+            .map(|(k, _, _)| item_id(&k.row))
+            .collect::<Result<Vec<_>>>()?;
+        let msg_records = self
+            .get_many::<Message>(ids.iter().map(|id| message(q, g, *id)))
+            .await?;
+
+        let mut d = Decision::from_header(q, guard, h);
+        let mut applied = 0usize;
+        let mut last_lag = 0u64;
+        let mut resume_outbox_id = None;
+        for (((key, row_rev, lag), id), rec) in due_items.into_iter().zip(ids).zip(msg_records) {
+            let mut v = rec.ok_or(Error::Conflict)?;
+            let m = &mut v.value;
+            if m.id != id || (tag != b'T' && position(g, m) != key.row) {
+                return Err(Error::Conflict);
+            }
+            if let State::Moving(outbox_id) = m.state {
+                resume_outbox_id = Some(outbox_id);
                 break;
             }
-            if !found {
+            if m.sent <= cutoff {
+                if tag == b'T' {
+                    d.remove(m, v.rev)?;
+                    if let Some(fifo) = &m.fifo {
+                        d.forget_member(m, fifo.sequence, v.rev);
+                    }
+                    d.h.value.live_bytes =
+                        d.h.value
+                            .live_bytes
+                            .checked_sub(m.size)
+                            .ok_or(Error::Conflict)?;
+                    d.ops.push(delete(key, row_rev));
+                    d.ops.push(delete(message(q, g, m.id), v.rev));
+                } else {
+                    self.erase(&mut d, m, v.rev).await?;
+                }
+            } else if tag != b'T' {
+                d.remove(m, v.rev)?;
+                m.state = State::Ready(d.h.value.next());
+                d.insert(m, Some(v.rev))?;
+            } else {
+                return Err(Error::ServiceUnavailable);
+            }
+            applied += 1;
+            last_lag = lag;
+            if q.fifo() {
+                break;
+            }
+        }
+        if applied > 0 {
+            d.finish(self).await?;
+            self.stats
+                .timers
+                .fetch_add(applied as u64, Ordering::Relaxed);
+            self.stats.timer_lag_ms.store(last_lag, Ordering::Relaxed);
+            return Ok(applied);
+        }
+        if let Some(outbox_id) = resume_outbox_id {
+            self.resume_outbox(q, outbox_id).await?;
+            return Ok(1);
+        }
+        Ok(0)
+    }
+
+    pub(super) async fn drain(&self, q: &Queue, limit: usize) -> Result<()> {
+        let mut remaining = limit;
+        while remaining > 0 {
+            let guard = self.guard(q).await?;
+            let g = guard.value.generation;
+            let h = self.required::<Header>(q.group.key(row(g, b'H'))).await?;
+            let (due, _) = self
+                .check_timers_and_prefetch_turns(q, &guard, &h.value, remaining, None)
+                .await?;
+            let Some((tag, due_items)) = due else {
+                return Ok(());
+            };
+            let done = self
+                .execute_due_timers(q, &guard, h, tag, due_items)
+                .await?;
+            if done == 0 {
                 return Ok(());
             }
+            remaining = remaining.saturating_sub(done);
         }
         Ok(())
     }

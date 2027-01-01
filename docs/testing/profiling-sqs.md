@@ -54,3 +54,74 @@ cargo bench --locked --bench sqs_cluster -- --queues 1000 --clients 1 --calls 10
 ```
 
 The separate [failure job](../../tests/sqs/sdk/README.md#p9-isolated-failure-qualification) owns all its processes and must run in a loopback-only namespace. Do not inject faults into a provisioned capacity cluster.
+
+---
+
+## 6. Unified broker — Three-host direct-NIC run (2027-01-01, `489a6866` pre-optimization)
+
+Measured on the unified `lake-broker` with mandatory embedded Partition Server + PM-managed `[[tables]]` (`TableId(20)`, 1 range, RF=3 `JournalS3`, direct host-to-host NIC RPCs without SSH forwarding, TLS + SigV4, Boto3 `1.44.18`):
+
+- **Hosts**: `tx.dev` (driver, 2 TLS SQS unified `lake-broker`s behind an alternating TLS passthrough origin, SM voter 1, PM voter 1, EN 1), `tx2.dev` (SM voter 2, PM voter 2, EN 2), `tx3.dev` (SM voter 3, PM voter 3, EN 3).
+- **Storage**: 2 GiB buffered EN journal per host, `max_memory_bytes = 12 GiB` (required for `1,000 × 8 MiB` stream reservations), `PS concurrency = 128`, `max_in_flight = 1`, fresh cluster per row.
+- **Live SDK gates**: `smoke`, `standard --no-retry`, `fifo --no-retry`, and `dlq --no-retry` all passed.
+
+| Case | Queues | Workers | Entries | KiB/entry | Accepted / delivered / deleted | SDK retries | Msg/s | Send p50 / p95 / p99 ms | Receive p50 / p95 / p99 ms | Delete p50 / p95 / p99 ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|---|---|
+| 16 | 1,000 | 1 | 1 | 1 | 1,000 / 1,000 / 1,000 | 0 | 32.20 | 11.15 / 26.25 / 42.74 | 8.19 / 17.15 / 23.80 | 6.85 / 15.05 / 21.95 |
+| 17 | 1,000 | 1 | 1 | 64 | 1,000 / 1,000 / 1,000 | 0 | 30.42 | 13.30 / 23.78 / 35.89 | 8.24 / 18.33 / 29.63 | 6.53 / 15.47 / 28.76 |
+| 1 | 1 | 1 | 1 | 1 | 1,000 / 1,000 / 1,000 | 0 | 31.45 | 9.82 / 20.32 / 27.72 | 10.90 / 20.57 / 28.34 | 6.95 / 15.79 / 23.42 |
+| 4 | 1 | 1 | 10 | 1 | 10,000 / 10,000 / 10,000 | 0 | 55.89 | 86.31 / 123.57 / 153.24 | 29.00 / 48.46 / 58.56 | 53.84 / 90.50 / 120.91 |
+
+---
+
+## 7. Cloud 5-node profiling & `protocol-sqs` optimizations (2027-01-01, `opt/sqs`)
+
+### Cloud topology
+
+| Host(s) | Specs | Roles |
+|---|---|---|
+| `mgr.cloud` | 4 vCPU / 8 GiB | Native MySQL (`3306`), test orchestration |
+| `en1..en5.cloud` (5 hosts) | 8 vCPU / 32 GiB, 4 Gbps NIC, ~0.25 ms RTT | 5× `extent-node` (RF=3 `JournalS3`, 2 GiB Direct I/O journal, depth 32, 16 GiB RAM budget, Tencent COS object storage) + 5× unified `lake-broker` (TLS SQS + embedded PS, `concurrency = 256`) + 3-voter Raft SM & 3-voter Raft PM on `en1..en3` |
+| `en6.cloud` | 8 vCPU / 32 GiB, 4 Gbps NIC | Boto3 `1.44.18` TLS + SigV4 benchmark driver |
+
+### Optimizations evaluated (`baseline-0` → `opt-1` → `opt-2`)
+
+1. **Batched EN payload appends & per-stream `ExtentInfo` cache** (`PayloadLog::append_batch` via `ClusterClient::append_batch`, `CachedPayloadLog` eliminating per-message `SM seek_extent` RPCs with automatic eviction + fallback on rollover/failover).
+2. **Guard-validated queue `Name` cache, verified stream cache, and `Guard`/`Header` reuse** (validates cached active `Name` via `Guard.open == true` on the queue's own shard, avoiding Directory shard reads on steady-state data-plane calls; caches verified `(queue_id, stream_id)` bindings; passes `Version<Guard>` and uncontended `Version<Header>` through without redundant `GET Q`/`GET H`).
+3. **True atomic `SendMessageBatch` & `DeleteMessageBatch` + per-queue `QueueCoordinator`** (serializes broker-local metadata CAS critical sections without holding locks during EN I/O or long-poll parks; coalesces concurrent Standard sends up to 64 msgs and deletes up to 48 msgs into a single atomic `Decision` / PS WAL commit; deduplicates batch `attributes::validate`; expands cross-broker `retry()` to 32 jittered attempts).
+4. **Parallelized `ReceiveMessage` & batched timer draining** (skips empty `T`/`D`/`V` scans via `Header` counters; runs needed timer scans + Standard `P` turn scan in parallel via `tokio::try_join!`; reuses prefetched `P` turn revisions in `Decision::finish`; parallelizes `GET M`, `GET F`, `SCAN R`, and EN payload reads via `try_join_all`; drains up to 32 due Standard timers per PS WAL commit).
+
+### Apples-to-apples single-driver comparison (6 ranges on `TableId(20)`, `en6.cloud` → `en1.cloud`)
+
+| Workload | `baseline-0` (`489a6866`) | `opt-1` | `opt-2` | Delta (`baseline-0` → `opt-2`) |
+| --- | --- | --- | --- | --- |
+| **B1**: `1q, 1w, 1e, 1 KiB` (500 calls) | `68.8 msg/s` (send `5.51`, recv `5.10`, del `3.43 ms`) | `62.3 msg/s` | **`77.6 msg/s`** (send `4.95`, recv `4.34`, del `3.10 ms`) | `+13%`, recv `-15%` |
+| **B2**: `1q, 1w, 10e, 1 KiB` (2k msgs) | `99.4 msg/s` (send `51.43`, recv `14.76`, del `32.86 ms`) | `491.3 msg/s` | **`512.0 msg/s`** (send `6.41`, recv `7.71`, del `4.81 ms`) | **`5.15×` msg/s**, send `8.0×` / del `6.8×` faster |
+| **B3**: `1q, 16w, 1e, 1 KiB` (1k calls) | FAILED (`35.5 msg/s`, 125 retries, `ServiceUnavailable`) | `169.6 msg/s` (`0` retries) | **`163.9 msg/s`** (`0` retries, `0` errors) | Crash fixed → 100% pass |
+| **B4**: `1q, 8w, 10e, 1 KiB` (2k msgs) | FAILED (`partial_batch`, send p50 `215.4 ms`) | `1,144.3 msg/s` (`0` retries) | **`1,114.7 msg/s`** (send p50 `11.58 ms`, `0` retries) | Crash fixed, `18.6×` lower send p50 |
+| **B5**: `64q, 32w, 1e, 1 KiB` (2k calls) | `278.2 msg/s` (client GIL-capped) | `279.6 msg/s` | **`280.7 msg/s`** (`0` retries) | Single-process Python GIL bound |
+| **B6**: `64q, 32w, 10e, 1 KiB` (5k msgs) | `1,834.0 msg/s` (send `79.1`, del `54.8 ms`) | `2,327.4 msg/s` | **`2,347.9 msg/s`** (send `35.2`, del `26.8 ms`) | `+28%` (GIL bound), `2.0–2.2×` lower send/del p50 |
+| **B7**: `32q, 16w, 1e, 64 KiB` (1k calls) | `241.1 msg/s` (send `18.45 ms`) | `239.4 msg/s` | **`240.7 msg/s`** (send `11.82 ms`) | Send p50 `-36%` (GIL bound) |
+| **B8a**: `wake` (`1q, 8w, 100 calls`) | `70.5 msg/s` (`7` retries, wake p99 `73.7 ms`) | `105.4 msg/s` (`0` retries) | **`107.4 msg/s`** (`0` retries, wake p99 `43.9 ms`) | `+52%`, wake p99 `-40%` |
+| **B8b**: `timers` (`1q, 8w, 10e, 1k msgs`) | FAILED (`partial_batch`) | `166.5 msg/s` (lag p99 `4,818 ms`) | **`403.8 msg/s`** (lag p99 `1,278 ms`, `0` retries) | Crash fixed, `3.8×` lower timer lag |
+| **Cluster PS telemetry (6 ranges)** | `227,738` reads (`24,856` Dir), `7,819` conflicts | `142,609` reads, `64` conflicts | **`112,741` reads (`7,781` Dir), `221` conflicts** | `-50.5%` reads, `-69%` Dir reads, `-97.2%` conflicts |
+
+### 5-broker multi-process scale run (11 PM-managed ranges across `en1..en5.cloud`, 5 client procs on `en6.cloud`)
+
+Each of 5 parallel Boto3 client processes on `en6.cloud` targeted one `lake-broker` (`en1..en5.cloud`) using a dedicated account while sharing `TableId(20)` (1 directory range + 10 queue ranges, 2–3 ranges per broker) and all 5 journaled ENs:
+
+| Scenario | Aggregate Msg/s | Delivered & Deleted | SDK Retries / Unreconciled | Per-Broker Latency (p50) |
+| --- | ---: | ---: | ---: | --- |
+| **S1**: `5× (32q, 16w, 10e, 1 KiB, 500 calls)` | **`10,366.9`** (`2,073–2,114` per broker) | `25,000` | `0` / `0` | send `21.9–22.9 ms`, recv `22.4–23.6 ms`, del `17.4–19.9 ms` |
+| **S2**: `5× (32q, 16w, 1e, 1 KiB, 1,000 calls)` | **`1,233.1`** (`247–256` per broker) | `5,000` | `0` / `0` | send `10.7–18.8 ms`, recv `19.2–19.6 ms`, del `15.3–16.4 ms` |
+| **S3**: `5× (16q, 16w, 10e, 64 KiB, 100 calls)` | **`3,832.9`** (`240 MiB/s` logical / `~3.84 Gbps` TLS) | `5,000` (`320 MiB`) | `2` / `0` | send `41.6–45.2 ms`, recv `64.9–73.2 ms`, del `10.2–11.8 ms` |
+
+- `S3` saturated `en6.cloud`'s 4 Gbps NIC line rate; `S1` remained client-CPU bound on `en6.cloud` (`~2.60 s` CPU in `2.41 s` wall per Python process).
+
+### Updated isolated recovery qualification (`opt/sqs`)
+
+Re-running `bash tests/sqs/sdk/run-isolated.sh` on the optimized unified broker passed all **6/6** tests (`distributed_sqs_qualification`, `distributed_tls_sdk_and_cold_recovery`, `unified_broker_isolates_queues_across_restart`, plus 3 non-ignored checks):
+
+- Reconciled **91/91** messages with **`0` SDK retries** and `0.0` error rate across broker restart, PM quorum loss/restore, active EN primary termination, SM quorum loss, and fenced replacement embedded-PS reopen.
+- The 40-message delayed timer sample improved from **`1,518 ms` p99 (1 retry)** to **`844.28 ms` p99 (`754.87 ms` p50, `0` retries)** — under the 1 s target.
+
