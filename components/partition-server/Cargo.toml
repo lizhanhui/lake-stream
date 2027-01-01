@@ -11,6 +11,7 @@ publish = false
 partition-api = { path = "../partition-api" }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+foyer = { workspace = true }
 futures-util = { workspace = true }
 object_store = { workspace = true }
 serde = { workspace = true }

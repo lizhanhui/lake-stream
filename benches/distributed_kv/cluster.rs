@@ -327,6 +327,8 @@ impl BenchCluster {
                 failure_domain: String::new(),
                 capacity_ranges: 0,
                 receipt_ttl_ms: 0,
+                slatedb: partition_server::SlateDbConfig::default(),
+                db_cache: None,
             };
             let ps = Arc::new(PartitionServer::new(64).unwrap());
 

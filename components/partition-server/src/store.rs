@@ -3,7 +3,7 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use futures_util::future::{join_all, try_join_all};
 use partition_api::*;
 use slatedb_wal::slatedb::{
-    Db, WriteBatch,
+    Db, DbCacheManagerOps, WriteBatch,
     config::{DurabilityLevel, FlushOptions, FlushType, PutOptions, ReadOptions, ScanOptions, Ttl},
 };
 use std::{
@@ -709,6 +709,12 @@ impl PartitionStore {
             .fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
+    /// Spill this range's resident memory cache entries to the Foyer SSD disk tier (no-op
+    /// when no disk tier is configured), freeing RAM immediately on range retirement.
+    pub async fn flush_cache_to_disk(&self) -> Result<()> {
+        self.db.flush_cache_to_disk().await.map_err(storage_error)
+    }
+
     #[inline]
     fn check_open(&self) -> Result<()> {
         check_grant(self.grant.as_ref())?;

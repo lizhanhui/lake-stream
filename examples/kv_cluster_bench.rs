@@ -329,6 +329,7 @@ async fn main() {
                 capacity_ranges: 0,
                 receipt_ttl_ms: 0,
                 slatedb: partition_server::SlateDbConfig::default(),
+                db_cache: None,
             };
 
             let listener = TcpListener::bind(&listen).await.expect("bind PS listener");

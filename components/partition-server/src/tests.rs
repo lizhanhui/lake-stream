@@ -358,6 +358,7 @@ async fn missing_manifest_never_creates_on_open() {
         storage_class: WalStorageClass::JournalS3,
         receipt_ttl_ms: 0,
         slatedb: SlateDbConfig::default(),
+        db_cache: None,
     };
     let client = Arc::new(slatedb_wal::ClusterClient::new(vec!["127.0.0.1:1".into()]));
     assert!(matches!(
@@ -788,6 +789,7 @@ async fn receipt_ttl_expires_and_allows_conflict_guard_to_protect_newer_writes()
         storage_class: WalStorageClass::Memory,
         receipt_ttl_ms: 0,
         slatedb: SlateDbConfig::default(),
+        db_cache: None,
     };
     assert_eq!(
         cfg.effective_receipt_ttl_ms().unwrap(),

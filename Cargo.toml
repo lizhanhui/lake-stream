@@ -81,6 +81,7 @@ sha1 = "0.11"
 openraft = { version = "0.10.2", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 openraft-rt-tokio = "0.10.2"
 rocksdb = { version = "0.25", default-features = false, features = ["lz4", "zstd"] }
+foyer = { version = "0.22.6", features = ["serde"] }
 tempfile = "3"
 
 [workspace.package]

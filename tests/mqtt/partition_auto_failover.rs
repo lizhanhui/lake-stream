@@ -450,6 +450,8 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         failure_domain: "az-a".into(),
         capacity_ranges: 8,
         receipt_ttl_ms: 0,
+        slatedb: partition_server::SlateDbConfig::default(),
+        db_cache: None,
     };
     let stale_open = stale_host
         .load_managed(

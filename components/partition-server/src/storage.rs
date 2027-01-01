@@ -1,4 +1,4 @@
-use super::{PartitionStore, Result, cache::SingleFlightCache, invalid, storage_error};
+use super::{PartitionStore, Result, cache::build_memory_cache, invalid, storage_error};
 use object_store::{Error as ObjectError, ObjectStore, ObjectStoreExt, PutMode, path::Path};
 use partition_api::{
     CorruptSnafu, RangePartition, StaleRouteSnafu,
@@ -14,6 +14,7 @@ use slatedb_wal::{
         config::{
             CompactionWorkerOptions, CompactorOptions, CompressionCodec, EpochClaim, Settings,
         },
+        db_cache::DbCache,
     },
 };
 use std::{sync::Arc, time::Duration};
@@ -91,19 +92,32 @@ pub struct SlateDbConfig {
     pub compactor_poll_interval_ms: u64,
     /// Maximum concurrent compaction tasks per hosted shard (default `4`).
     pub max_concurrent_compactions: usize,
+    /// Host-level Foyer data-block cache RAM tier capacity in bytes (default `512 MiB`).
+    pub block_cache_bytes: usize,
+    /// Host-level Foyer in-memory metadata (`Index` + `Filters`) cache capacity in bytes (default `128 MiB`).
+    pub meta_cache_bytes: usize,
+    /// Optional local SSD directory enabling Foyer's hybrid disk tier for data blocks (`None` = memory-only).
+    pub cache_dir: Option<String>,
+    /// Local SSD disk-tier capacity in bytes when `cache_dir` is set (default `4 GiB`).
+    pub disk_cache_bytes: usize,
 }
 
 impl Default for SlateDbConfig {
     fn default() -> Self {
+        const MIB: usize = 1024 * 1024;
         Self {
-            l0_sst_size_bytes: 64 * 1024 * 1024,
+            l0_sst_size_bytes: 64 * MIB,
             max_wal_flushes_before_l0_flush: 4_096,
             l0_max_ssts: 24,
             l0_max_ssts_per_key: 16,
             l0_flush_parallelism: 4,
-            max_unflushed_bytes: 1024 * 1024 * 1024,
+            max_unflushed_bytes: 1024 * MIB,
             compactor_poll_interval_ms: 1_000,
             max_concurrent_compactions: 4,
+            block_cache_bytes: 512 * MIB,
+            meta_cache_bytes: 128 * MIB,
+            cache_dir: None,
+            disk_cache_bytes: 4 * 1024 * MIB,
         }
     }
 }
@@ -111,6 +125,7 @@ impl Default for SlateDbConfig {
 impl SlateDbConfig {
     pub fn validate(&self) -> Result<()> {
         const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
         if !(MIB..=512 * MIB).contains(&self.l0_sst_size_bytes) {
             return Err(invalid(
                 "partition.slatedb.l0_sst_size_bytes must be in 1 MiB..=512 MiB",
@@ -134,7 +149,7 @@ impl SlateDbConfig {
                 "partition.slatedb.l0_flush_parallelism must be in 1..=32",
             ));
         }
-        if !(16 * MIB..=8 * 1024 * MIB).contains(&self.max_unflushed_bytes) {
+        if !(16 * MIB..=8 * GIB).contains(&self.max_unflushed_bytes) {
             return Err(invalid(
                 "partition.slatedb.max_unflushed_bytes must be in 16 MiB..=8 GiB",
             ));
@@ -148,6 +163,28 @@ impl SlateDbConfig {
             return Err(invalid(
                 "partition.slatedb.max_concurrent_compactions must be in 1..=32",
             ));
+        }
+        if !(16 * MIB..=64 * GIB).contains(&self.block_cache_bytes) {
+            return Err(invalid(
+                "partition.slatedb.block_cache_bytes must be in 16 MiB..=64 GiB",
+            ));
+        }
+        if !(8 * MIB..=16 * GIB).contains(&self.meta_cache_bytes) {
+            return Err(invalid(
+                "partition.slatedb.meta_cache_bytes must be in 8 MiB..=16 GiB",
+            ));
+        }
+        if let Some(dir) = &self.cache_dir {
+            if dir.trim().is_empty() {
+                return Err(invalid(
+                    "partition.slatedb.cache_dir must not be empty when specified",
+                ));
+            }
+            if !(64 * MIB..=4096 * GIB).contains(&self.disk_cache_bytes) {
+                return Err(invalid(
+                    "partition.slatedb.disk_cache_bytes must be in 64 MiB..=4 TiB",
+                ));
+            }
         }
         Ok(())
     }
@@ -169,6 +206,9 @@ pub struct RangeConfig {
     pub receipt_ttl_ms: u64,
     /// SlateDB memtable, L0 backpressure, and compactor tuning.
     pub slatedb: SlateDbConfig,
+    /// Optional host-level shared SlateDB Foyer cache (scoped by `range.id.0`).
+    /// When `None`, `open_db` builds a standalone in-memory Foyer `SplitCache`.
+    pub db_cache: Option<Arc<dyn DbCache>>,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -497,7 +537,10 @@ impl PartitionStore {
             CacheTarget::Index,
             CacheTarget::Filters,
         ]);
-        let db_cache = Arc::new(SingleFlightCache::default_split());
+        let db_cache = config
+            .db_cache
+            .clone()
+            .unwrap_or_else(|| build_memory_cache(sdb.block_cache_bytes, sdb.meta_cache_bytes));
         // Build Bloom filters even on small periodic-flush SSTs so `Condition::Absent`
         // and receipt-dedup lookups skip non-matching SSTs without reading data blocks.
         const MIN_FILTER_KEYS: u32 = 64;
@@ -543,7 +586,7 @@ impl PartitionStore {
             builder = builder.with_epoch_claim(EpochClaim::AssignIfGreater(m.writer_token));
         }
         let db = builder
-            .with_db_cache(db_cache, 0)
+            .with_db_cache(db_cache, config.range.id.0)
             .with_block_cache_policy(block_cache_policy)
             .with_wal_writer(Box::new(wal))
             .build()
@@ -738,6 +781,7 @@ mod tests {
             storage_class: WalStorageClass::JournalS3,
             receipt_ttl_ms: 0,
             slatedb: SlateDbConfig::default(),
+            db_cache: None,
         };
         let (store, prefix) = parse_and_resolve_store(&config).unwrap();
         let root = prefix.join("partition");
