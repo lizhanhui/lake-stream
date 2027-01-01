@@ -4,5 +4,9 @@ version = "0.1.11"
 edition = "2021"
 license = "MIT"
 
+[features]
+atomic = []
+fallback-coarse = []
+
 # Standalone: patched into crates.io only for Miri runs via --config.
 [workspace]

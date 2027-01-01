@@ -98,3 +98,53 @@ impl Default for Anchor {
 pub fn is_tsc_available() -> bool {
     false
 }
+
+#[cfg(all(feature = "atomic", target_has_atomic = "64"))]
+#[derive(Debug)]
+pub struct Atomic(std::sync::atomic::AtomicU64);
+
+#[cfg(all(feature = "atomic", target_has_atomic = "64"))]
+impl Atomic {
+    #[inline]
+    pub fn new(v: Instant) -> Self {
+        Self(std::sync::atomic::AtomicU64::new(v.0))
+    }
+
+    #[inline]
+    pub fn load(&self, order: std::sync::atomic::Ordering) -> Instant {
+        Instant(self.0.load(order))
+    }
+
+    #[inline]
+    pub fn store(&self, val: Instant, order: std::sync::atomic::Ordering) {
+        self.0.store(val.0, order);
+    }
+
+    #[inline]
+    pub fn swap(&self, val: Instant, order: std::sync::atomic::Ordering) -> Instant {
+        Instant(self.0.swap(val.0, order))
+    }
+
+    #[inline]
+    pub fn fetch_max(&self, val: Instant, order: std::sync::atomic::Ordering) -> Instant {
+        Instant(self.0.fetch_max(val.0, order))
+    }
+
+    #[inline]
+    pub fn fetch_min(&self, val: Instant, order: std::sync::atomic::Ordering) -> Instant {
+        Instant(self.0.fetch_min(val.0, order))
+    }
+
+    #[inline]
+    pub fn into_instant(self) -> Instant {
+        Instant(self.0.into_inner())
+    }
+}
+
+#[cfg(all(feature = "atomic", target_has_atomic = "64"))]
+impl From<Instant> for Atomic {
+    #[inline]
+    fn from(instant: Instant) -> Self {
+        Self::new(instant)
+    }
+}
