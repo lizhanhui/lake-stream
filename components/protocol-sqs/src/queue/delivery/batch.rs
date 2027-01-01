@@ -5,13 +5,14 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use broker_kv::Mutation;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use uuid::Uuid;
 
 use super::{
-    Decision, Guard, Header, Message, Queue, Receipt, State, Store, Version, delete, index,
-    message, put, retry,
+    Decision, Guard, Header, Message, Prefetched, Queue, Receipt, State, Store, Tenant, Version,
+    by_tenant, delete, index, message, put, retry,
 };
 use crate::{Error, Result, attributes};
 
@@ -106,6 +107,12 @@ impl ScanFloors {
     }
 }
 
+pub(super) struct PrefetchedSend {
+    pub(super) epoch: u64,
+    pub(super) header: Version<Header>,
+    pub(super) default_tenant: Option<Option<Version<Tenant>>>,
+}
+
 pub(crate) struct SendItem {
     pub(super) id: Uuid,
     pub(super) pointer: super::Pointer,
@@ -134,7 +141,7 @@ struct PendingDelete {
 #[derive(Default)]
 pub(crate) struct QueueCoordinator {
     pub(super) commit_lock: AsyncMutex<()>,
-    pub(super) commit_epoch: AtomicU64,
+    pub(in crate::queue) commit_epoch: AtomicU64,
     pub(super) floors: StdMutex<ScanFloors>,
     pending_sends: StdMutex<Vec<PendingSend>>,
     pending_deletes: StdMutex<Vec<PendingDelete>>,
@@ -191,7 +198,7 @@ impl Store {
         started: Instant,
         items: Vec<SendItem>,
         initial_guard: Option<Version<Guard>>,
-        initial_header: Option<(u64, Version<Header>)>,
+        initial_state: Option<PrefetchedSend>,
     ) -> Result<()> {
         let coord = self.coordinator(q.id);
         let (tx, mut rx) = oneshot::channel();
@@ -206,17 +213,26 @@ impl Store {
             return result;
         }
         let mut seed_guard = initial_guard;
-        // Only reuse pre-append Header if no other commit ran on this queue while we appended/waited.
-        let mut seed_header = initial_header.and_then(|(epoch, h)| {
-            (coord.commit_epoch.load(Ordering::Acquire) == epoch).then_some(h)
-        });
+        // Only reuse pre-append Header & default Tenant if no other commit ran while we appended/waited.
+        let (mut seed_header, mut seed_tenant) = match initial_state {
+            Some(s) if coord.commit_epoch.load(Ordering::Acquire) == s.epoch => {
+                (Some(s.header), s.default_tenant)
+            }
+            _ => (None, None),
+        };
         loop {
             let wave = coord.drain_sends();
             if wave.is_empty() {
                 break;
             }
             let wave_res = self
-                .commit_send_wave(q, &wave, seed_guard.take(), seed_header.take())
+                .commit_send_wave(
+                    q,
+                    &wave,
+                    seed_guard.take(),
+                    seed_header.take(),
+                    seed_tenant.take(),
+                )
                 .await;
             match wave_res {
                 Ok(()) => {
@@ -230,7 +246,7 @@ impl Store {
                     // cannot fail unrelated callers in the same wave.
                     for req in wave {
                         let single = [req];
-                        let r = self.commit_send_wave(q, &single, None, None).await;
+                        let r = self.commit_send_wave(q, &single, None, None, None).await;
                         if r.is_ok() {
                             coord.note_commit();
                         }
@@ -257,13 +273,16 @@ impl Store {
         wave: &[PendingSend],
         initial_guard: Option<Version<Guard>>,
         initial_header: Option<Version<Header>>,
+        initial_default_tenant: Option<Option<Version<Tenant>>>,
     ) -> Result<()> {
         let cached_guard = StdMutex::new(initial_guard);
         let cached_header = StdMutex::new(initial_header);
+        let cached_tenant = StdMutex::new(initial_default_tenant);
         let count: u64 = wave.iter().map(|r| r.items.len() as u64).sum();
         retry(|| async {
             let cached_g = cached_guard.lock().unwrap().take();
             let cached_h = cached_header.lock().unwrap().take();
+            let cached_t = cached_tenant.lock().unwrap().take();
             let guard = match cached_g {
                 Some(g) => g,
                 None => self.guard(q).await?,
@@ -281,8 +300,34 @@ impl Store {
                 }
             }
             let mut d = match cached_h {
-                Some(h) if wave.len() == 1 => Decision::from_header(q, &guard, h),
-                _ => self.decision(q, &guard).await?,
+                Some(h) if wave.len() == 1 => {
+                    let mut dec = Decision::from_header(q, &guard, h);
+                    if let Some(t) = cached_t {
+                        dec.record_tenant(String::new(), t);
+                    }
+                    dec
+                }
+                _ => {
+                    // Fetch H + default Tenant F/"" in ONE single multi_get RPC.
+                    let g = guard.value.generation;
+                    let keys = [
+                        q.group.key(super::row(g, b'H')),
+                        q.group.key(by_tenant(g, b'F', "")),
+                    ];
+                    let recs = self.get_raw_many(&keys).await?;
+                    let h = recs[0]
+                        .as_ref()
+                        .map(Version::<Header>::decode)
+                        .transpose()?
+                        .ok_or(Error::Conflict)?;
+                    let t = recs[1]
+                        .as_ref()
+                        .map(Version::<Tenant>::decode)
+                        .transpose()?;
+                    let mut dec = Decision::from_header(q, &guard, h);
+                    dec.record_tenant(String::new(), t);
+                    dec
+                }
             };
             let sent = self.now()?;
             for req in wave {
@@ -334,7 +379,7 @@ impl Store {
         &self,
         q: &Queue,
         receipts: Vec<Receipt>,
-        initial_guard: Option<Version<Guard>>,
+        prefetched: Option<Prefetched>,
     ) -> Result<()> {
         let coord = self.coordinator(q.id);
         let (tx, mut rx) = oneshot::channel();
@@ -346,13 +391,27 @@ impl Store {
         if let Ok(result) = rx.try_recv() {
             return result;
         }
-        let mut seed_guard = initial_guard;
+        let (mut seed_guard, mut seed_header, mut seed_tenant) = match prefetched {
+            Some(p) if coord.commit_epoch.load(Ordering::Acquire) == p.epoch => {
+                (Some(p.guard), p.header, p.default_tenant)
+            }
+            Some(p) => (Some(p.guard), None, None),
+            None => (None, None, None),
+        };
         loop {
             let wave = coord.drain_deletes();
             if wave.is_empty() {
                 break;
             }
-            let res = self.commit_delete_wave(q, &wave, seed_guard.take()).await;
+            let res = self
+                .commit_delete_wave(
+                    q,
+                    &wave,
+                    seed_guard.take(),
+                    seed_header.take(),
+                    seed_tenant.take(),
+                )
+                .await;
             if res.is_ok() {
                 coord.note_commit();
             }
@@ -371,16 +430,21 @@ impl Store {
         q: &Queue,
         wave: &[PendingDelete],
         initial_guard: Option<Version<Guard>>,
+        initial_header: Option<Version<Header>>,
+        initial_default_tenant: Option<Option<Version<Tenant>>>,
     ) -> Result<()> {
         let cached_guard = StdMutex::new(initial_guard);
+        let cached_header = StdMutex::new(initial_header);
+        let cached_tenant = StdMutex::new(initial_default_tenant);
         retry(|| async {
-            let cached = cached_guard.lock().unwrap().take();
-            let guard = match cached {
+            let cached_g = cached_guard.lock().unwrap().take();
+            let cached_h = cached_header.lock().unwrap().take();
+            let cached_t = cached_tenant.lock().unwrap().take();
+            let guard = match cached_g {
                 Some(g) => g,
                 None => self.guard(q).await?,
             };
             let g = guard.value.generation;
-            let h_fut = self.required::<Header>(q.group.key(super::row(g, b'H')));
             let mut active_receipts = Vec::new();
             let mut seen_ids = HashSet::new();
             for req in wave {
@@ -393,11 +457,36 @@ impl Store {
             if active_receipts.is_empty() {
                 return Ok(());
             }
-            let msg_keys = active_receipts
-                .iter()
-                .map(|r| message(q, g, r.id))
-                .collect::<Vec<_>>();
-            let (h, records) = tokio::try_join!(h_fut, self.get_many::<Message>(msg_keys))?;
+            // Fetch [H, F/"", M_0..M_k] (or just [M_0..M_k] if H+F were prefetched) in ONE multi_get RPC.
+            let (h, default_tenant, records) = if let (Some(h), Some(t)) = (cached_h, cached_t) {
+                let msg_keys = active_receipts.iter().map(|r| message(q, g, r.id));
+                let recs = self.get_many::<Message>(msg_keys).await?;
+                (h, Some(t), recs)
+            } else {
+                let mut keys = Vec::with_capacity(active_receipts.len() + 2);
+                keys.push(q.group.key(super::row(g, b'H')));
+                keys.push(q.group.key(by_tenant(g, b'F', "")));
+                keys.extend(active_receipts.iter().map(|r| message(q, g, r.id)));
+                let raw = self.get_raw_many(&keys).await?;
+                let mut iter = raw.into_iter();
+                let h = iter
+                    .next()
+                    .flatten()
+                    .as_ref()
+                    .map(Version::<Header>::decode)
+                    .transpose()?
+                    .ok_or(Error::Conflict)?;
+                let t = iter
+                    .next()
+                    .flatten()
+                    .as_ref()
+                    .map(Version::<Tenant>::decode)
+                    .transpose()?;
+                let recs = iter
+                    .map(|r| r.as_ref().map(Version::<Message>::decode).transpose())
+                    .collect::<Result<Vec<_>>>()?;
+                (h, Some(t), recs)
+            };
             let now = self.now()?;
             let cutoff = guard.value.cutoff(now);
             let mut live = Vec::new();
@@ -417,24 +506,21 @@ impl Store {
             if live.is_empty() {
                 return Ok(());
             }
-            let t_keys = live
-                .iter()
-                .map(|v| q.group.key(index(g, b'T', v.value.sent, v.value.id)))
-                .collect::<Vec<_>>();
-            let t_records = self.get_many::<Uuid>(t_keys.clone()).await?;
             let mut d = Decision::from_header(q, &guard, h);
-            for ((v, t_key), t_rec) in live.into_iter().zip(t_keys).zip(t_records) {
-                let entry = t_rec.ok_or(Error::Conflict)?;
-                if entry.value != v.value.id {
-                    return Err(Error::ServiceUnavailable);
-                }
+            if let Some(t) = default_tenant {
+                d.record_tenant(String::new(), t);
+            }
+            for v in live {
                 d.remove(&v.value, v.rev)?;
                 d.h.value.live_bytes =
                     d.h.value
                         .live_bytes
                         .checked_sub(v.value.size)
                         .ok_or(Error::Conflict)?;
-                d.ops.push(delete(t_key, entry.rev));
+                // `T` is immutable after send; `check(Q)` + `put(H, rev)` + `delete(M, rev)`
+                // atomically fence the delete without a separate `GET T` round-trip.
+                let t_key = q.group.key(index(g, b'T', v.value.sent, v.value.id));
+                d.ops.push(Mutation::delete(t_key));
                 d.ops.push(delete(message(q, g, v.value.id), v.rev));
             }
             d.finish(self).await
@@ -445,19 +531,25 @@ impl Store {
     pub(crate) async fn send_batch(
         &self,
         q: &Queue,
-        initial_guard: Version<Guard>,
+        prefetched: Prefetched,
         entries: &[Value],
         validated_sizes: &[Result<usize>],
         sender: &str,
     ) -> Vec<Result<Value>> {
         if q.fifo() || entries.len() <= 1 {
             let mut out = Vec::with_capacity(entries.len());
-            let mut seed = Some(initial_guard);
+            let mut seed = Some(prefetched);
             for entry in entries {
-                out.push(self.send_with_guard(q, seed.take(), entry, sender).await);
+                out.push(self.send_with_prefetch(q, seed.take(), entry, sender).await);
             }
             return out;
         }
+        let Prefetched {
+            guard: initial_guard,
+            header: prefetched_header,
+            default_tenant: prefetched_tenant,
+            epoch: prefetched_epoch,
+        } = prefetched;
         let g = initial_guard.value.generation;
         if g != q.generation {
             return vec![Err(Error::ServiceUnavailable); entries.len()];
@@ -510,24 +602,29 @@ impl Store {
                 .map(|r| r.unwrap_or(Err(Error::InternalFailure)))
                 .collect();
         }
-        // Check aggregate quota once before appending. If full, fall back to per-entry
-        // so any prefix that fits still succeeds.
+        // Check aggregate quota once before appending, reusing prefetched Header when available.
         let coord = self.coordinator(q.id);
-        let epoch_before = coord.commit_epoch.load(Ordering::Acquire);
-        let pre_header = match self
-            .required::<Header>(q.group.key(super::row(g, b'H')))
-            .await
-        {
+        let (epoch_before, pre_header_res, pre_tenant) = match prefetched_header {
+            Some(h) => (prefetched_epoch, Ok(h), prefetched_tenant),
+            None => {
+                let ep = coord.commit_epoch.load(Ordering::Acquire);
+                let h = self
+                    .required::<Header>(q.group.key(super::row(g, b'H')))
+                    .await;
+                (ep, h, None)
+            }
+        };
+        let pre_header = match pre_header_res {
             Ok(header)
                 if total_bytes <= self.max_live_bytes.saturating_sub(header.value.live_bytes) =>
             {
                 header
             }
             _ => {
-                let mut seed = Some(initial_guard);
+                let mut seed = Some(Prefetched::guard_only(initial_guard));
                 for (idx, _, _, _, _, _) in valid {
                     results[idx] = Some(
-                        self.send_with_guard(q, seed.take(), &entries[idx], sender)
+                        self.send_with_prefetch(q, seed.take(), &entries[idx], sender)
                             .await,
                     );
                 }
@@ -576,6 +673,11 @@ impl Store {
                 delay: *delay,
             })
             .collect();
+        let seed_state = PrefetchedSend {
+            epoch: epoch_before,
+            header: pre_header,
+            default_tenant: pre_tenant,
+        };
         match self
             .commit_standard_sends(
                 q,
@@ -583,7 +685,7 @@ impl Store {
                 started,
                 send_items,
                 Some(initial_guard),
-                Some((epoch_before, pre_header)),
+                Some(seed_state),
             )
             .await
         {
@@ -595,7 +697,10 @@ impl Store {
             Err(Error::OverLimit) => {
                 // Quota tightened concurrently; retry per entry so prefix that fits succeeds.
                 for (idx, _, _, _, _, _) in valid {
-                    results[idx] = Some(self.send_with_guard(q, None, &entries[idx], sender).await);
+                    results[idx] = Some(
+                        self.send_with_prefetch(q, None, &entries[idx], sender)
+                            .await,
+                    );
                 }
             }
             Err(err) => {
@@ -613,16 +718,16 @@ impl Store {
     pub(crate) async fn delete_batch(
         &self,
         q: &Queue,
-        initial_guard: Version<Guard>,
+        prefetched: Prefetched,
         handles: &[Result<&str>],
     ) -> Vec<Result<Value>> {
         if q.fifo() || handles.len() <= 1 {
             let mut out = Vec::with_capacity(handles.len());
-            let mut seed = Some(initial_guard);
+            let mut seed = Some(prefetched);
             for handle in handles {
                 let res = match handle {
                     Ok(h) => self
-                        .ack_with_guard(q, seed.take(), h, None)
+                        .ack_with_prefetch(q, seed.take(), h, None)
                         .await
                         .map(|()| Value::Null),
                     Err(e) => Err(*e),
@@ -652,7 +757,7 @@ impl Store {
         }
         if !receipts.is_empty() {
             let outcome = self
-                .commit_standard_deletes(q, receipts, Some(initial_guard))
+                .commit_standard_deletes(q, receipts, Some(prefetched))
                 .await;
             for idx in valid_idx {
                 results[idx] = Some(outcome.map(|()| Value::Null));

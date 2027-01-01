@@ -28,10 +28,8 @@ pub use self::errors::{Error, Result};
 use self::queue::{Store, Tokens};
 pub use self::server::SqsServer;
 
-const ACTIVE: usize = 128;
 const PARKED: usize = 1024;
 const INBOUND: usize = 128 * 1024 * 1024;
-const OUTBOUND: usize = 112 * 1024 * 1024;
 
 /// An authenticated SQS grant check. No signing credentials are exposed.
 #[derive(Debug)]
@@ -167,6 +165,8 @@ impl SqsContext {
         store.max_in_flight = config.max_in_flight;
         store.max_live_bytes = config.max_live_bytes;
         let context = Self {
+            active: Semaphore::new(config.max_active_requests),
+            parked: Semaphore::new(PARKED),
             config,
             auth,
             provider,
@@ -174,8 +174,6 @@ impl SqsContext {
             metrics: server::Metrics::default(),
             shutdown: CancellationToken::new(),
             health: watch::channel(false).0,
-            active: Semaphore::new(ACTIVE),
-            parked: Semaphore::new(PARKED),
         };
         Ok(Arc::new(context))
     }
@@ -184,8 +182,10 @@ impl SqsContext {
         text.push_str(&self.store.stats.render());
         text.push_str(&format!(
             "sqs_active_requests {}\nsqs_parked_receives {}\n",
-            ACTIVE - self.active.available_permits(),
-            PARKED - self.parked.available_permits()
+            self.config
+                .max_active_requests
+                .saturating_sub(self.active.available_permits()),
+            PARKED.saturating_sub(self.parked.available_permits())
         ));
         text
     }

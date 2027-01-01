@@ -76,6 +76,16 @@ partition.timeout_ms = 5000
 # partition.failure_domain = ""             # AZ / rack label for PM placement spread
 # partition.capacity_ranges = 0             # 0 = default 64 hosted ranges
 # partition.receipt_ttl_ms = 3600000        # 0 = default 1 hour (min 60000 ms)
+#
+# Optional SlateDB L0 & compactor tuning (defaults shown; raise for high-churn S3 WAL):
+# partition.slatedb.l0_sst_size_bytes = 67108864           # 64 MiB (1 MiB..=512 MiB)
+# partition.slatedb.max_wal_flushes_before_l0_flush = 4096 # 64..=1000000
+# partition.slatedb.l0_max_ssts = 24                       # 1..=512
+# partition.slatedb.l0_max_ssts_per_key = 16               # 1..=l0_max_ssts
+# partition.slatedb.l0_flush_parallelism = 4               # 1..=32
+# partition.slatedb.max_unflushed_bytes = 1073741824       # 1 GiB (16 MiB..=8 GiB)
+# partition.slatedb.compactor_poll_interval_ms = 1000      # 100..=60000
+# partition.slatedb.max_concurrent_compactions = 4         # 1..=32
 
 # ==============================================================================
 # 3. Kafka (Optional; set kafka_port = 0 to disable)
@@ -177,6 +187,8 @@ atg_max_extent_capacity = 16777216      # 16 MiB
 # table = 20
 # max_in_flight = 120000
 # max_live_bytes = 17179869184
+# max_active_requests = 128         # 16..=4096 (each account gets half)
+# max_outbound_bytes = 117440512    # 112 MiB (16 MiB..=1 GiB; each account gets half)
 # development_http = false
 # enable_query = false
 # enable_fifo = false

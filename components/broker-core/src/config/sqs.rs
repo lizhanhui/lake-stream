@@ -18,6 +18,14 @@ pub fn default_max_live_bytes() -> u64 {
     16 * 1024 * 1024 * 1024
 }
 
+pub fn default_max_active_requests() -> usize {
+    128
+}
+
+pub fn default_max_outbound_bytes() -> usize {
+    112 * 1024 * 1024
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentityConfig {
@@ -51,6 +59,10 @@ pub struct SqsConfig {
     pub max_in_flight: usize,
     #[serde(default = "default_max_live_bytes")]
     pub max_live_bytes: u64,
+    #[serde(default = "default_max_active_requests")]
+    pub max_active_requests: usize,
+    #[serde(default = "default_max_outbound_bytes")]
+    pub max_outbound_bytes: usize,
     #[serde(default)]
     pub development_http: bool,
     #[serde(default)]
@@ -89,6 +101,13 @@ impl BrokerConfig {
         }
         if sqs.table <= 1 || sqs.table == self.mqtt_retained_table_id {
             return Err(invalid("SQS requires a dedicated KV table"));
+        }
+        if !(16..=4096).contains(&sqs.max_active_requests) {
+            return Err(invalid("sqs.max_active_requests must be in 16..=4096"));
+        }
+        const MIB: usize = 1024 * 1024;
+        if !(16 * MIB..=1024 * MIB).contains(&sqs.max_outbound_bytes) {
+            return Err(invalid("sqs.max_outbound_bytes must be in 16 MiB..=1 GiB"));
         }
         let rpc = env::var_os(&self.partition.rpc_key_env);
         let shared = |key: &str| {

@@ -1,14 +1,15 @@
 mod topology;
 
-use std::sync::OnceLock;
+use std::sync::{OnceLock, atomic::Ordering};
 
 use broker_kv::Mutation;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::{
-    Guard, Header, Queue, Spec, Store,
-    keys::{self, Group},
+    Guard, Header, Prefetched, Queue, Spec, Store,
+    delivery::{Tenant, by_tenant},
+    keys::{self, Group, row},
     payload,
     store::{Version, delete, put, retry},
 };
@@ -77,25 +78,61 @@ struct PageToken {
 }
 
 impl Store {
-    pub(crate) async fn resolve_with_guard(
+    /// Resolve `(account, name)` and, on a cached `Name` hit, prefetch `[Q, H, F/""]`
+    /// in a single `kv.multi_get` RPC on the queue's own shard (0 Directory shard RPCs
+    /// and -2 serial KV round-trips on steady-state Send/Receive/Delete).
+    pub(crate) async fn resolve_hot(
         &self,
         account: &str,
         name: &str,
-    ) -> Result<(Queue, Version<Guard>)> {
-        // Fast path: if an active Name binding is cached, validating its Guard on the
-        // queue's own range (`open == true` + matching id/stream/marker) proves the
-        // queue is still Active without touching the Directory shard.
+    ) -> Result<(Queue, Prefetched)> {
         if let Some(mut cached) = self.cached_queue(account, name) {
-            match self.guard(&cached).await {
-                Ok(guard) => {
-                    cached.generation = guard.value.generation;
-                    self.verify_stream_cached(&cached).await?;
-                    return Ok((cached, guard));
+            let g = cached.generation;
+            let epoch = self
+                .coordinator(cached.id)
+                .commit_epoch
+                .load(Ordering::Acquire);
+            let keys = [
+                cached.group.key(b"Q"),
+                cached.group.key(row(g, b'H')),
+                cached.group.key(by_tenant(g, b'F', "")),
+            ];
+            let fetched = self.get_raw_many(&keys).await;
+            if let Ok(mut records) = fetched
+                && records.len() == 3
+                && let Some(q_rec) = records[0].take()
+                && let Ok(q_ver) = Version::<Guard>::decode(&q_rec)
+                && let Ok(guard) = Self::validate_active_guard(&cached, q_ver)
+            {
+                let same_gen = guard.value.generation == g;
+                cached.generation = guard.value.generation;
+                if !same_gen {
+                    self.cache_queue(account, name, &cached);
                 }
-                Err(_) => {
-                    self.evict_queue_name(account, name);
-                }
+                self.verify_stream_cached(&cached).await?;
+                let (header, default_tenant) = if same_gen {
+                    let h = records[1]
+                        .as_ref()
+                        .and_then(|r| Version::<Header>::decode(r).ok());
+                    let t = match records[2].as_ref() {
+                        Some(r) => Version::<Tenant>::decode(r).ok().map(Some),
+                        None => Some(None),
+                    };
+                    (h, t)
+                } else {
+                    (None, None)
+                };
+                return Ok((
+                    cached,
+                    Prefetched {
+                        guard,
+                        header,
+                        default_tenant,
+                        epoch,
+                    },
+                ));
             }
+            self.evict_queue_name(account, name);
         }
         let dir = self.directory(account);
         let entry = self
@@ -110,7 +147,7 @@ impl Store {
                 q.generation = guard.value.generation;
                 self.verify_stream_cached(&q).await?;
                 self.cache_queue(account, name, &q);
-                Ok((q, guard))
+                Ok((q, Prefetched::guard_only(guard)))
             }
             Phase::Tombstone(_) => Err(Error::QueueDoesNotExist),
             _ => Err(Error::ServiceUnavailable),
@@ -119,7 +156,7 @@ impl Store {
 
     #[cfg(test)]
     pub(crate) async fn resolve(&self, account: &str, name: &str) -> Result<Queue> {
-        self.resolve_with_guard(account, name).await.map(|(q, _)| q)
+        self.resolve_hot(account, name).await.map(|(q, _)| q)
     }
     pub(crate) async fn create(&self, account: &str, name: &str, spec: Spec) -> Result<Queue> {
         let dir = self.directory(account);

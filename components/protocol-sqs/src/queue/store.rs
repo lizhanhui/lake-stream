@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 
 use broker_kv::{Condition, Error as KvError, Key, Mutation, PageLimit, Query, Record, Scan};
 use bytes::Bytes;
-use futures_util::future::try_join_all;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
@@ -13,6 +12,8 @@ use super::{
     keys::{self, Group},
 };
 use crate::{Error, Result};
+
+const MULTI_GET_CHUNK_KEYS: usize = 512;
 
 pub(crate) struct Version<T> {
     pub(crate) value: T,
@@ -89,11 +90,47 @@ impl Store {
             .map(Version::decode)
             .transpose()
     }
+    pub(super) async fn get_raw_many(&self, keys: &[Key]) -> Result<Vec<Option<Record>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() == 1 {
+            return Ok(vec![
+                self.kv
+                    .get(&keys[0])
+                    .await
+                    .map_err(|err| self.translate(err))?,
+            ]);
+        }
+        if keys.len() <= MULTI_GET_CHUNK_KEYS {
+            return self
+                .kv
+                .multi_get(keys)
+                .await
+                .map_err(|err| self.translate(err));
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(MULTI_GET_CHUNK_KEYS) {
+            let records = self
+                .kv
+                .multi_get(chunk)
+                .await
+                .map_err(|err| self.translate(err))?;
+            out.extend(records);
+        }
+        Ok(out)
+    }
+
     pub(super) async fn get_many<T: DeserializeOwned>(
         &self,
         keys: impl IntoIterator<Item = Key>,
     ) -> Result<Vec<Option<Version<T>>>> {
-        try_join_all(keys.into_iter().map(|k| self.get::<T>(k))).await
+        let keys: Vec<Key> = keys.into_iter().collect();
+        let records = self.get_raw_many(&keys).await?;
+        records
+            .into_iter()
+            .map(|rec| rec.as_ref().map(Version::decode).transpose())
+            .collect()
     }
     pub(super) async fn required<T: DeserializeOwned>(&self, key: Key) -> Result<Version<T>> {
         self.get(key).await?.ok_or(Error::Conflict)

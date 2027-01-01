@@ -10,10 +10,11 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 use aws_credential_types::Credentials;
+use aws_lc_rs::hmac;
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
 use aws_sigv4::sign::v4;
 use chrono::NaiveDateTime;
@@ -31,11 +32,13 @@ mod tests;
 
 const INVALID: Error = Error::InvalidSignatureException;
 const MAX_SKEW_MS: u64 = 15 * 60 * 1000;
+const MAX_CACHED_SIGNING_KEYS: usize = 256;
 
 pub(crate) struct Auth {
     authority: String,
     region: String,
     keys: HashMap<String, (Credentials, Identity)>,
+    signing_keys: RwLock<HashMap<(String, [u8; 8]), hmac::Key>>,
 }
 
 // A single account may use at most half of each broker pool, including
@@ -47,13 +50,13 @@ pub(crate) struct AccountLimits {
     pub(crate) outbound: Arc<Semaphore>,
 }
 
-impl Default for AccountLimits {
-    fn default() -> Self {
+impl AccountLimits {
+    fn from_config(config: &SqsConfig) -> Self {
         Self {
-            active: Semaphore::new(crate::ACTIVE / 2),
+            active: Semaphore::new((config.max_active_requests / 2).max(1)),
             parked: Semaphore::new(crate::PARKED / 2),
             inbound: Semaphore::new(crate::INBOUND / 2),
-            outbound: Arc::new(Semaphore::new(crate::OUTBOUND / 2)),
+            outbound: Arc::new(Semaphore::new((config.max_outbound_bytes / 2).max(1))),
         }
     }
 }
@@ -170,7 +173,10 @@ impl Auth {
             }
             let credentials = Credentials::new(access.clone(), secret, token, None, "sqs-local");
             let identity = Identity {
-                limits: limits.entry(&entry.account).or_default().clone(),
+                limits: limits
+                    .entry(&entry.account)
+                    .or_insert_with(|| Arc::new(AccountLimits::from_config(config)))
+                    .clone(),
                 account: entry.account.clone(),
                 principal: entry.principal.clone(),
                 actions: entry.actions.iter().cloned().collect(),
@@ -186,7 +192,86 @@ impl Auth {
             authority,
             region: config.region.clone(),
             keys,
+            signing_keys: RwLock::default(),
         })
+    }
+
+    fn signing_key(&self, access: &str, secret: &str, day: [u8; 8]) -> hmac::Key {
+        if let Some(key) = self
+            .signing_keys
+            .read()
+            .unwrap()
+            .get(&(access.to_owned(), day))
+        {
+            return key.clone();
+        }
+        let mut init = Vec::with_capacity(4 + secret.len());
+        init.extend_from_slice(b"AWS4");
+        init.extend_from_slice(secret.as_bytes());
+        let k_date = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &init), &day);
+        let k_region = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, k_date.as_ref()),
+            self.region.as_bytes(),
+        );
+        let k_service = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, k_region.as_ref()),
+            b"sqs",
+        );
+        let k_signing = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, k_service.as_ref()),
+            b"aws4_request",
+        );
+        let derived = hmac::Key::new(hmac::HMAC_SHA256, k_signing.as_ref());
+        let mut cache = self.signing_keys.write().unwrap();
+        if cache.len() >= MAX_CACHED_SIGNING_KEYS {
+            cache.clear();
+        }
+        cache.insert((access.to_owned(), day), derived.clone());
+        derived
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fast_signature(
+        &self,
+        method: &Method,
+        path: &str,
+        date: &str,
+        auth: &Authorization<'_>,
+        signed: &[(&str, &str)],
+        body_hash: &str,
+        credentials: &Credentials,
+    ) -> [u8; 64] {
+        let mut canonical = String::with_capacity(256 + path.len() + auth.names.len());
+        canonical.push_str(method.as_str());
+        canonical.push('\n');
+        canonical.push_str(path);
+        canonical.push_str("\n\n");
+        for &(name, value) in signed {
+            canonical.push_str(name);
+            canonical.push(':');
+            push_trimmed_collapsed(&mut canonical, value);
+            canonical.push('\n');
+        }
+        canonical.push('\n');
+        canonical.push_str(auth.names);
+        canonical.push('\n');
+        canonical.push_str(body_hash);
+
+        let canonical_hash = hex_encode_32(&Sha256::digest(canonical.as_bytes()).into());
+        let day_bytes: [u8; 8] = date.as_bytes()[..8].try_into().unwrap();
+        let mut string_to_sign = String::with_capacity(140 + self.region.len());
+        string_to_sign.push_str("AWS4-HMAC-SHA256\n");
+        string_to_sign.push_str(date);
+        string_to_sign.push('\n');
+        string_to_sign.push_str(&date[..8]);
+        string_to_sign.push('/');
+        string_to_sign.push_str(&self.region);
+        string_to_sign.push_str("/sqs/aws4_request\n");
+        string_to_sign.push_str(std::str::from_utf8(&canonical_hash).unwrap());
+
+        let key = self.signing_key(auth.access, credentials.secret_access_key(), day_bytes);
+        let tag = hmac::sign(&key, string_to_sign.as_bytes());
+        hex_encode_32(tag.as_ref().try_into().unwrap())
     }
 
     pub(crate) fn ready(&self, now_ms: u64) -> bool {
@@ -250,6 +335,21 @@ impl Auth {
         if single(headers, "x-amz-content-sha256")?.is_some_and(|value| value != hash) {
             return Err(INVALID);
         }
+        // Fast path for standard origin-form requests without query strings and with
+        // RFC 3986 unreserved path characters: uses the cached daily HMAC-SHA256 signing key.
+        let path = uri.path();
+        if uri.query().is_none()
+            && path
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~'))
+        {
+            let expected =
+                self.fast_signature(method, path, date, &auth, &signed, &hash, credentials);
+            if !bool::from(expected.ct_eq(auth.signature.as_bytes())) {
+                return Err(INVALID);
+            }
+            return Ok(identity);
+        }
         let request = SignableRequest::new(
             method.as_str(),
             uri.to_string(),
@@ -282,6 +382,32 @@ impl Auth {
         }
         Ok(identity)
     }
+}
+
+fn push_trimmed_collapsed(out: &mut String, raw: &str) {
+    let trimmed = raw.trim();
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+}
+
+fn hex_encode_32(bytes: &[u8; 32]) -> [u8; 64] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 64];
+    for (i, &b) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(b >> 4) as usize];
+        out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+    }
+    out
 }
 
 fn single<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a str>> {

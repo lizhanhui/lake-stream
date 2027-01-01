@@ -1,15 +1,14 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex as StdMutex, atomic::Ordering};
 
-use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::{
-    Decision, Guard, Header, Message, Queue, Receipt, Replay, State, Store, Version, check, fifo,
-    message, position, replay, retry, row,
+    Decision, Guard, Header, Message, Prefetched, Queue, Receipt, Replay, State, Store, Tenant,
+    Version, by_tenant, check, fifo, message, position, replay, retry, row,
 };
 use crate::{Error, Result, attributes, server};
 
@@ -67,20 +66,32 @@ impl Message {
         item
     }
 
-    fn charge(&self, budget: usize) -> usize {
-        budget + self.pointer.length * 8 + 65536
+    fn charge(&self, budget: usize, xml: bool) -> usize {
+        if xml {
+            budget + self.pointer.length * 8 + 65536
+        } else {
+            budget + self.pointer.length * 2 + 16384
+        }
     }
 }
 
 impl Store {
     async fn read_claim(&self, q: &Queue, m: &Message, budget: usize) -> Result<Value> {
         server::reserve_response(budget)?;
-        self.read_payload(q, m).await
-    }
-
-    async fn read_payload(&self, q: &Queue, m: &Message) -> Result<Value> {
         self.log
             .read(q.stream, q.id, q.generation, m.id, &m.pointer)
+            .await
+            .inspect_err(|_| {
+                self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
+                self.invalidate_stream_cache(q.id, q.stream);
+            })
+    }
+
+    async fn read_payloads(&self, q: &Queue, chosen: &[(Message, u64)]) -> Result<Vec<Value>> {
+        let items: Vec<(Uuid, &super::Pointer)> =
+            chosen.iter().map(|(m, _)| (m.id, &m.pointer)).collect();
+        self.log
+            .read_batch(q.stream, q.id, q.generation, &items)
             .await
             .inspect_err(|_| {
                 self.stats.payload_errors.fetch_add(1, Ordering::Relaxed);
@@ -111,7 +122,7 @@ impl Store {
             {
                 return Err(Error::InvalidParameterValue);
             }
-            budget = m.charge(budget);
+            budget = m.charge(budget, true);
             let data = self.read_claim(d.q, &m, budget).await?;
             selected.push((m, v.rev, data, lease.handle.clone()));
         }
@@ -171,18 +182,20 @@ impl Store {
         visibility: Option<u64>,
         final_check: bool,
     ) -> Result<Option<Vec<Value>>> {
-        self.poll_claim_with_guard(q, None, input, max, visibility, final_check)
+        self.poll_claim_with_prefetch(q, None, input, max, visibility, final_check, false)
             .await
     }
 
-    pub(crate) async fn poll_claim_with_guard(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn poll_claim_with_prefetch(
         &self,
         q: &Queue,
-        initial_guard: Option<Version<Guard>>,
+        prefetched: Option<Prefetched>,
         input: &Value,
         max: usize,
         visibility: Option<u64>,
         final_check: bool,
+        xml: bool,
     ) -> Result<Option<Vec<Value>>> {
         let key = input
             .get("ReceiveRequestAttemptId")
@@ -195,16 +208,64 @@ impl Store {
         let fingerprint = key.as_ref().map(|_| fingerprint(input, max, visibility));
         let coord = self.coordinator(q.id);
         let _lock = coord.commit_lock.lock().await;
-        let seed_guard = StdMutex::new(initial_guard);
+        let (seed_guard, seed_header, seed_tenant) = match prefetched {
+            Some(p) if coord.commit_epoch.load(Ordering::Acquire) == p.epoch => {
+                (Some(p.guard), p.header, p.default_tenant)
+            }
+            Some(p) => (Some(p.guard), None, None),
+            None => (None, None, None),
+        };
+        let seed_guard = StdMutex::new(seed_guard);
+        let seed_header = StdMutex::new(seed_header);
+        let seed_tenant = StdMutex::new(seed_tenant);
         retry(|| async {
-            let cached = seed_guard.lock().unwrap().take();
-            let mut guard = match cached {
-                Some(g) => g,
-                None => self.guard(q).await?,
+            let cached_g = seed_guard.lock().unwrap().take();
+            let cached_h = seed_header.lock().unwrap().take();
+            let mut cached_t = seed_tenant.lock().unwrap().take();
+            let (mut guard, mut h) = match (cached_g, cached_h) {
+                (Some(g), Some(h)) => (g, h),
+                (Some(g), None) => {
+                    let gen_id = g.value.generation;
+                    let keys = [
+                        q.group.key(row(gen_id, b'H')),
+                        q.group.key(by_tenant(gen_id, b'F', "")),
+                    ];
+                    let recs = self.get_raw_many(&keys).await?;
+                    let h = recs[0]
+                        .as_ref()
+                        .map(Version::<Header>::decode)
+                        .transpose()?
+                        .ok_or(Error::Conflict)?;
+                    cached_t = Some(
+                        recs[1]
+                            .as_ref()
+                            .map(Version::<Tenant>::decode)
+                            .transpose()?,
+                    );
+                    (g, h)
+                }
+                _ => {
+                    let g = self.guard(q).await?;
+                    let gen_id = g.value.generation;
+                    let keys = [
+                        q.group.key(row(gen_id, b'H')),
+                        q.group.key(by_tenant(gen_id, b'F', "")),
+                    ];
+                    let recs = self.get_raw_many(&keys).await?;
+                    let h = recs[0]
+                        .as_ref()
+                        .map(Version::<Header>::decode)
+                        .transpose()?
+                        .ok_or(Error::Conflict)?;
+                    cached_t = Some(
+                        recs[1]
+                            .as_ref()
+                            .map(Version::<Tenant>::decode)
+                            .transpose()?,
+                    );
+                    (g, h)
+                }
             };
-            let mut h = self
-                .required::<Header>(q.group.key(row(guard.value.generation, b'H')))
-                .await?;
             let mut prefetched_turns = None;
             let mut drain_budget = 64usize;
             while drain_budget > 0 {
@@ -225,6 +286,7 @@ impl Store {
                     .execute_due_timers(q, &guard, h, tag, due_items)
                     .await?;
                 drain_budget = drain_budget.saturating_sub(done.max(1));
+                cached_t = None;
                 guard = self.guard(q).await?;
                 h = self
                     .required::<Header>(q.group.key(row(guard.value.generation, b'H')))
@@ -237,6 +299,9 @@ impl Store {
                 return Ok(Some(Vec::new()));
             }
             let mut d = Decision::from_header(q, &guard, h);
+            if let Some(t) = cached_t {
+                d.record_tenant(String::new(), t);
+            }
             if let Some(turns) = &prefetched_turns {
                 d.record_turn_revs(turns);
             }
@@ -317,7 +382,7 @@ impl Store {
                     self.start_transfer(d, &guard.value, m, rev).await?;
                     return Ok(final_check.then(Vec::new));
                 }
-                let bytes = m.charge(budget);
+                let bytes = m.charge(budget, xml);
                 if !chosen.is_empty() && bytes > 24 * 1024 * 1024 {
                     break;
                 }
@@ -327,8 +392,7 @@ impl Store {
             if !chosen.is_empty() {
                 server::reserve_response(budget)?;
             }
-            let payloads =
-                try_join_all(chosen.iter().map(|(m, _)| self.read_payload(q, m))).await?;
+            let payloads = self.read_payloads(q, &chosen).await?;
             let selected: Vec<(Message, u64, Value)> = chosen
                 .into_iter()
                 .zip(payloads)

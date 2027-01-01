@@ -66,10 +66,35 @@ fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
         format!("{BASE}keepalive_ms = 0\n"),
         format!("{BASE}concurrency = 0\n"),
         format!("{BASE}receipt_ttl_ms = 1000\n"),
+        format!("{BASE}slatedb.l0_sst_size_bytes = 1024\n"),
+        format!("{BASE}slatedb.max_wal_flushes_before_l0_flush = 10\n"),
+        format!("{BASE}slatedb.l0_max_ssts = 8\nslatedb.l0_max_ssts_per_key = 9\n"),
+        format!("{BASE}slatedb.l0_flush_parallelism = 0\n"),
+        format!("{BASE}slatedb.max_unflushed_bytes = 1048576\n"),
+        format!("{BASE}slatedb.compactor_poll_interval_ms = 10\n"),
+        format!("{BASE}slatedb.max_concurrent_compactions = 0\n"),
     ] {
         let cfg: BrokerConfig = toml::from_str(&bad).unwrap();
         assert!(cfg.validate().is_err(), "accepted invalid config:\n{bad}");
     }
+
+    let tuned: BrokerConfig = toml::from_str(&format!(
+        "{BASE}slatedb.max_wal_flushes_before_l0_flush = 65536\n\
+         slatedb.l0_max_ssts = 48\n\
+         slatedb.l0_max_ssts_per_key = 32\n\
+         slatedb.l0_flush_parallelism = 8\n\
+         slatedb.compactor_poll_interval_ms = 250\n\
+         slatedb.max_concurrent_compactions = 8\n"
+    ))
+    .unwrap();
+    tuned.validate().unwrap();
+    assert_eq!(
+        tuned.partition.slatedb.max_wal_flushes_before_l0_flush,
+        65536
+    );
+    assert_eq!(tuned.partition.slatedb.l0_max_ssts, 48);
+    assert_eq!(tuned.partition.slatedb.l0_max_ssts_per_key, 32);
+    assert_eq!(tuned.partition.slatedb.compactor_poll_interval_ms, 250);
 }
 
 #[test]
@@ -99,6 +124,17 @@ fn optional_sqs_uses_shared_storage_and_dedicated_table() {
     ] {
         assert!(config(&bad).validate().is_err(), "{bad}");
     }
+    let mut bad_active = config(BASE);
+    bad_active.sqs.as_mut().unwrap().max_active_requests = 4;
+    assert!(bad_active.validate().is_err());
+    let mut bad_outbound = config(BASE);
+    bad_outbound.sqs.as_mut().unwrap().max_outbound_bytes = 1024;
+    assert!(bad_outbound.validate().is_err());
+    let mut tuned_sqs = config(BASE);
+    tuned_sqs.sqs.as_mut().unwrap().max_active_requests = 512;
+    tuned_sqs.sqs.as_mut().unwrap().max_outbound_bytes = 256 * 1024 * 1024;
+    tuned_sqs.validate().unwrap();
+
     for port in [0, 1883, 9092, 9093, 7902, 7904] {
         let mut cfg = config(BASE);
         cfg.sqs.as_mut().unwrap().listen.set_port(port);

@@ -10,6 +10,7 @@ use common::types::{
     ENTRY_HEADER_SIZE, ExtentInfo, ExtentPolicy, ExtentState, Offset, StorageClass, StreamId,
     StreamRecord, TimestampType,
 };
+use futures_util::future::try_join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -62,6 +63,20 @@ pub(crate) trait PayloadLog: Send + Sync {
         id: Uuid,
         pointer: &Pointer,
     ) -> Result<Value>;
+    async fn read_batch(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        items: &[(Uuid, &Pointer)],
+    ) -> Result<Vec<Value>> {
+        try_join_all(
+            items
+                .iter()
+                .map(|&(id, pointer)| self.read(stream, queue, generation, id, pointer)),
+        )
+        .await
+    }
     async fn verify(&self, name: &str, stream: u64) -> Result<()>;
     async fn reclaim(&self, name: &str, stream: u64) -> Result<()>;
 }
@@ -482,6 +497,35 @@ impl PayloadLog for ClusterClient {
 
 const MAX_CACHED_STREAMS: usize = 4096;
 const MAX_CACHED_EXTENTS_PER_STREAM: usize = 8;
+const MAX_READ_BATCH_WIRE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Partition a slice of `(id, Pointer)` items into contiguous stride-1 offset runs
+/// bounded by `MAX_READ_BATCH_WIRE_BYTES` so batch-sent messages can be fetched in
+/// one `read_extent_bounded` ExtentNode RPC instead of `N` individual reads.
+fn contiguous_offset_runs(items: &[(Uuid, &Pointer)]) -> Vec<(usize, usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < items.len() {
+        let mut end = start + 1;
+        let mut wire_bytes = items[start].1.length.saturating_add(ENTRY_HEADER_SIZE);
+        while end < items.len() {
+            let prev = items[end - 1].1;
+            let cur = items[end].1;
+            let next_wire = cur.length.saturating_add(ENTRY_HEADER_SIZE);
+            if cur.offset == prev.offset.saturating_add(1)
+                && wire_bytes.saturating_add(next_wire) <= MAX_READ_BATCH_WIRE_BYTES
+            {
+                wire_bytes += next_wire;
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        runs.push((start, end, wire_bytes));
+        start = end;
+    }
+    runs
+}
 
 /// Wraps [`ClusterClient`] with a bounded per-stream [`ExtentInfo`] cache so steady-state
 /// SQS payload reads avoid an SM `seek_extent` RPC per message. Any read miss, rollover,
@@ -641,6 +685,78 @@ impl PayloadLog for CachedPayloadLog {
             "SQS live payload missing or unverifiable after bounded reads; refusing delivery"
         );
         Err(Error::ServiceUnavailable)
+    }
+
+    async fn read_batch(
+        &self,
+        stream: u64,
+        queue: Uuid,
+        generation: u64,
+        items: &[(Uuid, &Pointer)],
+    ) -> Result<Vec<Value>> {
+        if items.is_empty() {
+            return Ok(Vec::new());
+        }
+        if items.len() == 1 {
+            let (id, ptr) = items[0];
+            return Ok(vec![self.read(stream, queue, generation, id, ptr).await?]);
+        }
+        let target = stream_id(stream)?;
+        for &(_, p) in items {
+            if p.stream != stream || p.offset == 0 || p.span != 1 || p.length > MAX_RECORD_BYTES {
+                return Err(Error::ServiceUnavailable);
+            }
+        }
+        let runs = contiguous_offset_runs(items);
+        let chunks = try_join_all(runs.into_iter().map(|(s, e, wire_bytes)| async move {
+            let slice = &items[s..e];
+            if slice.len() >= 2
+                && let Some(cached) = self.lookup(target, slice[0].1.offset)
+                && (cached.state == ExtentState::Mutable
+                    || slice[slice.len() - 1].1.offset < cached.end_offset)
+            {
+                let max_bytes = u32::try_from(wire_bytes).unwrap_or(u32::MAX);
+                if let Ok(Ok((records, hwm, _, primary))) = timeout(
+                    IO_TIMEOUT,
+                    self.inner.read_extent_bounded(
+                        target,
+                        &cached,
+                        Offset(slice[0].1.offset),
+                        slice.len() as u32,
+                        max_bytes,
+                    ),
+                )
+                .await
+                    && records.len() == slice.len()
+                    && let Ok(end) = committed_end(cached.state, cached.end_offset, hwm.0, primary)
+                {
+                    let decoded: Result<Vec<Value>> = slice
+                        .iter()
+                        .zip(&records)
+                        .map(|(&(id, ptr), rec)| {
+                            if !valid_position(ptr.offset, rec.offset.0, rec.offset_span, end)
+                                || rec.payload.len() != ptr.length
+                            {
+                                return Err(Error::ServiceUnavailable);
+                            }
+                            ptr.decode(stream, queue, generation, id, rec)
+                        })
+                        .collect();
+                    if let Ok(vals) = decoded {
+                        return Ok(vals);
+                    }
+                }
+                self.evict_extent(target, cached.extent_id);
+            }
+            try_join_all(
+                slice
+                    .iter()
+                    .map(|&(id, ptr)| self.read(stream, queue, generation, id, ptr)),
+            )
+            .await
+        }))
+        .await?;
+        Ok(chunks.into_iter().flatten().collect())
     }
 
     async fn verify(&self, name: &str, stream: u64) -> Result<()> {
@@ -814,5 +930,37 @@ mod tests {
         assert!(!valid_position(9, 9, 0, 10));
         assert!(!valid_position(9, 9, 1, 9));
         assert!(!valid_position(u64::MAX, u64::MAX, 1, u64::MAX));
+    }
+
+    #[test]
+    fn contiguous_offset_runs_group_adjacent_and_respect_byte_cap() {
+        let mk = |off: u64, len: usize| Pointer {
+            stream: 1,
+            offset: off,
+            span: 1,
+            timestamp_ms: 1,
+            length: len,
+            digest: [0; 32],
+        };
+        let p = [
+            mk(10, 1024),
+            mk(11, 1024),
+            mk(12, 1024),
+            mk(20, 1024),
+            mk(21, 1024),
+        ];
+        let items: Vec<(Uuid, &Pointer)> = p.iter().map(|ptr| (Uuid::nil(), ptr)).collect();
+        let runs = contiguous_offset_runs(&items);
+        assert_eq!(runs.len(), 2);
+        assert_eq!((runs[0].0, runs[0].1), (0, 3));
+        assert_eq!((runs[1].0, runs[1].1), (3, 5));
+
+        // Respects MAX_READ_BATCH_WIRE_BYTES cap even when offsets are contiguous.
+        let big = [mk(1, 1_500_000), mk(2, 1_500_000), mk(3, 1_500_000)];
+        let big_items: Vec<(Uuid, &Pointer)> = big.iter().map(|ptr| (Uuid::nil(), ptr)).collect();
+        let big_runs = contiguous_offset_runs(&big_items);
+        assert_eq!(big_runs.len(), 2);
+        assert_eq!((big_runs[0].0, big_runs[0].1), (0, 2));
+        assert_eq!((big_runs[1].0, big_runs[1].1), (2, 3));
     }
 }

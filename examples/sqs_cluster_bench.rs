@@ -101,6 +101,10 @@ struct Args {
     #[arg(long, default_value = "lake-rsbench-")]
     queue_prefix: String,
 
+    /// Percentage of workers assigned to producers in `pipeline` mode (`1..=99`, default `50`).
+    #[arg(long, default_value_t = 50)]
+    producer_pct: usize,
+
     /// Skip per-message ID reconciliation tracking (saves memory at >1M messages).
     #[arg(long, default_value_t = false)]
     skip_id_set: bool,
@@ -559,7 +563,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Mode::Pipeline => {
             let stop = Arc::new(AtomicBool::new(false));
-            let producers = (args.workers / 2).max(1);
+            let pct = args.producer_pct.clamp(1, 99);
+            let producers = if args.workers <= 1 {
+                1
+            } else {
+                ((args.workers * pct) / 100).clamp(1, args.workers - 1)
+            };
             let consumers = (args.workers - producers).max(1);
             let prod_cursor = Arc::new(AtomicU64::new(0));
             let cons_cursor = Arc::new(AtomicU64::new(0));
