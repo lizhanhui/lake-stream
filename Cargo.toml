@@ -194,6 +194,8 @@ base64 = { workspace = true }
 aws-lc-rs = { workspace = true }
 tempfile = { workspace = true }
 partition-manager = { path = "components/partition-manager" }
+aws-sdk-sqs = { version = "1.128", features = ["behavior-version-latest"] }
+aws-smithy-http-client = { version = "1.6", features = ["rustls-aws-lc", "rt-tokio"] }
 
 [[bench]]
 name = "concurrent_multi_stream"

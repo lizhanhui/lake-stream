@@ -125,3 +125,32 @@ Re-running `bash tests/sqs/sdk/run-isolated.sh` on the optimized unified broker 
 - Reconciled **91/91** messages with **`0` SDK retries** and `0.0` error rate across broker restart, PM quorum loss/restore, active EN primary termination, SM quorum loss, and fenced replacement embedded-PS reopen.
 - The 40-message delayed timer sample improved from **`1,518 ms` p99 (1 retry)** to **`844.28 ms` p99 (`754.87 ms` p50, `0` retries)** — under the 1 s target.
 
+---
+
+## 8. Rust `aws-sdk-sqs` server-side ceiling & `opt-3` (2027-01-01, `opt/sqs`)
+
+Built `examples/sqs_cluster_bench.rs` (`aws-sdk-sqs` + `aws-smithy-http-client` `rustls`/`aws-lc-rs`, dev-dependency only) to remove the Python Boto3 GIL cap and drive the same 5-node cloud cluster (`en1..en5.cloud`, 11 PM-managed ranges, RF=3 `JournalS3` Direct I/O, COS, TLS + SigV4, driven from `en6.cloud`) to its true server-side ceiling.
+
+### Bottlenecks exposed at high Rust load & fixed in `opt-3`
+
+1. **SlateDB memtable tombstone scan amplification (~31% of broker CPU in `perf` during `R5`)**: `SCAN T/D/V/P/R` always started at prefix byte 0, causing $O(N_{\text{tombstones}})$ skiplist walks (`crossbeam_skiplist::RefRange::next`) once hundreds of thousands of messages had been delivered and deleted. Fixed with monotonic, self-healing `ScanFloors` per `(queue, generation)` (`T`/`D`/`V` bounded by `min(first_live_ts, now - 1000 ms)`, `P` by `first_turn - 65`, `R/<tenant>` by `max_claimed_order + 1` with automatic prefix fallback on empty scan).
+2. **Stale pre-lock `Header` CAS conflicts (`115,000` PS conflicts across `R1–R7` in `opt-2`)**: concurrent workers entering `QueueCoordinator::commit_lock` reused a pre-append `Header` fetched before an earlier wave committed. Fixed with a per-queue `commit_epoch` atomic counter so `pre_header` is only reused when no intervening commit occurred — cutting PS conflicts across ~1.8M messages from **`115,000` → `239` (`-99.79%`)**.
+
+### 5-node ceiling sweep (`en6.cloud` Rust `aws-sdk-sqs` → `en1..en5.cloud`, 11 ranges)
+
+| Run | Workload | `opt-2` (Rust client) | `opt-3` (Rust client) | Server / Client CPU (`opt-3`) |
+| --- | --- | --- | --- | --- |
+| **R1** | 1 broker, `1q, 1w, 10e, 1 KiB` (drain, 2k msgs) | `614.6 msg/s` (send `5.39`, recv `6.86`, del `3.82 ms`) | **`703.1 msg/s`** (send `5.25`, recv **`4.86`**, del `3.82 ms`, `0` err) | — |
+| **R2** | 1 broker, `1 hot q, 32w, 10e, 1 KiB` (pipeline, 10s) | `466.8 msg/s` (recv p50 `182.5 ms`) | **`667.2 msg/s`** (recv p50 **`120.2 ms`**, `0` err, `17,580` msgs) | `en2=11.5%`, `en6=1.5%` |
+| **R3** | 5 brokers, `160q, 160w, 1e, 1 KiB` (pipeline, 10s) | `4,853.1 msg/s` (send `15.95`, recv `8.61 ms`) | **`5,670.5 msg/s`** (send **`11.12`**, recv **`7.70`**, del `6.85 ms`, `0` err, `68,682` msgs) | `en1..5=34–38%`, `en6=35.2%` |
+| **R4** | 5 brokers, `160q, 160w, 10e, 1 KiB` (pipeline, 12s) | `22,928.3 msg/s` (send `21.98`, recv `18.32 ms`) | **`27,462.9 msg/s`** (send **`16.96`**, recv **`13.27`**, del `12.45 ms`, `0` err, `479,130` msgs) | `en1..5=37–53%`, `en6=24.0%` |
+| **R6** | 5 brokers, `160q, 260w, 10e, 1 KiB` (`send-only`, 10s) | `52,057.6 msg/s` (`618,610` msgs) | **`63,181.6 msg/s` (`61.70 MiB/s`)** (`736,520` msgs, send p50 `23.01 ms`) | `en1..5=25–28%`, `en6=16.5%` |
+| **R7** | 5 brokers, `80q, 60w, 10e, 64 KiB` (pipeline, 10s) | `120w` hit `OUTBOUND/2=56 MiB` throttle | **`4,477.3 msg/s` (`279.83 MiB/s` / `~4.48 Gbps` TLS)** (`75,400` msgs = `4.6 GiB`, `0` err) | `en1..5=24–27%`, `en6=22.3%` |
+| **PS CAS conflicts** | All 10 queue ranges across `R1–R7` (~1.8M msgs) | `~115,000` conflicts | **`239` conflicts (`0.03–0.05%` conflict rate)** | `-99.79%` |
+
+### Remaining server-side ceiling factors observed
+
+- **Per-account admission limits (`lib.rs`: `ACTIVE = 128` → `64`/account/broker; `OUTBOUND = 112 MiB` → `56 MiB`/account/broker with `8×` speculative escape charge)**: driving `R5` at `260` concurrent workers (`>64` peak in-flight on one broker during tight `drain_all` loops) triggered `14,544` `RequestThrottled` responses (while `ServiceUnavailable` dropped from `204` to `6`), and driving `120` workers with `10 × 64 KiB` messages exceeded `56 MiB`/account (`~5.9 MiB` reserved per `ReceiveMessage`).
+- **RF=3 `JournalS3` Direct I/O WAL commit latency (`~2.0–3.0 ms` per wave across 10 queue ranges with `max_in_flight = 1`)**: at `27.5k msg/s` full pipeline and `63.2k msg/s` send-only, broker CPUs remain at `25–53%`; scaling further is primarily bounded by WAL group-commit waves/sec (number of ranges × EN journal latency) and on 64 KiB payloads by the 4 Gbps client NIC (`280 MiB/s` logical).
+
+

@@ -344,11 +344,19 @@ impl Store {
             }
             let mut out = Vec::new();
             let mut leases = Vec::new();
+            let mut max_claimed_orders: BTreeMap<String, u64> = BTreeMap::new();
             let now = self.now()?;
             let deadline = now + visibility * 1000;
             for (mut m, rev, data) in selected {
                 if m.sent <= guard.value.cutoff(now) {
                     return Err(Error::Conflict);
+                }
+                if !q.fifo()
+                    && visibility > 0
+                    && let State::Ready(order) = m.state
+                {
+                    let slot = max_claimed_orders.entry(m.tenant.clone()).or_insert(0);
+                    *slot = (*slot).max(order);
                 }
                 d.remove(&m, rev)?;
                 m.nonce = Uuid::new_v4();
@@ -398,7 +406,15 @@ impl Store {
                 };
                 d.remember(key.clone(), old, attempt, now)?;
             }
+            let claim_gen = d.g;
             d.finish(self).await?;
+            coord.note_commit();
+            if !max_claimed_orders.is_empty() {
+                let mut floors = coord.floors.lock().unwrap();
+                for (tenant, order) in max_claimed_orders {
+                    floors.advance_ready(claim_gen, &tenant, order.saturating_add(1));
+                }
+            }
             if visibility > 0 && self.now()? >= deadline {
                 return Err(Error::ServiceUnavailable);
             }
