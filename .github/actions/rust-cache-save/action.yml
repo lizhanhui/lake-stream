@@ -57,8 +57,8 @@ runs:
         # and build-script static libraries).
         find "$target_dir" -type d \( -name 'incremental' -o -name 'examples' \) -exec rm -rf {} +
         find "$target_dir" -maxdepth 2 -type f \( \
-          -name 'extent-node' -o -name 'lake-broker' -o -name 'lsctl' -o -name 'stream-manager' \
-          -o -name 'extent-node.d' -o -name 'lake-broker.d' -o -name 'lsctl.d' -o -name 'stream-manager.d' \
+          -name 'extent-node' -o -name 'broker' -o -name 'lsctl' -o -name 'stream-manager' \
+          -o -name 'extent-node.d' -o -name 'broker.d' -o -name 'lsctl.d' -o -name 'stream-manager.d' \
         \) -delete
         find "$target_dir" -type f -path '*/deps/*' -perm /111 ! -name '*.so' -delete
         if [ -n "$(find "$target_dir" -type f -path '*/build/librocksdb-sys*/out/librocksdb.a' -print -quit)" ]; then

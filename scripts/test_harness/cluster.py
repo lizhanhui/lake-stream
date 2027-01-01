@@ -22,7 +22,7 @@ from .render import (
     journal_ring_path,
     profiling_ring_bytes,
     render_extent_node_toml,
-    render_lake_broker_toml,
+    render_broker_toml,
     render_partition_manager_toml,
     render_stream_manager_toml,
 )
@@ -376,8 +376,8 @@ class ClusterManager:
                 to_sync.append(("partition-manager", artifacts.bins["partition-manager"]))
             if host.has_role("extent_node") and "extent-node" in artifacts.bins:
                 to_sync.append(("extent-node", artifacts.bins["extent-node"]))
-            if host.has_role("broker") and "lake-broker" in artifacts.bins:
-                to_sync.append(("lake-broker", artifacts.bins["lake-broker"]))
+            if host.has_role("broker") and "broker" in artifacts.bins:
+                to_sync.append(("broker", artifacts.bins["broker"]))
             if (host.has_role("stream_manager") or host.name == driver.name) and "lsctl" in artifacts.bins:
                 to_sync.append(("lsctl", artifacts.bins["lsctl"]))
             if host.name == driver.name:
@@ -541,18 +541,18 @@ class ClusterManager:
         profile: ClusterProfile,
         db_name: str,
     ) -> None:
-        toml_text = render_lake_broker_toml(self.inv, host, backend, profile, db_name)
-        cfg = self.conf_path(host, "lake-broker.toml")
+        toml_text = render_broker_toml(self.inv, host, backend, profile, db_name)
+        cfg = self.conf_path(host, "broker.toml")
         self.ssh.write_remote_file(host, cfg, toml_text, mode="0644")
         secret_env = dict(self.creds.mysql_env())
         if self._ps_rpc_key:
             secret_env[PS_RPC_KEY_ENV] = self._ps_rpc_key
         self.ssh.start_background(
             host,
-            f"lake-broker-{host.name}",
-            f"{shlex.quote(self.bin_path(host, 'lake-broker'))} --config {shlex.quote(cfg)}",
-            log_path=self.log_path(host, "lake-broker"),
-            pid_path=self.pid_path(host, "lake-broker"),
+            f"broker-{host.name}",
+            f"{shlex.quote(self.bin_path(host, 'broker'))} --config {shlex.quote(cfg)}",
+            log_path=self.log_path(host, "broker"),
+            pid_path=self.pid_path(host, "broker"),
             env={"RUST_LOG": "warn"},
             secret_env=secret_env,
         )
@@ -686,7 +686,7 @@ class ClusterManager:
         raise SshError(f"timed out waiting for single Raft leader after {timeout_secs:.0f}s")
 
     def start_cluster(self, backend: str, profile: ClusterProfile) -> None:
-        """Reset metadata state and start SM(s), ENs, and optional lake-brokers."""
+        """Reset metadata state and start SM(s), ENs, and optional brokers."""
         self.stop_cluster()
         self._cleanup_case_logs_and_pids()
 

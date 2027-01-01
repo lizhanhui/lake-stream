@@ -249,7 +249,7 @@ Update [`components/rpc/flatbuffers/protocol.fbs`](../../components/rpc/flatbuff
 
 - **Configuration, Metrics, & Documentation**:
   - Add `producer_id_expiration_ms` to `ExtentNodeConfig` ([`components/common/src/config.rs`](../../components/common/src/config.rs)) and Prometheus counters `lake_broker_init_producer_id_total` ([`components/broker-core/src/metrics.rs`](../../components/broker-core/src/metrics.rs)) and `en_idempotent_duplicates_total` ([`components/extent-node/src/metrics.rs`](../../components/extent-node/src/metrics.rs)).
-  - Update [`conf/lake-broker.toml`](../../conf/lake-broker.toml), [`README.md`](../../README.md), and [`benches/kafka_cluster.rs`](../../benches/kafka_cluster.rs) to reflect default out-of-the-box idempotent producer support.
+  - Update [`conf/lake-broker.toml`](../../conf/broker.toml), [`README.md`](../../README.md), and [`benches/kafka_cluster.rs`](../../benches/kafka_cluster.rs) to reflect default out-of-the-box idempotent producer support.
 
 ---
 

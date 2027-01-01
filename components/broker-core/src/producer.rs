@@ -1,6 +1,6 @@
 //! Globally monotonic 64-bit Kafka `producer_id` block allocator backed by MySQL.
 //!
-//! Each stateless `lake-broker` node reserves disjoint blocks of [`PRODUCER_ID_BLOCK_SIZE`]
+//! Each stateless `broker` node reserves disjoint blocks of [`PRODUCER_ID_BLOCK_SIZE`]
 //! IDs atomically from `broker_producer_id_block` and dispenses them in memory with zero
 //! per-request MySQL contention.
 

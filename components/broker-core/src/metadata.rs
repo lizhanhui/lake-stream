@@ -29,7 +29,7 @@ pub fn is_retryable_mysql_lock_error(err: &BrokerError) -> bool {
     }
 }
 
-/// MySQL / OceanBase (MySQL-mode) metadata store for the stateless `lake-broker` tier.
+/// MySQL / OceanBase (MySQL-mode) metadata store for the stateless `broker` tier.
 ///
 /// Uses an isolated refinery migration history table (`broker_schema_history`)
 /// and dedicated advisory lock (`lake_broker_migrate`) so it cleanly coexists

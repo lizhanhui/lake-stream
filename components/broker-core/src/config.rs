@@ -44,7 +44,7 @@ pub struct BoundBrokerPorts {
     pub mesh_port: u16,
 }
 
-/// Configuration for a stateless `lake-broker` node (Kafka, MQTT and SQS).
+/// Configuration for a stateless `broker` node (Kafka, MQTT and SQS).
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct BrokerConfig {

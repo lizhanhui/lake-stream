@@ -537,7 +537,7 @@ impl BrokerMesh {
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         info!(
-            "lake-broker BrokerMesh listening on {local_addr} (broker_id={})",
+            "broker BrokerMesh listening on {local_addr} (broker_id={})",
             registry.local().broker_id
         );
 

@@ -1,6 +1,6 @@
 # SQS on the Lake Stream broker
 
-The chart's **one broker Deployment** runs `lake-broker --config` with SQL
+The chart's **one broker Deployment** runs `broker --config` with SQL
 membership, Kafka, optional MQTT and optional TLS SQS. Enable both
 `broker.enabled` and `broker.sqs.enabled`; leave SQS off until the storage,
 key and encryption checks below pass. SQS settings in this guide are under
@@ -8,7 +8,7 @@ key and encryption checks below pass. SQS settings in this guide are under
 not an HA or AWS compatibility guarantee. Run commands from the repository root.
 
 The Deployment runs an embedded Partition Server (PS) inside **every
-`lake-broker` pod**, automatically enrolled with the external PartitionManager
+`broker` pod**, automatically enrolled with the external PartitionManager
 (PM) on each pod's own IP (`POD_IP`) and `broker.partition.port` (default 7921).
 The PS port is strictly internal pod-to-pod RPC and is never exposed on a shared
 Service VIP. Client listeners (Kafka, MQTT, SQS) are all independently optional;
@@ -96,7 +96,7 @@ turning it off and never downgrade a writer against this table.
 docker build -f deploy/Dockerfile -t lake-stream:0.32.0 .
 # Or build the same executables locally:
 cargo build --release --locked -p lake-stream -p partition-manager \
-  --bin stream-manager --bin partition-manager --bin extent-node --bin lsctl --bin lake-broker
+  --bin stream-manager --bin partition-manager --bin extent-node --bin lsctl --bin broker
 ~~~
 
 Use /app in the image (override its shell entrypoint with the indicated executable),
@@ -188,7 +188,7 @@ id = 2
 ~~~
 
 Set the same protected LAKE_PS_RPC_KEY on owners and routing brokers. For each
-host, start from [the normal broker config](../../../conf/lake-broker.toml).
+host, start from [the normal broker config](../../../conf/broker.toml).
 Use a unique advertised address reachable by peers, not a shared service address.
 Inject MYSQL_PASSWORD from a Secret. The broker enrolls the bound endpoint with PM;
 serving SQS or MQTT is independent of serving partition RPC.
@@ -218,7 +218,7 @@ concurrency = 8
 ~~~
 
 ~~~sh
-/app/lake-broker --config /config/broker-1.toml
+/app/broker --config /config/broker-1.toml
 /app/lsctl --pm-addr 10.1.0.20:7900 partition status
 ~~~
 
@@ -283,7 +283,7 @@ On **newly provisioned storage only**, use a normal broker configuration with
 SQL, the same SM and PM addresses, `[partition]` and `[sqs]` settings, keys, TLS
 paths, grants, and acknowledgment as the intended release. Keep traffic blocked.
 Set `provision = true` **inside `[sqs]`** for one supervised
-`/app/lake-broker --config /config/initialize.toml` instance to create one-time
+`/app/broker --config /config/initialize.toml` instance to create one-time
 range sentinels (never PM bootstrap or storage creation). Wait for `/readyz/sqs`
 after sentinel initialization per range, then stop that instance and restore
 `false`. The Deployment always renders `[sqs].provision = false`. Missing
@@ -299,7 +299,7 @@ site.yaml fragment (never scale down a running storage cluster for this):
 mysql:
   host: mysql
   username: lake_broker
-  existingSecret: lake-broker-db
+  existingSecret: broker-db
 streamManager:
   replicas: 0
 extentNode:

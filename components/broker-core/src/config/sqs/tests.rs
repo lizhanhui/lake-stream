@@ -92,7 +92,7 @@ fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
          slatedb.max_concurrent_compactions = 8\n\
          slatedb.block_cache_bytes = 1073741824\n\
          slatedb.meta_cache_bytes = 268435456\n\
-         slatedb.cache_dir = \"/var/lib/lake-broker/foyer\"\n\
+         slatedb.cache_dir = \"/var/lib/broker/foyer\"\n\
          slatedb.disk_cache_bytes = 8589934592\n"
     ))
     .unwrap();
@@ -111,7 +111,7 @@ fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
     assert_eq!(tuned.partition.slatedb.meta_cache_bytes, 256 * 1024 * 1024);
     assert_eq!(
         tuned.partition.slatedb.cache_dir.as_deref(),
-        Some("/var/lib/lake-broker/foyer")
+        Some("/var/lib/broker/foyer")
     );
     assert_eq!(
         tuned.partition.slatedb.disk_cache_bytes,

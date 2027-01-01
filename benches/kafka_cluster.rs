@@ -1,7 +1,7 @@
 //! Kafka Single-Partition Produce/Consume Benchmark (External Cluster)
 //!
 //! Uses `confluent-kafka` (`AdminClient`, `KafkaProducer`, `KafkaConsumer`) to
-//! connect to an **already-running** Kafka-compatible cluster (`lake-broker` or
+//! connect to an **already-running** Kafka-compatible cluster (`broker` or
 //! Apache Kafka, default `tx.dev:9092`), ensures a single-partition topic exists
 //! (creating it if absent), and measures single-partition produce/consume
 //! throughput and latency percentiles (`avg`, `p50`, `p99`, `p99.9`, `max`).
@@ -18,7 +18,7 @@
 //! (`BENCH_BATCH_BYTES`, `BENCH_LINGER_MS`) and pipeline (`BENCH_MAX_IN_FLIGHT_REQS`)
 //! just like production Kafka applications.
 //!
-//! **Prerequisites**: A running Kafka broker (`lake-broker` or Apache Kafka) at
+//! **Prerequisites**: A running Kafka broker (`broker` or Apache Kafka) at
 //! `KAFKA_BOOTSTRAP_SERVERS` (default `tx.dev:9092`).
 //!
 //! Run with:

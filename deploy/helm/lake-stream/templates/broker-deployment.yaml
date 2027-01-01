@@ -6,18 +6,18 @@ metadata:
   name: {{ .Release.Name }}-broker
   labels:
     {{- include "lake-stream.labels" . | nindent 4 }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
 spec:
   replicas: {{ .Values.broker.replicas }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: lake-broker
+      app.kubernetes.io/component: broker
   template:
     metadata:
       labels:
         {{- include "lake-stream.labels" . | nindent 8 }}
-        app.kubernetes.io/component: lake-broker
+        app.kubernetes.io/component: broker
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-broker.yaml") . | sha256sum }}
         {{- if and .Values.broker.prometheusScrapeAnnotations (gt (int .Values.broker.healthPort) 0) }}
@@ -47,7 +47,7 @@ spec:
           labelSelector:
             matchLabels:
               app.kubernetes.io/instance: {{ $.Release.Name }}
-              app.kubernetes.io/component: lake-broker
+              app.kubernetes.io/component: broker
         {{- end }}
       {{- end }}
       {{- with .Values.broker.affinity }}
@@ -63,10 +63,10 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
-        - name: lake-broker
+        - name: broker
           image: {{ include "lake-stream.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["/bin/bash", "/etc/lake-broker/entrypoint.sh"]
+          command: ["/bin/bash", "/etc/broker/entrypoint.sh"]
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -147,7 +147,7 @@ spec:
               readOnly: true
             {{- end }}
             - name: entrypoint
-              mountPath: /etc/lake-broker
+              mountPath: /etc/broker
               readOnly: true
           {{- if gt (int .Values.broker.healthPort) 0 }}
           readinessProbe:
@@ -188,12 +188,12 @@ metadata:
   name: {{ .Release.Name }}-broker
   labels:
     {{- include "lake-stream.labels" . | nindent 4 }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
 spec:
   type: {{ .Values.broker.serviceType | default "ClusterIP" }}
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
   ports:
     {{- if .Values.broker.kafkaPort }}
     - name: kafka
@@ -219,12 +219,12 @@ metadata:
   name: {{ .Release.Name }}-broker-metrics
   labels:
     {{- include "lake-stream.labels" . | nindent 4 }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
 spec:
   type: ClusterIP
   selector:
     app.kubernetes.io/instance: {{ .Release.Name }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
   ports:
     - name: health
       port: {{ .Values.broker.healthPort }}
@@ -238,12 +238,12 @@ metadata:
   name: {{ .Release.Name }}-broker
   labels:
     {{- include "lake-stream.labels" . | nindent 4 }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
 spec:
   minAvailable: {{ .Values.broker.pdb.minAvailable }}
   selector:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
-      app.kubernetes.io/component: lake-broker
+      app.kubernetes.io/component: broker
 {{- end }}
 {{- end }}

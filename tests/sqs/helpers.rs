@@ -28,7 +28,7 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 use uuid::Uuid;
 
-const BROKER: &str = env!("CARGO_BIN_EXE_lake-broker");
+const BROKER: &str = env!("CARGO_BIN_EXE_broker");
 const TABLE: TableId = TableId(20);
 const RANGE: PartitionId = PartitionId(1);
 const MQTT_RANGE: PartitionId = PartitionId(2);

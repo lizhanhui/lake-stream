@@ -8,7 +8,7 @@
 
 ### A. 3-Host Cluster (`examples/kv_cluster_bench.rs`)
 
-> *Note:* `examples/kv_cluster_bench.rs` is a low-level standalone storage micro-benchmark harness. Production clusters always run `PartitionServer` embedded inside `lake-broker` via flat `[partition]` and PM-managed `[[tables]]` with automatic enrollment.
+> *Note:* `examples/kv_cluster_bench.rs` is a low-level standalone storage micro-benchmark harness. Production clusters always run `PartitionServer` embedded inside `broker` via flat `[partition]` and PM-managed `[[tables]]` with automatic enrollment.
 
 | Role | Host | IP | Specs | Services |
 | --- | --- | --- | --- | --- |
@@ -25,7 +25,7 @@
 ### B. Single-Host Loopback Harnesses
 
 - **`benches/distributed_kv.rs`:** Self-contained 1-SM (Raft) + RF ExtentNodes + 1-PM (Raft) + 2 PS hosts + 4 ranges on `tx1` (`127.0.0.1`), used for before/after optimization comparisons and `StorageClass::S3` vs. `JournalS3` sweeps.
-- **`examples/mqtt_retained_bench.rs`:** 2 unified `lake-broker` pods (MQTT + embedded PS) + 3 ranges + RF=2 `JournalS3` on `tx1`, separating client-visible MQTT latency from PartitionServer `await_durable`.
+- **`examples/mqtt_retained_bench.rs`:** 2 unified `broker` pods (MQTT + embedded PS) + 3 ranges + RF=2 `JournalS3` on `tx1`, separating client-visible MQTT latency from PartitionServer `await_durable`.
 
 ---
 
@@ -124,7 +124,7 @@ Measured on `benches/distributed_kv.rs` (2 PS hosts, 4 ranges, RF=2 `JournalS3`,
 
 ## 4. End-to-End MQTT Retained Benchmark (`examples/mqtt_retained_bench.rs`)
 
-2 unified `lake-broker` nodes, 3 ranges, RF=2 `JournalS3`, 0.00% errors, **0** warm PM refreshes, **0** idle-shard L0 flushes:
+2 unified `broker` nodes, 3 ranges, RF=2 `JournalS3`, 0.00% errors, **0** warm PM refreshes, **0** idle-shard L0 flushes:
 
 | Workload | Ops | ops/s | p50 ms | p95 ms | p99 ms | p99.9 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -235,9 +235,9 @@ After Pass 2, `Bytes::copy_from_slice` disappeared from the top `perf` call stac
 
 ---
 
-## 5B. 6-Node Unified `lake-broker` Embedded PS Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01, `3caf362e`)
+## 5B. 6-Node Unified `broker` Embedded PS Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01, `3caf362e`)
 
-Measured after the mandatory embedded-PS cutover and universal `PartitionStore::DeadGapIndex` optimization (`3caf362e`) on **6 unified `lake-broker` + `extent-node` hosts** (`en1..en6.cloud`, `8C32G` / 4 Gbps NIC each, 3-voter Raft SM & 3-voter Raft PM on `en1..en3`, **12 PM-managed ranges** on `TableId(1)` — 2 per broker, RF=3, Tencent COS `ap-shanghai`, `partition.concurrency = 512`), driven remotely from dedicated client host `c1.cloud` (`2C2G`, `172.17.16.139`, ~1.1 ms cross-subnet RTT to `172.17.0.x`).
+Measured after the mandatory embedded-PS cutover and universal `PartitionStore::DeadGapIndex` optimization (`3caf362e`) on **6 unified `broker` + `extent-node` hosts** (`en1..en6.cloud`, `8C32G` / 4 Gbps NIC each, 3-voter Raft SM & 3-voter Raft PM on `en1..en3`, **12 PM-managed ranges** on `TableId(1)` — 2 per broker, RF=3, Tencent COS `ap-shanghai`, `partition.concurrency = 512`), driven remotely from dedicated client host `c1.cloud` (`2C2G`, `172.17.16.139`, ~1.1 ms cross-subnet RTT to `172.17.0.x`).
 
 - Every workload recorded **`0.00%` errors**, **`0` retries**, and **`0` warm PM map refreshes** (`42,129` remote ops per run, `10,400` scan pages).
 
@@ -261,7 +261,7 @@ Measured after the mandatory embedded-PS cutover and universal `PartitionStore::
 
 ## 5C. 6-Node Shared Host-Level Foyer Hybrid SSD Cache Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01, `888a537a`)
 
-Measured after switching `partition-server` SlateDB from per-range Moka to a **shared host-level Foyer `SplitCache`** (`FoyerCache` 128 MiB RAM for `Index`/`Filters` + `FoyerHybridCache` 512 MiB RAM + 4 GiB `/data` NVMe SSD via `partition.slatedb.cache_dir`, `BlockCachePolicy` warming `SR(0)` data blocks, parallel `multi_get_at` & group-commit wave prefetch, `ScanOptions::cache_blocks = true`) on **6 unified `lake-broker` + `extent-node` hosts** (`en1..en6.cloud`, 6 PM-managed `TableId(1)` ranges — 1 per host, RF=3, Tencent COS `ap-shanghai`, `partition.concurrency = 512`, `concurrency = 64`), driven remotely from `c1.cloud` (~1.1 ms cross-subnet RTT).
+Measured after switching `partition-server` SlateDB from per-range Moka to a **shared host-level Foyer `SplitCache`** (`FoyerCache` 128 MiB RAM for `Index`/`Filters` + `FoyerHybridCache` 512 MiB RAM + 4 GiB `/data` NVMe SSD via `partition.slatedb.cache_dir`, `BlockCachePolicy` warming `SR(0)` data blocks, parallel `multi_get_at` & group-commit wave prefetch, `ScanOptions::cache_blocks = true`) on **6 unified `broker` + `extent-node` hosts** (`en1..en6.cloud`, 6 PM-managed `TableId(1)` ranges — 1 per host, RF=3, Tencent COS `ap-shanghai`, `partition.concurrency = 512`, `concurrency = 64`), driven remotely from `c1.cloud` (~1.1 ms cross-subnet RTT).
 
 - Every workload recorded **`0.00%` errors**, **`0` retries**, and **`0` warm PM map refreshes** (`22,347` remote ops per run, `900` scan pages).
 - On graceful shutdown, every host flushed its resident Foyer block cache to local NVMe cleanly (`697 KB – 2.16 MB` per host in `1.9 – 4.6 ms`; `948 KB – 2.8 MB` on `/data`).

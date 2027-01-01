@@ -16,7 +16,7 @@ from test_harness.cluster import (
     ClusterProfile,
     nodes_meet_liveness,
     render_extent_node_toml,
-    render_lake_broker_toml,
+    render_broker_toml,
     render_partition_manager_toml,
     render_stream_manager_toml,
 )
@@ -177,7 +177,7 @@ class InventoryAndConfigTests(unittest.TestCase):
         self.assertEqual(parsed_pm["cluster"], "lake-stream-harness")
         self.assertTrue(parsed_pm["raft_bootstrap"])
 
-        br_toml = render_lake_broker_toml(
+        br_toml = render_broker_toml(
             inv, inv.brokers()[0], "mysql", profile, "ls_db_a1"
         )
         parsed_br = tomllib.loads(br_toml)

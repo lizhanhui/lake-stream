@@ -44,7 +44,7 @@ metadata:
   name: {{ .Release.Name }}-broker-entrypoint
   labels:
     {{- include "lake-stream.labels" . | nindent 4 }}
-    app.kubernetes.io/component: lake-broker
+    app.kubernetes.io/component: broker
 data:
   entrypoint.sh: |
     #!/bin/bash
@@ -148,7 +148,7 @@ data:
     {{- end }}
     {{- end }}
     EOF
-    } > /tmp/lake-broker.toml
+    } > /tmp/broker.toml
 
-    exec /app/lake-broker --config /tmp/lake-broker.toml
+    exec /app/broker --config /tmp/broker.toml
 {{- end }}

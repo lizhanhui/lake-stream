@@ -2,13 +2,13 @@
 
 ## Goal
 
-Validate `components/protocol-mqtt` and `lake-broker` against both an independent third-party wire implementation ([`eclipse-paho/paho.mqtt.testing`](https://github.com/eclipse-paho/paho.mqtt.testing)) and a deterministic, seeded Rust Model-Based Testing (MBT) state-machine suite inspired by [Ian Craggs's "A Story of MQTT 5.0"](https://modelbasedtesting.co.uk/2018/04/09/a-story-of-mqtt-5-0/), wired into a dedicated `tests/mqtt_interop.rs` target and a separate `mqtt-interop` GitHub Actions CI job (keeping default `cargo test` fast and Python-free).
+Validate `components/protocol-mqtt` and `broker` against both an independent third-party wire implementation ([`eclipse-paho/paho.mqtt.testing`](https://github.com/eclipse-paho/paho.mqtt.testing)) and a deterministic, seeded Rust Model-Based Testing (MBT) state-machine suite inspired by [Ian Craggs's "A Story of MQTT 5.0"](https://modelbasedtesting.co.uk/2018/04/09/a-story-of-mqtt-5-0/), wired into a dedicated `tests/mqtt_interop.rs` target and a separate `mqtt-interop` GitHub Actions CI job (keeping default `cargo test` fast and Python-free).
 
 ## Will qualification and cutover
 
 This is a **fresh-schema, coordinated cutover**, not a rolling upgrade. See the
 [zero-SQL MQTT metadata architecture](mqtt-metadata.md), [partition layout](partition-layer.md),
-and [broker configuration](../../conf/lake-broker.toml) for the current writer. The
+and [broker configuration](../../conf/broker.toml) for the current writer. The
 [qualification notes](../testing/mqtt-will-qualification.md) and
 [3-host MQTT benchmarks](../testing/profiling-mqtt.md) cover measured costs and qualification gates.
 
@@ -190,14 +190,14 @@ flowchart TB
   - Works around upstream quirks at runtime:
     - Explicitly registers `will_message_test` from `client_test.py` (which lacks a `test_` prefix upstream).
     - Initializes `client_test5.topic_prefix = "client_test5/"` and asserts `test_zero_length_clientid` returns `True`.
-    - Subclasses `client_test5.Test.test_subscribe_failure` to accept OASIS MQTT 5.0 §3.9.3 `0x87` (`Not authorized`) alongside `0x80` (`Unspecified error`), keeping `lake-broker`'s spec-compliant `0x87` intact (v3.1.1 still asserts `0x80`).
+    - Subclasses `client_test5.Test.test_subscribe_failure` to accept OASIS MQTT 5.0 §3.9.3 `0x87` (`Not authorized`) alongside `0x80` (`Unspecified error`), keeping `broker`'s spec-compliant `0x87` intact (v3.1.1 still asserts `0x80`).
     - Runtime monkey-patches `MQTTV5.Subacks.unpack` to work around an upstream Paho bug at `MQTTV5.py:1338` that left a v3.1.1 assertion allowing only `[0, 1, 2, 0x80]` instead of all valid MQTT 5.0 Table 3-8 SUBACK reason codes.
   - Prints per-test verbose output and exits non-zero on any failure.
 
 ## Phase 3: Dedicated Integration Test Target (`tests/mqtt_interop.rs`)
 
 - Created `tests/mqtt_interop.rs` with `#[ignore]` + `#[serial]` tests so default `cargo test` stays fast and Python-free while `cargo clippy --workspace --all-targets` continues checking all test code:
-  - **Shared `InteropCluster` harness**: Starts an in-process LakeStream cluster (`StreamManager` + 2 `ExtentNode`s with `default_storage_class = 1` Memory) and 1–2 `lake-broker` instances. For Paho conformance runs, configures:
+  - **Shared `InteropCluster` harness**: Starts an in-process LakeStream cluster (`StreamManager` + 2 `ExtentNode`s with `default_storage_class = 1` Memory) and 1–2 `broker` instances. For Paho conformance runs, configures:
     - `mqtt_default_receive_maximum: 20` (exercises `test_flow_control2` `0x93` rejection quickly instead of 65,536 QoS 2 packets)
     - `mqtt_max_packet_bytes: 16_384` (enables the server-side `0x95` branch in `test_maximum_packet_size`)
     - `mqtt_server_keep_alive_secs: Some(60)` (satisfies `test_server_keep_alive` while preserving short keep-alives)
@@ -248,5 +248,5 @@ Because upstream `paho.mqtt.testing`'s `interoperability/specifications/MQTTV5.p
 - [x] Add `eclipse-paho/paho.mqtt.testing` as a git submodule at `tests/paho_mqtt_testing` and add `tests/mqtt_interop/run_paho_interop.py`.
 - [x] Create `tests/mqtt_interop.rs` harness running Paho v3.1.1 (11 tests) and v5.0 (27 tests) against an in-process `InteropCluster`.
 - [x] Implement deterministic seeded Rust MBT state-machine suite in `tests/mqtt_interop/mbt/` covering MQTT 3.1.1 & 5.0 across single-broker and multi-broker topologies.
-- [x] Run Paho interoperability and Rust MBT suites locally against `lake-broker` and fix any uncovered `protocol-mqtt` conformance bugs.
+- [x] Run Paho interoperability and Rust MBT suites locally against `broker` and fix any uncovered `protocol-mqtt` conformance bugs.
 - [x] Add dedicated `mqtt-interop` job to `.github/workflows/rust.yml` and verify formatting, clippy, existing tests, and interop tests pass.

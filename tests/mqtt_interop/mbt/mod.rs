@@ -1,7 +1,7 @@
 //! Deterministic, seeded Rust Model-Based Testing (MBT) state-machine suite for MQTT 3.1.1 & 5.0.
 //!
 //! Inspired by Ian Craggs's `paho.mqtt.testing/interoperability/mbt` framework, this module
-//! drives `lake-broker` over real TCP connections with randomized but reproducible sequences of
+//! drives `broker` over real TCP connections with randomized but reproducible sequences of
 //! multi-client MQTT operations and asserts every response, delivery, retained message, Will,
 //! Topic Alias, Subscription Identifier, `$share` routing, takeover, offline replay, and
 //! normative error against an independent reference broker model.

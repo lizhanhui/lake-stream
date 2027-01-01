@@ -177,7 +177,7 @@ impl MqttServer {
         });
 
         info!(
-            "lake-broker MQTT server listening on tcp={addr} tls={tls_addr:?} ws={ws_addr:?} wss={wss_addr:?} (broker_id={}, max_connections={max_connections})",
+            "broker MQTT server listening on tcp={addr} tls={tls_addr:?} ws={ws_addr:?} wss={wss_addr:?} (broker_id={}, max_connections={max_connections})",
             ctx.registry.local().broker_id
         );
 
@@ -304,7 +304,7 @@ impl MqttServer {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 warn!(
-                    "lake-broker MQTT shutdown drain timed out with {} active connection(s)",
+                    "broker MQTT shutdown drain timed out with {} active connection(s)",
                     self.ctx
                         .metrics
                         .mqtt_active_connections

@@ -1,7 +1,7 @@
 //! High-throughput distributed SQS benchmark driver powered by the official
 //! `aws-sdk-sqs` Rust SDK (`hyper` + `rustls`/`aws-lc-rs` + SigV4).
 //!
-//! Eliminates Python Boto3 GIL bottlenecks so multi-host `lake-broker` +
+//! Eliminates Python Boto3 GIL bottlenecks so multi-host `broker` +
 //! `extent-node` clusters can be driven to their true server-side ceiling.
 //!
 //! Example:
@@ -45,7 +45,7 @@ enum Mode {
 #[command(name = "sqs_cluster_bench")]
 #[command(about = "High-throughput distributed SQS benchmark driver using aws-sdk-sqs")]
 struct Args {
-    /// Comma-separated SQS HTTPS endpoints (one per lake-broker).
+    /// Comma-separated SQS HTTPS endpoints (one per broker).
     #[arg(long, value_delimiter = ',', required = true)]
     endpoints: Vec<String>,
 

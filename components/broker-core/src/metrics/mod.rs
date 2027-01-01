@@ -126,7 +126,7 @@ impl KafkaApiKind {
     }
 }
 
-/// Lock-free + labeled operational metrics for `lake-broker` (`KB-005`).
+/// Lock-free + labeled operational metrics for `broker` (`KB-005`).
 #[derive(Default)]
 pub struct BrokerMetrics {
     pub active_connections: AtomicU64,

@@ -1,4 +1,4 @@
-# Example configuration for lake-broker (mandatory embedded Partition Server +
+# Example configuration for broker (mandatory embedded Partition Server +
 # optional Kafka, MQTT, and SQS listeners; zero client listeners is valid).
 #
 # Layout:
@@ -88,7 +88,7 @@ partition.timeout_ms = 5000
 # partition.slatedb.max_concurrent_compactions = 4         # 1..=32
 # partition.slatedb.block_cache_bytes = 536870912          # 512 MiB host RAM data-block cache (16 MiB..=64 GiB)
 # partition.slatedb.meta_cache_bytes = 134217728           # 128 MiB host RAM Index/Filters cache (8 MiB..=16 GiB)
-# partition.slatedb.cache_dir = "/var/lib/lake-broker/foyer" # Optional local SSD dir for Foyer hybrid disk tier
+# partition.slatedb.cache_dir = "/var/lib/broker/foyer" # Optional local SSD dir for Foyer hybrid disk tier
 # partition.slatedb.disk_cache_bytes = 4294967296          # 4 GiB local SSD tier capacity when cache_dir is set (64 MiB..=4 TiB)
 
 # ==============================================================================
@@ -136,9 +136,9 @@ mqtt_port = 1883
 
 # Optional MQTT TLS/mTLS (:8883) and WebSocket (WS :80 disabled by default, WSS :443 auto-enabled with certs):
 # mqtt_tls_port = 8883
-# mqtt_tls_cert_path = "/etc/lake-broker/tls/server.crt"
-# mqtt_tls_key_path = "/etc/lake-broker/tls/server.key"
-# mqtt_tls_ca_path = "/etc/lake-broker/tls/ca.crt"
+# mqtt_tls_cert_path = "/etc/broker/tls/server.crt"
+# mqtt_tls_key_path = "/etc/broker/tls/server.key"
+# mqtt_tls_ca_path = "/etc/broker/tls/ca.crt"
 # mqtt_tls_require_client_cert = false
 # mqtt_ws_enabled = false
 # mqtt_ws_port = 80
@@ -180,7 +180,7 @@ atg_max_extent_capacity = 16777216      # 16 MiB
 # ==============================================================================
 # MQTT and SQS require separate PM-managed tables (defaults: 1 and 20) and SQS
 # requires JournalS3 or S3 with replication_factor >= 3.
-# Use `lake-broker --config conf/lake-broker.toml` for all three listeners.
+# Use `broker --config conf/broker.toml` for all three listeners.
 # See deploy/helm/lake-stream/SQS.md for TLS, storage, and fencing prerequisites.
 #
 # [sqs]

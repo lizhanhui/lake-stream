@@ -49,7 +49,7 @@ pub async fn spawn_health_server(
 ) -> std::io::Result<JoinHandle<()>> {
     let listener = TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    info!("lake-broker health/metrics HTTP server listening on {local_addr}");
+    info!("broker health/metrics HTTP server listening on {local_addr}");
 
     let handle = tokio::spawn(async move {
         loop {

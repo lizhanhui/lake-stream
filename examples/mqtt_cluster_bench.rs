@@ -5,7 +5,7 @@
 //!      via `protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges` (1 `NS_SESSION` +
 //!      1 `NS_INDEX` range per PS host; 8 ranges for 3 hosts, 12 ranges for 5 hosts).
 //!   2. `run` — executes end-to-end distributed MQTT benchmarks (B1–B7) over real TCP across
-//!      all configured `lake-broker` MQTT endpoints and scrapes Prometheus `/metrics`.
+//!      all configured `broker` MQTT endpoints and scrapes Prometheus `/metrics`.
 
 use std::net::SocketAddr;
 use std::sync::Arc;

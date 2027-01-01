@@ -1,6 +1,6 @@
 # Distributed SQS — Performance and recovery report
 
-**Updated 2027-01-01 (UTC+8) · v0.33.0.** Latest 6-server × 4-client cloud measurements for the unified `lake-broker` SQS endpoint, plus isolated fault-recovery qualification. Earlier cloud, three-host, and pre-optimization runs are archived in [profiling-sqs-history.md](profiling-sqs-history.md).
+**Updated 2027-01-01 (UTC+8) · v0.33.0.** Latest 6-server × 4-client cloud measurements for the unified `broker` SQS endpoint, plus isolated fault-recovery qualification. Earlier cloud, three-host, and pre-optimization runs are archived in [profiling-sqs-history.md](profiling-sqs-history.md).
 
 [Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SQS optimization plan](../plan/opt-sqs.md) · [History](profiling-sqs-history.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
 
@@ -46,7 +46,7 @@ How to read the numbers:
 | Host(s) | Specs | Roles |
 | --- | --- | --- |
 | `mgr.cloud` | 4 vCPU / 8 GiB | Native MySQL (`3306`), test orchestration |
-| `en1..en6.cloud` (6 hosts) | 8 vCPU / 32 GiB, 4 Gbps NIC, ~0.25 ms RTT | 6× `extent-node` (RF=3, Tencent COS) + 6× unified `lake-broker` (TLS SQS + SigV4 + embedded partition server). Latest suite measured both 12 and 24 queue-metadata ranges. |
+| `en1..en6.cloud` (6 hosts) | 8 vCPU / 32 GiB, 4 Gbps NIC, ~0.25 ms RTT | 6× `extent-node` (RF=3, Tencent COS) + 6× unified `broker` (TLS SQS + SigV4 + embedded partition server). Latest suite measured both 12 and 24 queue-metadata ranges. |
 | `c1..c4.cloud` (4 hosts) | 2 vCPU / 2 GiB, 1.5 Gbps NIC | 4× concurrent Rust `aws-sdk-sqs` drivers (`examples/sqs_cluster_bench`), each with its own SQS account, TLS, and SigV4 |
 
 Latest-run settings: RF=3, `partition.max_in_flight = 4`, Foyer hybrid cache on `/data` NVMe, SQS owner-broker forwarding, `sqs.max_active_requests = 1024`, and `JournalS3` or `S3` storage.
@@ -75,7 +75,7 @@ Running `bash tests/sqs/sdk/run-isolated.sh` passed all **6/6** tests (`distribu
 
 ### Rust `aws-sdk-sqs` cluster benchmark (`examples/sqs_cluster_bench.rs`)
 
-Build the driver and point it at one or more TLS SQS `lake-broker` endpoints (`rustls`/`webpki` requires `AWS_CA_BUNDLE` to be a CA certificate with `basicConstraints=critical,CA:TRUE` signing a leaf cert with matching IP/DNS SANs):
+Build the driver and point it at one or more TLS SQS `broker` endpoints (`rustls`/`webpki` requires `AWS_CA_BUNDLE` to be a CA certificate with `basicConstraints=critical,CA:TRUE` signing a leaf cert with matching IP/DNS SANs):
 
 ```sh
 cargo build --release --example sqs_cluster_bench
