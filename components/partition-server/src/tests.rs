@@ -804,3 +804,119 @@ async fn receipt_ttl_expires_and_allows_conflict_guard_to_protect_newer_writes()
     assert_eq!(cfg.effective_receipt_ttl_ms().unwrap(), MIN_RECEIPT_TTL_MS);
     db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn pipelined_group_commit_preserves_monotonic_revisions_and_scan_linearizability() {
+    let os = Arc::new(InMemory::new());
+    let db_inner = Db::builder("pipelined_gc", os).build().await.unwrap();
+    let store = Arc::new(
+        PartitionStore::from_db_with_options(db_inner, full(), DEFAULT_RECEIPT_TTL_MS, 4)
+            .await
+            .unwrap(),
+    );
+
+    let tbl = full().table;
+    let pkey = |i: u32| Key {
+        table: tbl,
+        partition: PartitionKey::new(1, format!("p-{i:04}")),
+        row: Bytes::from_static(b"r"),
+    };
+
+    // 1. Issue 64 concurrent pipelined writes; revisions must form a contiguous 1..=64 set
+    //    and every durable key must be immediately readable after its write returns.
+    let mut handles = Vec::with_capacity(64);
+    for i in 0u32..64 {
+        let s = Arc::clone(&store);
+        let k = pkey(i);
+        handles.push(tokio::spawn(async move {
+            let val = Bytes::from(format!("v-{i:04}"));
+            let rev = s
+                .write_batch(Uuid::new_v4(), &[Mutation::put(k.clone(), val.clone())])
+                .await
+                .unwrap();
+            let got = s.get(&k).await.unwrap().expect("durable read after write");
+            assert_eq!(got.revision, rev);
+            assert_eq!(got.value, val);
+            rev
+        }));
+    }
+    let mut revs = Vec::with_capacity(64);
+    for h in handles {
+        revs.push(h.await.unwrap());
+    }
+    revs.sort_unstable();
+    assert_eq!(revs, (1u64..=64).collect::<Vec<_>>());
+
+    // 2. Delete half the keys, scan to populate dead gaps, then concurrently re-insert
+    //    under pipelining (`max_in_flight = 4`) while scanning: no newly committed Put may
+    //    ever be skipped by a stale DeadGapIndex entry.
+    for i in 0u32..32 {
+        let k = pkey(i);
+        store
+            .write_batch(Uuid::new_v4(), &[Mutation::delete(k)])
+            .await
+            .unwrap();
+    }
+    let scan_query = Query {
+        table: tbl,
+        scan: Scan::Prefix {
+            namespace: 1,
+            prefix: Bytes::from_static(b"p-"),
+        },
+    };
+    let page = store
+        .scan(
+            scan_query.clone(),
+            PageLimit {
+                items: 64,
+                bytes: 1024 * 1024,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.rows.len(), 32);
+
+    let mut reinserts = Vec::new();
+    for i in 0u32..32 {
+        let s = Arc::clone(&store);
+        let q = scan_query.clone();
+        let k = pkey(i);
+        reinserts.push(tokio::spawn(async move {
+            let _ = s
+                .scan(
+                    q,
+                    PageLimit {
+                        items: 64,
+                        bytes: 1024 * 1024,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            s.write_batch(
+                Uuid::new_v4(),
+                &[Mutation::put(k, Bytes::from_static(b"revived"))],
+            )
+            .await
+            .unwrap()
+        }));
+    }
+    for h in reinserts {
+        h.await.unwrap();
+    }
+    let final_page = store
+        .scan(
+            scan_query,
+            PageLimit {
+                items: 128,
+                bytes: 1024 * 1024,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(final_page.rows.len(), 64);
+
+    store.close().await.unwrap();
+}

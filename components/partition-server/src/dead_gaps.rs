@@ -16,7 +16,7 @@
 //!   committed `Put`.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 
@@ -35,6 +35,20 @@ struct State {
 #[derive(Default)]
 pub(crate) struct DeadGapIndex {
     inner: Mutex<State>,
+}
+
+pub(crate) struct OwnedWriteGapGuard {
+    index: Option<Arc<DeadGapIndex>>,
+}
+
+impl Drop for OwnedWriteGapGuard {
+    fn drop(&mut self) {
+        if let Some(index) = self.index.take() {
+            let mut state = index.inner.lock().unwrap();
+            state.in_flight_puts = state.in_flight_puts.saturating_sub(1);
+            bump_seq(&mut state.seq);
+        }
+    }
 }
 
 pub(crate) struct WriteGapGuard<'a> {
@@ -129,6 +143,17 @@ impl DeadGapIndex {
             state.gaps.remove(&first_key);
         }
         state.gaps.insert(merged_start, merged_end);
+    }
+
+    /// Owned variant of [`Self::begin_write`] that can move into a pipelined
+    /// durability-reaper wave and drop only after `await_durable()` completes.
+    pub(crate) fn begin_write_owned(self: &Arc<Self>, put_keys: &[Bytes]) -> OwnedWriteGapGuard {
+        let guard = self.begin_write(put_keys);
+        let active = guard.index.is_some();
+        std::mem::forget(guard);
+        OwnedWriteGapGuard {
+            index: active.then(|| Arc::clone(self)),
+        }
     }
 
     /// Punch every `Put` key out of recorded dead gaps BEFORE submitting a wave to

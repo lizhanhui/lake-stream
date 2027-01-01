@@ -662,6 +662,25 @@ Measured after switching `partition-server` SlateDB to a **shared host-level Foy
 
 ---
 
+## 2I. Pipelined Group Commit (`max_in_flight = 4`) + `POOL_LANES = 8` Cloud Runs (2027-01-01)
+
+Re-measured after pipelining `PartitionStore` group commit (`max_in_flight = 4` with FIFO durability reaper) and raising `broker-kv` `POOL_LANES = 8` across **6 unified `lake-broker` hosts** (`en1..en6.cloud`, 12 MQTT ranges `NS 1..=6`, RF=3, Foyer NVMe `cache_dir`, driven from `c1.cloud`):
+
+| Workload (`6 Unified Brokers`, `12 MQTT Ranges`, `max_in_flight=4`) | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p99 / max (ms) | `S3` ops/s (MiB/s) | `S3` p50 / p99 / max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B3a:** Persistent QoS 1 (`32w`, 1 KiB) | `9,369.4` (`9.15`) | `3.29 / 6.11 / 223.9` | **`24,076.3`** (`23.51`) | **`1.28 / 1.70 / 222.2`** |
+| **B3b:** Persistent QoS 1 (`64w`, 1 KiB) | **`17,800.7`** (`17.38`) | `3.54 / 6.63 / 19.74` | **`46,268.6`** (`45.18`, **`+3.8%`**) | **`1.39 / 1.72 / 5.31`** |
+| **B3c:** Persistent QoS 2 (`16w`, 1 KiB) | `1,249.7` (`1.22`) | `12.58 / 18.21 / 153.1` | **`3,925.4`** (`3.83`, **`+6.0%`**) | **`4.04 / 4.77 / 154.4`** |
+| **B3d:** Persistent QoS 2 (`32w`, 1 KiB) | `2,257.5` (`2.20`) | `13.97 / 20.50 / 32.03` | **`7,617.5`** (`7.44`, **`+17.6%`**) | **`4.20 / 4.97 / 10.26`** |
+| **B4a:** Cross-broker Retained `PUB` (`16w`, 1 KiB) | **`2,481.1`** (`2.42`, **`+6.8%`**) | `5.79 / 12.60 / 182.0` | **`7,808.0`** (`7.62`, **`+16.8%`**) | **`1.91 / 2.39 / 196.5`** |
+| **B4b:** Wildcard Retained `SUB` `factory/#` (`64 × 1 KiB`) | `83.0` (`5.19`) | `11.76 / 19.34 / 19.34` | **`87.2`** (`5.45`, **`+54.3%`**) | **`2.87 / 54.34 / 54.34`** |
+| **B5:** `$share` QoS 1 12-consumer (`NS_SHARE_CURSOR`) | `229.5` (`0.22`) | `3.02 / 45.50 / 60.29` `[50×12]` | **`387.5`** (`0.38`) | **`1.42 / 43.39 / 60.19`** `[50×12]` |
+| **B6b:** Persistent `SUB`+`UNSUB` churn | `165.1` | `5.88 / 8.94 / 10.12` | **`277.7`** (**`+9.9%`**) | **`3.33 / 6.64 / 8.90`** |
+| **B6c:** Hot `ClientID` 6-broker takeover (60 steps) | **`65.5`** (**`+12.9%`**) | `15.20 / 22.82 / 22.82` | **`87.1`** | **`11.55 / 12.51 / 12.51`** |
+| **B7:** 768 KiB chunked inflight cross-broker restore | pub `68.44 ms` | restore **`20.11 ms`** | pub `70.46 ms` | restore **`15.42 ms`** |
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
 2 brokers, 4 PM-managed KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `partition.concurrency = 512`, `0.00%` errors (updated at `3caf362e`):

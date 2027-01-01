@@ -38,6 +38,10 @@ pub struct BrokerNodeInfo {
     pub kafka_port: u16,
     pub mqtt_port: u16,
     pub mesh_port: u16,
+    /// Embedded PartitionServer advertised endpoint (`host:ps_port`), matching PM `Server.endpoint`.
+    pub ps_endpoint: String,
+    /// Whether this broker hosts an active SQS listener supporting `sqs_affinity_v1` forwarding.
+    pub sqs_enabled: bool,
     pub rack: String,
     pub incarnation_id: u64,
 }
@@ -114,6 +118,8 @@ pub struct BrokerRegistryConfig {
     pub configured_broker_id: i32,
     pub advertise_host: String,
     pub ports: BoundBrokerPorts,
+    pub ps_endpoint: String,
+    pub sqs_enabled: bool,
     pub rack: String,
     pub heartbeat_interval: Duration,
     pub broker_ttl: Duration,
@@ -132,6 +138,8 @@ impl BrokerRegistry {
             configured_broker_id,
             advertise_host,
             ports,
+            ps_endpoint,
+            sqs_enabled,
             rack,
             heartbeat_interval,
             broker_ttl,
@@ -158,14 +166,24 @@ impl BrokerRegistry {
                 configured_broker_id,
                 &advertise_host,
                 ports,
+                &ps_endpoint,
+                sqs_enabled,
                 &rack,
                 incarnation_id,
             )
             .await?;
             configured_broker_id
         } else {
-            allocate_and_register_broker_node(&store, &advertise_host, ports, &rack, incarnation_id)
-                .await?
+            allocate_and_register_broker_node(
+                &store,
+                &advertise_host,
+                ports,
+                &ps_endpoint,
+                sqs_enabled,
+                &rack,
+                incarnation_id,
+            )
+            .await?
         };
 
         let local = BrokerNodeInfo {
@@ -174,6 +192,8 @@ impl BrokerRegistry {
             kafka_port: ports.kafka_port,
             mqtt_port: ports.mqtt_port,
             mesh_port: ports.mesh_port,
+            ps_endpoint,
+            sqs_enabled,
             rack,
             incarnation_id,
         };
@@ -316,6 +336,21 @@ impl BrokerRegistry {
 
     pub fn local(&self) -> &BrokerNodeInfo {
         &self.local
+    }
+
+    /// Resolve a live remote SQS-enabled peer's `mesh_addr` by its embedded PS `endpoint`.
+    /// Returns `None` if the owner is this broker, not SQS-enabled, or has no mesh port.
+    pub fn find_sqs_peer_by_ps_endpoint(&self, ps_endpoint: &str) -> Option<(i32, String)> {
+        if ps_endpoint.is_empty() {
+            return None;
+        }
+        let guard = self.live.read();
+        guard
+            .iter()
+            .find(|b| {
+                b.broker_id != self.local.broker_id && b.sqs_enabled && b.ps_endpoint == ps_endpoint
+            })
+            .and_then(|b| b.mesh_addr().map(|addr| (b.broker_id, addr)))
     }
 
     pub fn cluster_id(&self) -> &str {

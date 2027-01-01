@@ -179,6 +179,10 @@ impl PreparedPartition {
     pub(crate) fn port(&self) -> u16 {
         self.port
     }
+
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
 }
 
 /// Owns the embedded Partition Server and routed KV client for a broker.

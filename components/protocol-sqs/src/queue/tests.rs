@@ -468,6 +468,7 @@ async fn run_sdk(script: &str, gate: &str) {
         auth,
         provider: Arc::new(AllowAllProvider),
         store,
+        peer_rpc: None,
         metrics: Metrics::default(),
         health: watch::channel(false).0,
         active: Semaphore::new(128),

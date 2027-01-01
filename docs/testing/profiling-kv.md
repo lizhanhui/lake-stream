@@ -282,6 +282,19 @@ Measured after switching `partition-server` SlateDB from per-range Moka to a **s
 
 ---
 
+## 5D. Pipelined Group Commit (`max_in_flight = 4`) + `POOL_LANES = 8` Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01)
+
+Re-measured after pipelining `PartitionStore::run_group_commit_loop` (`max_in_flight = 4` with FIFO durability reaper) and widening `broker-kv` `POOL_LANES` from `4` to `8` on the same 6-node Foyer NVMe cluster (`6 ranges`, `RF=3`, `64w`, `0.00%` errors, `0` retries, `0` warm PM refreshes):
+
+| Workload (`6 Ranges`, `6 Unified Brokers`, `RF=3`, `64w`, `max_in_flight=4`) | `JournalS3` ops/s (MB/s) | `JournalS3` p50 / p99 / max ms | `S3` ops/s (MB/s) | `S3` p50 / p99 / max ms |
+| --- | ---: | ---: | ---: | ---: |
+| `concurrent put` (`64w, 6r`) | **`15,931.4`** (`15.56 MB/s`, **`+6.4%`**) | `3.765 / 6.883 / 12.191` | **`40,164.8`** (`39.22 MB/s`, **`+7.8%`**) | **`1.592 / 2.301 / 3.235`** |
+| `concurrent 80/20 R/W` (`64w`) | **`38,244.7`** (`37.35 MB/s`, **`+13.0%`**) | **`1.167 / 4.679 / 7.527`** | `49,357.4` (`48.20 MB/s`) | `1.330 / 1.790 / 2.853` |
+| `hot-range put` (`64w`) | `14,439.2` (`14.10 MB/s`) | `4.247 / 7.671 / 8.655` | **`33,602.6`** (`32.82 MB/s`, **`+11.3%`**) | **`1.724 / 2.683 / 3.199`** |
+| `scan` 1-range (64 keys) / all 6 ranges | **`342.7`** (`21.75 MB/s`) / **`93.4`** (`35.10 MB/s`) | `2.863 / 3.331` | `294.9` (`18.72 MB/s`) / `88.0` (`33.08 MB/s`) | `3.337 / 3.661` |
+
+---
+
 ## 6. Reproduction
 
 ### Single-Host Loopback KV Benchmark

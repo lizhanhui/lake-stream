@@ -82,6 +82,13 @@ impl SqsServer {
         .await?;
         if let Some(broker) = &broker {
             broker.register_sqs_health(context.clone())?;
+            let peer_ctx = context.clone();
+            broker
+                .sqs_peer_rpc()
+                .register_handler(Arc::new(move |payload| {
+                    let ctx = peer_ctx.clone();
+                    Box::pin(async move { ctx.handle_forwarded(payload).await })
+                }));
         }
         let worker = tokio::spawn(run(listener, tls, context.clone(), broker));
         Ok(Self {
@@ -96,6 +103,9 @@ impl SqsServer {
     }
 
     pub async fn stop(&self) {
+        if let Some(peer) = &self.context.peer_rpc {
+            peer.clear_handler();
+        }
         self.context.set_ready(false);
         self.context.shutdown.cancel();
         // Concurrent callers must all wait until the same drain has finished.

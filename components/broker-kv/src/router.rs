@@ -20,11 +20,19 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const POOL_LANES: usize = 4;
+const POOL_LANES: usize = 8;
 const MUX_WRITE_QUEUE_CAP: usize = 512;
 const MAX_OVERLOADED_RETRIES: u32 = 12;
 const OVERLOADED_BACKOFF_BASE_MS: u64 = 5;
 const OVERLOADED_BACKOFF_CAP_MS: u64 = 100;
+
+/// Cached PartitionServer range-owner descriptor resolved without network I/O.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteOwner {
+    pub server_id: u64,
+    pub endpoint: String,
+    pub is_local: bool,
+}
 
 /// Lock-free partition client routing telemetry snapshot (no raw topic labels).
 #[derive(Debug, Clone, Copy, Default)]
@@ -215,7 +223,7 @@ struct EndpointPool {
     next: AtomicUsize,
 }
 
-pub struct Router {
+pub(crate) struct Router {
     managers: Managers,
     map: RwLock<Arc<PartitionMap>>,
     refresh: Mutex<()>,
@@ -238,23 +246,42 @@ impl PartitionClient {
             return Err(invalid("invalid partition request timeout"));
         }
         let metrics = Arc::new(RouterMetrics::default());
-        Ok(Self::with_metrics(
-            Arc::new(Router {
-                managers,
-                map: RwLock::new(Arc::new(map)),
-                refresh: Mutex::new(()),
-                local,
-                pools: RwLock::default(),
-                auth,
-                timeout_ms,
-                metrics: Arc::clone(&metrics),
-            }),
-            metrics,
-        ))
+        let router = Arc::new(Router {
+            managers,
+            map: RwLock::new(Arc::new(map)),
+            refresh: Mutex::new(()),
+            local,
+            pools: RwLock::default(),
+            auth,
+            timeout_ms,
+            metrics: Arc::clone(&metrics),
+        });
+        Ok(Self::with_router(router, metrics))
     }
 }
 
 impl Router {
+    pub(crate) fn route_owner(
+        &self,
+        table: TableId,
+        partition: &PartitionKey,
+    ) -> Option<RouteOwner> {
+        let map = self.map.try_read().ok()?;
+        let assignment = map.lookup(table, partition)?;
+        let server = map
+            .servers
+            .get(&assignment.server_id)
+            .filter(|s| s.incarnation == assignment.incarnation)?;
+        let is_local = self
+            .local
+            .as_ref()
+            .is_some_and(|(identity, _)| identity == server);
+        Some(RouteOwner {
+            server_id: server.id,
+            endpoint: server.endpoint.clone(),
+            is_local,
+        })
+    }
     async fn pool_for(&self, endpoint: &str) -> Arc<EndpointPool> {
         if let Some(pool) = self.pools.read().await.get(endpoint) {
             return Arc::clone(pool);

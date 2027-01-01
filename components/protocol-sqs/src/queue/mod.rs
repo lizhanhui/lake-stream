@@ -196,6 +196,22 @@ impl Store {
             .cloned()
     }
 
+    pub(crate) fn cached_partition_key(
+        &self,
+        account: &str,
+        name: &str,
+    ) -> Option<broker_kv::PartitionKey> {
+        self.resolved_names
+            .lock()
+            .unwrap()
+            .get(&(account.into(), name.into()))
+            .map(|q| q.group.partition.clone())
+    }
+
+    pub(crate) fn kv(&self) -> &PartitionClient {
+        &self.kv
+    }
+
     pub(super) fn cache_queue(&self, account: &str, name: &str, q: &Queue) {
         let mut map = self.resolved_names.lock().unwrap();
         if map.len() >= MAX_RESOLVED_NAMES && !map.contains_key(&(account.into(), name.into())) {

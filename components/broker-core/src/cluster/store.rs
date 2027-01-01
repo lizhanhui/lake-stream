@@ -171,11 +171,14 @@ pub async fn gc_incarnation_deaths_except(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn upsert_broker_node(
     store: &BrokerMetadataStore,
     broker_id: i32,
     host: &str,
     ports: BoundBrokerPorts,
+    ps_endpoint: &str,
+    sqs_enabled: bool,
     rack: &str,
     incarnation_id: u64,
 ) -> Result<(), BrokerError> {
@@ -185,8 +188,8 @@ pub(super) async fn upsert_broker_node(
     // Acquire an exclusive lock even when two new processes start with the
     // same configured ID. Do not overwrite an incarnation before recording it.
     sqlx::query(
-        "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id, last_heartbeat, state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3), ?)
+        "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, ps_endpoint, sqs_enabled, rack, incarnation_id, last_heartbeat, state)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), ?)
          ON DUPLICATE KEY UPDATE broker_id = broker_id",
     )
     .bind(broker_id)
@@ -194,6 +197,8 @@ pub(super) async fn upsert_broker_node(
     .bind(ports.kafka_port)
     .bind(ports.mqtt_port)
     .bind(ports.mesh_port)
+    .bind(ps_endpoint)
+    .bind(u8::from(sqs_enabled))
     .bind(rack)
     .bind(incarnation_id)
     .bind(BROKER_STATE_ALIVE)
@@ -214,13 +219,15 @@ pub(super) async fn upsert_broker_node(
         record_death(&mut tx, broker_id, previous).await?;
         sqlx::query(
             "UPDATE broker_node SET host = ?, kafka_port = ?, mqtt_port = ?, mesh_port = ?,
-                    rack = ?, incarnation_id = ?, last_heartbeat = NOW(3), state = ?
+                    ps_endpoint = ?, sqs_enabled = ?, rack = ?, incarnation_id = ?, last_heartbeat = NOW(3), state = ?
              WHERE broker_id = ?",
         )
         .bind(host)
         .bind(ports.kafka_port)
         .bind(ports.mqtt_port)
         .bind(ports.mesh_port)
+        .bind(ps_endpoint)
+        .bind(u8::from(sqs_enabled))
         .bind(rack)
         .bind(incarnation_id)
         .bind(BROKER_STATE_ALIVE)
@@ -240,6 +247,8 @@ pub(super) async fn allocate_and_register_broker_node(
     store: &BrokerMetadataStore,
     host: &str,
     ports: BoundBrokerPorts,
+    ps_endpoint: &str,
+    sqs_enabled: bool,
     rack: &str,
     incarnation_id: u64,
 ) -> Result<i32, BrokerError> {
@@ -254,14 +263,16 @@ pub(super) async fn allocate_and_register_broker_node(
         let broker_id = candidate.max(1) as i32;
 
         let res = sqlx::query(
-            "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id, last_heartbeat, state)
-             VALUES (?, ?, ?, ?, ?, ?, ?, NOW(3), ?)",
+            "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, ps_endpoint, sqs_enabled, rack, incarnation_id, last_heartbeat, state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), ?)",
         )
         .bind(broker_id)
         .bind(host)
         .bind(ports.kafka_port)
         .bind(ports.mqtt_port)
         .bind(ports.mesh_port)
+        .bind(ps_endpoint)
+        .bind(u8::from(sqs_enabled))
         .bind(rack)
         .bind(incarnation_id)
         .bind(BROKER_STATE_ALIVE)
@@ -314,7 +325,7 @@ pub(super) async fn fetch_live_brokers(
     broker_ttl: Duration,
 ) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
     let rows = sqlx::query(
-        "SELECT broker_id, host, kafka_port, mqtt_port, mesh_port, rack, incarnation_id
+        "SELECT broker_id, host, kafka_port, mqtt_port, mesh_port, ps_endpoint, sqs_enabled, rack, incarnation_id
          FROM broker_node
          WHERE state = ? AND last_heartbeat >= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)
          ORDER BY broker_id ASC",
@@ -335,6 +346,8 @@ pub(super) async fn fetch_live_brokers(
             kafka_port: r.get::<u16, _>("kafka_port"),
             mqtt_port: r.get::<u16, _>("mqtt_port"),
             mesh_port: r.get::<u16, _>("mesh_port"),
+            ps_endpoint: r.get("ps_endpoint"),
+            sqs_enabled: r.get::<i8, _>("sqs_enabled") != 0,
             rack: r.get("rack"),
             incarnation_id: r.get("incarnation_id"),
         })
