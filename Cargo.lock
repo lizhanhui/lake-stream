@@ -3393,6 +3393,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "bytes",
+ "futures-util",
  "object_store",
  "partition-api",
  "serde",

@@ -1,4 +1,5 @@
 //! Range hosting, serving grants and fenced storage recovery.
+mod cache;
 mod host;
 pub use host::{GRANT, HostConfig, Loaded, PartitionServer, Retiring, ServerMetricsSnapshot};
 mod codec;
