@@ -637,6 +637,31 @@ For deployments where **RF=3 synchronous cross-AZ quorum replication + durable S
 
 ---
 
+## 2H. Shared Host-Level Foyer Hybrid SSD Cache Cloud Runs (2027-01-01, `888a537a`)
+
+Measured after switching `partition-server` SlateDB to a **shared host-level Foyer `SplitCache`** (`128 MiB` in-memory `FoyerCache` for `Index`/`Filters` + `512 MiB` RAM / `4 GiB` `/data` NVMe SSD `FoyerHybridCache` for `Data` blocks via `partition.slatedb.cache_dir`, `BlockCachePolicy` warming `SR(0)` data blocks, parallel `multi_get_at` & wave prefetch, `ScanOptions::cache_blocks = true`) across **6 unified `lake-broker` + `extent-node` hosts** (`en1..en6.cloud`, 12 PM-managed `TableId(1)` MQTT ranges covering `NS 1..=6` co-hosted alongside 13 SQS ranges on `TableId(20)`, RF=3, Tencent COS `ap-shanghai`), driven remotely from `c1.cloud` (~1.1 ms cross-subnet RTT).
+
+| Workload (`6 Unified Brokers`, `12 MQTT Ranges`, `RF=3`, `c1 -> en1..en6`) | `JournalS3` ops/s (MiB/s) | `JournalS3` p50 / p99 / max (ms) | `S3` ops/s (MiB/s) | `S3` p50 / p99 / max (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| **B2a:** Cross-broker QoS 1 `PUB->PUBACK` (1 KiB) | `345.0` (`0.34`) | `2.35 / 2.88 / 106.7` | **`511.4`** (`0.50`) | **`1.31 / 1.52 / 107.3`** |
+| **B2b:** Cross-broker QoS 1 E2E (`1 -> 2` brokers, 1 KiB) | `345.0` (`0.34`) | `2.50 / 3.09 / 107.2` | **`511.4`** (`0.50`) | **`1.58 / 1.89 / 107.9`** |
+| **B3a:** Persistent QoS 1 (`32w`, 6 brokers, 1 KiB) | `9,191.7` (`8.98`) | `3.33 / 6.31 / 237.2` | **`23,590.0`** (`23.04`) | **`1.32 / 1.70 / 226.6`** |
+| **B3b:** Persistent QoS 1 (`64w`, 6 brokers, 1 KiB) | **`17,640.3`** (`17.23`) | **`3.56 / 6.82 / 13.82`** | **`44,571.9`** (`43.53`) | **`1.44 / 1.77 / 5.45`** |
+| **B3c:** Persistent QoS 2 (`16w`, 6 brokers, 1 KiB) | `1,444.3` (`1.41`) | `10.89 / 16.82 / 151.2` | **`3,704.3`** (`3.62`) | **`4.29 / 5.11 / 149.0`** |
+| **B3d:** Persistent QoS 2 (`32w`, 6 brokers, 1 KiB) | `2,705.1` (`2.64`) | `11.54 / 17.87 / 24.67` | **`6,475.6`** (`6.32`) | **`4.87 / 6.50 / 16.05`** |
+| **B4a:** Cross-broker Retained `PUB` (`16w`, 1 KiB) | `2,322.5` (`2.27`) | `6.21 / 14.34 / 183.0` | **`6,685.5`** (`6.53`) | **`2.20 / 2.85 / 175.6`** |
+| **B4b:** Wildcard Retained `SUB` `factory/#` (`64 × 1 KiB`) | **`138.4`** (`8.65`) | **`2.82 / 17.60 / 17.60`** | **`56.5`** (`3.53`) | **`2.86 / 46.56 / 46.56`** |
+| **B5:** `$share` QoS 1 12-consumer (`NS_SHARE_CURSOR`) | `250.1` (`0.24`) | `2.84 / 46.27 / 59.68` `[50×12]` | **`356.2`** (`0.35`) | **`1.65 / 44.16 / 58.11`** `[50×12]` |
+| **B6a:** O(1) Clean Start (`1,000` old subs) | `49.3` (`20.27 ms`) | `0` err, `1,000` purged | **`77.9`** (`12.84 ms`) | `0` err, `1,000` purged |
+| **B6b:** Persistent `SUB`+`UNSUB` churn (zero SQL) | `168.3` | `5.57 / 11.41 / 17.86` | **`252.6`** | **`3.88 / 6.21 / 6.86`** |
+| **B6c:** Hot `ClientID` 6-broker takeover (60 steps) | `58.0` | `17.01 / 24.59 / 24.59` | **`85.8`** | **`11.77 / 12.75 / 12.75`** |
+| **B7:** 768 KiB chunked inflight cross-broker restore | pub `74.27 ms` | restore **`21.21 ms`** | pub `65.68 ms` | restore **`18.57 ms`** |
+
+- **Zero integrity anomalies across all 6 brokers**: `0` corrupt records, `0` epoch mismatches, `0` unknown outcomes, `0` purge backlog, `0` share-cursor fence rejects, and exact `[50×12]` `$share` distribution.
+- **Foyer SSD flush on graceful shutdown**: across the combined MQTT + SQS `S3` cluster (25 SlateDB compactions), all 6 brokers flushed **`230.0 – 348.7 MB` per host (`1.67 GB` total)** from RAM to `/data` NVMe in **`144.6 – 223.4 ms`** (`foyer hybrid cache: closed successfully`).
+
+---
+
 ## 3. Single-Host Loopback Companion Results (`examples/mqtt_session_bench.rs`)
 
 2 brokers, 4 PM-managed KV ranges (`NS 1..=6`), RF=2 `JournalS3` WAL on `tx.dev` (`127.0.0.1`), `partition.concurrency = 512`, `0.00%` errors (updated at `3caf362e`):

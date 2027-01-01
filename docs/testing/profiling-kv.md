@@ -259,6 +259,29 @@ Measured after the mandatory embedded-PS cutover and universal `PartitionStore::
 
 ---
 
+## 5C. 6-Node Shared Host-Level Foyer Hybrid SSD Cache Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01, `888a537a`)
+
+Measured after switching `partition-server` SlateDB from per-range Moka to a **shared host-level Foyer `SplitCache`** (`FoyerCache` 128 MiB RAM for `Index`/`Filters` + `FoyerHybridCache` 512 MiB RAM + 4 GiB `/data` NVMe SSD via `partition.slatedb.cache_dir`, `BlockCachePolicy` warming `SR(0)` data blocks, parallel `multi_get_at` & group-commit wave prefetch, `ScanOptions::cache_blocks = true`) on **6 unified `lake-broker` + `extent-node` hosts** (`en1..en6.cloud`, 6 PM-managed `TableId(1)` ranges — 1 per host, RF=3, Tencent COS `ap-shanghai`, `partition.concurrency = 512`, `concurrency = 64`), driven remotely from `c1.cloud` (~1.1 ms cross-subnet RTT).
+
+- Every workload recorded **`0.00%` errors**, **`0` retries**, and **`0` warm PM map refreshes** (`22,347` remote ops per run, `900` scan pages).
+- On graceful shutdown, every host flushed its resident Foyer block cache to local NVMe cleanly (`697 KB – 2.16 MB` per host in `1.9 – 4.6 ms`; `948 KB – 2.8 MB` on `/data`).
+
+| Workload (`6 Ranges`, `6 Unified Brokers`, `RF=3`, `64w`, 1 KiB Default) | `JournalS3` ops/s (MB/s) | `JournalS3` p50 / p99 / max ms | `S3` ops/s (MB/s) | `S3` p50 / p99 / max ms |
+| --- | ---: | ---: | ---: | ---: |
+| `put` remote `en1/en2/en3` (1-thread) | `319–381` (`0.31–0.37 MB/s`) | `2.53–3.09 / 3.94–4.35 / 9.61` | **`662–783`** (`0.65–0.76 MB/s`) | **`1.27–1.50 / 1.39–1.60 / 3.37`** |
+| `get` remote `en1/en2/en3` (1-thread) | `740–1,115` (`0.72–1.09 MB/s`) | `0.89–1.35 / 0.99–1.41 / 1.68` | `799–1,072` (`0.78–1.05 MB/s`) | `0.93–1.24 / 1.00–1.36 / 3.87` |
+| `multi_get` 18-key fan-out | `707.0` (`12.43 MB/s`) | `1.415 / 1.534 / 1.611` | **`782.7`** (`13.76 MB/s`) | **`1.265 / 1.426 / 2.681`** |
+| `cas` remote (1-thread) | `320.8` (`0.31 MB/s`) | `3.063 / 5.187 / 5.779` | **`611.9`** (`0.60 MB/s`) | **`1.523 / 3.753 / 5.103`** |
+| `scan` 1-range (64 keys) | `296.3` (`18.81 MB/s`) | `3.297 / 4.647 / 6.407` | **`311.2`** (`19.75 MB/s`) | **`3.149 / 4.355 / 6.059`** |
+| `scan` all 6 ranges | **`92.2`** (`34.66 MB/s`) | `10.623 / 14.759 / 22.847` | `88.6` (`33.30 MB/s`) | `10.399 / 24.783 / 25.247` |
+| `concurrent put` (`64w, 6r`) | **`14,966.6`** (`14.62 MB/s`) | `3.991 / 6.631 / 9.879` | **`37,248.5`** (`36.38 MB/s`) | **`1.651 / 2.525 / 3.355`** |
+| `concurrent 80/20 R/W` (`64w`) | **`33,855.5`** (`33.06 MB/s`) | `1.263 / 5.375 / 12.327` | **`52,256.8`** (`51.03 MB/s`) | **`1.151 / 1.845 / 2.773`** |
+| `hot-range put` (`64w`) | **`15,050.3`** (`14.70 MB/s`) | `4.091 / 6.571 / 6.703` | **`30,181.9`** (`29.47 MB/s`) | **`2.015 / 2.989 / 4.415`** |
+| `remote put` `256 B` / `1 KiB` / `16 KiB` | `314.4` / `305.6` / `286.3` (`4.47 MB/s`) | `3.13` / `3.19` / `3.33` | **`669.2` / `664.0` / `605.9`** (`9.47 MB/s`) | **`1.49` / `1.50` / `1.65`** |
+| `remote put` `64 KiB` / `128 KiB` | `239.4` (`14.96 MB/s`) / `202.6` (`25.32 MB/s`) | `3.90` / `4.49` | **`499.3` (`31.21 MB/s`) / `409.2` (`51.15 MB/s`)** | **`1.95` / `2.29`** |
+
+---
+
 ## 6. Reproduction
 
 ### Single-Host Loopback KV Benchmark
