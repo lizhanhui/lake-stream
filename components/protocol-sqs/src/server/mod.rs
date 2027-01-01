@@ -164,9 +164,9 @@ async fn run(
 ) {
     // Leave 16 MiB of the 256 MiB budget for maintenance; requests cannot starve replies.
     let endpoint = Arc::new(Endpoint {
-        context: context.clone(),
         inbound: Semaphore::new(crate::INBOUND),
-        outbound: Arc::new(Semaphore::new(crate::OUTBOUND)),
+        outbound: Arc::new(Semaphore::new(context.config.max_outbound_bytes)),
+        context: context.clone(),
     });
     let mut workers = JoinSet::new();
     let maintenance = context.clone();

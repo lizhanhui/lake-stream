@@ -15,7 +15,7 @@ use client::ClusterClient;
 use common::config::MAX_REPLICATION_FACTOR;
 use partition_server::{
     DEFAULT_RECEIPT_TTL_MS, GRANT, HostConfig, MIN_RECEIPT_TTL_MS, ManagedOpen, PartitionServer,
-    ServerMetricsSnapshot, WalStorageClass,
+    ServerMetricsSnapshot, SlateDbConfig, WalStorageClass,
 };
 use serde::Deserialize;
 use tokio::net::TcpListener;
@@ -62,6 +62,9 @@ pub struct PartitionConfig {
     pub capacity_ranges: u32,
     /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum `60000`).
     pub receipt_ttl_ms: u64,
+    /// Optional SlateDB L0 memtable, backpressure, and compactor tuning (`partition.slatedb.*`).
+    #[serde(default)]
+    pub slatedb: SlateDbConfig,
 }
 
 impl Default for PartitionConfig {
@@ -80,6 +83,7 @@ impl Default for PartitionConfig {
             failure_domain: String::new(),
             capacity_ranges: 0,
             receipt_ttl_ms: DEFAULT_RECEIPT_TTL_MS,
+            slatedb: SlateDbConfig::default(),
         }
     }
 }
@@ -136,6 +140,9 @@ impl PartitionConfig {
                 "partition.receipt_ttl_ms must be 0 or at least 60000 ms",
             ));
         }
+        self.slatedb
+            .validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err.to_string()))?;
         Ok(())
     }
 
@@ -152,6 +159,7 @@ impl PartitionConfig {
             failure_domain: self.failure_domain.clone(),
             capacity_ranges: self.capacity_ranges,
             receipt_ttl_ms: self.receipt_ttl_ms,
+            slatedb: self.slatedb.clone(),
         }
     }
 }

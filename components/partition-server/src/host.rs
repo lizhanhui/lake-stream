@@ -1,4 +1,6 @@
-use crate::{OpenMode, PartitionStore, RangeConfig, ShardMetricsSnapshot, WalStorageClass};
+use crate::{
+    OpenMode, PartitionStore, RangeConfig, ShardMetricsSnapshot, SlateDbConfig, WalStorageClass,
+};
 use partition_api::{
     control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
@@ -44,6 +46,8 @@ pub struct HostConfig {
     pub capacity_ranges: u32,
     /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
     pub receipt_ttl_ms: u64,
+    /// SlateDB memtable, L0 backpressure, and compactor tuning.
+    pub slatedb: SlateDbConfig,
 }
 
 /// Renewed by authoritative PM reads. A delayed response cannot revive an
@@ -145,6 +149,7 @@ impl HostConfig {
             keepalive_ms: self.keepalive_ms,
             storage_class: self.storage_class,
             receipt_ttl_ms: self.receipt_ttl_ms,
+            slatedb: self.slatedb.clone(),
         })
     }
 

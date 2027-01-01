@@ -208,4 +208,31 @@ Measured on the same **6-server (`en1..en6.cloud`, 13 ranges) × 4-client (`c1..
 - **PS CAS conflicts**: `2,720` conflicts across `1,165,296` PS writes (**`0.233%`**) over >3M SQS messages; server CPU stayed `24–63%` across `en1..en6.cloud`.
 - *Note on `S2` / `S2b`: under `S3`, `SendMessageBatch` (`~7.0 ms`) runs ~2.2× faster than `ReceiveMessage + DeleteMessageBatch` (`~15.5 ms`), so a 50/50 producer/consumer split generated ~60k msg/s ingress during the 15 s window (`896k` messages) and built a ~500k-message backlog that triggered synchronous SlateDB L0 flush stalls during drain (`l0_flush_interval_secs = 0`). Production `S3` SQS deployments should balance consumer concurrency (`~2:1` consumers:producers) and keep periodic dirty-only L0 flushing enabled (`partition.l0_flush_interval_secs = 30–60` for high-churn clusters, or the `300` s default).*
 
+---
+
+## 11. `opt-4` — `multi_get` Coalescing, `GET T` Removal, Contiguous EN Reads, SigV4 Key Cache & `SlateDbConfig` (2027-01-01, `opt/sqs`)
+
+Implemented Workstreams A and B from `docs/plan/opt-sqs.md`:
+1. **Exposed `SlateDbConfig` (`partition.slatedb.*`)** through `PartitionConfig` → `HostConfig` → `RangeConfig` → `open_db` (`l0_sst_size_bytes`, `max_wal_flushes_before_l0_flush`, `l0_max_ssts`, `l0_max_ssts_per_key`, `l0_flush_parallelism`, `max_unflushed_bytes`, `compactor_poll_interval_ms`, `max_concurrent_compactions`).
+2. **True chunked `kv.multi_get` + `[Q, H, F/""]` prefetch** (`Store::get_raw_many`, `Store::resolve_hot`, `Decision::prefetched_tenants`) and extracted timer draining into `delivery/timers.rs`.
+3. **Eliminated `GET T`** on `DeleteMessage` & `DeleteMessageBatch` using `H`/`Q`/`M`-fenced unconditional `Mutation::delete(t_key)`.
+4. **Contiguous batch ExtentNode reads** (`PayloadLog::read_batch` / `CachedPayloadLog::read_batch` grouping stride-1 offsets into one `read_extent_bounded` RPC with per-item fallback).
+5. **Cached daily AWS SigV4 HMAC-SHA256 signing keys** (`Auth::fast_signature` in `auth/mod.rs`).
+6. **Configurable `[sqs]` admission limits** (`max_active_requests`, `max_outbound_bytes`), JSON-aware `Message::charge()`, and `--producer-pct` in `examples/sqs_cluster_bench.rs`.
+
+### 6-Server (`en1..en6`) × 4-Client (`c1..c4`) Cloud Results (`l0_flush_interval_secs = 30`, tuned `[partition.slatedb]`, `max_active_requests = 512`, `max_outbound_bytes = 256 MiB`)
+
+| Run | Workload (`c1..c4` → `en1..en6`, 13 ranges) | `JournalS3` (RF=3) `opt-4` | `S3` (RF=3) `opt-4` | Key Improvement vs Pre-`opt-4` |
+| --- | --- | ---: | ---: | --- |
+| **S0** | 1 broker, `1q, 1w, 10e, 1 KiB` (drain, 2k msgs) | `707.0 msg/s` (send `5.83`, recv **`4.26`**, del **`3.54 ms`**) | **`1,201.7 msg/s`** (send **`2.75`**, recv **`2.97`**, del **`2.33 ms`**, `0` err) | `S3` **`+40.5%`**, recv **`-36%`**, del **`-34%`** |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline 50/50, 12s) | **`6,859.1 msg/s`** (`0` err, CPU **`31–38%`**) | **`10,751.4 msg/s`** (`218,183` msgs, send `4.7`, recv `5.7`, del `4.2 ms`, `0` err) | `S3` `+6.7%`, `JournalS3` CPU **`-16%`** |
+| **S2-bal** | `192q, 240w (4×60), 10e, 1 KiB` (pipeline 33/67, 15s) | **`37,580.9 msg/s`** (`569,020` msgs, **`0` err**, **`max = 96–117 ms`**) | `18,906.1 msg/s` (`381,400` msgs, `0` err, `2–4 s` COS flush tail*) | `JournalS3` **`+12%`** (`33.5k → 37.6k`), **0 drain tail** |
+| **S2b-bal** | `192q, 360w (4×90), 10e, 1 KiB` (pipeline 33/67, 15s) | — | `20,036.5 msg/s` (`630,530` msgs, **`0` err**, `0` unrec) | `2.55×` vs `opt-3` `S2b` (`7,851 msg/s`, `0` err vs `650` unrec) |
+| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s) | **`103,123.5 msg/s` (`100.7 MiB/s`)** (`1,242,210` msgs, **`0` err**, **`max = 97–107 ms`**) | `85,384.5 msg/s` (`1,145,020` msgs, **`0` err**, after 3.4M cumulative msgs) | `JournalS3` **`+39.8%`** (`73.8k → 103.1k`), **`28×` lower max latency** |
+| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline 33/67, 12s) | — | **`6,391.5 msg/s` (`399.5 MiB/s` / `~6.4 Gbps` TLS)** (`85,950` msgs, `0` unrec) | Clean 4-NIC throughput |
+
+- **PS CAS conflicts (`S3` cumulative across 3.4M messages)**: `3,922` conflicts across `1,382,500` PS writes (**`0.284%`**).
+- **Isolated P9 fault & recovery qualification (`bash tests/sqs/sdk/run-isolated.sh`)**: all **6/6** tests passed (`0` failures, `0` retries), with the 40-message timer sample further improved to **`816.22 ms` p99** (`749.99 ms` p50).
+- *Observation on `S3` periodic multi-second tail (`S2`/`S2b`): while `JournalS3` achieved `37.6k msg/s` full pipeline and `103.1k msg/s` durable send-only with flat `~100 ms` max latency, `S3` running 6 consecutive tests on one cluster (~3.4M cumulative messages with `l0_flush_interval_secs = 30`) still exhibited synchronous multi-second stalls (`2–23 s`) when `flush_dirty_memtables()` and SlateDB compaction uploaded accumulated SSTs to Tencent COS simultaneously.*
+
 

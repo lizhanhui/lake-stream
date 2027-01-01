@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use tokio::time::{Duration, Instant};
 use uuid::Uuid;
 
-use self::delivery::QueueCoordinator;
+use self::delivery::{QueueCoordinator, Tenant};
 use self::keys::Group;
 pub(crate) use self::payload::CachedPayloadLog;
 use self::payload::PayloadLog;
@@ -31,6 +31,25 @@ pub(crate) use self::settings::Spec;
 use self::stats::Stats;
 pub(crate) use self::store::Version;
 use crate::{Error, Result};
+
+/// Hot-path `[Q, H, F/""]` snapshot fetched in one `kv.multi_get` RPC on a cached queue name.
+pub(crate) struct Prefetched {
+    pub(crate) guard: Version<Guard>,
+    header: Option<Version<Header>>,
+    default_tenant: Option<Option<Version<Tenant>>>,
+    epoch: u64,
+}
+
+impl Prefetched {
+    pub(super) fn guard_only(guard: Version<Guard>) -> Self {
+        Self {
+            guard,
+            header: None,
+            default_tenant: None,
+            epoch: u64::MAX,
+        }
+    }
+}
 
 const VERIFIED_STREAM_TTL: Duration = Duration::from_secs(30);
 const MAX_VERIFIED_STREAMS: usize = 16_384;
@@ -270,6 +289,26 @@ impl Store {
     fn stream_name(&self, id: Uuid) -> String {
         format!("sqs/v1/{}/{id}/0", self.cluster_hash)
     }
+    pub(super) fn validate_control_guard(q: &Queue, v: Version<Guard>) -> Result<Version<Guard>> {
+        if v.value.id != q.id
+            || v.value.stream != q.stream
+            || v.value.marker != q.marker
+            || v.value.spec.fifo != q.fifo()
+            || !v.value.open
+        {
+            return Err(Error::ServiceUnavailable);
+        }
+        Ok(v)
+    }
+
+    pub(super) fn validate_active_guard(q: &Queue, v: Version<Guard>) -> Result<Version<Guard>> {
+        let v = Self::validate_control_guard(q, v)?;
+        if v.value.frozen.is_some() || v.value.purging {
+            return Err(Error::ServiceUnavailable);
+        }
+        Ok(v)
+    }
+
     async fn guard(&self, q: &Queue) -> Result<Version<Guard>> {
         let v = self.control(q).await?;
         if v.value.frozen.is_some() || v.value.purging {
@@ -282,15 +321,7 @@ impl Store {
             .get::<Guard>(q.group.key(b"Q"))
             .await?
             .ok_or(Error::ServiceUnavailable)?;
-        if v.value.id != q.id
-            || v.value.stream != q.stream
-            || v.value.marker != q.marker
-            || v.value.spec.fifo != q.fifo()
-            || !v.value.open
-        {
-            return Err(Error::ServiceUnavailable);
-        }
-        Ok(v)
+        Self::validate_control_guard(q, v)
     }
     pub(crate) async fn current(&self, q: &Queue) -> Result<Guard> {
         Ok(self.guard(q).await?.value)

@@ -64,6 +64,93 @@ pub const DEFAULT_RECEIPT_TTL_MS: u64 = 3_600_000;
 /// Minimum allowed production receipt retention TTL (60 seconds).
 pub const MIN_RECEIPT_TTL_MS: u64 = 60_000;
 
+/// Tunable SlateDB L0 memtable, backpressure, and embedded compactor parameters.
+///
+/// Defaults match the shipped production `PartitionStore` configuration. High-rate
+/// `StorageClass::S3` WAL workloads (where every group-commit wave is a WAL flush)
+/// can raise `max_wal_flushes_before_l0_flush`, `l0_max_ssts`, `l0_max_ssts_per_key`,
+/// and compactor concurrency to eliminate tiny-L0 write-stall cliffs.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlateDbConfig {
+    /// Active memtable size threshold before freezing into an L0 SST (default `64 MiB`).
+    pub l0_sst_size_bytes: usize,
+    /// Maximum WAL flushes before freezing the active memtable regardless of size (default `4096`).
+    pub max_wal_flushes_before_l0_flush: u64,
+    /// Maximum total L0 SSTs across the shard before L0 flushes pause (default `24`).
+    pub l0_max_ssts: usize,
+    /// Maximum overlapping L0 SSTs covering any single key before L0 backpressure (default `16`).
+    pub l0_max_ssts_per_key: usize,
+    /// Concurrent immutable-memtable L0 SST upload workers (default `4`).
+    pub l0_flush_parallelism: usize,
+    /// Maximum unflushed KV bytes in memory before pausing writers (default `1 GiB`).
+    pub max_unflushed_bytes: usize,
+    /// Embedded compactor poll interval in milliseconds (default `1000`).
+    pub compactor_poll_interval_ms: u64,
+    /// Maximum concurrent compaction tasks per hosted shard (default `4`).
+    pub max_concurrent_compactions: usize,
+}
+
+impl Default for SlateDbConfig {
+    fn default() -> Self {
+        Self {
+            l0_sst_size_bytes: 64 * 1024 * 1024,
+            max_wal_flushes_before_l0_flush: 4_096,
+            l0_max_ssts: 24,
+            l0_max_ssts_per_key: 16,
+            l0_flush_parallelism: 4,
+            max_unflushed_bytes: 1024 * 1024 * 1024,
+            compactor_poll_interval_ms: 1_000,
+            max_concurrent_compactions: 4,
+        }
+    }
+}
+
+impl SlateDbConfig {
+    pub fn validate(&self) -> Result<()> {
+        const MIB: usize = 1024 * 1024;
+        if !(MIB..=512 * MIB).contains(&self.l0_sst_size_bytes) {
+            return Err(invalid(
+                "partition.slatedb.l0_sst_size_bytes must be in 1 MiB..=512 MiB",
+            ));
+        }
+        if !(64..=1_000_000).contains(&self.max_wal_flushes_before_l0_flush) {
+            return Err(invalid(
+                "partition.slatedb.max_wal_flushes_before_l0_flush must be in 64..=1000000",
+            ));
+        }
+        if !(1..=512).contains(&self.l0_max_ssts) {
+            return Err(invalid("partition.slatedb.l0_max_ssts must be in 1..=512"));
+        }
+        if self.l0_max_ssts_per_key == 0 || self.l0_max_ssts_per_key > self.l0_max_ssts {
+            return Err(invalid(
+                "partition.slatedb.l0_max_ssts_per_key must be in 1..=l0_max_ssts",
+            ));
+        }
+        if !(1..=32).contains(&self.l0_flush_parallelism) {
+            return Err(invalid(
+                "partition.slatedb.l0_flush_parallelism must be in 1..=32",
+            ));
+        }
+        if !(16 * MIB..=8 * 1024 * MIB).contains(&self.max_unflushed_bytes) {
+            return Err(invalid(
+                "partition.slatedb.max_unflushed_bytes must be in 16 MiB..=8 GiB",
+            ));
+        }
+        if !(100..=60_000).contains(&self.compactor_poll_interval_ms) {
+            return Err(invalid(
+                "partition.slatedb.compactor_poll_interval_ms must be in 100..=60000",
+            ));
+        }
+        if !(1..=32).contains(&self.max_concurrent_compactions) {
+            return Err(invalid(
+                "partition.slatedb.max_concurrent_compactions must be in 1..=32",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Internal range opening parameters resolved from PM specs and `HostConfig`.
 /// Never deserialized from broker TOML.
 #[derive(Clone)]
@@ -78,6 +165,8 @@ pub struct RangeConfig {
     pub storage_class: WalStorageClass,
     /// Per-group idempotency receipt TTL in milliseconds (`0` = default 1 hour, minimum 60,000 ms).
     pub receipt_ttl_ms: u64,
+    /// SlateDB memtable, L0 backpressure, and compactor tuning.
+    pub slatedb: SlateDbConfig,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -386,9 +475,11 @@ impl PartitionStore {
             }
         };
 
+        config.slatedb.validate()?;
+        let sdb = &config.slatedb;
         let compactor_opts = CompactorOptions {
-            poll_interval: Duration::from_secs(1),
-            max_concurrent_compactions: 4,
+            poll_interval: Duration::from_millis(sdb.compactor_poll_interval_ms),
+            max_concurrent_compactions: sdb.max_concurrent_compactions,
             ..CompactorOptions::default()
         };
         let mut builder = if let Some(expected_compactor) = expected_compactor_epoch {
@@ -397,9 +488,12 @@ impl PartitionStore {
                 compactor_options: None,
                 flush_interval: None,
                 compression_codec: Some(CompressionCodec::Lz4),
-                l0_max_ssts: 24,
-                l0_max_ssts_per_key: 16,
-                l0_flush_parallelism: 4,
+                l0_sst_size_bytes: sdb.l0_sst_size_bytes,
+                max_wal_flushes_before_l0_flush: sdb.max_wal_flushes_before_l0_flush,
+                l0_max_ssts: sdb.l0_max_ssts,
+                l0_max_ssts_per_key: sdb.l0_max_ssts_per_key,
+                l0_flush_parallelism: sdb.l0_flush_parallelism,
+                max_unflushed_bytes: sdb.max_unflushed_bytes,
                 ..Settings::default()
             };
             let compactor = CompactorBuilder::new(db_path.clone(), store.clone())
@@ -413,9 +507,12 @@ impl PartitionStore {
                 garbage_collector_options: None,
                 flush_interval: None,
                 compression_codec: Some(CompressionCodec::Lz4),
-                l0_max_ssts: 24,
-                l0_max_ssts_per_key: 16,
-                l0_flush_parallelism: 4,
+                l0_sst_size_bytes: sdb.l0_sst_size_bytes,
+                max_wal_flushes_before_l0_flush: sdb.max_wal_flushes_before_l0_flush,
+                l0_max_ssts: sdb.l0_max_ssts,
+                l0_max_ssts_per_key: sdb.l0_max_ssts_per_key,
+                l0_flush_parallelism: sdb.l0_flush_parallelism,
+                max_unflushed_bytes: sdb.max_unflushed_bytes,
                 compactor_options: Some(compactor_opts),
                 ..Settings::default()
             };
@@ -617,6 +714,7 @@ mod tests {
             keepalive_ms: 500,
             storage_class: WalStorageClass::JournalS3,
             receipt_ttl_ms: 0,
+            slatedb: SlateDbConfig::default(),
         };
         let (store, prefix) = parse_and_resolve_store(&config).unwrap();
         let root = prefix.join("partition");

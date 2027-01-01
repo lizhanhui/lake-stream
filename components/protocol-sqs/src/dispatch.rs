@@ -9,7 +9,7 @@ use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::auth::Identity;
 use crate::queue::settings::{self, valid_name, valid_queue_name};
-use crate::queue::{Guard, Policies, Queue, Spec, Version};
+use crate::queue::{Policies, Prefetched, Queue, Spec};
 use crate::{Error, Result, SqsContext, attributes, codec, now_ms, server};
 
 tokio::task_local! {
@@ -316,7 +316,7 @@ impl SqsContext {
             self.store.create(account, name, spec).await?;
             return Ok(json!({"QueueUrl":url(name)}));
         }
-        let (q, guard) = self.store.resolve_with_guard(account, name).await?;
+        let (q, prefetched) = self.store.resolve_hot(account, name).await?;
         match action {
             "ListDeadLetterSourceQueues" => {
                 let max = number(input, "MaxResults", 1, 1000)?.map(|n| n as usize);
@@ -341,37 +341,39 @@ impl SqsContext {
             "SetQueueAttributes" | "TagQueue" | "UntagQueue" => {
                 self.store.update(&q, action, input).await?
             }
-            "ListQueueTags" => return Ok(json!({"Tags":guard.value.spec.tags})),
+            "ListQueueTags" => return Ok(json!({"Tags":prefetched.guard.value.spec.tags})),
             "PurgeQueue" => self.store.purge(&q).await?,
             "ReceiveMessage" => {
                 drop(permit);
-                return self.receive(&q, guard, input, id).await;
+                return self.receive(&q, prefetched, input, id, xml).await;
             }
             _ if action.ends_with("Batch") => {
                 return self
-                    .batch(&q, guard, &action[..action.len() - 5], input, id)
+                    .batch(&q, prefetched, &action[..action.len() - 5], input, id)
                     .await;
             }
-            _ => return self.message(&q, Some(guard), action, input, id).await,
+            _ => return self.message(&q, Some(prefetched), action, input, id).await,
         }
         Ok(Value::Null)
     }
     async fn receive(
         &self,
         q: &Queue,
-        initial: Version<Guard>,
+        initial: Prefetched,
         input: &Value,
         id: &Identity,
+        xml: bool,
     ) -> Result<Value> {
         attributes::validate_selectors(input, q.fifo())?;
         let max = number(input, "MaxNumberOfMessages", 1, 10)?.unwrap_or(1) as usize;
-        let wait = number(input, "WaitTimeSeconds", 0, 20)?.unwrap_or(initial.value.spec.wait);
+        let wait =
+            number(input, "WaitTimeSeconds", 0, 20)?.unwrap_or(initial.guard.value.spec.wait);
         let visibility = number(input, "VisibilityTimeout", 0, 43200)?;
         let deadline = Instant::now() + Duration::from_secs(wait);
         let mut poll = self.store.subscribe(q);
         let mut health = self.health.subscribe();
         let mut initial_check = true;
-        let mut seed_guard = Some(initial);
+        let mut seed = Some(initial);
         loop {
             // Independent first and final checks: never report a healthy timeout
             // on another caller's cancelled or failed read.
@@ -393,13 +395,14 @@ impl SqsContext {
                 let _permit = self.active(id)?;
                 match self
                     .store
-                    .poll_claim_with_guard(
+                    .poll_claim_with_prefetch(
                         q,
-                        seed_guard.take(),
+                        seed.take(),
                         input,
                         max,
                         visibility,
                         now >= deadline,
+                        xml,
                     )
                     .await
                 {
@@ -437,7 +440,7 @@ impl SqsContext {
     async fn message(
         &self,
         q: &Queue,
-        initial_guard: Option<Version<Guard>>,
+        prefetched: Option<Prefetched>,
         action: &str,
         input: &Value,
         id: &Identity,
@@ -446,19 +449,19 @@ impl SqsContext {
             "SendMessage" => {
                 return self
                     .store
-                    .send_with_guard(q, initial_guard, input, &id.principal)
+                    .send_with_prefetch(q, prefetched, input, &id.principal)
                     .await;
             }
             "DeleteMessage" => {
                 self.store
-                    .ack_with_guard(q, initial_guard, string(input, "ReceiptHandle")?, None)
+                    .ack_with_prefetch(q, prefetched, string(input, "ReceiptHandle")?, None)
                     .await?
             }
             "ChangeMessageVisibility" => {
                 let t =
                     number(input, "VisibilityTimeout", 0, 43200)?.ok_or(Error::MissingParameter)?;
                 self.store
-                    .ack_with_guard(q, initial_guard, string(input, "ReceiptHandle")?, Some(t))
+                    .ack_with_prefetch(q, prefetched, string(input, "ReceiptHandle")?, Some(t))
                     .await?
             }
             _ => return Err(Error::InvalidAction),
@@ -468,7 +471,7 @@ impl SqsContext {
     async fn batch(
         &self,
         q: &Queue,
-        guard: Version<Guard>,
+        prefetched: Prefetched,
         action: &str,
         input: &Value,
         id: &Identity,
@@ -508,7 +511,7 @@ impl SqsContext {
         let outcomes: Vec<Result<Value>> = match action {
             "SendMessage" => {
                 self.store
-                    .send_batch(q, guard, entries, &send_sizes, &id.principal)
+                    .send_batch(q, prefetched, entries, &send_sizes, &id.principal)
                     .await
             }
             "DeleteMessage" => {
@@ -516,11 +519,11 @@ impl SqsContext {
                     .iter()
                     .map(|entry| string(entry, "ReceiptHandle"))
                     .collect();
-                self.store.delete_batch(q, guard, &handles).await
+                self.store.delete_batch(q, prefetched, &handles).await
             }
             _ => {
                 let mut out = Vec::with_capacity(entries.len());
-                let mut seed = Some(guard);
+                let mut seed = Some(prefetched);
                 for entry in entries {
                     out.push(self.message(q, seed.take(), action, entry, id).await);
                 }
