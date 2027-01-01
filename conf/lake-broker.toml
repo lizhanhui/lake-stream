@@ -77,7 +77,7 @@ partition.timeout_ms = 5000
 # partition.capacity_ranges = 0             # 0 = default 64 hosted ranges
 # partition.receipt_ttl_ms = 3600000        # 0 = default 1 hour (min 60000 ms)
 #
-# Optional SlateDB L0 & compactor tuning (defaults shown; raise for high-churn S3 WAL):
+# Optional SlateDB L0, compactor, and host-level Foyer cache tuning (defaults shown):
 # partition.slatedb.l0_sst_size_bytes = 67108864           # 64 MiB (1 MiB..=512 MiB)
 # partition.slatedb.max_wal_flushes_before_l0_flush = 4096 # 64..=1000000
 # partition.slatedb.l0_max_ssts = 24                       # 1..=512
@@ -86,6 +86,10 @@ partition.timeout_ms = 5000
 # partition.slatedb.max_unflushed_bytes = 1073741824       # 1 GiB (16 MiB..=8 GiB)
 # partition.slatedb.compactor_poll_interval_ms = 1000      # 100..=60000
 # partition.slatedb.max_concurrent_compactions = 4         # 1..=32
+# partition.slatedb.block_cache_bytes = 536870912          # 512 MiB host RAM data-block cache (16 MiB..=64 GiB)
+# partition.slatedb.meta_cache_bytes = 134217728           # 128 MiB host RAM Index/Filters cache (8 MiB..=16 GiB)
+# partition.slatedb.cache_dir = "/var/lib/lake-broker/foyer" # Optional local SSD dir for Foyer hybrid disk tier
+# partition.slatedb.disk_cache_bytes = 4294967296          # 4 GiB local SSD tier capacity when cache_dir is set (64 MiB..=4 TiB)
 
 # ==============================================================================
 # 3. Kafka (Optional; set kafka_port = 0 to disable)

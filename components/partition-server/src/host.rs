@@ -1,12 +1,14 @@
 use crate::{
     OpenMode, PartitionStore, RangeConfig, ShardMetricsSnapshot, SlateDbConfig, WalStorageClass,
+    cache::{build_host_cache, build_memory_cache},
+    storage_error,
 };
 use partition_api::{
     control::{Directory, PartitionMap, Recovery, Server},
     rpc::*,
     *,
 };
-use slatedb_wal::ClusterClient;
+use slatedb_wal::{ClusterClient, slatedb::db_cache::DbCache};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -48,6 +50,8 @@ pub struct HostConfig {
     pub receipt_ttl_ms: u64,
     /// SlateDB memtable, L0 backpressure, and compactor tuning.
     pub slatedb: SlateDbConfig,
+    /// Optional host-level shared SlateDB Foyer cache passed to every loaded range.
+    pub db_cache: Option<Arc<dyn DbCache>>,
 }
 
 /// Renewed by authoritative PM reads. A delayed response cannot revive an
@@ -58,6 +62,8 @@ impl Retiring {
     pub async fn drain(self) -> Result<(Assignment, u64)> {
         // Best-effort dirty memtable flush to L0 before closing so the target replays minimal WAL.
         let _ = self.0.store.flush_memtable_if_dirty().await;
+        // Best-effort spill of this range's resident cache entries from RAM to Foyer's SSD tier.
+        let _ = self.0.store.flush_cache_to_disk().await;
         self.0.store.close().await?;
         Ok((self.0.assignment.clone(), self.0.store.revision().await))
     }
@@ -100,6 +106,7 @@ pub struct PartitionServer {
     stores: RwLock<BTreeMap<u64, Arc<Hosted>>>,
     slots: Semaphore,
     metrics: ServerMetrics,
+    db_cache: Arc<dyn DbCache>,
 }
 
 pub struct Loaded {
@@ -109,6 +116,12 @@ pub struct Loaded {
 }
 
 impl HostConfig {
+    /// Attach the shared host-level Foyer cache owned by `PartitionServer`.
+    pub fn with_db_cache(mut self, db_cache: Arc<dyn DbCache>) -> Self {
+        self.db_cache = Some(db_cache);
+        self
+    }
+
     fn resolve_range_config(&self, map: &PartitionMap, a: &Assignment) -> Result<RangeConfig> {
         let spec = map
             .tables
@@ -150,6 +163,7 @@ impl HostConfig {
             storage_class: self.storage_class,
             receipt_ttl_ms: self.receipt_ttl_ms,
             slatedb: self.slatedb.clone(),
+            db_cache: self.db_cache.clone(),
         })
     }
 
@@ -202,11 +216,33 @@ impl PartitionServer {
         if !(1..=4096).contains(&concurrency) {
             return Err(invalid("invalid PS concurrency"));
         }
+        let defaults = SlateDbConfig::default();
         Ok(Self {
             stores: RwLock::default(),
             slots: Semaphore::new(concurrency),
             metrics: ServerMetrics::default(),
+            db_cache: build_memory_cache(defaults.block_cache_bytes, defaults.meta_cache_bytes),
         })
+    }
+
+    /// Construct a `PartitionServer` owning a shared host-level Foyer `SplitCache`
+    /// (in-memory `FoyerCache` for Index/Filters + optional RAM/SSD `FoyerHybridCache` for Data).
+    pub async fn new_with_slatedb(concurrency: usize, slatedb: &SlateDbConfig) -> Result<Self> {
+        if !(1..=4096).contains(&concurrency) {
+            return Err(invalid("invalid PS concurrency"));
+        }
+        let db_cache = build_host_cache(slatedb).await?;
+        Ok(Self {
+            stores: RwLock::default(),
+            slots: Semaphore::new(concurrency),
+            metrics: ServerMetrics::default(),
+            db_cache,
+        })
+    }
+
+    /// Shared host-level SlateDB Foyer cache owned by this `PartitionServer`.
+    pub fn db_cache(&self) -> Arc<dyn DbCache> {
+        self.db_cache.clone()
     }
     pub fn metrics_snapshot(&self) -> ServerMetricsSnapshot {
         let stores = self.stores.read().unwrap();
@@ -368,7 +404,8 @@ impl PartitionServer {
         for host in entries.into_values() {
             result = result.and(host.store.close().await);
         }
-        result
+        let cache_close = self.db_cache.close().await.map_err(storage_error);
+        result.and(cache_close)
     }
     pub fn listen(self: &Arc<Self>, listener: TcpListener, auth: Auth) -> JoinHandle<()> {
         let (_tx, rx) = watch::channel(false);

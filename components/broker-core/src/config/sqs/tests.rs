@@ -73,6 +73,11 @@ fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
         format!("{BASE}slatedb.max_unflushed_bytes = 1048576\n"),
         format!("{BASE}slatedb.compactor_poll_interval_ms = 10\n"),
         format!("{BASE}slatedb.max_concurrent_compactions = 0\n"),
+        format!("{BASE}slatedb.block_cache_bytes = 1048576\n"),
+        format!("{BASE}slatedb.meta_cache_bytes = 1048576\n"),
+        format!("{BASE}slatedb.cache_dir = \"\"\n"),
+        format!("{BASE}slatedb.cache_dir = \"   \"\n"),
+        format!("{BASE}slatedb.cache_dir = \"/tmp/foyer\"\nslatedb.disk_cache_bytes = 1048576\n"),
     ] {
         let cfg: BrokerConfig = toml::from_str(&bad).unwrap();
         assert!(cfg.validate().is_err(), "accepted invalid config:\n{bad}");
@@ -84,7 +89,11 @@ fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
          slatedb.l0_max_ssts_per_key = 32\n\
          slatedb.l0_flush_parallelism = 8\n\
          slatedb.compactor_poll_interval_ms = 250\n\
-         slatedb.max_concurrent_compactions = 8\n"
+         slatedb.max_concurrent_compactions = 8\n\
+         slatedb.block_cache_bytes = 1073741824\n\
+         slatedb.meta_cache_bytes = 268435456\n\
+         slatedb.cache_dir = \"/var/lib/lake-broker/foyer\"\n\
+         slatedb.disk_cache_bytes = 8589934592\n"
     ))
     .unwrap();
     tuned.validate().unwrap();
@@ -95,6 +104,19 @@ fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
     assert_eq!(tuned.partition.slatedb.l0_max_ssts, 48);
     assert_eq!(tuned.partition.slatedb.l0_max_ssts_per_key, 32);
     assert_eq!(tuned.partition.slatedb.compactor_poll_interval_ms, 250);
+    assert_eq!(
+        tuned.partition.slatedb.block_cache_bytes,
+        1024 * 1024 * 1024
+    );
+    assert_eq!(tuned.partition.slatedb.meta_cache_bytes, 256 * 1024 * 1024);
+    assert_eq!(
+        tuned.partition.slatedb.cache_dir.as_deref(),
+        Some("/var/lib/lake-broker/foyer")
+    );
+    assert_eq!(
+        tuned.partition.slatedb.disk_cache_bytes,
+        8 * 1024 * 1024 * 1024
+    );
 }
 
 #[test]

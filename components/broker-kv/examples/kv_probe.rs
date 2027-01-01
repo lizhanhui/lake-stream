@@ -64,6 +64,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage_class: partition_server::WalStorageClass::JournalS3,
         receipt_ttl_ms: 0,
         slatedb: partition_server::SlateDbConfig::default(),
+        db_cache: None,
     };
     let client = Arc::new(ClusterClient::new(vec![addr.clone()]));
     let sm = StreamClient::connect(addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await?;

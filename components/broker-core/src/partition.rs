@@ -160,6 +160,7 @@ impl PartitionConfig {
             capacity_ranges: self.capacity_ranges,
             receipt_ttl_ms: self.receipt_ttl_ms,
             slatedb: self.slatedb.clone(),
+            db_cache: None,
         }
     }
 }
@@ -269,7 +270,8 @@ impl PartitionRuntime {
             .map_err(|_| invalid("invalid partition configuration"))?;
         let auth =
             Auth::new(std::env::var(&cfg.rpc_key_env).map_err(|_| invalid("missing PS RPC key"))?)?;
-        let server = Arc::new(PartitionServer::new(cfg.concurrency)?);
+        let server =
+            Arc::new(PartitionServer::new_with_slatedb(cfg.concurrency, &cfg.slatedb).await?);
         let listener = match prebound_listener {
             Some(l) => l,
             None => TcpListener::bind(cfg.bind_addr(&broker.bind_ip))
@@ -326,7 +328,9 @@ impl PartitionRuntime {
             prepared.auth.clone(),
             cfg.timeout_ms,
         )?;
-        let host = cfg.host_config(identity.clone(), prepared.listen);
+        let host = cfg
+            .host_config(identity.clone(), prepared.listen)
+            .with_db_cache(prepared.server.db_cache());
         let draining = Arc::new(AtomicBool::new(false));
         let (stop, stop_rx) = watch::channel(false);
         let (rpc_stop, rpc_stop_rx) = watch::channel(false);
