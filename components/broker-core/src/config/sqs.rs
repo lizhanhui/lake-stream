@@ -78,11 +78,13 @@ fn invalid(message: &'static str) -> io::Error {
 impl BrokerConfig {
     pub(super) fn validate_sqs_only(&self) -> io::Result<()> {
         let Some(sqs) = &self.sqs else { return Ok(()) };
-        if self.partition.storage_class != WalStorageClass::JournalS3
-            || self.partition.replication_factor < 3
+        if !matches!(
+            self.partition.storage_class,
+            WalStorageClass::JournalS3 | WalStorageClass::S3
+        ) || self.partition.replication_factor < 3
         {
             return Err(invalid(
-                "SQS requires JournalS3 with at least three replicas",
+                "SQS requires JournalS3 or S3 with at least three replicas",
             ));
         }
         if sqs.table <= 1 || sqs.table == self.mqtt_retained_table_id {

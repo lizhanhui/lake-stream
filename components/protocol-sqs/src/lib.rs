@@ -17,6 +17,7 @@ use broker_core::config::sqs::{SqsConfig, default_max_in_flight, default_max_liv
 use broker_core::metrics::ProtocolHealth;
 use broker_kv::{PartitionClient, PartitionKey, TableId};
 use client::ClusterClient;
+use common::types::StorageClass;
 use http::Uri;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::sleep;
@@ -127,6 +128,7 @@ impl SqsContext {
             config,
             broker.kv.clone(),
             broker.log_manager.cluster_client().clone(),
+            broker.config.partition.storage_class.as_storage_class(),
             provider,
         )
     }
@@ -136,6 +138,7 @@ impl SqsContext {
         config: SqsConfig,
         kv: PartitionClient,
         client: Arc<ClusterClient>,
+        storage_class: StorageClass,
         provider: Arc<dyn PolicyProvider>,
     ) -> Result<Arc<Self>> {
         validate(&config, &cluster_id)?;
@@ -154,7 +157,7 @@ impl SqsContext {
         };
         let mut store = Store::new(
             kv,
-            Arc::new(queue::CachedPayloadLog::new(client)),
+            Arc::new(queue::CachedPayloadLog::new(client, storage_class)),
             TableId(config.table),
             &cluster_id,
             &config.region,
