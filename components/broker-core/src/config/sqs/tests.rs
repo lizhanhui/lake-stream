@@ -82,9 +82,14 @@ fn optional_sqs_uses_shared_storage_and_dedicated_table() {
     cfg.validate().unwrap();
     assert_eq!(cfg.sqs.unwrap().table, 20);
 
+    // StorageClass::S3 with RF >= 3 is also supported for durable SQS deployments.
+    let s3_cfg = config(&format!("{BASE}storage_class = \"s3\"\n"));
+    s3_cfg.validate().unwrap();
+    assert_eq!(s3_cfg.partition.storage_class, WalStorageClass::S3);
+
     for bad in [
         format!("{BASE}replication_factor = 2\n"),
-        format!("{BASE}storage_class = \"s3\"\n"),
+        format!("{BASE}storage_class = \"s3\"\nreplication_factor = 2\n"),
         format!("{BASE}storage_class = \"memory\"\n"),
         format!("mqtt_retained_table_id = 20\n{BASE}"),
         format!("mqtt_ws_enabled = true\nmqtt_ws_port = 9324\n{BASE}"),

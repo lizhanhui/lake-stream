@@ -384,11 +384,13 @@ impl Supervisor {
     // Only the cluster's dedicated MQTT table may use a weaker development WAL.
     fn check_durability(&self, p: &Pending) -> Result<()> {
         if p.assignment.range.table.0 != self.mqtt_table
-            && (self.config.storage_class != WalStorageClass::JournalS3
-                || self.config.replication_factor < 3)
+            && (!matches!(
+                self.config.storage_class,
+                WalStorageClass::JournalS3 | WalStorageClass::S3
+            ) || self.config.replication_factor < 3)
         {
             return Err(invalid(
-                "non-MQTT broker ranges require JournalS3 with at least three replicas",
+                "non-MQTT broker ranges require JournalS3 or S3 with at least three replicas",
             ));
         }
         Ok(())

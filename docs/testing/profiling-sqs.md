@@ -188,4 +188,23 @@ Added `en6.cloud` to the server cluster (**6× `8C32G` unified `lake-broker` + `
 - **Cluster PS CAS conflicts**: `2,807` conflicts across `645,003` PS writes (**`0.435%`**) over ~1.82M SQS messages.
 - *`S4` (`64 KiB`): all 4 client hosts shared the same SQS credentials on each broker, exceeding the per-account `56 MiB` speculative outbound budget at `72` total concurrent `10 × 64 KiB` workers (and ran immediately after `S3`'s 1M un-drained messages on the same cluster).*
 
+---
+
+## 10. `StorageClass::S3` (RF=3) SQS Evaluation (2027-01-01, `opt/sqs`)
+
+Enabled `StorageClass::S3` (RF=3 synchronous cross-AZ quorum replication + durable S3 flush, without local disk WAL fsync on the hot path; `Memory` remains forbidden and `RF >= 3` remains mandatory) for SQS in `broker-core` (`config/sqs.rs`, `partition.rs`) and `protocol-sqs` (`CachedPayloadLog` now provisions private queue payload streams using `broker.config.partition.storage_class`).
+
+Measured on the same **6-server (`en1..en6.cloud`, 13 ranges) × 4-client (`c1..c4.cloud`, 4 distinct SQS accounts)** cloud topology with Tencent COS, full TLS + SigV4, and Rust `aws-sdk-sqs`:
+
+| Run | Workload (`c1..c4` → `en1..en6`, 13 ranges) | `JournalS3` (RF=3) | `S3` (RF=3) | Speedup (`S3` vs `JournalS3`) |
+| --- | --- | ---: | ---: | ---: |
+| **S0** | 1 broker, `1q, 1w, 10e, 1 KiB` (drain, 2k msgs) | `703.1 msg/s` (send `5.25`, recv `4.86`, del `3.82 ms`) | **`855.0 msg/s`** (send **`3.50`**, recv **`4.61`**, del **`3.54 ms`**, `0` err) | **`+21.6%`** (send **`-33%`**) |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline, 12s) | `6,692.6 msg/s` (send `10.7`, del `7.5 ms`) | **`10,078.2 msg/s`** (`192,504` msgs, send **`5.4`**, recv **`6.5`**, del **`5.1 ms`**, `0` err) | **`+50.6%`** (send **`-50%`**) |
+| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s) | `73,759.2 msg/s` (`240w`, `72.0 MiB/s`) | **`113,974.5 msg/s` (`111.3 MiB/s`)** (`1,382,670` msgs, send **`7.9–9.1 ms`**, **`0` err**) | **`+54.5%`** |
+| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline, 12s) | `280 MiB/s` (5-node `R7`, 1 NIC) | **`6,819.8 msg/s` (`426.2 MiB/s` / `~6.82 Gbps` TLS)** (`106,450` msgs = `6.5 GiB`, `0` unrec) | **`+52%`**, saturates 4× client NICs |
+| **S2** | `192q, 192w (4×48), 10e, 1 KiB` (50/50 pipeline, 15s) | `33,539.2 msg/s` | `14,233.3 msg/s` (`896,540` msgs, `0` err; see note*) | *producer-heavy backlog* |
+
+- **PS CAS conflicts**: `2,720` conflicts across `1,165,296` PS writes (**`0.233%`**) over >3M SQS messages; server CPU stayed `24–63%` across `en1..en6.cloud`.
+- *Note on `S2`: under `S3`, `SendMessageBatch` (`~7.0 ms`) runs ~2.2× faster than `ReceiveMessage + DeleteMessageBatch` (`~15.5 ms`), so a 50/50 producer/consumer split generated ~60k msg/s ingress during the 15 s window (`896k` messages) and built a ~500k-message backlog that triggered synchronous SlateDB L0 flush stalls during drain (`l0_flush_interval_secs = 0`). Production `S3` SQS deployments should balance consumer concurrency (`~2:1` consumers:producers) and keep periodic L0 flushing enabled (`partition.l0_flush_interval_secs > 0`).*
+
 

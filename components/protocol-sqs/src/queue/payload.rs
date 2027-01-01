@@ -260,12 +260,16 @@ async fn verify_marker(client: &ClusterClient, stream: StreamId, expected: Bytes
     }
 }
 
-async fn create_or_resolve(client: &ClusterClient, name: &str) -> Result<u64> {
+async fn create_or_resolve(
+    client: &ClusterClient,
+    name: &str,
+    storage_class: StorageClass,
+) -> Result<u64> {
     let created = client
         .create_stream(
             name,
             3,
-            StorageClass::JournalS3,
+            storage_class,
             TimestampType::LogAppendTime,
             ExtentPolicy::default(),
         )
@@ -316,7 +320,7 @@ impl PayloadLog for ClusterClient {
         }
         let Some(bound) = bound else {
             // Stop for the directory CAS before initializing any stream.
-            return create_or_resolve(self, name).await;
+            return create_or_resolve(self, name, StorageClass::JournalS3).await;
         };
         let stream = stream_id(bound)?;
         if !binding_exists(self, name, stream).await? {
@@ -484,13 +488,15 @@ const MAX_CACHED_EXTENTS_PER_STREAM: usize = 8;
 /// or EN failure evicts the cached entry and falls back to fresh SM seeking.
 pub(crate) struct CachedPayloadLog {
     inner: Arc<ClusterClient>,
+    storage_class: StorageClass,
     extents: Mutex<HashMap<StreamId, Vec<ExtentInfo>>>,
 }
 
 impl CachedPayloadLog {
-    pub(crate) fn new(inner: Arc<ClusterClient>) -> Self {
+    pub(crate) fn new(inner: Arc<ClusterClient>, storage_class: StorageClass) -> Self {
         Self {
             inner,
+            storage_class,
             extents: Mutex::default(),
         }
     }
@@ -544,7 +550,15 @@ impl PayloadLog for CachedPayloadLog {
         operation: Uuid,
         bound: Option<u64>,
     ) -> Result<u64> {
-        self.inner.provision(name, queue, operation, bound).await
+        if private_queue(name)? != queue {
+            return Err(Error::ServiceUnavailable);
+        }
+        let Some(bound) = bound else {
+            return create_or_resolve(&self.inner, name, self.storage_class).await;
+        };
+        self.inner
+            .provision(name, queue, operation, Some(bound))
+            .await
     }
 
     async fn append(
