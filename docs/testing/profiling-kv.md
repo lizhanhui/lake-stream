@@ -235,6 +235,30 @@ After Pass 2, `Bytes::copy_from_slice` disappeared from the top `perf` call stac
 
 ---
 
+## 5B. 6-Node Unified `lake-broker` Embedded PS Cloud Run (`en1..en6.cloud`, `c1.cloud`, 2027-01-01, `3caf362e`)
+
+Measured after the mandatory embedded-PS cutover and universal `PartitionStore::DeadGapIndex` optimization (`3caf362e`) on **6 unified `lake-broker` + `extent-node` hosts** (`en1..en6.cloud`, `8C32G` / 4 Gbps NIC each, 3-voter Raft SM & 3-voter Raft PM on `en1..en3`, **12 PM-managed ranges** on `TableId(1)` — 2 per broker, RF=3, Tencent COS `ap-shanghai`, `partition.concurrency = 512`), driven remotely from dedicated client host `c1.cloud` (`2C2G`, `172.17.16.139`, ~1.1 ms cross-subnet RTT to `172.17.0.x`).
+
+- Every workload recorded **`0.00%` errors**, **`0` retries**, and **`0` warm PM map refreshes** (`42,129` remote ops per run, `10,400` scan pages).
+
+| Workload (`12 Ranges`, `6 Unified Brokers`, `RF=3`, 1 KiB Default) | `JournalS3` ops/s (MB/s) | `JournalS3` p50 / p99 ms | `S3` ops/s (MB/s) | `S3` p50 / p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| `put` remote `en1/en2/en3` (1-thread) | `325–337` (`0.33 MB/s`) | `2.83–2.90 / 5.50–6.48` | **`614–616`** (`0.60 MB/s`) | **`1.62 / 1.73–1.77`** |
+| `get` remote `en1/en2/en3` (1-thread) | **`881–883`** (`0.86 MB/s`) | **`1.12 / 1.24–1.26`** | `733–740` (`0.72 MB/s`) | `1.35 / 1.42–1.92` |
+| `multi_get` 18-key fan-out | **`798.7`** (`14.04 MB/s`) | **`1.245 / 1.357`** | `676.8` (`11.90 MB/s`) | `1.470 / 1.559` |
+| `cas` remote (1-thread) | `330.1` (`0.32 MB/s`) | `2.903 / 4.879` | **`610.1`** (`0.60 MB/s`) | **`1.636 / 1.732`** |
+| `scan` 1-range (64 keys) | **`264.9`** (`16.81 MB/s`) | **`3.723 / 4.671`** | `232.4` (`14.75 MB/s`) | `4.231 / 5.683` |
+| `scan` multi-range (6 ranges) | **`28.9`** (`21.74 MB/s`) | **`34.367 / 36.735`** | `25.2` (`18.93 MB/s`) | `39.519 / 41.695` |
+| `concurrent put` (32w, 12r) | `6,781.7` (`6.62 MB/s`) | `4.179 / 23.215` | **`16,088.4`** (`15.71 MB/s`) | **`1.725 / 2.785`** |
+| `concurrent 80/20 R/W` (32w) | `17,193.4` (`16.79 MB/s`) | **`1.179 / 6.143`** | **`22,914.3`** (`22.38 MB/s`) | **`1.325 / 2.061`** |
+| `hot-range put` (32w) | `8,483.2` (`8.28 MB/s`) | `3.579 / 6.443` | **`16,604.9`** (`16.22 MB/s`) | **`1.649 / 2.223`** |
+| `remote put` `256 B` / `1 KiB` / `16 KiB` | `341.4` / `345.2` / `318.8` (`4.98 MB/s`) | `2.83` / `2.82` / `3.00` | **`621.7` / `611.1` / `571.4`** (`8.93 MB/s`) | **`1.61` / `1.63` / `1.75`** |
+| `remote put` `64 KiB` / `128 KiB` | `250.9` (`15.68 MB/s`) / `207.4` (`25.92 MB/s`) | `3.67` / `4.28` | **`490.1` (`30.63 MB/s`) / `420.7` (`52.58 MB/s`)** | **`2.04` / `2.33`** |
+
+*(1-thread latencies include ~1.1 ms cross-subnet RTT between `c1.cloud` on `172.17.16.x` and `en1..en6.cloud` on `172.17.0.x`, compared with ~0.14–0.25 ms intra-subnet RTT from `en6.cloud` in §5.)*
+
+---
+
 ## 6. Reproduction
 
 ### Single-Host Loopback KV Benchmark

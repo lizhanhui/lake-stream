@@ -1,6 +1,6 @@
 # Distributed SQS — Performance and recovery report
 
-**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`ea4ab992`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–8 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud` + `mgr.cloud` MySQL + COS), and high-load Rust `aws-sdk-sqs` ceiling sweeps.
+**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`3caf362e`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–9 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud`), and 6-server × 4-client cloud (`en1..en6.cloud` + `c1..c4.cloud` + `mgr.cloud` MySQL + COS) Rust `aws-sdk-sqs` sweeps.
 
 [Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
 
@@ -167,5 +167,25 @@ LAKE_SQS_ACCESS_KEY_ID=... LAKE_SQS_SECRET_ACCESS_KEY=... AWS_CA_BUNDLE=/path/to
     --endpoints https://172.17.0.9:19324,https://172.17.0.15:19324,https://172.17.0.4:19324,https://172.17.0.5:19324,https://172.17.0.3:19324 \
     --mode pipeline --queues 160 --workers 160 --batch 10 --size 1024 --duration-secs 12 --skip-id-set
 ```
+
+---
+
+## 9. 6-Server × 4-Client Cloud Scaling Run (2027-01-01, `3caf362e`)
+
+Added `en6.cloud` to the server cluster (**6× `8C32G` unified `lake-broker` + `extent-node` hosts**, `13` PM-managed ranges on `TableId(20)` — 1 directory + 12 uniform queue ranges, 2 per broker, RF=3 `JournalS3` Direct I/O, COS, TLS + SigV4) and drove load concurrently from **4 dedicated `2C2G` (`1.5 Gbps` NIC) client hosts (`c1..c4.cloud`)** running `examples/sqs_cluster_bench` (`aws-sdk-sqs`), plus universal `PartitionStore::DeadGapIndex` (`3caf362e`).
+
+| Run | Workload (`c1..c4` → `en1..en6`, 13 ranges) | Aggregate Throughput | Messages | Errors / Unreconciled | Per-Client Latency (p50) | CPU (`en1..6` / `c1..4`) |
+| --- | --- | ---: | ---: | ---: | --- | --- |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline, 12s) | **`6,692.6 msg/s`** (`6.54 MiB/s`) | `101,199` | **`0` / `0`** | send `10.4–11.1`, recv `8.2–8.6`, del `7.3–7.8 ms` | `38–45%` / `20–26%` |
+| **S2** | `192q, 192w (4×48), 10e, 1 KiB` (pipeline, 15s) | **`33,539.2 msg/s`** (`32.76 MiB/s`) | **`723,380`** | **`0` / `0`** | send `17.5–18.0`, recv `14.9–15.5`, del `14.1–14.6 ms` | `41–56%` / `15–20%` |
+| **S3** | `192q, 240w (4×60), 10e, 1 KiB` (`send-only`, 12s) | **`73,759.2 msg/s`** (`72.02 MiB/s`) | **`999,270`** | `5` send / `0` | send `17.5–18.0 ms` | `24–33%` / `10–12%` |
+| **S4** | `96q, 72w (4×18), 10e, 64 KiB` (pipeline, 12s) | `2,195.2 msg/s` (`137.2 MiB/s`) | `65,940` | throttled* | send `9.8–10.6`, recv `27.5–28.3 ms` | `15–21%` / `21–24%` |
+
+- **Linear horizontal scaling (`5 → 6` server nodes, `+20%` servers & ranges)**:
+  - Batched full pipeline (`S2` vs `R4`): `27,462.9` → **`33,539.2 msg/s` (`+22.1%`)**, `723,380` messages with `0` errors and `0` unreconciled.
+  - Single-entry full pipeline (`S1` vs `R3`): `5,670.5` → **`6,692.6 msg/s` (`+18.0%`)**, `0` errors.
+  - Pure durable `send-only` ingress (`S3` vs `R6`): `63,181.6` → **`73,759.2 msg/s` (`+16.7%`)**, ~1M RF=3 messages in 13.5 s at `24–33%` server CPU.
+- **Cluster PS CAS conflicts**: `2,807` conflicts across `645,003` PS writes (**`0.435%`**) over ~1.82M SQS messages.
+- *`S4` (`64 KiB`): all 4 client hosts shared the same SQS credentials on each broker, exceeding the per-account `56 MiB` speculative outbound budget at `72` total concurrent `10 × 64 KiB` workers (and ran immediately after `S3`'s 1M un-drained messages on the same cluster).*
 
 
