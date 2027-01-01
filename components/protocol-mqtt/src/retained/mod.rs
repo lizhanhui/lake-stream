@@ -1,4 +1,4 @@
-//! MQTT retained message store backed by the broker partition KV layer (`broker-kv`).
+//! MQTT retained message store backed by the broker partition KV layer (`partition-client`).
 //!
 //! ## Key & Namespace Layout
 //!
@@ -31,8 +31,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use broker_core::config::BrokerConfig;
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::{Key, PageLimit, TableId};
 use bytes::Bytes;
+use partition_client::{Key, PageLimit, TableId};
 use uuid::Uuid;
 
 mod codec;

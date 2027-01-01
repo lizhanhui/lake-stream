@@ -4,11 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broker_core::BrokerContext;
-use broker_kv::{Key, Mutation};
 use common::config::{PartitionRangeConfig, PartitionTableConfig, PartitionWalClass};
 use partition_api::control::{Change, Exclusion, PartitionSpec, PmReply, PmRequest, TransferKind};
 use partition_api::fb_codec::pm::{decode_control_reply, decode_control_request};
 use partition_api::{PartitionId, RangePartition, TableId};
+use partition_client::{Key, Mutation};
 use partition_manager::{Catalog, PartitionManager};
 use partition_server::WalStorageClass;
 use serial_test::serial;

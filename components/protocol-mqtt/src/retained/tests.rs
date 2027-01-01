@@ -5,14 +5,14 @@ use super::*;
 use broker_core::errors::BrokerError;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::routing::TopicFilter;
-use broker_kv::{
+use bytes::Bytes;
+use object_store::memory::InMemory;
+use partition_client::{
     Assignment, Partition, PartitionId, PartitionKey, RangePartition,
     control::{PartitionMap, PartitionSpec, Server},
     rpc::{Auth, Dispatch, Operation, Request, Response},
 };
-use broker_kv::{Cursor, Key, Mutation, PageLimit, PartitionClient, Query, Record, TableId};
-use bytes::Bytes;
-use object_store::memory::InMemory;
+use partition_client::{Cursor, Key, Mutation, PageLimit, PartitionClient, Query, Record, TableId};
 use partition_server::PartitionStore;
 use slatedb_wal::slatedb::{Db, config::Settings};
 use std::collections::BTreeMap;
@@ -48,11 +48,11 @@ struct MultiRangeDispatcher {
 
 #[async_trait::async_trait]
 impl Dispatch for MultiRangeDispatcher {
-    async fn dispatch(&self, req: Request) -> broker_kv::Result<Response> {
+    async fn dispatch(&self, req: Request) -> partition_client::Result<Response> {
         let store = self
             .stores
             .get(&req.assignment.range.id.0)
-            .ok_or_else(|| broker_kv::StaleRouteSnafu.build())?;
+            .ok_or_else(|| partition_client::StaleRouteSnafu.build())?;
         match req.op {
             Operation::Get(k) => store.get(&k).await.map(Response::Record),
             Operation::MultiGet { keys, .. } => store.multi_get(&keys).await.map(Response::Records),
@@ -142,7 +142,7 @@ async fn build_multi_range_retained(page_items: usize) -> Arc<RetainedStore> {
 
     let auth = Auth::new("0123456789abcdef0123456789abcdef").unwrap();
     let client = PartitionClient::routed(
-        broker_kv::Managers {
+        partition_client::Managers {
             cluster: "test".into(),
             endpoints: vec!["127.0.0.1:1".into()],
         },
@@ -734,13 +734,13 @@ async fn failed_mid_stream_page_propagates_error_instead_of_partial_results() {
     }
     #[async_trait::async_trait]
     impl Partition for FailSecondScan {
-        async fn get(&self, key: &Key) -> broker_kv::Result<Option<Record>> {
+        async fn get(&self, key: &Key) -> partition_client::Result<Option<Record>> {
             self.inner.get(key).await
         }
-        async fn multi_get(&self, keys: &[Key]) -> broker_kv::Result<Vec<Option<Record>>> {
+        async fn multi_get(&self, keys: &[Key]) -> partition_client::Result<Vec<Option<Record>>> {
             self.inner.multi_get(keys).await
         }
-        async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> broker_kv::Result<u64> {
+        async fn write_batch(&self, id: Uuid, ops: &[Mutation]) -> partition_client::Result<u64> {
             self.inner.write_batch(id, ops).await
         }
         async fn scan(
@@ -748,9 +748,9 @@ async fn failed_mid_stream_page_propagates_error_instead_of_partial_results() {
             query: Query,
             limit: PageLimit,
             cursor: Option<Cursor>,
-        ) -> broker_kv::Result<broker_kv::Page> {
+        ) -> partition_client::Result<partition_client::Page> {
             if self.scans.fetch_add(1, Ordering::SeqCst) >= 1 {
-                return broker_kv::UnavailableSnafu.fail();
+                return partition_client::UnavailableSnafu.fail();
             }
             self.inner.scan(query, limit, cursor).await
         }

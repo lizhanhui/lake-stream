@@ -1,8 +1,8 @@
 //! M6c generation purge queue (`b"G"`, `b"P"`) in `NS_INDEX = 6`.
 
 use broker_core::errors::BrokerError;
-use broker_kv::{Condition, Error as KvError, Key, Mutation};
 use bytes::{BufMut, Bytes, BytesMut};
+use partition_client::{Condition, Error as KvError, Key, Mutation};
 use uuid::Uuid;
 
 use crate::client_hash::{

@@ -1,8 +1,10 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use broker_kv::{Condition, Error as KvError, Key, Mutation, PageLimit, Query, Record, Scan};
 use bytes::Bytes;
+use partition_client::{
+    Condition, Error as KvError, Key, Mutation, PageLimit, Query, Record, Scan,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;

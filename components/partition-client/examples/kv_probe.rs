@@ -1,9 +1,9 @@
 //! Run only via the disposable cluster harness; this probe seals a test stream.
-use broker_kv::{
-    Condition, Key, Mutation, PartitionClient, PartitionId, PartitionKey, RangePartition, TableId,
-};
 use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::types::{Epoch, NodeState};
+use partition_client::{
+    Condition, Key, Mutation, PartitionClient, PartitionId, PartitionKey, RangePartition, TableId,
+};
 use partition_server::{OpenMode, PartitionStore, RangeConfig};
 use std::{
     env, fs,
@@ -89,13 +89,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         changed.range.upper = None;
         assert!(matches!(
             PartitionStore::start(&changed, "kv-test", client.clone()).await,
-            Err(broker_kv::Error::Invalid { .. })
+            Err(partition_client::Error::Invalid { .. })
         ));
         changed = cfg.clone();
         changed.generation = Uuid::new_v4().to_string();
         assert!(matches!(
             PartitionStore::start(&changed, "kv-test", client.clone()).await,
-            Err(broker_kv::Error::Invalid { .. })
+            Err(partition_client::Error::Invalid { .. })
         ));
         assert!(
             PartitionStore::start(&cfg, "other-cluster", client.clone())

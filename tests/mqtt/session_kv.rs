@@ -1,4 +1,4 @@
-//! M6a integration tests for MQTT session state on `broker-kv` (`NS_SESSION = 4`):
+//! M6a integration tests for MQTT session state on `partition-client` (`NS_SESSION = 4`):
 //! - O(1) Clean Start generation cutover + bounded background purge across > 512 child rows.
 //! - Oversized (`> 1 MiB`) chunked outbound QoS 1 inflight redelivery across brokers + `K` cleanup.
 //! - Staging reaper `WillDecision::Aborted` fence vs late activation, two-layer SQL
@@ -8,9 +8,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::PageLimit;
 use bytes::Bytes;
 use common::types::StreamId;
+use partition_client::PageLimit;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
     SubscribeFilter, SubscribePacket, reason,

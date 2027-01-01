@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex as StdMutex, atomic::Ordering};
 use std::time::{Duration, Instant};
 
-use broker_kv::{Key, Mutation};
 use futures_util::future::try_join_all;
+use partition_client::{Key, Mutation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -151,7 +151,7 @@ impl<'a> Decision<'a> {
         self.prefetched_tenants.insert(tenant, value);
     }
 
-    pub(super) fn record_turn_revs(&mut self, rows: &[(Key, broker_kv::Record)]) {
+    pub(super) fn record_turn_revs(&mut self, rows: &[(Key, partition_client::Record)]) {
         for (k, r) in rows {
             self.turn_revs.insert(k.row.to_vec(), r.revision);
         }
@@ -464,7 +464,7 @@ impl Store {
         g: u64,
         tenant: &str,
         max: usize,
-    ) -> Result<Vec<(Key, broker_kv::Record)>> {
+    ) -> Result<Vec<(Key, partition_client::Record)>> {
         let coord = self.coordinator(q.id);
         let prefix = by_tenant(g, b'R', tenant);
         let floor = coord.floors.lock().unwrap().get_ready(g, tenant);
@@ -496,7 +496,7 @@ impl Store {
         q: &Queue,
         g: u64,
         max: usize,
-        prefetched_turns: Option<Vec<(Key, broker_kv::Record)>>,
+        prefetched_turns: Option<Vec<(Key, partition_client::Record)>>,
     ) -> Result<Vec<(Key, u64, Uuid)>> {
         let turns = match prefetched_turns {
             Some(rows) => rows,

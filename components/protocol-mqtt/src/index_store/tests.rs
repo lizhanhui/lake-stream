@@ -1,9 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use broker_kv::{PartitionClient, PartitionId, RangePartition, TableId};
 use common::types::StreamId;
 use object_store::memory::InMemory;
+use partition_client::{PartitionClient, PartitionId, RangePartition, TableId};
 use partition_server::PartitionStore;
 use slatedb_wal::slatedb::{Db, config::Settings};
 use uuid::Uuid;
@@ -479,9 +479,9 @@ async fn multi_range_routed_bootstrap_topology_supports_paginated_scans_and_fail
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
 
-    use broker_kv::control::{PartitionMap, Server};
-    use broker_kv::rpc::{Auth, Dispatch, Request, Response};
-    use broker_kv::{Assignment, Managers, UnavailableSnafu};
+    use partition_client::control::{PartitionMap, Server};
+    use partition_client::rpc::{Auth, Dispatch, Request, Response};
+    use partition_client::{Assignment, Managers, UnavailableSnafu};
     use partition_server::{GRANT, Loaded, PartitionServer};
 
     use crate::client_hash::build_mqtt_bootstrap_ranges;
@@ -494,7 +494,7 @@ async fn multi_range_routed_bootstrap_topology_supports_paginated_scans_and_fail
 
     #[async_trait::async_trait]
     impl Dispatch for FaultableDispatch {
-        async fn dispatch(&self, req: Request) -> broker_kv::Result<Response> {
+        async fn dispatch(&self, req: Request) -> partition_client::Result<Response> {
             let fault = self.fail_partition_id.load(Ordering::SeqCst);
             if fault != 0 && req.assignment.range.id.0 == fault {
                 return UnavailableSnafu.fail();

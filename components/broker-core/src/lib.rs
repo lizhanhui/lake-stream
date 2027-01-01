@@ -23,11 +23,11 @@ use std::io;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use broker_kv::Managers;
-use broker_kv::control::Server as PartitionIdentity;
 use client::ClusterClient;
 use log::{debug, warn};
 use parking_lot::Mutex;
+use partition_client::Managers;
+use partition_client::control::Server as PartitionIdentity;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -76,7 +76,7 @@ pub struct BrokerContext {
     pub atg: Arc<AdaptiveTrieGeneralization>,
     pub log_manager: Arc<PartitionLogManager>,
     /// Routed KV client using local exact-owner dispatch or authenticated peer RPC.
-    pub kv: broker_kv::PartitionClient,
+    pub kv: partition_client::PartitionClient,
     partition_runtime: PartitionRuntime,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,

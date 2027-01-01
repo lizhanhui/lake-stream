@@ -12,7 +12,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use broker_kv::Managers;
 use bytes::{Bytes, BytesMut};
 use clap::{Parser, Subcommand};
 use hdrhistogram::Histogram;
@@ -21,6 +20,7 @@ use partition_api::{
     control::{Change, Command, PmControlRequest, PmReply, PmRequest, Server},
     fb_codec::pm as pm_codec,
 };
+use partition_client::Managers;
 use protocol_mqtt::client_hash::build_mqtt_bootstrap_ranges;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion,
@@ -1034,7 +1034,7 @@ async fn main() {
                     println!("--- {ha} ---");
                     for line in body.lines() {
                         if line.starts_with("lake_broker_mqtt_session_")
-                            || line.starts_with("lake_broker_kv_pm_refreshes_total")
+                            || line.starts_with("lake_partition_client_pm_refreshes_total")
                             || line.starts_with("lake_partition_store_writes_total")
                             || line.starts_with("lake_partition_store_await_durable_")
                         {
@@ -1657,7 +1657,7 @@ async fn run_scale_suite(cfg: ScaleSuiteConfig<'_>) {
             for line in body.lines() {
                 if line.starts_with("lake_broker_mqtt_session_")
                     || line.starts_with("lake_broker_mqtt_connections")
-                    || line.starts_with("lake_broker_kv_pm_refreshes_total")
+                    || line.starts_with("lake_partition_client_pm_refreshes_total")
                 {
                     println!("  {line}");
                 }

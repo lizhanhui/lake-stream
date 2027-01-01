@@ -15,7 +15,7 @@ members = [
     "components/partition-api",
     "components/partition-manager",
     "components/partition-server",
-    "components/broker-kv",
+    "components/partition-client",
     "components/broker-core",
     "components/protocol-kafka",
     "components/protocol-mqtt",
@@ -122,7 +122,7 @@ protocol-sqs = { path = "components/protocol-sqs" }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
-broker-kv = { path = "components/broker-kv" }
+partition-client = { path = "components/partition-client" }
 partition-server = { path = "components/partition-server" }
 toml = { workspace = true }
 tokio-util = { workspace = true }

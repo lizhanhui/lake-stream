@@ -2,7 +2,7 @@
 //! purges — zero direct SQL / MySQL queries.
 
 use broker_core::errors::BrokerError;
-use broker_kv::{Condition, Error as KvError, Mutation};
+use partition_client::{Condition, Error as KvError, Mutation};
 use uuid::Uuid;
 
 use crate::session_store::{WillDecision, will_decision_key};
@@ -302,8 +302,8 @@ mod tests {
     use super::*;
     use crate::index_store::IndexStore;
     use crate::session_store::SessionStore;
-    use broker_kv::{PartitionClient, PartitionId, RangePartition, TableId};
     use object_store::memory::InMemory;
+    use partition_client::{PartitionClient, PartitionId, RangePartition, TableId};
     use partition_server::PartitionStore;
     use slatedb_wal::slatedb::{Db, config::Settings};
     use std::sync::Arc;

@@ -30,9 +30,9 @@ mod tests;
 use std::sync::Arc;
 
 use broker_core::errors::{BrokerError, InternalSnafu, InvalidConfigSnafu, MessageTooLargeSnafu};
-use broker_kv::{Condition, Error as KvError, Key, Mutation, PartitionClient, TableId};
 use bytes::Bytes;
 use common::types::StreamId;
+use partition_client::{Condition, Error as KvError, Key, Mutation, PartitionClient, TableId};
 use uuid::Uuid;
 
 use crate::session_store::CursorRecord;

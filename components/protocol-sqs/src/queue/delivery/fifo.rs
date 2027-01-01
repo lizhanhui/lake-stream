@@ -2,7 +2,7 @@
 //! unresolved member can own a head row. A leased head has no head row.
 use std::collections::BTreeMap;
 
-use broker_kv::Key;
+use partition_client::Key;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

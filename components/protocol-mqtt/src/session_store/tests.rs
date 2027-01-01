@@ -1,9 +1,9 @@
 use super::keys::inflight_chunk_row_range;
 use super::*;
 use broker_core::record_batch::MqttRecordMetadata;
-use broker_kv::{Condition, PartitionId, RangePartition};
 use common::types::StreamId;
 use object_store::memory::InMemory;
+use partition_client::{Condition, PartitionId, RangePartition};
 use partition_server::PartitionStore;
 use slatedb_wal::slatedb::{Db, config::Settings};
 use std::time::Duration;

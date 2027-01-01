@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use broker_core::errors::BrokerError;
-use broker_kv::{Cursor, Key, PageLimit, Query, Scan, TableId};
 use bytes::Bytes;
 use log::warn;
+use partition_client::{Cursor, Key, PageLimit, Query, Scan, TableId};
 use tokio::time;
 use uuid::Uuid;
 
@@ -231,7 +231,7 @@ impl WillCoordinator {
                 Err(e) => {
                     scan.restart();
                     stalls = stalls.saturating_add(1);
-                    if matches!(e, broker_kv::Error::StaleCursor { .. }) {
+                    if matches!(e, partition_client::Error::StaleCursor { .. }) {
                         self.ctx
                             .metrics
                             .mqtt_session_stale_cursor_restarts_total
@@ -300,7 +300,7 @@ impl WillCoordinator {
                 Err(e) => {
                     scan.restart();
                     stalls = stalls.saturating_add(1);
-                    if matches!(e, broker_kv::Error::StaleCursor { .. }) {
+                    if matches!(e, partition_client::Error::StaleCursor { .. }) {
                         self.ctx
                             .metrics
                             .mqtt_will_stale_cursor_restarts_total
@@ -445,8 +445,8 @@ impl SessionAuditScan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broker_kv::{Partition, PartitionId, RangePartition};
     use object_store::memory::InMemory;
+    use partition_client::{Partition, PartitionId, RangePartition};
     use partition_server::PartitionStore;
     use slatedb_wal::slatedb::{Db, config::Settings};
 
@@ -504,7 +504,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             kv.scan(initial, limit, page.next).await,
-            Err(broker_kv::Error::StaleCursor { .. })
+            Err(partition_client::Error::StaleCursor { .. })
         ));
         scan.restart();
         assert_eq!(scan.start.as_ref(), b"client");

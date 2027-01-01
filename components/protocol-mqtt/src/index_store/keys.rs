@@ -1,9 +1,9 @@
 //! Key builders and shard-prefix helpers for `NS_SHARE_CURSOR = 5` and `NS_INDEX = 6`.
 
 use broker_core::errors::BrokerError;
-use broker_kv::{Key, TableId};
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::StreamId;
+use partition_client::{Key, TableId};
 use uuid::Uuid;
 
 use crate::client_hash::{

@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use broker_core::BrokerContext;
-use broker_kv::PartitionKey;
-use broker_kv::control::Directory;
+use partition_client::PartitionKey;
+use partition_client::control::Directory;
 use tokio::task::JoinSet;
 use tokio::time::{sleep, timeout};
 

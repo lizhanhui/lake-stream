@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use broker_core::sqs_peer::{PeerCallOutcome, SqsRpcReply};
-use broker_kv::TableId;
 use bytes::Bytes;
+use partition_client::TableId;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;

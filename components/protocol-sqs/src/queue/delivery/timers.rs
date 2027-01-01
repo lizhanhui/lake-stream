@@ -1,6 +1,6 @@
 use std::sync::atomic::Ordering;
 
-use broker_kv::Key;
+use partition_client::Key;
 use uuid::Uuid;
 
 use super::{
@@ -17,7 +17,7 @@ impl Store {
         tag: u8,
         items: usize,
         expect_non_empty: bool,
-    ) -> Result<Vec<(Key, broker_kv::Record)>> {
+    ) -> Result<Vec<(Key, partition_client::Record)>> {
         let coord = self.coordinator(q.id);
         let prefix = row(g, tag);
         let floor = coord.floors.lock().unwrap().get_tag(g, tag);
@@ -48,7 +48,7 @@ impl Store {
         prefetch_turns: Option<usize>,
     ) -> Result<(
         Option<(u8, Vec<(Key, u64, u64)>)>,
-        Option<Vec<(Key, broker_kv::Record)>>,
+        Option<Vec<(Key, partition_client::Record)>>,
     )> {
         let g = guard.value.generation;
         let now = self.now()?;

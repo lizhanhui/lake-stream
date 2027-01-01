@@ -23,7 +23,7 @@ Run from the repository root on a host with journal I/O support:
 ```sh
 git submodule update --init tests/paho_mqtt_testing
 cargo test --locked -p protocol-mqtt
-cargo test --locked -p broker-kv -p partition-server
+cargo test --locked -p partition-client -p partition-server
 cargo test --locked --test mqtt
 cargo test --locked --test mqtt_interop
 cargo test --locked --test mqtt_interop -- --ignored --nocapture
@@ -80,7 +80,7 @@ describe earlier CI runs, not a pass for the new writer.
    replacement. Older writers can replace a broker without recording the death time. Do not
    reuse an old retained table without generation guards. `r` values and persistent `v` guards
    share a topic group; guard storage scales with distinct topics, including deleted topics.
-3. Configure the mandatory PM-managed [`[partition]` runtime](../../components/broker-kv/README.md)
+3. Configure the mandatory PM-managed [`[partition]` runtime](../../components/partition-client/README.md)
    on every broker (a single-broker setup uses a single-voter PM with the exact same distributed
    path). Verify matching cluster
    identity, durable bindings, RPC key distribution, `mqtt_retained_table_id`, and complete

@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use broker_core::errors::BrokerError;
 use broker_core::routing::TopicFilter;
-use broker_kv::{Cursor, Error as KvError, Query, Scan, TableId};
 use bytes::{BufMut, Bytes, BytesMut};
+use partition_client::{Cursor, Error as KvError, Query, Scan, TableId};
 
 use super::store::RetainedStore;
 use super::{

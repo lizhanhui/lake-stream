@@ -260,8 +260,8 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
     let prom_b1 = b1.ctx.render_prometheus();
     let prom_b2 = b2.ctx.render_prometheus();
     for prom in [&prom_b1, &prom_b2] {
-        assert!(prom.contains("lake_broker_kv_requests_total{route=\"local\"}"));
-        assert!(prom.contains("lake_broker_kv_requests_total{route=\"remote\"}"));
+        assert!(prom.contains("lake_partition_client_requests_total{route=\"local\"}"));
+        assert!(prom.contains("lake_partition_client_requests_total{route=\"remote\"}"));
         assert!(prom.contains("lake_ps_shard_await_durable_us_total"));
         assert!(prom.contains("lake_ps_ownership_activations_total"));
         assert!(prom.contains("lake_broker_mqtt_retained_duration_us"));
@@ -270,7 +270,7 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
             "Prometheus metrics must never leak raw topic labels"
         );
     }
-    assert!(prom_b2.contains("lake_broker_kv_scan_range_fanout_total"));
+    assert!(prom_b2.contains("lake_partition_client_scan_range_fanout_total"));
 
     cluster.stop().await;
 }

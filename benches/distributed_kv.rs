@@ -5,7 +5,7 @@
 //! - Single-voter Raft `PartitionManager`
 //! - `KV_BENCH_SERVERS` (default `2`) `PartitionServer` hosts serving `KV_BENCH_RANGES` (default `4`)
 //!   non-overlapping ordered ranges over pooled FlatBuffers/HMAC TCP connections
-//! - Routed `broker_kv::PartitionClient` exercising both direct local dispatch and remote RPCs
+//! - Routed `partition_client::PartitionClient` exercising both direct local dispatch and remote RPCs
 //!
 //! Profiles and measures:
 //! - Local vs. remote point `put`, `get`, and `compare_and_set` (isolating RPC/HMAC overhead)
@@ -36,9 +36,9 @@ mod cluster;
 
 use std::time::{Duration, Instant};
 
-use broker_kv::{Key, PageLimit, Query, Scan, TableId};
 use bytes::Bytes;
 use hdrhistogram::Histogram;
+use partition_client::{Key, PageLimit, Query, Scan, TableId};
 use partition_server::WalStorageClass;
 use uuid::Uuid;
 

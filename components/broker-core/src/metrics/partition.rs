@@ -5,69 +5,85 @@ use std::fmt::Write as _;
 /// `route`), never raw topic labels.
 pub fn append_partition_prometheus(
     out: &mut String,
-    router: Option<broker_kv::RouterMetricsSnapshot>,
+    router: Option<partition_client::RouterMetricsSnapshot>,
     server: Option<&partition_server::ServerMetricsSnapshot>,
 ) {
     if let Some(r) = router {
-        let _ = writeln!(out, "# TYPE lake_broker_kv_requests_total counter");
+        let _ = writeln!(out, "# TYPE lake_partition_client_requests_total counter");
         let _ = writeln!(
             out,
-            "lake_broker_kv_requests_total{{route=\"local\"}} {}",
+            "lake_partition_client_requests_total{{route=\"local\"}} {}",
             r.local_requests_total
         );
         let _ = writeln!(
             out,
-            "lake_broker_kv_requests_total{{route=\"remote\"}} {}",
+            "lake_partition_client_requests_total{{route=\"remote\"}} {}",
             r.remote_requests_total
         );
-        let _ = writeln!(out, "# TYPE lake_broker_kv_pm_map_refreshes_total counter");
         let _ = writeln!(
             out,
-            "lake_broker_kv_pm_map_refreshes_total {}",
+            "# TYPE lake_partition_client_pm_map_refreshes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_partition_client_pm_map_refreshes_total {}",
             r.pm_map_refreshes_total
         );
-        let _ = writeln!(out, "# TYPE lake_broker_kv_retries_total counter");
-        let _ = writeln!(out, "lake_broker_kv_retries_total {}", r.retries_total);
+        let _ = writeln!(out, "# TYPE lake_partition_client_retries_total counter");
         let _ = writeln!(
             out,
-            "# TYPE lake_broker_kv_stale_route_retries_total counter"
+            "lake_partition_client_retries_total {}",
+            r.retries_total
         );
         let _ = writeln!(
             out,
-            "lake_broker_kv_stale_route_retries_total {}",
+            "# TYPE lake_partition_client_stale_route_retries_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_partition_client_stale_route_retries_total {}",
             r.stale_route_retries_total
         );
         let _ = writeln!(
             out,
-            "# TYPE lake_broker_kv_overloaded_retries_total counter"
+            "# TYPE lake_partition_client_overloaded_retries_total counter"
         );
         let _ = writeln!(
             out,
-            "lake_broker_kv_overloaded_retries_total {}",
+            "lake_partition_client_overloaded_retries_total {}",
             r.overloaded_retries_total
         );
-        let _ = writeln!(out, "# TYPE lake_broker_kv_unknown_outcome_total counter");
         let _ = writeln!(
             out,
-            "lake_broker_kv_unknown_outcome_total {}",
+            "# TYPE lake_partition_client_unknown_outcome_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_partition_client_unknown_outcome_total {}",
             r.unknown_outcome_total
         );
-        let _ = writeln!(out, "# TYPE lake_broker_kv_unavailable_total counter");
         let _ = writeln!(
             out,
-            "lake_broker_kv_unavailable_total {}",
+            "# TYPE lake_partition_client_unavailable_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_partition_client_unavailable_total {}",
             r.unavailable_total
         );
-        let _ = writeln!(out, "# TYPE lake_broker_kv_scan_pages_total counter");
+        let _ = writeln!(out, "# TYPE lake_partition_client_scan_pages_total counter");
         let _ = writeln!(
             out,
-            "lake_broker_kv_scan_pages_total {}",
+            "lake_partition_client_scan_pages_total {}",
             r.scan_pages_total
         );
-        let _ = writeln!(out, "# TYPE lake_broker_kv_scan_range_fanout_total counter");
         let _ = writeln!(
             out,
-            "lake_broker_kv_scan_range_fanout_total {}",
+            "# TYPE lake_partition_client_scan_range_fanout_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "lake_partition_client_scan_range_fanout_total {}",
             r.scan_range_fanout_total
         );
     }

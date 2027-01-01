@@ -9,11 +9,11 @@ use std::sync::{
 use std::time::Duration;
 
 use async_trait::async_trait;
-use broker_kv::{
+use object_store::memory::InMemory;
+use partition_client::{
     Cursor, Key, Mutation, Page, PageLimit, Partition, PartitionId, Query, RangePartition, Record,
     Result as KvResult,
 };
-use object_store::memory::InMemory;
 use partition_server::PartitionStore;
 use serde_json::{Value, json};
 use slatedb_wal::slatedb::{Db, config::Settings};

@@ -24,7 +24,7 @@ rustls-pki-types = { workspace = true }
 base64 = { workspace = true }
 sha1 = { workspace = true }
 common = { path = "../common" }
-broker-kv = { path = "../broker-kv" }
+partition-client = { path = "../partition-client" }
 broker-core = { path = "../broker-core" }
 
 [dev-dependencies]

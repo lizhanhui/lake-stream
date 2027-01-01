@@ -2,7 +2,7 @@ mod topology;
 
 use std::sync::{OnceLock, atomic::Ordering};
 
-use broker_kv::Mutation;
+use partition_client::Mutation;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

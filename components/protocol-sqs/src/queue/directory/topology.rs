@@ -2,7 +2,7 @@
 //! immutable UUIDs, not names. Helpers may resume either side of the decision.
 use std::collections::BTreeMap;
 
-use broker_kv::Mutation;
+use partition_client::Mutation;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

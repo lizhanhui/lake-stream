@@ -121,7 +121,7 @@ pub enum BrokerError {
     #[snafu(display("partition KV error: {source}"))]
     Partition {
         #[snafu(source)]
-        source: broker_kv::Error,
+        source: partition_client::Error,
         #[snafu(implicit)]
         location: Location,
     },
@@ -168,9 +168,9 @@ impl From<common::errors::StorageError> for BrokerError {
     }
 }
 
-impl From<broker_kv::Error> for BrokerError {
+impl From<partition_client::Error> for BrokerError {
     #[track_caller]
-    fn from(source: broker_kv::Error) -> Self {
+    fn from(source: partition_client::Error) -> Self {
         BrokerError::Partition {
             source,
             location: snafu::GenerateImplicitData::generate(),
