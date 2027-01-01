@@ -1,12 +1,12 @@
 # Distributed SQS — Performance and recovery report
 
-**2026-12-31 (UTC+8) · v0.32.0 · `6207eea1` plus the P9 working tree.** The three-host capacity run is in progress. A separate single-host fault suite passed. Neither result establishes a production capacity envelope.
-
-> Historical standalone SQS topology. These measurements do not qualify the unified Kafka/MQTT/SQS broker or embedded-host failover.
+**Updated 2027-01-01 (UTC+8) · v0.32.0 · `opt/sqs` (`ea4ab992`).** Sections 1–5 record the historical standalone SQS baseline (`6207eea1`); Sections 6–8 record unified `lake-broker` (mandatory embedded PS + PM-managed `[[tables]]`) measurements across 3-host direct-NIC (`tx.dev`/`tx2.dev`/`tx3.dev`), 5-node cloud (`en1..en5.cloud` + `en6.cloud` + `mgr.cloud` MySQL + COS), and high-load Rust `aws-sdk-sqs` ceiling sweeps.
 
 [Architecture](../design.md#sqs-queue-isolation) · [SQS plan](../plan/protocol-sqs.md) · [SDK setup](../../tests/sqs/sdk/README.md#p9-capacity-matrix) · [Distributed KV baseline](profiling-kv.md)
 
-## 1. Three-host topology
+## 1. Historical standalone three-host topology (`6207eea1`)
+
+> Historical standalone SQS topology (Sections 1–5). See Sections 6–8 for unified Kafka/MQTT/SQS `lake-broker` and embedded-PS measurements.
 
 | Host | CPU / RAM | Roles |
 |---|---|---|
@@ -144,6 +144,7 @@ Built `examples/sqs_cluster_bench.rs` (`aws-sdk-sqs` + `aws-smithy-http-client` 
 | **R2** | 1 broker, `1 hot q, 32w, 10e, 1 KiB` (pipeline, 10s) | `466.8 msg/s` (recv p50 `182.5 ms`) | **`667.2 msg/s`** (recv p50 **`120.2 ms`**, `0` err, `17,580` msgs) | `en2=11.5%`, `en6=1.5%` |
 | **R3** | 5 brokers, `160q, 160w, 1e, 1 KiB` (pipeline, 10s) | `4,853.1 msg/s` (send `15.95`, recv `8.61 ms`) | **`5,670.5 msg/s`** (send **`11.12`**, recv **`7.70`**, del `6.85 ms`, `0` err, `68,682` msgs) | `en1..5=34–38%`, `en6=35.2%` |
 | **R4** | 5 brokers, `160q, 160w, 10e, 1 KiB` (pipeline, 12s) | `22,928.3 msg/s` (send `21.98`, recv `18.32 ms`) | **`27,462.9 msg/s`** (send **`16.96`**, recv **`13.27`**, del `12.45 ms`, `0` err, `479,130` msgs) | `en1..5=37–53%`, `en6=24.0%` |
+| **R5** | 5 brokers, `160q, 260w, 10e, 1 KiB` (pipeline, 15s) | `3,729.8 msg/s` (`2,738` recv err, `26.1 s` max, tombstone cliff) | `3,270.7 msg/s` (`492,390` msgs, `0` unrec; hit `ACTIVE/2=64` `RequestThrottled`: `14,544`, `ServiceUnavailable` dropped `204 → 6`) | `en1..5=9–17%`, `en6=17.4%` |
 | **R6** | 5 brokers, `160q, 260w, 10e, 1 KiB` (`send-only`, 10s) | `52,057.6 msg/s` (`618,610` msgs) | **`63,181.6 msg/s` (`61.70 MiB/s`)** (`736,520` msgs, send p50 `23.01 ms`) | `en1..5=25–28%`, `en6=16.5%` |
 | **R7** | 5 brokers, `80q, 60w, 10e, 64 KiB` (pipeline, 10s) | `120w` hit `OUTBOUND/2=56 MiB` throttle | **`4,477.3 msg/s` (`279.83 MiB/s` / `~4.48 Gbps` TLS)** (`75,400` msgs = `4.6 GiB`, `0` err) | `en1..5=24–27%`, `en6=22.3%` |
 | **PS CAS conflicts** | All 10 queue ranges across `R1–R7` (~1.8M msgs) | `~115,000` conflicts | **`239` conflicts (`0.03–0.05%` conflict rate)** | `-99.79%` |
@@ -152,5 +153,19 @@ Built `examples/sqs_cluster_bench.rs` (`aws-sdk-sqs` + `aws-smithy-http-client` 
 
 - **Per-account admission limits (`lib.rs`: `ACTIVE = 128` → `64`/account/broker; `OUTBOUND = 112 MiB` → `56 MiB`/account/broker with `8×` speculative escape charge)**: driving `R5` at `260` concurrent workers (`>64` peak in-flight on one broker during tight `drain_all` loops) triggered `14,544` `RequestThrottled` responses (while `ServiceUnavailable` dropped from `204` to `6`), and driving `120` workers with `10 × 64 KiB` messages exceeded `56 MiB`/account (`~5.9 MiB` reserved per `ReceiveMessage`).
 - **RF=3 `JournalS3` Direct I/O WAL commit latency (`~2.0–3.0 ms` per wave across 10 queue ranges with `max_in_flight = 1`)**: at `27.5k msg/s` full pipeline and `63.2k msg/s` send-only, broker CPUs remain at `25–53%`; scaling further is primarily bounded by WAL group-commit waves/sec (number of ranges × EN journal latency) and on 64 KiB payloads by the 4 Gbps client NIC (`280 MiB/s` logical).
+
+### Rust benchmark reproduction
+
+Build the `aws-sdk-sqs` driver (`examples/sqs_cluster_bench.rs`) and point it at one or more TLS SQS `lake-broker` endpoints (for private TLS certs, `rustls`/`webpki` requires `AWS_CA_BUNDLE` to be a CA certificate with `basicConstraints=critical,CA:TRUE` signing a leaf cert with matching IP/DNS SANs):
+
+```sh
+cargo build --release --example sqs_cluster_bench
+
+# R4: 5-broker sustained pipeline (160 queues, 160 workers, 10-entry batch, 1 KiB)
+LAKE_SQS_ACCESS_KEY_ID=... LAKE_SQS_SECRET_ACCESS_KEY=... AWS_CA_BUNDLE=/path/to/ca.pem \
+  /path/to/sqs_cluster_bench \
+    --endpoints https://172.17.0.9:19324,https://172.17.0.15:19324,https://172.17.0.4:19324,https://172.17.0.5:19324,https://172.17.0.3:19324 \
+    --mode pipeline --queues 160 --workers 160 --batch 10 --size 1024 --duration-secs 12 --skip-id-set
+```
 
 
