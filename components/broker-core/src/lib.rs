@@ -15,6 +15,7 @@ pub mod publish;
 pub mod record_batch;
 pub mod routing;
 pub mod security;
+pub mod sqs_peer;
 pub mod storage;
 pub mod sub_router;
 
@@ -45,6 +46,7 @@ use crate::producer::ProducerIdAllocator;
 use crate::publish::PublishRouter;
 use crate::routing::BindingStore;
 use crate::security::SecurityServices;
+use crate::sqs_peer::SqsPeerRpc;
 use crate::storage::PartitionLogManager;
 use crate::sub_router::{ClusterSubRouter, compute_filters_crc32};
 
@@ -81,6 +83,7 @@ pub struct BrokerContext {
     pub coordinator: Arc<GroupCoordinator>,
     pub producer_ids: Arc<ProducerIdAllocator>,
     pub metrics: Arc<BrokerMetrics>,
+    sqs_peer_rpc: Arc<SqsPeerRpc>,
     sqs_health: OnceLock<Arc<dyn ProtocolHealth>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -148,13 +151,22 @@ impl BrokerContext {
             configured_broker_id: config.broker_id,
             advertise_host,
             ports: advertised_ports,
+            ps_endpoint: prepared_ps.endpoint().to_owned(),
+            sqs_enabled: config.sqs.is_some(),
             rack: config.rack.clone(),
             heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms.max(200)),
             broker_ttl: Duration::from_millis(config.broker_ttl_ms.max(1_000)),
         };
         let registry = BrokerRegistry::start(store.clone(), registry_config).await?;
 
-        let mesh = match BrokerMesh::start(mesh_listener, registry.clone()) {
+        let rpc_secret = std::env::var(&config.partition.rpc_key_env).unwrap_or_default();
+        let sqs_peer_rpc = SqsPeerRpc::new(rpc_secret.as_bytes(), registry.clone());
+
+        let mesh = match BrokerMesh::start_with_sqs_rpc(
+            mesh_listener,
+            registry.clone(),
+            Some(sqs_peer_rpc.clone()),
+        ) {
             Ok(mesh) => mesh,
             Err(error) => {
                 registry.stop().await;
@@ -235,6 +247,7 @@ impl BrokerContext {
             coordinator,
             producer_ids,
             metrics,
+            sqs_peer_rpc,
             sqs_health: OnceLock::new(),
             shutdown_tx,
             bg_tasks: Mutex::new(Vec::new()),
@@ -297,9 +310,16 @@ impl BrokerContext {
         out
     }
 
+    /// HMAC-authenticated peer RPC channel for SQS owner-broker queue affinity forwarding.
+    pub fn sqs_peer_rpc(&self) -> Arc<SqsPeerRpc> {
+        Arc::clone(&self.sqs_peer_rpc)
+    }
+
     /// Gracefully stop placement, background loops, coordinator sweepers, embedded PS ranges
     /// and RPC, `BrokerMesh`, then deregister this broker from MySQL.
     pub async fn stop(&self) {
+        self.sqs_peer_rpc.clear_handler();
+        self.sqs_peer_rpc.evict_all();
         self.partition_runtime.begin_drain();
         let _ = self.shutdown_tx.send(true);
         let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.bg_tasks.lock());

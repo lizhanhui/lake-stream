@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use crate::cluster::BrokerRegistry;
 use crate::errors::BrokerError;
 use crate::record_batch::MqttRecordMetadata;
+use crate::sqs_peer::{SqsPeerRpc, TAG_SQS_RPC_REQ};
 
 const MESH_DATA_CONNS_PER_PEER: usize = 2;
 const MESH_DATA_QUEUE_CAP: usize = 4096;
@@ -523,6 +524,14 @@ impl BrokerMesh {
         listener: TcpListener,
         registry: Arc<BrokerRegistry>,
     ) -> Result<Arc<Self>, BrokerError> {
+        Self::start_with_sqs_rpc(listener, registry, None)
+    }
+
+    pub fn start_with_sqs_rpc(
+        listener: TcpListener,
+        registry: Arc<BrokerRegistry>,
+        sqs_rpc: Option<Arc<SqsPeerRpc>>,
+    ) -> Result<Arc<Self>, BrokerError> {
         let local_addr = listener.local_addr()?;
         let (inbound_tx, _) = broadcast::channel(8192);
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -542,7 +551,8 @@ impl BrokerMesh {
                                 let _ = stream.set_nodelay(true);
                                 let conn_tx = tx_clone.clone();
                                 let conn_sd = shutdown_rx.clone();
-                                tokio::spawn(serve_mesh_inbound(stream, peer_addr, conn_tx, conn_sd));
+                                let rpc = sqs_rpc.clone();
+                                tokio::spawn(serve_mesh_inbound(stream, peer_addr, conn_tx, rpc, conn_sd));
                             }
                             Err(e) => {
                                 warn!("BrokerMesh accept error: {e}");
@@ -643,6 +653,7 @@ async fn serve_mesh_inbound(
     mut stream: TcpStream,
     peer_addr: SocketAddr,
     inbound_tx: broadcast::Sender<MeshMsg>,
+    sqs_rpc: Option<Arc<SqsPeerRpc>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut len_buf = [0u8; 4];
@@ -669,6 +680,12 @@ async fn serve_mesh_inbound(
         let mut body = vec![0u8; body_len];
         if stream.read_exact(&mut body).await.is_err() {
             break;
+        }
+        if body[0] == TAG_SQS_RPC_REQ {
+            if let Some(rpc) = sqs_rpc {
+                crate::sqs_peer::serve_connection(stream, body, rpc, shutdown_rx).await;
+            }
+            return;
         }
         if let Some(msg) = MeshMsg::decode_body(&body) {
             let _ = inbound_tx.send(msg);

@@ -2,7 +2,10 @@ use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use broker_kv::TableId;
+use bytes::Bytes;
 use http::{HeaderMap, Method, Uri};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{SemaphorePermit, watch};
 use tokio::time::{Instant, sleep_until, timeout};
@@ -11,6 +14,45 @@ use crate::auth::Identity;
 use crate::queue::settings::{self, valid_name, valid_queue_name};
 use crate::queue::{Policies, Prefetched, Queue, Spec};
 use crate::{Error, Result, SqsContext, attributes, codec, now_ms, server};
+
+#[derive(Serialize, Deserialize)]
+struct ForwardedRequest {
+    account: String,
+    principal: String,
+    queue_name: String,
+    action: String,
+    xml: bool,
+    input: Value,
+    expires_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+enum ForwardedResponse {
+    Ok(Value),
+    Err(Error),
+    /// Peer cannot serve this request remotely (e.g. empty long-poll needing local park,
+    /// not ready, or range ownership moved); caller executes locally.
+    FallbackLocal,
+}
+
+/// Skip owner-broker forwarding for large send payloads (`> 64 KiB` JSON) so bulk
+/// bandwidth-bound workloads (e.g. 64 KiB × 10 = 640 KiB batches) avoid an extra
+/// broker-to-broker NIC copy and JSON+HMAC pass while small/metadata-bound batches
+/// still enjoy 100% owner-broker affinity.
+const MAX_FORWARD_SEND_BYTES: usize = 64 * 1024;
+
+fn is_forwardable_action(action: &str) -> bool {
+    matches!(
+        action,
+        "SendMessage"
+            | "SendMessageBatch"
+            | "ReceiveMessage"
+            | "DeleteMessage"
+            | "DeleteMessageBatch"
+            | "ChangeMessageVisibility"
+            | "ChangeMessageVisibilityBatch"
+    )
+}
 
 tokio::task_local! {
     static ADMISSION:(watch::Receiver<bool>,u64);
@@ -270,6 +312,23 @@ impl SqsContext {
         }
         let arn = format!("arn:aws:sqs:{region}:{account}:{name}");
         server::authorized_scope(&arn);
+        // Owner-broker queue affinity: forward queue-scoped data-plane actions single-hop
+        // BEFORE acquiring local `self.active(id)` so storage admission is never double-counted.
+        if is_forwardable_action(action)
+            && let Some(forwarded_res) = self
+                .try_forward_to_owner(
+                    account,
+                    &id.principal,
+                    name,
+                    action,
+                    xml,
+                    input,
+                    id.expires_at_ms,
+                )
+                .await
+        {
+            return forwarded_res;
+        }
         let permit = self.active(id)?;
         if matches!(action, "CreateQueue" | "SetQueueAttributes")
             && let Some(attrs) = input.get("Attributes")
@@ -349,10 +408,20 @@ impl SqsContext {
             }
             _ if action.ends_with("Batch") => {
                 return self
-                    .batch(&q, prefetched, &action[..action.len() - 5], input, id)
+                    .batch(
+                        &q,
+                        prefetched,
+                        &action[..action.len() - 5],
+                        input,
+                        &id.principal,
+                    )
                     .await;
             }
-            _ => return self.message(&q, Some(prefetched), action, input, id).await,
+            _ => {
+                return self
+                    .message(&q, Some(prefetched), action, input, &id.principal)
+                    .await;
+            }
         }
         Ok(Value::Null)
     }
@@ -443,13 +512,13 @@ impl SqsContext {
         prefetched: Option<Prefetched>,
         action: &str,
         input: &Value,
-        id: &Identity,
+        principal: &str,
     ) -> Result<Value> {
         match action {
             "SendMessage" => {
                 return self
                     .store
-                    .send_with_prefetch(q, prefetched, input, &id.principal)
+                    .send_with_prefetch(q, prefetched, input, principal)
                     .await;
             }
             "DeleteMessage" => {
@@ -474,7 +543,7 @@ impl SqsContext {
         prefetched: Prefetched,
         action: &str,
         input: &Value,
-        id: &Identity,
+        principal: &str,
     ) -> Result<Value> {
         let entries = input["Entries"]
             .as_array()
@@ -511,7 +580,7 @@ impl SqsContext {
         let outcomes: Vec<Result<Value>> = match action {
             "SendMessage" => {
                 self.store
-                    .send_batch(q, prefetched, entries, &send_sizes, &id.principal)
+                    .send_batch(q, prefetched, entries, &send_sizes, principal)
                     .await
             }
             "DeleteMessage" => {
@@ -525,7 +594,7 @@ impl SqsContext {
                 let mut out = Vec::with_capacity(entries.len());
                 let mut seed = Some(prefetched);
                 for entry in entries {
-                    out.push(self.message(q, seed.take(), action, entry, id).await);
+                    out.push(self.message(q, seed.take(), action, entry, principal).await);
                 }
                 out
             }
@@ -547,5 +616,127 @@ impl SqsContext {
             }
         }
         Ok(json!({"Successful":success,"Failed":failed}))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn try_forward_to_owner(
+        &self,
+        account: &str,
+        principal: &str,
+        queue_name: &str,
+        action: &str,
+        xml: bool,
+        input: &Value,
+        expires_at_ms: u64,
+    ) -> Option<Result<Value>> {
+        let peer_rpc = self.peer_rpc.as_ref()?;
+        let pk = self.store.cached_partition_key(account, queue_name)?;
+        let owner = self
+            .store
+            .kv()
+            .route_owner(TableId(self.config.table), &pk)?;
+        if owner.is_local {
+            return None;
+        }
+        let req = ForwardedRequest {
+            account: account.to_owned(),
+            principal: principal.to_owned(),
+            queue_name: queue_name.to_owned(),
+            action: action.to_owned(),
+            xml,
+            input: input.clone(),
+            expires_at_ms,
+        };
+        let encoded = serde_json::to_vec(&req).ok()?;
+        if matches!(action, "SendMessage" | "SendMessageBatch")
+            && encoded.len() > MAX_FORWARD_SEND_BYTES
+        {
+            return None;
+        }
+        let resp_bytes = peer_rpc
+            .call_owner(&owner.endpoint, Bytes::from(encoded))
+            .await?;
+        match serde_json::from_slice::<ForwardedResponse>(&resp_bytes).ok()? {
+            ForwardedResponse::Ok(val) => Some(Ok(val)),
+            ForwardedResponse::Err(err) => Some(Err(err)),
+            ForwardedResponse::FallbackLocal => None,
+        }
+    }
+
+    /// Execute an already-authenticated single-hop forwarded SQS request locally on the owner broker.
+    pub(crate) async fn handle_forwarded(&self, payload: Bytes) -> Bytes {
+        let resp = match serde_json::from_slice::<ForwardedRequest>(&payload) {
+            Ok(req) => self.execute_forwarded(req).await,
+            Err(_) => ForwardedResponse::FallbackLocal,
+        };
+        Bytes::from(serde_json::to_vec(&resp).unwrap_or_default())
+    }
+
+    async fn execute_forwarded(&self, req: ForwardedRequest) -> ForwardedResponse {
+        if !self.ready() || self.shutdown.is_cancelled() {
+            return ForwardedResponse::FallbackLocal;
+        }
+        if now_ms() >= req.expires_at_ms {
+            return ForwardedResponse::Err(Error::AccessDenied);
+        }
+        let Ok(_global_permit) = self.active.try_acquire() else {
+            return ForwardedResponse::Err(Error::RequestThrottled);
+        };
+        let scope = (self.health.subscribe(), req.expires_at_ms);
+        let run = async {
+            let (q, prefetched) = self
+                .store
+                .resolve_hot(&req.account, &req.queue_name)
+                .await?;
+            match req.action.as_str() {
+                "ReceiveMessage" => {
+                    attributes::validate_selectors(&req.input, q.fifo())?;
+                    let max =
+                        number(&req.input, "MaxNumberOfMessages", 1, 10)?.unwrap_or(1) as usize;
+                    let wait = number(&req.input, "WaitTimeSeconds", 0, 20)?
+                        .unwrap_or(prefetched.guard.value.spec.wait);
+                    let visibility = number(&req.input, "VisibilityTimeout", 0, 43200)?;
+                    match self
+                        .store
+                        .poll_claim_with_prefetch(
+                            &q,
+                            Some(prefetched),
+                            &req.input,
+                            max,
+                            visibility,
+                            wait == 0,
+                            req.xml,
+                        )
+                        .await
+                    {
+                        Ok(Some(messages)) if messages.is_empty() => Ok(Some(json!({}))),
+                        Ok(Some(messages)) => Ok(Some(json!({"Messages": messages}))),
+                        Ok(None) => Ok(None),
+                        Err(Error::OverLimit) if wait > 0 => Ok(None),
+                        Err(e) => Err(e),
+                    }
+                }
+                action if action.ends_with("Batch") => self
+                    .batch(
+                        &q,
+                        prefetched,
+                        &action[..action.len() - 5],
+                        &req.input,
+                        &req.principal,
+                    )
+                    .await
+                    .map(Some),
+                action => self
+                    .message(&q, Some(prefetched), action, &req.input, &req.principal)
+                    .await
+                    .map(Some),
+            }
+        };
+        match timeout(Duration::from_secs(25), ADMISSION.scope(scope, run)).await {
+            Ok(Ok(Some(val))) => ForwardedResponse::Ok(val),
+            Ok(Ok(None)) => ForwardedResponse::FallbackLocal,
+            Ok(Err(err)) => ForwardedResponse::Err(err),
+            Err(_) => ForwardedResponse::Err(Error::ServiceUnavailable),
+        }
     }
 }

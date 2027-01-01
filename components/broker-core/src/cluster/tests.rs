@@ -30,6 +30,8 @@ async fn stale_live_snapshot_cannot_keep_serving_after_database_loss() {
             configured_broker_id: 702,
             advertise_host: "localhost".into(),
             ports: BoundBrokerPorts::default(),
+            ps_endpoint: String::new(),
+            sqs_enabled: false,
             rack: String::new(),
             heartbeat_interval: Duration::from_millis(50),
             broker_ttl: Duration::from_millis(500),
@@ -66,6 +68,8 @@ async fn incarnation_death_survives_replacements_and_retries_until_unreferenced(
             id,
             "localhost",
             BoundBrokerPorts::default(),
+            "",
+            false,
             "",
             inc,
         )
@@ -158,6 +162,8 @@ fn broker(broker_id: i32, kafka_port: u16) -> BrokerNodeInfo {
         kafka_port,
         mqtt_port: 1883,
         mesh_port: 9000,
+        ps_endpoint: String::new(),
+        sqs_enabled: false,
         rack: String::new(),
         incarnation_id: 1,
     }

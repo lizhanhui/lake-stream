@@ -15,6 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use broker_core::BrokerContext;
 use broker_core::config::sqs::{SqsConfig, default_max_in_flight, default_max_live_bytes};
 use broker_core::metrics::ProtocolHealth;
+use broker_core::sqs_peer::SqsPeerRpc;
 use broker_kv::{PartitionClient, PartitionKey, TableId};
 use client::ClusterClient;
 use common::types::StorageClass;
@@ -102,6 +103,7 @@ pub struct SqsContext {
     auth: Auth,
     provider: Arc<dyn PolicyProvider>,
     store: Store,
+    peer_rpc: Option<Arc<SqsPeerRpc>>,
     metrics: server::Metrics,
     shutdown: CancellationToken,
     health: watch::Sender<bool>,
@@ -121,13 +123,14 @@ impl SqsContext {
         provider: Arc<dyn PolicyProvider>,
     ) -> Result<Arc<Self>> {
         let config = broker.config.sqs.clone().ok_or(Error::InvalidAddress)?;
-        Self::new_with_provider(
+        Self::new_with_provider_and_peer_rpc(
             broker.config.cluster_id.clone(),
             config,
             broker.kv.clone(),
             broker.log_manager.cluster_client().clone(),
             broker.config.partition.storage_class.as_storage_class(),
             provider,
+            Some(broker.sqs_peer_rpc()),
         )
     }
 
@@ -138,6 +141,26 @@ impl SqsContext {
         client: Arc<ClusterClient>,
         storage_class: StorageClass,
         provider: Arc<dyn PolicyProvider>,
+    ) -> Result<Arc<Self>> {
+        Self::new_with_provider_and_peer_rpc(
+            cluster_id,
+            config,
+            kv,
+            client,
+            storage_class,
+            provider,
+            None,
+        )
+    }
+
+    fn new_with_provider_and_peer_rpc(
+        cluster_id: String,
+        config: SqsConfig,
+        kv: PartitionClient,
+        client: Arc<ClusterClient>,
+        storage_class: StorageClass,
+        provider: Arc<dyn PolicyProvider>,
+        peer_rpc: Option<Arc<SqsPeerRpc>>,
     ) -> Result<Arc<Self>> {
         validate(&config, &cluster_id)?;
         let auth = Auth::new(&config)?;
@@ -171,6 +194,7 @@ impl SqsContext {
             auth,
             provider,
             store,
+            peer_rpc,
             metrics: server::Metrics::default(),
             shutdown: CancellationToken::new(),
             health: watch::channel(false).0,

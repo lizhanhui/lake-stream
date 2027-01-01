@@ -49,6 +49,19 @@ Re-verified after replacing per-range Moka + `SingleFlightCache` with a **shared
   - `S3` (co-hosted MQTT + SQS, 25 SlateDB compactions): all 6 brokers flushed **`230.0 – 348.7 MB` per host (`1.67 GB` total)** to `/data` NVMe in **`144.6 – 223.4 ms`** (`65M – 145M` on disk).
   - `JournalS3` (SQS-only, 12 SlateDB compactions): all 6 brokers flushed **`133.7 – 235.8 MB` per host (`1.21 GB` total)** to `/data` NVMe in **`96.3 – 162.8 ms`** with zero Direct I/O journal contention (`98.2k msg/s`, `max 141–153 ms`).
 
+### 2C. `opt-perf` Cloud Results: Owner-Broker Affinity + Lock-Split `ReceiveMessage` + Pipelined Group Commit (`max_in_flight = 4`)
+
+Measured on **6 servers (`en1..en6.cloud`) × 4 clients (`c1..c4.cloud`)** with Foyer NVMe `cache_dir`, HMAC-authenticated SQS owner-broker affinity over `BrokerMesh`, `read_payloads` moved outside `coord.commit_lock`, `PartitionStore` pipelined group commit (`max_in_flight = 4`), `POOL_LANES = 8`, and `sqs.max_active_requests = 1024`:
+
+| Run | Workload (`c1..c4` → `en1..en6`, TLS + SigV4) | `JournalS3` (`12q` ranges) | `S3` (`12q` ranges) | `S3` (`24q` ranges) | Delta vs §2B Foyer Baseline |
+| --- | --- | ---: | ---: | ---: | --- |
+| **S1** | `192q, 192w (4×48), 1e, 1 KiB` (pipeline 50/50, 12s) | **`8,384.0 msg/s`** (send `8.9–9.2`, recv `6.3–6.6`, del `5.8–6.1 ms`, `0` err) | **`14,083.2 msg/s`** (send `4.1–4.2`, recv `4.4–4.5`, del `3.4–3.5 ms`, `0` err) | — | **`S3` `+39.7%`**, **`JournalS3` `+27.9%`** |
+| **S2-bal** | `192q, 240w (4×60), 10e, 1 KiB` (pipeline 33/67, 15s) | **`39,621.2 msg/s`** (`599,790` msgs, send `11.9–12.2`, recv `10.2–10.8`, del `7.8–8.3 ms`, `0` err) | **`47,794.9 msg/s`** (`724,760` msgs, send `5.8–6.2`, recv `6.5–6.9`, del `4.6–4.8 ms`, `0` err) | **`68,003.1 msg/s` (`66.41 MiB/s`)** (`1,029,800` msgs, send `5.6–5.8`, recv `5.9–6.1`, del `4.2–4.3 ms`, `0` err) | **`S3 24r` `+51.6%` (`3.60×` vs `opt-4`)**, **`JournalS3` `+22.9%`** |
+| **S2b-bal** | `192q, 360w (4×90), 10e, 1 KiB` (pipeline 33/67, 15s) | — | **`44,074.3 msg/s`** (`671,910` msgs, send `4.9–5.5`, recv `5.5–6.0`, del `3.8–4.2 ms`, `0` err) | **`54,908.9 msg/s` (`53.63 MiB/s`)** (`834,290` msgs, send `5.2–5.7`, recv `5.9–6.2`, del `3.8–4.2 ms`, `0` err) | **`S3 24r` `+49.2%`** (`+19.7%` at 12r) |
+| **S3** | `192q, 320w (4×80), 10e, 1 KiB` (`send-only`, 12s) | **`98,241.4 msg/s`** (`1,188,790` msgs, send p50 `11.0–11.6 ms`, `0` err) | **`112,459.6 msg/s`** (`1,365,410` msgs, send p50 `6.0–7.4 ms`, `0` err) | **`163,952.3 msg/s` (`160.11 MiB/s`)** (`1,977,470` msgs, send p50 `5.8–6.4 ms`, `0` err) | **`S3 24r` `+66.1%`** (`+13.9%` at 12r) |
+
+- *Large-payload send forwarding cap (`MAX_FORWARD_SEND_BYTES = 64 KiB`)*: forwarding 640 KiB `SendMessageBatch` JSON payloads (`S4`) over `BrokerMesh` doubled intra-cluster NIC bandwidth (`626 → 351 MiB/s`), so sends exceeding `64 KiB` execute directly on the receiving broker while small/metadata-bound batches (`<= 64 KiB`) and all `ReceiveMessage`/`DeleteMessage*`/`ChangeMessageVisibility*` calls use owner-broker affinity.
+
 ## 3. Active optimizations in `opt-5`
 
 1. **Shared host-level Foyer hybrid `SplitCache`, `SR(0)` block-cache warming, and `CompactionWorkerOptions`** (`partition-server/src/{cache,host,storage}.rs`): replaces per-range Moka with one host-level Foyer `SplitCache` (`FoyerCache` in-memory `meta_cache` + optional RAM/SSD `FoyerHybridCache` `block_cache` via `partition.slatedb.cache_dir`, native `get_or_fetch` single-flight dedup, `db_cache_id = range.id.0`, `flush_cache_to_disk()` on retirement, and `db_cache.close()` on shutdown), warms `Data` + `Index` + `Filters` on `L0 -> SR(0)` compaction output, lowers `min_filter_keys` to `64`, and plumbs `compactor_poll_interval_ms` / `max_concurrent_compactions` to `CompactionWorkerOptions`.

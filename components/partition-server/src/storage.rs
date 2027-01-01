@@ -640,8 +640,13 @@ impl PartitionStore {
         // The WAL initializer verifies the manifest and replays the committed
         // prefix through its own fence before Db::build returns.
         let receipt_ttl_ms = config.effective_receipt_ttl_ms()?;
-        let store =
-            Self::from_db_with_receipt_ttl(db, config.range.clone(), receipt_ttl_ms).await?;
+        let store = Self::from_db_with_options(
+            db,
+            config.range.clone(),
+            receipt_ttl_ms,
+            config.max_in_flight,
+        )
+        .await?;
         let recovery_ms = load_started.elapsed().as_millis() as u64;
         let wal_end = boundary.as_ref().map_or(0, |b| b.committed_end);
         store.record_recovery_stats(recovery_ms, wal_end);
