@@ -19,26 +19,24 @@ Traditional message brokers and transactional KV stores rely on cloud block stor
   │  Client  │  :9092 │   │ Kafka + MQTT + SQS +   │   │   Manager    │──►│    Node(s)   ├──┼──►│  S3    │
   └──────────┘        │   │ Mesh+partition-client+ │   │ (MySQL/Raft) │   │ (in-memory + │  │   │ (SSTs, │
   ┌──────────┐ MQTT   │   │ mandatory embedded PS  │   └──────▲───────┘   │  JournalS3)  │  │   │ extents│
-  │  MQTT    │───────►│   │ (SlateDB: MQTT/SQS KV) │          │           └──────▲───────┘  │   │  cold) │
-  │  Client  │  :1883 │   └───┬────────────┬───────┘──► streams + WALs ──────────┤          │   └───▲────┘
-  └──────────┘        │       │            │                  │                  │          │       │
-  ┌──────────┐ SQS    │       │            ├──────────► Partition Manager (MySQL/Raft)      │       │
-  │  SQS     │───────►│───────┘            │            (tables, enroll, leases, handoff)   │       │
-  │  Client  │  :9324 │       │            │                                                │       │
-  └──────────┘        │       │            │                                                │       │
-  ┌──────────┐ Native │       │            │                                                │       │
+  │  MQTT    │───────►│   │ (SlateDB: MQTT/SQS +   │          │           └──────▲───────┘  │   │  cold) │
+  │  Client  │  :1883 │   │  route/group-payload KV)          │                  │          │   └───▲────┘
+  └──────────┘        │   └───┬────────────┬───────┘──► streams + WALs ──────────┤          │       │
+  ┌──────────┐ SQS    │       │            │                  │                  │          │       │
+  │  SQS     │───────►│───────┘            ├──────────► Partition Manager (MySQL/Raft)      │       │
+  │  Client  │  :9324 │       │            │            (:7900 general / :7901 lifecycle)   │       │
+  └──────────┘        │       │            │            tables, leases, broker registry,    │       │
+  ┌──────────┐ Native │       │            │            topics, bindings, ATG, groups, offs │       │
   │  Native  │───────►│───────┼────────────┴──────────────────┘ (metadata) / (data) ────────┤       │
   │  Client  │  TCP   │       │                                                             │       │
-  └──────────┘        │       ├───────────────────────► SlateDB SSTs & manifests ───────────┼───────┘
-                      │       └───────────────────────► MySQL / OceanBase (Broker Registry, │
-                      │                                 Catalog, Bindings, ATG, Kafka Grps) │
+  └──────────┘        │       └───────────────────────► SlateDB SSTs & manifests ───────────┼───────┘
                       └─────────────────────────────────────────────────────────────────────┘
 ```
 
 Lake Stream consists of four core process types:
 
-- **`broker` (Unified Broker):** Single multi-protocol server exposing optional **Apache Kafka** (`:9092`), optional **MQTT 3.1.1/5.0** (`:1883`/TLS/WS/WSS), and opt-in **AWS SQS HTTPS** (`:9324`), alongside internal `BrokerMesh` (`:9093`) and a **mandatory embedded `PartitionServer`** (`:7921`).
-- **`partition-manager` (Partition Manager):** Independent WAS-style control plane (`:7900`, MySQL or embedded OpenRaft + RocksDB) managing ordered KV table layouts, automatic `PartitionServer` enrollment, serving grants, controlled handoffs, pre-open two-store automatic failover, and load-driven range balancing.
+- **`broker` (Unified Broker):** Single multi-protocol server exposing optional **Apache Kafka** (`:9092`), optional **MQTT 3.1.1/5.0** (`:1883`/TLS/WS/WSS), and opt-in **AWS SQS HTTPS** (`:9324`), alongside internal `BrokerMesh` (`:9093`) and a **mandatory embedded `PartitionServer`** (`:7921`). Requires **zero database credentials or drivers**—all broker authority flows through `partition-manager` RPCs while high-churn MQTT route checkpoints and large Kafka consumer group member payloads are offloaded to guarded Partition KV tables.
+- **`partition-manager` (Partition Manager):** Independent WAS-style control plane (`:7900` general/bulk + `:7901` dedicated lifecycle listener, MySQL or embedded OpenRaft + RocksDB) managing ordered KV table layouts, automatic `PartitionServer` enrollment, serving grants, controlled handoffs, pre-open two-store automatic failover, load-driven range balancing, and broker metadata authority (broker registry & incarnation deaths, topic/binding/ATG catalogs, Kafka coordinator fencing, group descriptors, committed offsets, and producer ID blocks).
 - **`stream-manager` (Stream Manager):** Single-leader metadata coordinator (`:9800`, MySQL or embedded OpenRaft + RocksDB) managing stream-to-extent mappings, fault-domain replica placement, seal-and-new failover, declarative node draining, and retention GC.
 - **`extent-node` (Extent Node):** Dedicated Rust storage service (`:9801`) holding replicated in-memory extents, executing broadcast replication and quorum ACKs, optionally running a local `io_uring` ring-buffer journal (`StorageClass::JournalS3`), and flushing sealed extents to S3.
 
@@ -56,8 +54,8 @@ For the full architecture, wire protocol, crate layout, and storage internals, s
 
 ### Unified Multi-Protocol Broker (`broker`)
 
-- **Apache Kafka (`:9092`):** Stateless Kafka wire protocol (`Produce`, `Fetch` with `< 1 ms` cross-broker wakeup, `ListOffsets`, `Metadata`, Admin + config updates, Classic Consumer Groups) with **native Primary `ExtentNode` idempotent producer deduplication** (`InitProducerId`) and **zero-decompression `RecordBatch v2` pass-through**. Verified with unmodified Apache Kafka Java SDK (`3.7`/`4.x`) and `confluent-kafka`.
-- **MQTT 3.1.1 & 5.0 (`:1883`/TLS/WS/WSS):** Full QoS 0/1/2, `$`-isolated `+`/`#` wildcards, `$share` groups, `AdaptiveTrieGeneralization` (`ATG`) to bound stream density across millions of dynamic topics, and retained messages, Last Wills, sessions, shared cursors, and discovery indexes backed by the Partition KV layer. Verified with Eclipse Paho and `rumqttc`.
+- **Apache Kafka (`:9092`):** Stateless Kafka wire protocol (`Produce`, `Fetch` with `< 1 ms` cross-broker wakeup, `ListOffsets`, `Metadata`, Admin + config updates, Classic Consumer Groups with PM coordinator fencing & PS-KV offloaded member payloads) with **native Primary `ExtentNode` idempotent producer deduplication** (`InitProducerId`) and **zero-decompression `RecordBatch v2` pass-through**. Verified with unmodified Apache Kafka Java SDK (`3.7`/`4.x`) and `confluent-kafka`.
+- **MQTT 3.1.1 & 5.0 (`:1883`/TLS/WS/WSS):** Full QoS 0/1/2, `$`-isolated `+`/`#` wildcards, `$share` groups, `AdaptiveTrieGeneralization` (`ATG`) to bound stream density across millions of dynamic topics, bounded per-peer sequenced mesh route replication with nonce-bound `RouteProof` hydration, and retained messages, Last Wills, sessions, shared cursors, discovery indexes, and route checkpoints backed by the Partition KV layer. Verified with Eclipse Paho and `rumqttc`.
 - **Zero-Bridge Kafka ↔ MQTT Routing:** Seamless bidirectional 1:1 shared topic streams (`home.room.23` ↔ `home/room/23`) plus AMQP-style multi-filter MQTT-to-Kafka exchange forwarding (`mqtt.bindings` & `mqtt.partition.key`) managed via Kafka Admin APIs or `lsctl binding`.
 - **Opt-in AWS SQS (`:9324`, HTTPS):** AWS SQS `2012-11-05` compatible endpoint supporting 18 actions across **Standard**, opt-in **FIFO** (`.fifo` per-group ordering, 5-minute deduplication, `ReceiveRequestAttemptId`), and opt-in automatic **DLQ** redrive over AWS JSON 1.0 and Query/XML. Runs over a dedicated Partition KV table (default `20`) and private `JournalS3` or `S3` (`RF >= 3`) payload streams—completely isolated from Kafka and MQTT topics—with TLS, SigV4 auth, independent `/readyz/sqs` admission, and single-hop HMAC-authenticated owner-broker forwarding. Verified with unmodified Rust `aws-sdk-sqs`, Python Boto3, JS v3, Java v2, and AWS CLI v2.
 
@@ -100,12 +98,13 @@ See the **[Getting Started Guide](docs/getting-started.md)** for prerequisites, 
 | 5 | Unified Broker — MQTT 3.1.1/5.0, `ATG` stream density control, Kafka ↔ MQTT exchange forwarding | Done |
 | 6 | Financial-grade local Primary `io_uring` journal (`StorageClass::JournalS3`, `RPO = 0`) & proactive tail reclamation | Done |
 | 7 | Ordered Distributed KV (`PartitionManager` + embedded `PartitionServer`, `DeadGapIndex`, Foyer hybrid cache) & AWS SQS (`protocol-sqs`) | Done |
+| 8 | Zero-DB Broker Metadata via `PartitionManager` (`:7901` lifecycle isolation, typed binding staging) & PS-KV offload (`mqtt_routes` Table 2, `kafka_group_payloads` Table 3) with Cargo graph isolation | Done |
 
 ## Documentation
 
 - **Guides & Operations:** [Getting Started](docs/getting-started.md) · [Admin CLI (`lsctl`)](docs/lsctl.md) · [AWS SQS Deployment Runbook](deploy/helm/lake-stream/SQS.md)
 - **Architecture & Design:** [Architecture & Design](docs/design.md) · [Wire Frame Format](docs/frame-format.md) · [WAS / Pangu / Tectonic Comparison](docs/arch-comparison.md) · [Cloud Cost Comparison](docs/cost-comparison.md)
-- **Feature Design Plans:** [Partition Layer](docs/plan/partition-layer.md) · [Automatic PS Failover](docs/plan/automatic-ps-failover.md) · [SlateDB WAL](docs/plan/slatedb-wal.md) · [JournalS3](docs/plan/storage-class-journal-s3.md) · [Kafka Broker](docs/plan/unified-broker-kafka.md) · [MQTT Broker](docs/plan/unified-broker-mqtt.md) · [AWS SQS Protocol](docs/plan/protocol-sqs.md) · [SQS Optimizations](docs/plan/opt-sqs.md)
+- **Feature Design Plans:** [Broker Metadata & PS-KV Offload](docs/plan/broker-metadata.md) · [Partition Layer](docs/plan/partition-layer.md) · [Automatic PS Failover](docs/plan/automatic-ps-failover.md) · [SlateDB WAL](docs/plan/slatedb-wal.md) · [JournalS3](docs/plan/storage-class-journal-s3.md) · [Kafka Broker](docs/plan/unified-broker-kafka.md) · [MQTT Broker](docs/plan/unified-broker-mqtt.md) · [AWS SQS Protocol](docs/plan/protocol-sqs.md) · [SQS Optimizations](docs/plan/opt-sqs.md)
 - **Testing & Benchmarks:** [Kafka Profiling](docs/testing/profiling-kafka-throughput.md) · [Distributed KV Profiling](docs/testing/profiling-kv.md) · [MQTT Profiling](docs/testing/profiling-mqtt.md) · [SQS Profiling](docs/testing/profiling-sqs.md) · [SLA Failover](docs/testing/sla.md) · [Chaos Testing](docs/testing/chaos-testing.md) · [Stream Density](docs/testing/stream-density.md)
 - **Reference Papers:** [Windows Azure Storage](docs/papers/windows-azure-storage.pdf) · [Alibaba Pangu 2.0](docs/papers/fast23-li-qiang_more.pdf) · [Facebook Tectonic](docs/papers/fast21-pan.pdf) · [The Tail at Scale](docs/papers/TheTailAtScale.pdf)
 
