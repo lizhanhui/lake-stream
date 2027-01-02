@@ -207,11 +207,6 @@ pub(super) fn encode_query<'a>(
                 t.as_union_value(),
             )
         }
-        BrokerQuery::ReadBlobChunk(req) => {
-            let req = encode_read_blob_chunk(fbb, req);
-            let t = fb::QReadBlobChunk::create(fbb, &fb::QReadBlobChunkArgs { req: Some(req) });
-            (fb::BrokerQueryBody::QReadBlobChunk, t.as_union_value())
-        }
     }
 }
 
@@ -406,15 +401,6 @@ pub(super) fn decode_query(q: fb::BrokerCallQuery<'_>) -> Result<BrokerQuery> {
                 cursor: r.cursor().map(decode_cursor),
                 limit: r.limit(),
             })
-        }
-        fb::BrokerQueryBody::QReadBlobChunk => {
-            let r = q
-                .query_as_qread_blob_chunk()
-                .ok_or_else(|| invalid("missing QReadBlobChunk"))?;
-            Ok(BrokerQuery::ReadBlobChunk(decode_read_blob_chunk(
-                r.req()
-                    .ok_or_else(|| invalid("missing QReadBlobChunk.req"))?,
-            )?))
         }
         _ => Err(invalid("unknown BrokerQueryBody")),
     }

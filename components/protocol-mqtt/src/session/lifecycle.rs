@@ -601,8 +601,8 @@ pub(super) async fn flush_pending_cursors(rt: &MqttRuntime, state: &mut SessionS
         return;
     }
 
-    // MQTT-013: Lock `broker_mqtt_session` and verify `session_epoch` inside the cursor upsert
-    // transaction; on epoch mismatch, drop pending cursors without mutating the newer session.
+    // MQTT-013: Verify the session's `(generation, lease_rev)` atomically inside the KV cursor
+    // upsert; on epoch mismatch, drop pending cursors without mutating the newer session.
     match Box::pin(rt.store.upsert_cursors_monotonic(
         &state.client_id,
         state.generation,

@@ -520,15 +520,13 @@ pub async fn exercise_topics_bindings_and_atg(
     //     - Staged replacement consumes sealed generation atomically and rejects reuse.
     {
         use aws_lc_rs::digest;
-        use bytes::Bytes;
         use partition_api::broker::{
-            BeginVersionRequest, CommitVersionRequest, PutPartRequest, StagingKind,
+            BeginVersionRequest, CommitVersionRequest, PutPartRequest,
             encode_binding_part_canonical, sha256_binding_filters,
         };
 
         let staged_tid = Uuid::new_v4();
         let staged_op = Uuid::new_v4();
-        let owner_key = Bytes::copy_from_slice(staged_tid.as_bytes());
         let p0 = vec!["staged/a/+".to_string(), "staged/b/#".to_string()];
         let p1 = vec!["staged/c/exact".to_string()];
         let expected_bytes: u64 = p0.iter().chain(&p1).map(|s| s.len() as u64).sum();
@@ -537,15 +535,13 @@ pub async fn exercise_topics_bindings_and_atg(
             .mutate(
                 caller,
                 BrokerMutation::BeginVersion(BeginVersionRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::TopicBindings,
+                    topic_id: staged_tid,
                     base_version: 0,
                     expected_records: 3,
                     expected_bytes,
-                    coordinator_token: None,
-                    operation_id: Some(staged_op),
+                    operation_id: staged_op,
                     is_create: true,
-                    default_filter: Some("staged/topic".into()),
+                    default_filter: "staged/topic".into(),
                 }),
                 None,
             )
@@ -583,12 +579,10 @@ pub async fn exercise_topics_bindings_and_atg(
                 .mutate(
                     caller,
                     BrokerMutation::PutPart(PutPartRequest {
-                        owner_key: owner_key.clone(),
-                        kind: StagingKind::TopicBindings,
+                        topic_id: staged_tid,
                         staged_version: staged_gen,
                         ordinal: 0,
                         records_in_part: 1,
-                        payload: Bytes::new(),
                         payload_sha256: sha256_binding_filters(&bad_default),
                         filters: bad_default,
                     }),
@@ -604,12 +598,10 @@ pub async fn exercise_topics_bindings_and_atg(
                 .mutate(
                     caller,
                     BrokerMutation::PutPart(PutPartRequest {
-                        owner_key: owner_key.clone(),
-                        kind: StagingKind::TopicBindings,
+                        topic_id: staged_tid,
                         staged_version: staged_gen,
                         ordinal: 0,
                         records_in_part: 2,
-                        payload: Bytes::new(),
                         payload_sha256: sha256_binding_filters(&p0),
                         filters: p0.clone(),
                     }),
@@ -629,12 +621,10 @@ pub async fn exercise_topics_bindings_and_atg(
                 .mutate(
                     caller,
                     BrokerMutation::PutPart(PutPartRequest {
-                        owner_key: owner_key.clone(),
-                        kind: StagingKind::TopicBindings,
+                        topic_id: staged_tid,
                         staged_version: staged_gen,
                         ordinal: 1,
                         records_in_part: 1,
-                        payload: Bytes::new(),
                         payload_sha256: sha256_binding_filters(&dup_cross),
                         filters: dup_cross,
                     }),
@@ -648,12 +638,10 @@ pub async fn exercise_topics_bindings_and_atg(
             .mutate(
                 caller,
                 BrokerMutation::PutPart(PutPartRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::TopicBindings,
+                    topic_id: staged_tid,
                     staged_version: staged_gen,
                     ordinal: 1,
                     records_in_part: 1,
-                    payload: Bytes::new(),
                     payload_sha256: sha256_binding_filters(&p1),
                     filters: p1.clone(),
                 }),
@@ -672,14 +660,10 @@ pub async fn exercise_topics_bindings_and_atg(
             .mutate(
                 caller,
                 BrokerMutation::CommitVersion(CommitVersionRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::TopicBindings,
+                    topic_id: staged_tid,
                     staged_version: staged_gen,
                     base_version: 0,
                     total_sha256: total_sha,
-                    coordinator_token: None,
-                    state_version: None,
-                    group_header: None,
                 }),
                 None,
             )
@@ -784,15 +768,13 @@ pub async fn exercise_topics_bindings_and_atg(
             .mutate(
                 caller,
                 BrokerMutation::BeginVersion(BeginVersionRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::TopicBindings,
+                    topic_id: staged_tid,
                     base_version: 1,
                     expected_records: 1,
                     expected_bytes: rep[0].len() as u64,
-                    coordinator_token: None,
-                    operation_id: Some(Uuid::new_v4()),
+                    operation_id: Uuid::new_v4(),
                     is_create: false,
-                    default_filter: Some("staged/topic".into()),
+                    default_filter: "staged/topic".into(),
                 }),
                 None,
             )
@@ -807,12 +789,10 @@ pub async fn exercise_topics_bindings_and_atg(
             .mutate(
                 caller,
                 BrokerMutation::PutPart(PutPartRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::TopicBindings,
+                    topic_id: staged_tid,
                     staged_version: rep_gen,
                     ordinal: 0,
                     records_in_part: 1,
-                    payload: Bytes::new(),
                     payload_sha256: rep_sha,
                     filters: rep,
                 }),
@@ -824,14 +804,10 @@ pub async fn exercise_topics_bindings_and_atg(
             .mutate(
                 caller,
                 BrokerMutation::CommitVersion(CommitVersionRequest {
-                    owner_key,
-                    kind: StagingKind::TopicBindings,
+                    topic_id: staged_tid,
                     staged_version: rep_gen,
                     base_version: 1,
                     total_sha256: rep_sha,
-                    coordinator_token: None,
-                    state_version: None,
-                    group_header: None,
                 }),
                 None,
             )

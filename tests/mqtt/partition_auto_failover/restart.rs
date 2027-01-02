@@ -494,7 +494,7 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn sole_broker_mqtt_converges_without_deadlock_and_sql_fencing_closes_ps_ranges() {
+async fn sole_broker_mqtt_converges_without_deadlock_and_pm_fencing_closes_ps_ranges() {
     ensure_test_ps_rpc_key();
     let tmp = tempfile::tempdir().unwrap();
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;

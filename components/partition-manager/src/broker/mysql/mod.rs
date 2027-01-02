@@ -378,7 +378,6 @@ pub async fn execute_query(
         BrokerQuery::ListPendingRouteCleanups { .. } => {
             routes::execute_query(&mut tx, query).await?
         }
-        BrokerQuery::ReadBlobChunk(req) => staging::execute_read_blob_chunk(&mut tx, req).await?,
     };
 
     let _ = tx.rollback().await;

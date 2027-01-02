@@ -1,6 +1,5 @@
 //! FlatBuffers encoders/decoders for ATG, Kafka groups/offsets, routes, and staging DTOs.
 
-use bytes::Bytes;
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
 
 use super::{decode_extent_policy, decode_peer, encode_extent_policy, encode_peer};
@@ -9,8 +8,7 @@ use crate::broker::{
     AtgStreamState, BeginVersionRequest, CommitVersionRequest, CoordinatorToken,
     FetchedOffsetRecord, GroupHeader, GroupMemberDescriptor, GroupPayloadManifest, GroupStateKind,
     ListedGroupEntry, OffsetCommitItem, OffsetFetchRequestTopic, OffsetItemStatus,
-    PendingAtgStreamRecord, PendingRouteCleanup, PutPartRequest, ReadBlobChunkRequest,
-    RetiredGroupUpload, StagingKind,
+    PendingAtgStreamRecord, PendingRouteCleanup, PutPartRequest, RetiredGroupUpload,
 };
 use crate::fb::lake_stream::partition as fb;
 use crate::fb_codec::{decode_opt_uuid, decode_uuid, encode_uuid};
@@ -528,21 +526,6 @@ pub(in super::super) fn decode_pending_route_cleanup(
     })
 }
 
-fn encode_staging_kind(k: StagingKind) -> fb::StagingKindFb {
-    match k {
-        StagingKind::GroupSnapshot => fb::StagingKindFb::GroupSnapshot,
-        StagingKind::TopicBindings => fb::StagingKindFb::TopicBindings,
-    }
-}
-
-fn decode_staging_kind(k: fb::StagingKindFb) -> Result<StagingKind> {
-    match k {
-        fb::StagingKindFb::GroupSnapshot => Ok(StagingKind::GroupSnapshot),
-        fb::StagingKindFb::TopicBindings => Ok(StagingKind::TopicBindings),
-        _ => Err(invalid("unknown StagingKindFb")),
-    }
-}
-
 fn decode_sha256(v: Option<flatbuffers::Vector<'_, u8>>) -> Result<[u8; 32]> {
     let bytes = v.ok_or_else(|| invalid("missing sha256"))?.bytes();
     bytes
@@ -554,25 +537,19 @@ pub(in super::super) fn encode_begin_version<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     r: &BeginVersionRequest,
 ) -> WIPOffset<fb::BeginVersionReqFb<'a>> {
-    let owner_key = fbb.create_vector(&r.owner_key);
-    let coordinator_token = r
-        .coordinator_token
-        .as_ref()
-        .map(|t| encode_coord_token(fbb, t));
-    let operation_id = r.operation_id.map(|id| fbb.create_vector(id.as_bytes()));
-    let default_filter = r.default_filter.as_deref().map(|s| fbb.create_string(s));
+    let topic_id = encode_uuid(fbb, &r.topic_id);
+    let operation_id = encode_uuid(fbb, &r.operation_id);
+    let default_filter = fbb.create_string(&r.default_filter);
     fb::BeginVersionReqFb::create(
         fbb,
         &fb::BeginVersionReqFbArgs {
-            owner_key: Some(owner_key),
-            kind: encode_staging_kind(r.kind),
+            topic_id: Some(topic_id),
             base_version: r.base_version,
             expected_records: r.expected_records,
             expected_bytes: r.expected_bytes,
-            coordinator_token,
-            operation_id,
+            operation_id: Some(operation_id),
             is_create: r.is_create,
-            default_filter,
+            default_filter: Some(default_filter),
         },
     )
 }
@@ -580,17 +557,14 @@ pub(in super::super) fn encode_begin_version<'a>(
 pub(in super::super) fn decode_begin_version(
     r: fb::BeginVersionReqFb<'_>,
 ) -> Result<BeginVersionRequest> {
-    let operation_id = decode_opt_uuid(r.operation_id())?;
     Ok(BeginVersionRequest {
-        owner_key: Bytes::copy_from_slice(r.owner_key().map_or(&[][..], |v| v.bytes())),
-        kind: decode_staging_kind(r.kind())?,
+        topic_id: decode_uuid(r.topic_id())?,
         base_version: r.base_version(),
         expected_records: r.expected_records(),
         expected_bytes: r.expected_bytes(),
-        coordinator_token: r.coordinator_token().map(decode_coord_token).transpose()?,
-        operation_id,
+        operation_id: decode_uuid(r.operation_id())?,
         is_create: r.is_create(),
-        default_filter: r.default_filter().map(str::to_owned),
+        default_filter: r.default_filter().unwrap_or("").to_owned(),
     })
 }
 
@@ -598,20 +572,17 @@ pub(in super::super) fn encode_put_part<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     r: &PutPartRequest,
 ) -> WIPOffset<fb::PutPartReqFb<'a>> {
-    let owner_key = fbb.create_vector(&r.owner_key);
-    let payload = fbb.create_vector(&r.payload);
+    let topic_id = encode_uuid(fbb, &r.topic_id);
     let payload_sha256 = fbb.create_vector(&r.payload_sha256);
     let filter_offsets: Vec<_> = r.filters.iter().map(|s| fbb.create_string(s)).collect();
     let filters = fbb.create_vector(&filter_offsets);
     fb::PutPartReqFb::create(
         fbb,
         &fb::PutPartReqFbArgs {
-            owner_key: Some(owner_key),
-            kind: encode_staging_kind(r.kind),
+            topic_id: Some(topic_id),
             staged_version: r.staged_version,
             ordinal: r.ordinal,
             records_in_part: r.records_in_part,
-            payload: Some(payload),
             payload_sha256: Some(payload_sha256),
             filters: Some(filters),
         },
@@ -624,12 +595,10 @@ pub(in super::super) fn decode_put_part(r: fb::PutPartReqFb<'_>) -> Result<PutPa
         None => Vec::new(),
     };
     Ok(PutPartRequest {
-        owner_key: Bytes::copy_from_slice(r.owner_key().map_or(&[][..], |v| v.bytes())),
-        kind: decode_staging_kind(r.kind())?,
+        topic_id: decode_uuid(r.topic_id())?,
         staged_version: r.staged_version(),
         ordinal: r.ordinal(),
         records_in_part: r.records_in_part(),
-        payload: Bytes::copy_from_slice(r.payload().map_or(&[][..], |v| v.bytes())),
         payload_sha256: decode_sha256(r.payload_sha256())?,
         filters,
     })
@@ -639,25 +608,15 @@ pub(in super::super) fn encode_commit_version<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     r: &CommitVersionRequest,
 ) -> WIPOffset<fb::CommitVersionReqFb<'a>> {
-    let owner_key = fbb.create_vector(&r.owner_key);
+    let topic_id = encode_uuid(fbb, &r.topic_id);
     let total_sha256 = fbb.create_vector(&r.total_sha256);
-    let coordinator_token = r
-        .coordinator_token
-        .as_ref()
-        .map(|t| encode_coord_token(fbb, t));
-    let group_header = r.group_header.as_ref().map(|h| encode_group_header(fbb, h));
     fb::CommitVersionReqFb::create(
         fbb,
         &fb::CommitVersionReqFbArgs {
-            owner_key: Some(owner_key),
-            kind: encode_staging_kind(r.kind),
+            topic_id: Some(topic_id),
             staged_version: r.staged_version,
             base_version: r.base_version,
             total_sha256: Some(total_sha256),
-            coordinator_token,
-            has_state_version: r.state_version.is_some(),
-            state_version: r.state_version.unwrap_or(0),
-            group_header,
         },
     )
 }
@@ -666,14 +625,10 @@ pub(in super::super) fn decode_commit_version(
     r: fb::CommitVersionReqFb<'_>,
 ) -> Result<CommitVersionRequest> {
     Ok(CommitVersionRequest {
-        owner_key: Bytes::copy_from_slice(r.owner_key().map_or(&[][..], |v| v.bytes())),
-        kind: decode_staging_kind(r.kind())?,
+        topic_id: decode_uuid(r.topic_id())?,
         staged_version: r.staged_version(),
         base_version: r.base_version(),
         total_sha256: decode_sha256(r.total_sha256())?,
-        coordinator_token: r.coordinator_token().map(decode_coord_token).transpose()?,
-        state_version: r.has_state_version().then(|| r.state_version()),
-        group_header: r.group_header().map(decode_group_header).transpose()?,
     })
 }
 
@@ -681,12 +636,11 @@ pub(in super::super) fn encode_abort_version<'a>(
     fbb: &mut FlatBufferBuilder<'a>,
     r: &AbortVersionRequest,
 ) -> WIPOffset<fb::AbortVersionReqFb<'a>> {
-    let owner_key = fbb.create_vector(&r.owner_key);
+    let topic_id = encode_uuid(fbb, &r.topic_id);
     fb::AbortVersionReqFb::create(
         fbb,
         &fb::AbortVersionReqFbArgs {
-            owner_key: Some(owner_key),
-            kind: encode_staging_kind(r.kind),
+            topic_id: Some(topic_id),
             staged_version: r.staged_version,
         },
     )
@@ -696,40 +650,7 @@ pub(in super::super) fn decode_abort_version(
     r: fb::AbortVersionReqFb<'_>,
 ) -> Result<AbortVersionRequest> {
     Ok(AbortVersionRequest {
-        owner_key: Bytes::copy_from_slice(r.owner_key().map_or(&[][..], |v| v.bytes())),
-        kind: decode_staging_kind(r.kind())?,
+        topic_id: decode_uuid(r.topic_id())?,
         staged_version: r.staged_version(),
-    })
-}
-
-pub(in super::super) fn encode_read_blob_chunk<'a>(
-    fbb: &mut FlatBufferBuilder<'a>,
-    r: &ReadBlobChunkRequest,
-) -> WIPOffset<fb::ReadBlobChunkReqFb<'a>> {
-    let owner_key = fbb.create_vector(&r.owner_key);
-    let record_key = fbb.create_vector(&r.record_key);
-    fb::ReadBlobChunkReqFb::create(
-        fbb,
-        &fb::ReadBlobChunkReqFbArgs {
-            owner_key: Some(owner_key),
-            kind: encode_staging_kind(r.kind),
-            version: r.version,
-            record_key: Some(record_key),
-            field_tag: r.field_tag,
-            chunk_ordinal: r.chunk_ordinal,
-        },
-    )
-}
-
-pub(in super::super) fn decode_read_blob_chunk(
-    r: fb::ReadBlobChunkReqFb<'_>,
-) -> Result<ReadBlobChunkRequest> {
-    Ok(ReadBlobChunkRequest {
-        owner_key: Bytes::copy_from_slice(r.owner_key().map_or(&[][..], |v| v.bytes())),
-        kind: decode_staging_kind(r.kind())?,
-        version: r.version(),
-        record_key: Bytes::copy_from_slice(r.record_key().map_or(&[][..], |v| v.bytes())),
-        field_tag: r.field_tag(),
-        chunk_ordinal: r.chunk_ordinal(),
     })
 }

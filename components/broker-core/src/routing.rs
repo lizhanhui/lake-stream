@@ -367,7 +367,7 @@ struct BindingCache {
     loaded_at: Option<Instant>,
 }
 
-/// Protocol-independent routing table backed by `broker_binding` in MySQL with TTL + mesh sync.
+/// Protocol-independent routing table backed by Partition Manager with TTL + mesh sync.
 pub struct BindingStore {
     store: BrokerMetadataStore,
     cache: RwLock<BindingCache>,

@@ -650,37 +650,21 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
         }
         BrokerMutation::BeginVersion(req) => {
             h.u8(26);
-            h.bytes(&req.owner_key);
-            h.u8(req.kind as u8);
+            h.uuid(&req.topic_id);
             h.u64(req.base_version);
             h.u32(req.expected_records);
             h.u64(req.expected_bytes);
-            match &req.coordinator_token {
-                Some(t) => {
-                    h.u8(1);
-                    hash_token(h, t);
-                }
-                None => h.u8(0),
-            }
-            match req.operation_id {
-                Some(op) => {
-                    h.u8(1);
-                    h.uuid(&op);
-                }
-                None => h.u8(0),
-            }
+            h.uuid(&req.operation_id);
             h.bool(req.is_create);
-            h.opt_str(req.default_filter.as_deref());
+            h.str(&req.default_filter);
         }
         BrokerMutation::PutPart(req) => {
             h.u8(27);
-            h.bytes(&req.owner_key);
-            h.u8(req.kind as u8);
+            h.uuid(&req.topic_id);
             h.u64(req.staged_version);
             h.u32(req.ordinal);
             h.u32(req.records_in_part);
             h.0.update(&req.payload_sha256);
-            h.bytes(&req.payload);
             h.u32(req.filters.len() as u32);
             for f in &req.filters {
                 h.str(f);
@@ -688,37 +672,14 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
         }
         BrokerMutation::CommitVersion(req) => {
             h.u8(28);
-            h.bytes(&req.owner_key);
-            h.u8(req.kind as u8);
+            h.uuid(&req.topic_id);
             h.u64(req.staged_version);
             h.u64(req.base_version);
             h.0.update(&req.total_sha256);
-            match &req.coordinator_token {
-                Some(t) => {
-                    h.u8(1);
-                    hash_token(h, t);
-                }
-                None => h.u8(0),
-            }
-            match req.state_version {
-                Some(v) => {
-                    h.u8(1);
-                    h.u64(v);
-                }
-                None => h.u8(0),
-            }
-            match &req.group_header {
-                Some(hdr) => {
-                    h.u8(1);
-                    hash_group_header(h, hdr);
-                }
-                None => h.u8(0),
-            }
         }
         BrokerMutation::AbortVersion(req) => {
             h.u8(29);
-            h.bytes(&req.owner_key);
-            h.u8(req.kind as u8);
+            h.uuid(&req.topic_id);
             h.u64(req.staged_version);
         }
     }

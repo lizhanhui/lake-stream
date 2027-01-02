@@ -254,7 +254,6 @@ pub(crate) fn apply_verified_snapshot_to_db(
     expected_cluster: &str,
     applied_meta_key: &[u8],
     catalog_key: &[u8],
-    legacy_state_key: &[u8],
     published_record_key: &[u8],
     published_record: Option<&PublishedSnapshotRecord>,
 ) -> io::Result<SnapshotManifestHeader> {
@@ -345,7 +344,6 @@ pub(crate) fn apply_verified_snapshot_to_db(
     let mut final_batch = WriteBatch::default();
     final_batch.put(catalog_key, &catalog_bytes);
     final_batch.put(applied_meta_key, &applied_json);
-    final_batch.delete(legacy_state_key);
     if let Some(rec) = published_record {
         final_batch.put(
             published_record_key,

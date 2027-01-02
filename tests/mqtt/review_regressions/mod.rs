@@ -89,9 +89,9 @@ async fn stale_incarnation_and_route_checkpoint_failure_resync() {
     );
     assert!(b1.ctx.sub_router.match_brokers("bogus/x").is_empty());
 
-    // 2. MQTT-003: Simulate that Broker 1 missed the delta AND Broker 2's SQL checkpoint failed once.
+    // 2. MQTT-003: Simulate that Broker 1 missed the delta AND Broker 2's PS-KV checkpoint failed once.
     // Wipe Broker 1's view of Broker 2's live routes, then fire Broker 2's SubRouteDigest.
-    // Because MySQL is missing the route (CRC mismatch), Broker 1 requests SubRouteSnapshot directly
+    // Because PS-KV is missing the route (CRC mismatch), Broker 1 requests SubRouteSnapshotChunk directly
     // from Broker 2 and converges to `resync/topic`!
     assert!(
         b2.ctx.route_store.route_write_failures_injected() >= 1,
@@ -112,7 +112,7 @@ async fn stale_incarnation_and_route_checkpoint_failure_resync() {
     assert_eq!(
         b1.ctx.sub_router.match_brokers("resync/topic").as_slice(),
         &[b2_local.broker_id],
-        "peer must recover routes via SubRouteSnapshot even when SQL checkpoints lagged/failed"
+        "peer must recover routes via SubRouteSnapshotChunk even when PS-KV checkpoints lagged/failed"
     );
 
     // And the re-queued PS-KV checkpoint succeeds on retry.
@@ -142,7 +142,7 @@ async fn auth_rejection_no_local_and_receive_maximum_flow_control() {
     let b2_mqtt = cluster.broker(1).mqtt_addr();
 
     // 1. MQTT-005: Credentials supplied on anonymous broker -> rejected with Not Authorized (0x05 / 0x87)
-    // and NO session lease created in MySQL!
+    // and NO session lease created in KV!
     for (ver, expected_rc) in [
         (ProtocolVersion::V311, 0x05u8),
         (ProtocolVersion::V5, reason::NOT_AUTHORIZED),

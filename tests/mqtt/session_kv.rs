@@ -1,8 +1,8 @@
 //! M6a integration tests for MQTT session state on `partition-client` (`NS_SESSION = 4`):
 //! - O(1) Clean Start generation cutover + bounded background purge across > 512 child rows.
 //! - Oversized (`> 1 MiB`) chunked outbound QoS 1 inflight redelivery across brokers + `K` cleanup.
-//! - Staging reaper `WillDecision::Aborted` fence vs late activation, two-layer SQL
-//!   `broker_mqtt_share_cursor` stale-writer fencing, and `lake_broker_mqtt_session_*` metrics.
+//! - Staging reaper `WillDecision::Aborted` fence vs late activation, monotonic KV
+//!   `$share` cursor stale-writer fencing (`NS 5`), and `lake_broker_mqtt_session_*` metrics.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;

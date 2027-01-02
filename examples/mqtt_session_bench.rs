@@ -761,7 +761,7 @@ key = []
         );
     }
 
-    // Drain background purges and verify zero SQL `broker_mqtt_*` tables exist.
+    // Drain background session/will purges across brokers.
     let _ = nodes[0].1.will_coordinator().sweep_due_purges().await;
     let _ = nodes[1].1.will_coordinator().sweep_due_purges().await;
     let purged: u64 = nodes

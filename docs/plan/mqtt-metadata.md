@@ -1,8 +1,7 @@
 # Zero-SQL MQTT Metadata Architecture on `broker-kv` (`NS 1..=6`)
 
-**Status: implemented (`v0.32.0`, ClientID hash-sharded `NS 3/4/6`, 3-host & 5-host qualified).**
-`components/protocol-mqtt` has **zero `sqlx` dependency** and **zero `broker_mqtt_*` MySQL tables**
-in [`V1__broker_initial_schema.sql`](../../components/broker-core/migrations/V1__broker_initial_schema.sql).
+**Status: implemented (`v0.32.0`, ClientID hash-sharded `NS 3/4/6`, 3-host & 5-host qualified; broker metadata subsequently moved to Partition Manager + PS-KV offload in [`broker-metadata.md`](broker-metadata.md)).**
+`components/protocol-mqtt` and `components/broker-core` have **zero `sqlx` dependency** and **zero broker SQL migrations**.
 All mutable MQTT protocol metadata lives in LakeStream's internal WAS-style partition KV layer
 (`broker-kv` + embedded `partition-server` + SlateDB + `slatedb-wal` on LakeStream streams) across
 six ordered namespaces (`NS 1..=6`), with deterministic ClientID hash sharding across `NS_WILL`,
@@ -20,7 +19,7 @@ scans, and pre-mutation overload retry.
 | Authority | Owns | Does not own |
 |---|---|---|
 | **`broker-kv` (`NS 1..=6`)** | 100% of MQTT protocol state: Retained messages (`NS 1..=2`), Will bodies & dispatch checkpoints (`NS 3`), per-`ClientID` sessions, subscriptions, cursors, filter floors, chunked inflight, QoS 2 markers, Will decisions, and purge tombstones (`NS 4`), `$share` cursors (`NS 5`), and sharded secondary discovery/wake queues (`NS 6`). | Message payload logs, broker liveness heartbeats, ATG/catalog/bindings. |
-| **`broker-core` MySQL / OceanBase** | Cluster membership (`broker_node`, `broker_incarnation_death`), authoritative wall clock (`now_ms`), topic catalog (`broker_topic`, `broker_partition`), Kafka exchange bindings (`broker_binding`), ATG (`broker_atg_*`), tier-2 broker route checkpoints (`broker_sub_route`, `broker_shared_sub_route`), and Kafka consumer groups. | Any `broker_mqtt_*` state or per-message/per-session MQTT hot paths. |
+| **`partition-manager` + PS-KV (`TableId(2)`)** | Cluster membership, authoritative wall clock (`now_ms`), topic catalog, Kafka exchange bindings, ATG, Kafka consumer group authority/offsets, and PS-KV MQTT route checkpoints (see [`broker-metadata.md`](broker-metadata.md)). | Any `broker_mqtt_*` state or per-message/per-session MQTT hot paths. |
 | **`PartitionLogManager` + LakeStream** | Ordered canonical `RecordBatch v2` streams (`t/{topic_id}/p/{p}` and `atg/{route_hash}`) and `slatedb-wal` private WAL streams. | Point-mutated session leases, retained lookup state, or Will scheduling. |
 | **`BrokerMesh`** | Low-latency cross-broker live delivery (`DirectPublish`, `StreamAdvance`, `SharedDeliver`), route delta broadcast, and socket eviction hints (`KickSession`). | Durable permission to fire a Will or mutate session state. |
 

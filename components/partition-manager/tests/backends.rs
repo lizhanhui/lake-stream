@@ -49,10 +49,8 @@ impl MysqlTestGuard {
             .expect("acquire MySQL PM test lock");
         assert_eq!(acquired, Some(1), "timed out acquiring MySQL PM test lock");
         for table in [
-            "pm_broker_shared_sub_route",
-            "pm_broker_sub_route",
-            "pm_broker_route_head",
             "pm_broker_committed_offset",
+            "pm_broker_group_retired_upload",
             "pm_broker_group_member",
             "pm_broker_consumer_group",
             "pm_broker_atg_stream",

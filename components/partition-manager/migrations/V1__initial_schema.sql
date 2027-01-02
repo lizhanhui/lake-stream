@@ -87,8 +87,7 @@ CREATE TABLE IF NOT EXISTS pm_broker_incarnation_death (
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pm_broker_staged_version (
-    kind TINYINT UNSIGNED NOT NULL,
-    owner_key VARBINARY(256) NOT NULL,
+    topic_id BINARY(16) NOT NULL,
     staged_version BIGINT UNSIGNED NOT NULL,
     base_version BIGINT UNSIGNED NOT NULL,
     expected_records INT UNSIGNED NOT NULL,
@@ -101,23 +100,22 @@ CREATE TABLE IF NOT EXISTS pm_broker_staged_version (
     committed TINYINT(1) NOT NULL DEFAULT 0,
     caller_broker_id INT NOT NULL DEFAULT 0,
     caller_incarnation_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    operation_id BINARY(16) NULL,
+    operation_id BINARY(16) NOT NULL,
     is_create TINYINT(1) NOT NULL DEFAULT 0,
-    default_filter VARBINARY(512) NULL,
+    default_filter VARBINARY(512) NOT NULL,
     claimed TINYINT(1) NOT NULL DEFAULT 0,
-    PRIMARY KEY (kind, owner_key, staged_version),
+    PRIMARY KEY (topic_id, staged_version),
     INDEX idx_pm_stage_exp (expires_at_ms, staged_version)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pm_broker_staged_part (
-    kind TINYINT UNSIGNED NOT NULL,
-    owner_key VARBINARY(256) NOT NULL,
+    topic_id BINARY(16) NOT NULL,
     staged_version BIGINT UNSIGNED NOT NULL,
     ordinal INT UNSIGNED NOT NULL,
     records_in_part INT UNSIGNED NOT NULL,
     payload_sha256 BINARY(32) NOT NULL,
     payload MEDIUMBLOB NOT NULL,
-    PRIMARY KEY (kind, owner_key, staged_version, ordinal)
+    PRIMARY KEY (topic_id, staged_version, ordinal)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pm_broker_topic (

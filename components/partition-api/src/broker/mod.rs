@@ -25,8 +25,6 @@ pub use self::topics::*;
 
 /// Maximum encoded Raft command size for a single broker mutation (512 KiB).
 pub const MAX_BROKER_COMMAND_BYTES: usize = 512 * 1024;
-/// Maximum raw blob chunk size for staged uploads and chunked reads (64 KiB).
-pub const MAX_BROKER_BLOB_CHUNK_BYTES: usize = 64 * 1024;
 /// Maximum rows returned in a single paginated read response.
 pub const MAX_BROKER_PAGE_ROWS: usize = 512;
 /// Maximum encoded byte size of a single paginated read response (1 MiB).
@@ -239,7 +237,6 @@ pub enum BrokerQuery {
         cursor: Option<BrokerCursor>,
         limit: u32,
     },
-    ReadBlobChunk(ReadBlobChunkRequest),
 }
 
 impl BrokerQuery {
@@ -272,8 +269,7 @@ impl BrokerQuery {
                 requested: None, ..
             }
             | Self::ListPendingRouteCleanups { .. }
-            | Self::ListRetiredGroupUploads { .. }
-            | Self::ReadBlobChunk(_) => PmAdmissionClass::Bulk,
+            | Self::ListRetiredGroupUploads { .. } => PmAdmissionClass::Bulk,
         }
     }
 }
@@ -515,7 +511,6 @@ pub enum BrokerResult {
     BeginVersion(BeginVersionResult),
     PutPart(PutPartResult),
     CommitVersion(CommitVersionResult),
-    ReadBlobChunk(ReadBlobChunkResult),
 }
 
 /// Stable domain errors returned inside `BrokerReply::Rejected`.

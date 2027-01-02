@@ -28,7 +28,6 @@ use crate::health::PmMetrics;
 
 const KEY_APPLIED_META: &[u8] = b"meta_applied";
 const KEY_CATALOG: &[u8] = b"catalog";
-const KEY_LEGACY_STATE: &[u8] = b"state";
 const KEY_SNAPSHOT: &[u8] = b"snapshot_pub";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -80,7 +79,6 @@ impl Machine {
                 &cluster,
                 KEY_APPLIED_META,
                 KEY_CATALOG,
-                KEY_LEGACY_STATE,
                 KEY_SNAPSHOT,
                 None,
             )?;
@@ -349,7 +347,6 @@ impl RaftStateMachine<C> for Machine {
                 &cluster,
                 KEY_APPLIED_META,
                 KEY_CATALOG,
-                KEY_LEGACY_STATE,
                 KEY_SNAPSHOT,
                 Some(&pub_bg),
             )

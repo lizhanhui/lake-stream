@@ -2,8 +2,7 @@
 
 use super::{
     BrokerAdvertisement, BrokerCall, BrokerCaller, BrokerError, BrokerMutateRequest,
-    BrokerMutation, BrokerPolicy, BrokerQuery, MAX_BROKER_BLOB_CHUNK_BYTES,
-    MAX_DEATH_GC_CANDIDATES, Peer, TopicSpec,
+    BrokerMutation, BrokerPolicy, BrokerQuery, MAX_DEATH_GC_CANDIDATES, Peer, TopicSpec,
 };
 
 pub const MAX_CLUSTER_NAME_BYTES: usize = 128;
@@ -245,12 +244,6 @@ fn validate_query(q: &BrokerQuery) -> Result<(), BrokerError> {
         }
         BrokerQuery::ListPendingRouteCleanups { .. }
         | BrokerQuery::ListRetiredGroupUploads { .. } => Ok(()),
-        BrokerQuery::ReadBlobChunk(req) => {
-            if req.owner_key.is_empty() || req.version == 0 {
-                return Err(invalid("invalid blob chunk request"));
-            }
-            Ok(())
-        }
     }
 }
 
@@ -617,67 +610,40 @@ fn validate_mutate(req: &BrokerMutateRequest) -> Result<(), BrokerError> {
             Ok(())
         }
         BrokerMutation::BeginVersion(r) => {
-            if r.owner_key.is_empty() {
-                return Err(invalid("BeginVersion owner_key must be nonempty"));
+            if r.topic_id.is_nil() {
+                return Err(invalid("BeginVersion topic_id must be non-nil"));
             }
-            match r.kind {
-                super::StagingKind::TopicBindings => {
-                    if r.owner_key.len() != 16 {
-                        return Err(invalid(
-                            "TopicBindings owner_key must be 16-byte topic UUID",
-                        ));
-                    }
-                    if r.operation_id.is_none_or(|id| id.is_nil()) {
-                        return Err(invalid(
-                            "TopicBindings BeginVersion requires non-nil operation_id",
-                        ));
-                    }
-                    if r.is_create && r.base_version != 0 {
-                        return Err(invalid(
-                            "TopicBindings create intent requires base_version == 0",
-                        ));
-                    }
-                    let Some(def) = r.default_filter.as_deref() else {
-                        return Err(invalid(
-                            "TopicBindings BeginVersion requires default_filter",
-                        ));
-                    };
-                    check_str("default_filter", def, MAX_FILTER_BYTES, false)?;
-                }
-                super::StagingKind::GroupSnapshot => {
-                    if r.expected_bytes == 0 {
-                        return Err(invalid("invalid BeginVersion parameters"));
-                    }
-                }
+            if r.operation_id.is_nil() {
+                return Err(invalid("BeginVersion requires non-nil operation_id"));
             }
+            if r.is_create && r.base_version != 0 {
+                return Err(invalid(
+                    "BeginVersion create intent requires base_version == 0",
+                ));
+            }
+            check_str("default_filter", &r.default_filter, MAX_FILTER_BYTES, false)?;
             Ok(())
         }
         BrokerMutation::PutPart(r) => {
-            if r.owner_key.is_empty() || r.staged_version == 0 {
+            if r.topic_id.is_nil() || r.staged_version == 0 {
                 return Err(invalid("invalid PutPart parameters"));
             }
-            if r.kind == super::StagingKind::TopicBindings {
-                if r.filters.len() != r.records_in_part as usize {
-                    return Err(invalid(
-                        "TopicBindings PutPart records_in_part must match filters.len()",
-                    ));
-                }
-                for f in &r.filters {
-                    check_str("topic_filter", f, MAX_FILTER_BYTES, false)?;
-                }
-            } else if r.payload.len() > MAX_BROKER_BLOB_CHUNK_BYTES {
-                return Err(invalid("PutPart payload exceeds chunk limit"));
+            if r.filters.len() != r.records_in_part as usize {
+                return Err(invalid("PutPart records_in_part must match filters.len()"));
+            }
+            for f in &r.filters {
+                check_str("topic_filter", f, MAX_FILTER_BYTES, false)?;
             }
             Ok(())
         }
         BrokerMutation::CommitVersion(r) => {
-            if r.owner_key.is_empty() || r.staged_version == 0 {
+            if r.topic_id.is_nil() || r.staged_version == 0 {
                 return Err(invalid("invalid CommitVersion parameters"));
             }
             Ok(())
         }
         BrokerMutation::AbortVersion(r) => {
-            if r.owner_key.is_empty() || r.staged_version == 0 {
+            if r.topic_id.is_nil() || r.staged_version == 0 {
                 return Err(invalid("invalid AbortVersion parameters"));
             }
             Ok(())

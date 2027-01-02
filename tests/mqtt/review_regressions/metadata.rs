@@ -462,7 +462,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         Some(committed_marker)
     );
 
-    // --- 3. MQTT-014: 0->1->0->1 route churn before flush keeps route in MySQL ---
+    // --- 3. MQTT-014: 0->1->0->1 route churn before flush keeps route in PS-KV ---
     let (tx, _rx) = tokio::sync::mpsc::channel(4);
     let make_sub = |cid: &str| protocol_mqtt::sub_trie::LocalSubscriber {
         client_id: cid.into(),
@@ -482,7 +482,7 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         .local_subs()
         .subscribe("m14/churn", make_sub("c2"))
         .unwrap();
-    // Poll the first flush until it yields on SQL, then race an explicit flush
+    // Poll the first flush until it yields on PS-KV, then race an explicit flush
     // against it without relying on the background timer firing at the right time.
     let subs = b1.mqtt.local_subs();
     tokio::select! {

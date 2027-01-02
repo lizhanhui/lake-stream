@@ -1,10 +1,9 @@
 //! Order-preserving RocksDB key schema under prefix `B/` for PM broker metadata.
 //!
-//! Strictly disjoint from OpenRaft log keys (`L...`) and placement keys (`state`, `snapshot`,
-//! `vote`, `committed`, `purged`, `pm_identity`).
+//! Strictly disjoint from OpenRaft log keys (`L...`) and placement keys (`meta_applied`, `catalog`,
+//! `snapshot_pub`, `vote`, `committed`, `purged`, `pm_identity`).
 
 use bytes::BytesMut;
-use partition_api::broker::StagingKind;
 use partition_api::broker::algo::{decode_i32_ordered, encode_i32_ordered, push_escaped_bytes};
 use uuid::Uuid;
 
@@ -123,28 +122,21 @@ pub fn parse_death_time_key(key: &[u8]) -> Option<(u64, i32, u64)> {
     Some((died_at_ms, broker_id, incarnation_id))
 }
 
-pub fn stage_meta_key(kind: StagingKind, owner_key: &[u8], staged_version: u64) -> Vec<u8> {
-    let mut buf = BytesMut::with_capacity(PREFIX_STAGE_META.len() + owner_key.len() + 12);
-    buf.extend_from_slice(PREFIX_STAGE_META);
-    buf.extend_from_slice(&[kind as u8]);
-    push_escaped_bytes(&mut buf, owner_key);
-    buf.extend_from_slice(&staged_version.to_be_bytes());
-    buf.to_vec()
+pub fn stage_meta_key(topic_id: Uuid, staged_version: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(PREFIX_STAGE_META.len() + 24);
+    k.extend_from_slice(PREFIX_STAGE_META);
+    k.extend_from_slice(topic_id.as_bytes());
+    k.extend_from_slice(&staged_version.to_be_bytes());
+    k
 }
 
-pub fn stage_part_key(
-    kind: StagingKind,
-    owner_key: &[u8],
-    staged_version: u64,
-    ordinal: u32,
-) -> Vec<u8> {
-    let mut buf = BytesMut::with_capacity(PREFIX_STAGE_PART.len() + owner_key.len() + 16);
-    buf.extend_from_slice(PREFIX_STAGE_PART);
-    buf.extend_from_slice(&[kind as u8]);
-    push_escaped_bytes(&mut buf, owner_key);
-    buf.extend_from_slice(&staged_version.to_be_bytes());
-    buf.extend_from_slice(&ordinal.to_be_bytes());
-    buf.to_vec()
+pub fn stage_part_key(topic_id: Uuid, staged_version: u64, ordinal: u32) -> Vec<u8> {
+    let mut k = Vec::with_capacity(PREFIX_STAGE_PART.len() + 28);
+    k.extend_from_slice(PREFIX_STAGE_PART);
+    k.extend_from_slice(topic_id.as_bytes());
+    k.extend_from_slice(&staged_version.to_be_bytes());
+    k.extend_from_slice(&ordinal.to_be_bytes());
+    k
 }
 
 pub fn stage_expiry_key(expires_at_ms: u64, staged_version: u64) -> Vec<u8> {

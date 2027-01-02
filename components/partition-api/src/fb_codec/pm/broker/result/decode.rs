@@ -1,7 +1,5 @@
 //! FlatBuffers decoder for `BrokerResult`.
 
-use bytes::Bytes;
-
 use super::super::primitives::*;
 use crate::broker::{
     AcquireGroupResult, AtgPage, BeginAtgStreamResult, BeginTopicResult, BeginVersionResult,
@@ -10,8 +8,8 @@ use crate::broker::{
     DescribedGroupResult, FetchOffsetsPage, ListedGroupsPage, LivePeersPage,
     PendingRouteCleanupsPage, PendingTopicsPage, ProducerBlockResult, PublishAtgStreamResult,
     PublishTopicResult, PurgeTopicPageResult, PutGroupSnapshotResult, PutPartResult,
-    ReadBlobChunkResult, ReadGroupResult, RecordPartitionResult, RegisterOutcome, RenewOutcome,
-    RetiredGroupUploadsPage, StepAtgResult, TopicLookupResult, TopicsPage,
+    ReadGroupResult, RecordPartitionResult, RegisterOutcome, RenewOutcome, RetiredGroupUploadsPage,
+    StepAtgResult, TopicLookupResult, TopicsPage,
 };
 use crate::fb::lake_stream::partition as fb;
 use crate::fb_codec::decode_uuid;
@@ -497,16 +495,6 @@ pub(in super::super) fn decode_result(r: fb::ReplyBroker<'_>) -> Result<BrokerRe
                 .ok_or_else(|| invalid("missing RCommitVersion"))?;
             Ok(BrokerResult::CommitVersion(CommitVersionResult {
                 committed_version: x.committed_version(),
-            }))
-        }
-        fb::BrokerResultBody::RReadBlobChunk => {
-            let x = r
-                .result_as_rread_blob_chunk()
-                .ok_or_else(|| invalid("missing RReadBlobChunk"))?;
-            Ok(BrokerResult::ReadBlobChunk(ReadBlobChunkResult {
-                total_bytes: x.total_bytes(),
-                chunk: Bytes::copy_from_slice(x.chunk().map_or(&[][..], |v| v.bytes())),
-                has_more: x.has_more(),
             }))
         }
         _ => Err(invalid("unknown BrokerResultBody")),

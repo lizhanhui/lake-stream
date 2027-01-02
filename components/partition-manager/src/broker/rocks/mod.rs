@@ -137,7 +137,6 @@ pub fn execute_query(
             groups::execute_query(snap, &counters, query, eval_now)?
         }
         BrokerQuery::ListPendingRouteCleanups { .. } => routes::execute_query(snap, query)?,
-        BrokerQuery::ReadBlobChunk(req) => staging::execute_read_blob_chunk(snap, req)?,
     };
 
     Ok(match outcome {
@@ -523,38 +522,24 @@ fn gc_expired_receipts_and_staging(
             break;
         }
         let meta_key: Vec<u8> = v.to_vec();
-        if let Some(meta) = db_get::<StagedVersionMeta>(db, &meta_key)? {
-            let can_reclaim = if meta.kind == partition_api::broker::StagingKind::TopicBindings {
-                !meta.claimed
-            } else {
-                !meta.committed
-            };
-            if can_reclaim {
-                batch.delete(&meta_key);
-                for ord in 0..meta.next_ordinal {
-                    batch.delete(stage_part_key(
-                        meta.kind,
-                        &meta.owner_key,
-                        meta.staged_version,
-                        ord,
-                    ));
+        if let Some(meta) = db_get::<StagedVersionMeta>(db, &meta_key)?
+            && !meta.claimed
+        {
+            batch.delete(&meta_key);
+            for ord in 0..meta.next_ordinal {
+                batch.delete(stage_part_key(meta.topic_id, meta.staged_version, ord));
+            }
+            let b_prefix = super::keys::binding_gen_prefix(
+                partition_api::broker::BindingDestinationType::Stream as u8,
+                meta.topic_id,
+                meta.staged_version,
+            );
+            for bi in db.iterator(IteratorMode::From(&b_prefix, Direction::Forward)) {
+                let (bk, _) = bi.map_err(io::Error::other)?;
+                if !bk.starts_with(&b_prefix) {
+                    break;
                 }
-                if meta.kind == partition_api::broker::StagingKind::TopicBindings
-                    && let Ok(tid) = uuid::Uuid::from_slice(&meta.owner_key)
-                {
-                    let b_prefix = super::keys::binding_gen_prefix(
-                        partition_api::broker::BindingDestinationType::Stream as u8,
-                        tid,
-                        meta.staged_version,
-                    );
-                    for bi in db.iterator(IteratorMode::From(&b_prefix, Direction::Forward)) {
-                        let (bk, _) = bi.map_err(io::Error::other)?;
-                        if !bk.starts_with(&b_prefix) {
-                            break;
-                        }
-                        batch.delete(&bk);
-                    }
-                }
+                batch.delete(&bk);
             }
         }
         batch.delete(&k);

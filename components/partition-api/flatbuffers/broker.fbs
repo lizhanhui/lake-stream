@@ -353,59 +353,35 @@ table PendingRouteCleanupFb {
 
 // ── Staging ─────────────────────────────────────────────────────────────────
 
-enum StagingKindFb : ubyte {
-    GroupSnapshot = 1,
-    TopicBindings = 2,
-}
-
 table BeginVersionReqFb {
-    owner_key: [ubyte];
-    kind: StagingKindFb = GroupSnapshot;
+    topic_id: [ubyte];
     base_version: uint64 = 0;
     expected_records: uint32 = 0;
     expected_bytes: uint64 = 0;
-    coordinator_token: CoordinatorTokenFb;
     operation_id: [ubyte];
     is_create: bool = false;
     default_filter: string;
 }
 
 table PutPartReqFb {
-    owner_key: [ubyte];
-    kind: StagingKindFb = GroupSnapshot;
+    topic_id: [ubyte];
     staged_version: uint64 = 0;
     ordinal: uint32 = 0;
     records_in_part: uint32 = 0;
-    payload: [ubyte];
     payload_sha256: [ubyte];
     filters: [string];
 }
 
 table CommitVersionReqFb {
-    owner_key: [ubyte];
-    kind: StagingKindFb = GroupSnapshot;
+    topic_id: [ubyte];
     staged_version: uint64 = 0;
     base_version: uint64 = 0;
     total_sha256: [ubyte];
-    coordinator_token: CoordinatorTokenFb;
-    has_state_version: bool = false;
-    state_version: uint64 = 0;
-    group_header: GroupHeaderFb;
 }
 
 table AbortVersionReqFb {
-    owner_key: [ubyte];
-    kind: StagingKindFb = GroupSnapshot;
+    topic_id: [ubyte];
     staged_version: uint64 = 0;
-}
-
-table ReadBlobChunkReqFb {
-    owner_key: [ubyte];
-    kind: StagingKindFb = GroupSnapshot;
-    version: uint64 = 0;
-    record_key: [ubyte];
-    field_tag: ubyte = 0;
-    chunk_ordinal: uint32 = 0;
 }
 
 // ── Query tables & union ────────────────────────────────────────────────────
@@ -431,7 +407,6 @@ table QDescribeGroup { group_id: string; cursor: BrokerCursorFb; }
 table QFetchOffsets { group_id: string; has_requested: bool = false; requested: [OffsetFetchReqTopicFb]; cursor: BrokerCursorFb; }
 table QListPendingRouteCleanups { cursor: BrokerCursorFb; }
 table QListRetiredGroupUploads { cursor: BrokerCursorFb; limit: uint32 = 0; }
-table QReadBlobChunk { req: ReadBlobChunkReqFb; }
 
 union BrokerQueryBody {
     QGetBrokerPolicy,
@@ -455,7 +430,6 @@ union BrokerQueryBody {
     QFetchOffsets,
     QListPendingRouteCleanups,
     QListRetiredGroupUploads,
-    QReadBlobChunk,
 }
 
 // ── Mutation tables & union ─────────────────────────────────────────────────
@@ -595,7 +569,6 @@ table RRetiredGroupUploads { entries: [RetiredGroupUploadFb]; next: BrokerCursor
 table RBeginVersion { staged_version: uint64 = 0; }
 table RPutPart { staged_version: uint64 = 0; next_ordinal: uint32 = 0; }
 table RCommitVersion { committed_version: uint64 = 0; }
-table RReadBlobChunk { total_bytes: uint64 = 0; chunk: [ubyte]; has_more: bool = false; }
 
 union BrokerResultBody {
     RAck,
@@ -638,7 +611,6 @@ union BrokerResultBody {
     RBeginVersion,
     RPutPart,
     RCommitVersion,
-    RReadBlobChunk,
 }
 
 enum BrokerErrorKind : ubyte {

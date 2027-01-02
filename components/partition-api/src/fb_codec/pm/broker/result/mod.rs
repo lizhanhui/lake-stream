@@ -536,17 +536,5 @@ pub(super) fn encode_result<'a>(
             );
             (fb::BrokerResultBody::RCommitVersion, t.as_union_value())
         }
-        BrokerResult::ReadBlobChunk(r) => {
-            let chunk = fbb.create_vector(&r.chunk);
-            let t = fb::RReadBlobChunk::create(
-                fbb,
-                &fb::RReadBlobChunkArgs {
-                    total_bytes: r.total_bytes,
-                    chunk: Some(chunk),
-                    has_more: r.has_more,
-                },
-            );
-            (fb::BrokerResultBody::RReadBlobChunk, t.as_union_value())
-        }
     }
 }

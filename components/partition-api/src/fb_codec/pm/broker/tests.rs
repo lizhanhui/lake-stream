@@ -247,14 +247,6 @@ fn roundtrip_all_broker_queries_direct_and_forwarded() {
             cursor: None,
             limit: 64,
         },
-        BrokerQuery::ReadBlobChunk(ReadBlobChunkRequest {
-            owner_key: Bytes::from_static(b"cg"),
-            kind: StagingKind::GroupSnapshot,
-            version: 5,
-            record_key: Bytes::from_static(b"m-1"),
-            field_tag: 2,
-            chunk_ordinal: 0,
-        }),
     ];
     for q in queries {
         roundtrip_call(BrokerCall::Query(q));
@@ -506,48 +498,39 @@ fn roundtrip_all_broker_mutations_direct_and_forwarded() {
         (
             BrokerCaller::Registered(sample_peer()),
             BrokerMutation::BeginVersion(BeginVersionRequest {
-                owner_key: Bytes::from_static(b"cg-orders"),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: tid,
                 base_version: 2,
                 expected_records: 1,
                 expected_bytes: 128,
-                coordinator_token: Some(sample_token()),
-                operation_id: None,
+                operation_id: op_id,
                 is_create: false,
-                default_filter: None,
+                default_filter: "orders/default".into(),
             }),
         ),
         (
             BrokerCaller::Registered(sample_peer()),
             BrokerMutation::PutPart(PutPartRequest {
-                owner_key: Bytes::from_static(b"cg-orders"),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: tid,
                 staged_version: 3,
                 ordinal: 0,
                 records_in_part: 1,
-                payload: Bytes::from_static(b"payload"),
                 payload_sha256: [0xAB; 32],
-                filters: Vec::new(),
+                filters: vec!["orders/#".into()],
             }),
         ),
         (
             BrokerCaller::Registered(sample_peer()),
             BrokerMutation::CommitVersion(CommitVersionRequest {
-                owner_key: Bytes::from_static(b"cg-orders"),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: tid,
                 staged_version: 3,
                 base_version: 2,
                 total_sha256: [0xCD; 32],
-                coordinator_token: Some(sample_token()),
-                state_version: Some(4),
-                group_header: Some(sample_group_header()),
             }),
         ),
         (
             BrokerCaller::Registered(sample_peer()),
             BrokerMutation::AbortVersion(AbortVersionRequest {
-                owner_key: Bytes::from_static(b"cg-orders"),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: tid,
                 staged_version: 3,
             }),
         ),
@@ -658,11 +641,6 @@ fn roundtrip_broker_results_and_errors() {
                 eligible_after_ms: 1_700_000_005_000,
             }],
             next: None,
-        }),
-        BrokerResult::ReadBlobChunk(ReadBlobChunkResult {
-            total_bytes: 12,
-            chunk: Bytes::from_static(b"hello"),
-            has_more: true,
         }),
     ];
     for res in results {

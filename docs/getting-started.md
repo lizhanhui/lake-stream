@@ -5,7 +5,7 @@ This guide covers building, running, operating, testing, and benchmarking Lake S
 ## Prerequisites
 
 - **Rust** 2024 edition (`1.95+`)
-- **MySQL 8.0+ / OceanBase** (for Broker platform metadata: registry, topic catalog, bindings, ATG, and Kafka consumer groups; Stream Manager and Partition Manager also support embedded OpenRaft + RocksDB without MySQL)
+- **MySQL 8.0+ / OceanBase** *(optional)* — Stream Manager and Partition Manager both support embedded **OpenRaft + RocksDB** with zero external database, or MySQL / OceanBase (`metadata_backend = "mysql"`). Brokers never connect to MySQL directly.
 - **S3-compatible object storage** (optional for basic local runs; required for S3 extent flush and SlateDB SSTs/manifests — AWS S3, Tencent COS, MinIO, etc.)
 
 ## Build

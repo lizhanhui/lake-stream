@@ -107,9 +107,9 @@ fn advertised_kafka_port(bound: u16, advertised: Option<u16>) -> u16 {
 }
 
 impl BrokerContext {
-    /// Connect to MySQL / OceanBase, apply in-place broker schema, bind `BrokerMesh`,
-    /// connect to LakeStream StreamManagers, register this broker node, and start shared
-    /// background services (including optional `/healthz` + `/readyz` + `/metrics` HTTP server).
+    /// Connect to Partition Manager, bind `BrokerMesh`, connect to LakeStream StreamManagers,
+    /// register this broker node, and start shared background services (including optional
+    /// `/healthz` + `/readyz` + `/metrics` HTTP server).
     pub async fn start(
         config: BrokerConfig,
         bound_ports: BoundBrokerPorts,
@@ -363,7 +363,7 @@ impl BrokerContext {
     }
 
     /// Gracefully stop placement, background loops, coordinator sweepers, embedded PS ranges
-    /// and RPC, `BrokerMesh`, then deregister this broker from MySQL.
+    /// and RPC, `BrokerMesh`, then deregister this broker from Partition Manager.
     pub async fn stop(&self) {
         self.sqs_peer_rpc.clear_handler();
         self.sqs_peer_rpc.evict_all();
@@ -533,22 +533,6 @@ fn spawn_mesh_control_loop(
                                     crc32,
                                     filters,
                                     shared,
-                                );
-                            }
-                        }
-                        Ok(MeshMsg::SubRouteSnapshot {
-                            broker_id,
-                            incarnation_id,
-                            seq,
-                            filters,
-                        }) => {
-                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
-                                ctx.route_sync.on_legacy_snapshot(
-                                    &ctx,
-                                    broker_id,
-                                    incarnation_id,
-                                    seq,
-                                    &filters,
                                 );
                             }
                         }

@@ -522,18 +522,6 @@ impl RouteSyncCoordinator {
         );
     }
 
-    /// Legacy single-frame `SubRouteSnapshot` fallback (keeps compatibility with older helpers).
-    pub fn on_legacy_snapshot(
-        &self,
-        ctx: &BrokerContext,
-        broker_id: i32,
-        incarnation_id: u64,
-        seq: u64,
-        filters: &[String],
-    ) {
-        self.install_verified_snapshot(ctx, broker_id, incarnation_id, seq, filters, &[]);
-    }
-
     fn install_verified_snapshot(
         &self,
         ctx: &BrokerContext,

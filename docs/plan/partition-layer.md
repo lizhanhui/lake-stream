@@ -27,12 +27,12 @@ log for each lookup or relying on the RAM of the broker that served the publishe
 |---|---|
 | `PartitionLogManager` and Lake Stream | Ordered message publication, fetch and delivery offsets. |
 | Partition Server and SlateDB (`partition-client`, `NS 1..=6`) | All mutable MQTT protocol state: retained messages (`NS 1..=2`), Will bodies/progress (`NS 3`), per-`ClientID` sessions/subscriptions/cursors/floors/chunked inflight/QoS 2/Will decisions (`NS 4`), `$share` cursors (`NS 5`), and secondary discovery/wake queues (`NS 6`), plus per-group revisions and bounded idempotency receipts. |
-| PM metadata backend | PS sessions, partition map, assignments and transitions. Separate MySQL/OceanBase schema or independent OpenRaft group with RocksDB. |
-| Broker SQL (`broker-core`) | Broker membership (`broker_node`, `broker_incarnation_death`), topic catalog, ATG, exchanges/bindings, tier-2 broker routes (`broker_sub_route`, `broker_shared_sub_route`), authentication/authorization, and Kafka consumer groups (M7). Zero `broker_mqtt_*` tables remain. |
+| PM metadata backend | PS sessions, partition map, assignments, transitions, and all broker control-plane authority (broker registry, incarnation deaths, topics, typed binding staging, ATG, Kafka group authority/offsets, producer ID blocks). Separate MySQL/OceanBase schema or independent OpenRaft group with RocksDB. |
+| Guarded PS-KV (`TableId(2)`, `TableId(3)`) | High-churn MQTT route checkpoints (`RouteCheckpointStore`) and immutable Kafka group member payloads (`GroupPayloadStore`). Brokers have zero direct SQL dependencies. |
 | Object storage | SlateDB SSTs and manifests (resolved via scheme-scoped env vars in `parse_url_opts`) and Lake Stream's own extent objects, in separate namespaces. |
 
 Breaking changes are acceptable. Prefer readable code and consistent terminology over compatibility
-wrappers. Maintain one authority per state domain. Edit the [initial SQL schema](../../components/broker-core/migrations/V1__broker_initial_schema.sql)
+wrappers. Maintain one authority per state domain. Edit PM's [initial SQL schema](../../components/partition-manager/migrations/V1__initial_schema.sql)
 in place. Use fresh databases and fixtures. Do not add a V2 migration, historical backfill, dual
 writes, fallback reads or permanent SQL/KV backend switches.
 

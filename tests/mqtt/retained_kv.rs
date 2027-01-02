@@ -70,7 +70,7 @@ async fn publish_retained_qos1(
 }
 
 /// Verifies M4 core behavior across two brokers with 3 static ranges:
-/// - No `broker_mqtt_retained` table exists in MySQL.
+/// - All retained state is stored exclusively in Partition KV (`NS 1..=2`).
 /// - Replace, zero-length delete, case sensitivity, empty levels, v5 properties.
 /// - Multi-range wildcards (`factory/#` with parent in range 1 & children in range 2, `factory/+/temp`, `#`, `$SYS/#`).
 /// - Streaming pagination with client `receive_maximum` backpressure.

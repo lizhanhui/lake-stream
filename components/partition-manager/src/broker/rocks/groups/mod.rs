@@ -46,13 +46,9 @@ pub(crate) struct ConsumerGroupRecord {
     pub last_state_version: u64,
     pub group_version: u64,
     pub offset_revision: u64,
-    #[serde(default)]
     pub highest_persist_seq: u64,
-    #[serde(default)]
     pub published_persist_seq: u64,
-    #[serde(default)]
     pub pending_upload_id: Option<Uuid>,
-    #[serde(default)]
     pub manifest: Option<GroupPayloadManifest>,
 }
 

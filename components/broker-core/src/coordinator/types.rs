@@ -246,7 +246,7 @@ pub(super) struct GroupEntry {
     pub(super) sync_deadline: Option<Instant>,
 }
 
-/// Join completion payload held until `persist_group_snapshot` commits durably to MySQL (`KB-003`).
+/// Join completion payload held until `persist_group_snapshot` commits durably to PM + PS-KV (`KB-003`).
 pub(super) struct PendingJoinCompletion {
     pub(super) snapshot: PersistedGroupSnapshot,
     pub(super) deliveries: Vec<(oneshot::Sender<JoinGroupOutput>, JoinGroupOutput)>,
@@ -366,7 +366,7 @@ impl GroupEntry {
 
     /// Prepare `PreparingRebalance -> CompletingRebalance` transition without waking waiters yet.
     ///
-    /// Callers MUST durably persist `PendingJoinCompletion.snapshot` to MySQL BEFORE calling
+    /// Callers MUST durably persist `PendingJoinCompletion.snapshot` to PM + PS-KV BEFORE calling
     /// `deliver_join_completion` (`KB-003`).
     pub(super) fn prepare_join_completion(&mut self) -> Option<PendingJoinCompletion> {
         self.rebalance_deadline = None;

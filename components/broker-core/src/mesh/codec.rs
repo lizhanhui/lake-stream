@@ -15,7 +15,7 @@ const TAG_BINDING_INVALIDATE: u8 = 0x07;
 const TAG_SHARED_ROUTE_UPDATE: u8 = 0x09;
 const TAG_SHARED_DELIVER: u8 = 0x0A;
 const TAG_SUB_ROUTE_SNAPSHOT_REQ: u8 = 0x0B;
-const TAG_SUB_ROUTE_SNAPSHOT: u8 = 0x0C;
+// 0x0C previously held the single-frame SubRouteSnapshot (replaced by 0x14 SubRouteSnapshotChunk).
 const TAG_PARTITION_HWM_ADVANCE: u8 = 0x0D;
 // 0x0E and 0x0F are reserved by `crate::sqs_peer` (`TAG_SQS_RPC_REQ` / `TAG_SQS_RPC_RESP`).
 const TAG_ROUTE_PROOF_REQ: u8 = 0x10;
@@ -52,12 +52,6 @@ pub enum MeshMsg {
         requester_broker_id: i32,
         target_broker_id: i32,
         target_incarnation_id: u64,
-    },
-    SubRouteSnapshot {
-        broker_id: i32,
-        incarnation_id: u64,
-        seq: u64,
-        filters: Vec<String>,
     },
     DirectPublish {
         topic: String,
@@ -202,19 +196,6 @@ impl MeshMsg {
                 buf.put_i32(*requester_broker_id);
                 buf.put_i32(*target_broker_id);
                 buf.put_u64(*target_incarnation_id);
-            }
-            MeshMsg::SubRouteSnapshot {
-                broker_id,
-                incarnation_id,
-                seq,
-                filters,
-            } => {
-                buf.put_u8(TAG_SUB_ROUTE_SNAPSHOT);
-                buf.put_u8(0);
-                buf.put_i32(*broker_id);
-                buf.put_u64(*incarnation_id);
-                buf.put_u64(*seq);
-                put_string_vec(&mut buf, filters);
             }
             MeshMsg::DirectPublish {
                 topic,
@@ -431,12 +412,6 @@ impl MeshMsg {
                 requester_broker_id: take_i32(&mut src)?,
                 target_broker_id: take_i32(&mut src)?,
                 target_incarnation_id: take_u64(&mut src)?,
-            }),
-            TAG_SUB_ROUTE_SNAPSHOT => Some(MeshMsg::SubRouteSnapshot {
-                broker_id: take_i32(&mut src)?,
-                incarnation_id: take_u64(&mut src)?,
-                seq: take_u64(&mut src)?,
-                filters: take_string_vec(&mut src)?,
             }),
             TAG_DIRECT_PUBLISH => {
                 let topic = take_str_u16(&mut src)?;
@@ -669,12 +644,6 @@ mod tests {
                 requester_broker_id: 1,
                 target_broker_id: 2,
                 target_incarnation_id: 99,
-            },
-            MeshMsg::SubRouteSnapshot {
-                broker_id: 2,
-                incarnation_id: 99,
-                seq: 8,
-                filters: vec!["a/#".into(), "b/+".into()],
             },
             MeshMsg::DirectPublish {
                 topic: "sensors/f1/temp".into(),

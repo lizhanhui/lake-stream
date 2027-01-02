@@ -1,5 +1,5 @@
 //! Tier 1 node-local subscription trie (`LocalSubTrie`) and refcount bridge to Tier 2
-//! (`ClusterSubRouter` + `BrokerMesh` + MySQL `broker_sub_route`).
+//! (`ClusterSubRouter` + `BrokerMesh` + PS-KV `RouteCheckpointStore`).
 
 mod delivery;
 mod fanout;

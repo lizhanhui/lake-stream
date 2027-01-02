@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use aws_lc_rs::digest;
-use bytes::Bytes;
 use partition_api::broker::{
     AbortVersionRequest, BeginVersionRequest, BootStatus, BrokerAdvertisement, BrokerCall,
     BrokerCaller, BrokerError, BrokerMutation, BrokerQuery, BrokerReply, BrokerResult,
-    CommitVersionRequest, PutPartRequest, ReadBlobChunkRequest, RegistrationStatus, StagingKind,
+    CommitVersionRequest, PutPartRequest, RegistrationStatus, TopicExtentPolicy, TopicSpec,
+    encode_binding_part_canonical, sha256_binding_filters,
 };
 use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
 use partition_manager::{ListenerScope, PartitionManager, serve_dual, serve_scoped};
@@ -27,7 +27,6 @@ pub struct BrokerRegistryTraceSummary {
     pub live_ids_after_stop: Vec<i32>,
     pub renewal_seq: u64,
     pub staged_version: u64,
-    pub read_back_blob: Vec<u8>,
     pub placement_rev_before: u64,
     pub placement_rev_after: u64,
 }
@@ -225,39 +224,29 @@ pub async fn exercise_broker_registry_and_staging(
         live_two.peers.iter().map(|p| p.peer.broker_id).collect();
     assert_eq!(live_ids_after_two_boots, vec![1, 2]);
 
-    // 9. Bounded version staging: BeginVersion -> PutPart (incl. duplicate & gap rejection) -> CommitVersion -> ReadBlobChunk.
-    let chunk0 = b"hello-staged-part-0-";
-    let chunk1 = b"world-staged-part-1";
-    let mut full = Vec::new();
-    full.extend_from_slice(chunk0);
-    full.extend_from_slice(chunk1);
-    let sha0: [u8; 32] = digest::digest(&digest::SHA256, chunk0)
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let sha1: [u8; 32] = digest::digest(&digest::SHA256, chunk1)
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let total_sha: [u8; 32] = digest::digest(&digest::SHA256, &full)
-        .as_ref()
-        .try_into()
-        .unwrap();
-    let owner_key = Bytes::from_static(b"cg-staged");
+    // 9. Bounded typed binding staging: BeginVersion -> PutPart (incl. duplicate & gap rejection) -> CommitVersion -> AbortVersion.
+    let part0 = vec!["stage/part0/a".to_string(), "stage/part0/b".to_string()];
+    let part1 = vec!["stage/part1/c".to_string()];
+    let expected_bytes: u64 = part0.iter().chain(&part1).map(|s| s.len() as u64).sum();
+    let sha0 = sha256_binding_filters(&part0);
+    let sha1 = sha256_binding_filters(&part1);
+    let mut rolling = digest::Context::new(&digest::SHA256);
+    rolling.update(&encode_binding_part_canonical(&part0));
+    rolling.update(&encode_binding_part_canonical(&part1));
+    let total_sha: [u8; 32] = rolling.finish().as_ref().try_into().unwrap();
+    let staged_topic_id = Uuid::new_v4();
 
     let (BrokerResult::BeginVersion(bv), _) = client
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::BeginVersion(BeginVersionRequest {
-                owner_key: owner_key.clone(),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: staged_topic_id,
                 base_version: 0,
-                expected_records: 2,
-                expected_bytes: full.len() as u64,
-                coordinator_token: None,
-                operation_id: None,
-                is_create: false,
-                default_filter: None,
+                expected_records: 3,
+                expected_bytes,
+                operation_id: Uuid::new_v4(),
+                is_create: true,
+                default_filter: "stage/default".into(),
             }),
             None,
         )
@@ -273,14 +262,12 @@ pub async fn exercise_broker_registry_and_staging(
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::PutPart(PutPartRequest {
-                owner_key: owner_key.clone(),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: staged_topic_id,
                 staged_version,
                 ordinal: 1,
                 records_in_part: 1,
-                payload: Bytes::from_static(chunk1),
                 payload_sha256: sha1,
-                filters: Vec::new(),
+                filters: part1.clone(),
             }),
             None,
         )
@@ -297,14 +284,12 @@ pub async fn exercise_broker_registry_and_staging(
             .mutate(
                 BrokerCaller::Registered(reg1_new.peer),
                 BrokerMutation::PutPart(PutPartRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::GroupSnapshot,
+                    topic_id: staged_topic_id,
                     staged_version,
                     ordinal: 0,
-                    records_in_part: 1,
-                    payload: Bytes::from_static(chunk0),
+                    records_in_part: 2,
                     payload_sha256: sha0,
-                    filters: Vec::new(),
+                    filters: part0.clone(),
                 }),
                 None,
             )
@@ -320,14 +305,12 @@ pub async fn exercise_broker_registry_and_staging(
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::PutPart(PutPartRequest {
-                owner_key: owner_key.clone(),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: staged_topic_id,
                 staged_version,
                 ordinal: 1,
                 records_in_part: 1,
-                payload: Bytes::from_static(chunk1),
                 payload_sha256: sha1,
-                filters: Vec::new(),
+                filters: part1,
             }),
             None,
         )
@@ -342,14 +325,10 @@ pub async fn exercise_broker_registry_and_staging(
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::CommitVersion(CommitVersionRequest {
-                owner_key: owner_key.clone(),
-                kind: StagingKind::GroupSnapshot,
+                topic_id: staged_topic_id,
                 staged_version,
                 base_version: 0,
                 total_sha256: total_sha,
-                coordinator_token: None,
-                state_version: None,
-                group_header: None,
             }),
             None,
         )
@@ -360,47 +339,19 @@ pub async fn exercise_broker_registry_and_staging(
     };
     assert_eq!(cv.committed_version, staged_version);
 
-    // Read chunks back by immutable version.
-    let mut read_back_blob = Vec::new();
-    for ord in 0..2u32 {
-        let BrokerResult::ReadBlobChunk(rc) = client
-            .query(
-                BrokerQuery::ReadBlobChunk(ReadBlobChunkRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::GroupSnapshot,
-                    version: staged_version,
-                    record_key: Bytes::new(),
-                    field_tag: 0,
-                    chunk_ordinal: ord,
-                }),
-                None,
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected ReadBlobChunk");
-        };
-        read_back_blob.extend_from_slice(&rc.chunk);
-        assert_eq!(rc.has_more, ord == 0);
-    }
-    assert_eq!(read_back_blob, full);
-
-    // Abort of a separate uncommitted TopicBindings version succeeds cleanly.
+    // Abort of a separate uncommitted binding generation succeeds cleanly.
     let abort_topic_id = Uuid::new_v4();
-    let abort_owner = Bytes::copy_from_slice(abort_topic_id.as_bytes());
     let (BrokerResult::BeginVersion(bv2), _) = client
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::BeginVersion(BeginVersionRequest {
-                owner_key: abort_owner.clone(),
-                kind: StagingKind::TopicBindings,
+                topic_id: abort_topic_id,
                 base_version: 0,
                 expected_records: 1,
                 expected_bytes: 16,
-                coordinator_token: None,
-                operation_id: Some(Uuid::new_v4()),
+                operation_id: Uuid::new_v4(),
                 is_create: true,
-                default_filter: Some("abort/default".into()),
+                default_filter: "abort/default".into(),
             }),
             None,
         )
@@ -413,8 +364,7 @@ pub async fn exercise_broker_registry_and_staging(
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::AbortVersion(AbortVersionRequest {
-                owner_key: abort_owner,
-                kind: StagingKind::TopicBindings,
+                topic_id: abort_topic_id,
                 staged_version: bv2.staged_version,
             }),
             None,
@@ -469,7 +419,6 @@ pub async fn exercise_broker_registry_and_staging(
         live_ids_after_stop,
         renewal_seq: r1.renewal_seq,
         staged_version,
-        read_back_blob,
         placement_rev_before,
         placement_rev_after,
     }
@@ -538,33 +487,41 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
         .await
         .unwrap();
 
-    // Upload 140 chunks * 64 KiB = ~9 MiB (>8 MiB Raft frame limit!) + >140 log entries
-    // so OpenRaft triggers snapshot compaction and log purge.
-    let chunk_data = vec![0xA5u8; 64 * 1024];
-    let chunk_sha: [u8; 32] = digest::digest(&digest::SHA256, &chunk_data)
-        .as_ref()
-        .try_into()
-        .unwrap();
+    // Upload 120 binding parts * 100 filters * ~420 B each (~5 MiB binding rows + ~5 MiB staged
+    // parts = >10 MiB > 8 MiB Raft frame limit!) + >120 log entries so OpenRaft triggers snapshot
+    // compaction and log purge.
+    const PARTS: u32 = 120;
+    const FILTERS_PER_PART: usize = 100;
+    let pad = "x".repeat(400);
+    let mut part_filters: Vec<Vec<String>> = Vec::with_capacity(PARTS as usize);
+    let mut expected_bytes = 0u64;
     let mut full_hasher = digest::Context::new(&digest::SHA256);
-    for _ in 0..140 {
-        full_hasher.update(&chunk_data);
+    for ord in 0..PARTS {
+        let mut filters = Vec::with_capacity(FILTERS_PER_PART);
+        for idx in 0..FILTERS_PER_PART {
+            let f = format!("snap/p{ord:03}/f{idx:03}/{pad}");
+            expected_bytes += f.len() as u64;
+            filters.push(f);
+        }
+        full_hasher.update(&encode_binding_part_canonical(&filters));
+        part_filters.push(filters);
     }
     let total_sha: [u8; 32] = full_hasher.finish().as_ref().try_into().unwrap();
-    let owner_key = Bytes::from_static(b"cg-big-snap");
+    let topic_id = Uuid::new_v4();
+    let topic_op = Uuid::new_v4();
+    let default_filter = "snap/big/default".to_string();
 
     let (BrokerResult::BeginVersion(bv), _) = client
         .mutate(
             BrokerCaller::Registered(reg.peer),
             BrokerMutation::BeginVersion(BeginVersionRequest {
-                owner_key: owner_key.clone(),
-                kind: StagingKind::GroupSnapshot,
+                topic_id,
                 base_version: 0,
-                expected_records: 140,
-                expected_bytes: (140 * 64 * 1024) as u64,
-                coordinator_token: None,
-                operation_id: None,
-                is_create: false,
-                default_filter: None,
+                expected_records: PARTS * FILTERS_PER_PART as u32,
+                expected_bytes,
+                operation_id: topic_op,
+                is_create: true,
+                default_filter: default_filter.clone(),
             }),
             None,
         )
@@ -576,7 +533,7 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
     let staged_version = bv.staged_version;
 
     let mut renewal_seq = 0u64;
-    for ord in 0..140u32 {
+    for (ord, filters) in part_filters.iter().enumerate() {
         if ord > 0 && ord % 30 == 0 {
             renewal_seq += 1;
             let vu = client.next_valid_until_ms().await.unwrap();
@@ -585,18 +542,17 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
                 .await
                 .unwrap();
         }
+        let part_sha = sha256_binding_filters(filters);
         client
             .mutate(
                 BrokerCaller::Registered(reg.peer),
                 BrokerMutation::PutPart(PutPartRequest {
-                    owner_key: owner_key.clone(),
-                    kind: StagingKind::GroupSnapshot,
+                    topic_id,
                     staged_version,
-                    ordinal: ord,
-                    records_in_part: 1,
-                    payload: Bytes::from(chunk_data.clone()),
-                    payload_sha256: chunk_sha,
-                    filters: Vec::new(),
+                    ordinal: ord as u32,
+                    records_in_part: filters.len() as u32,
+                    payload_sha256: part_sha,
+                    filters: filters.clone(),
                 }),
                 None,
             )
@@ -613,15 +569,68 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
         .mutate(
             BrokerCaller::Registered(reg.peer),
             BrokerMutation::CommitVersion(CommitVersionRequest {
-                owner_key: owner_key.clone(),
-                kind: StagingKind::GroupSnapshot,
+                topic_id,
                 staged_version,
                 base_version: 0,
                 total_sha256: total_sha,
-                coordinator_token: None,
-                state_version: None,
-                group_header: None,
             }),
+            None,
+        )
+        .await
+        .unwrap();
+    let topic_spec = TopicSpec {
+        name: "snap.big.topic".into(),
+        num_partitions: 1,
+        replication_factor: 1,
+        storage_class: 0,
+        timestamp_type: 0,
+        retention_ms: 86_400_000,
+        max_message_bytes: 1_048_588,
+        mqtt_partition_strategy: 0,
+        default_filter: default_filter.clone(),
+        initial_custom_filters: Vec::new(),
+        staged_bindings_gen: Some(staged_version),
+        extent_policy: TopicExtentPolicy {
+            min_capacity: 262_144,
+            max_capacity: 16_777_216,
+            cache: true,
+            scale_factor: 2,
+            enable_extent_pool: false,
+        },
+    };
+    client
+        .mutate(
+            BrokerCaller::Registered(reg.peer),
+            BrokerMutation::BeginTopic {
+                op_id: topic_op,
+                topic_id,
+                spec: topic_spec,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .mutate(
+            BrokerCaller::Registered(reg.peer),
+            BrokerMutation::RecordPartition {
+                op_id: topic_op,
+                topic_id,
+                partition_idx: 0,
+                stream_id: 7777,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .mutate(
+            BrokerCaller::Registered(reg.peer),
+            BrokerMutation::PublishTopic {
+                op_id: topic_op,
+                topic_id,
+                bindings_gen: staged_version,
+            },
             None,
         )
         .await
@@ -655,7 +664,7 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
         lifecycle_endpoints: vec![r_lc_addr],
     });
 
-    // Wait for election & verify broker node + last 64 KiB chunk survived chunked >8 MiB snapshot install!
+    // Wait for election & verify broker node + all 12,001 bindings survived >8 MiB snapshot install!
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match client2.list_live(None).await {
@@ -674,25 +683,42 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 
-    let BrokerResult::ReadBlobChunk(last_chunk) = client2
-        .query(
-            BrokerQuery::ReadBlobChunk(ReadBlobChunkRequest {
-                owner_key,
-                kind: StagingKind::GroupSnapshot,
-                version: staged_version,
-                record_key: Bytes::new(),
-                field_tag: 0,
-                chunk_ordinal: 139,
-            }),
-            None,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected ReadBlobChunk");
-    };
-    assert_eq!(last_chunk.chunk.as_ref(), chunk_data.as_slice());
-    assert!(!last_chunk.has_more);
+    let mut total_bindings = 0usize;
+    let mut saw_last = false;
+    let last_expected = part_filters.last().and_then(|p| p.last()).unwrap().as_str();
+    let mut cursor = None;
+    loop {
+        let BrokerResult::Bindings(page) = client2
+            .query(
+                BrokerQuery::ListBindings {
+                    topic_id: Some(topic_id),
+                    cursor,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Bindings");
+        };
+        total_bindings += page.bindings.len();
+        if page
+            .bindings
+            .iter()
+            .any(|b| b.topic_filter == last_expected)
+        {
+            saw_last = true;
+        }
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(total_bindings, PARTS as usize * FILTERS_PER_PART + 1);
+    assert!(
+        saw_last,
+        "last staged binding must survive chunked snapshot"
+    );
 
     r_serve.abort();
     restarted_arc.stop().await.unwrap();

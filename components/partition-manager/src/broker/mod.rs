@@ -10,7 +10,6 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use partition_api::broker::{
     BrokerError, BrokerMutateRequest, BrokerPolicy, BrokerReply, BrokerResult,
     DEFAULT_BROKER_REQUEST_TTL_MS, DeathReason, INITIAL_PRODUCER_ID_SEED, RouteCleanupState,
-    StagingKind,
 };
 use partition_api::control::{Command, Outcome};
 use serde::{Deserialize, Serialize};
@@ -144,7 +143,6 @@ pub struct ReceiptRecord {
 pub struct DeathRecord {
     pub died_at_ms: u64,
     pub reason: DeathReason,
-    #[serde(default)]
     pub route_cleanup_state: RouteCleanupState,
 }
 
@@ -155,11 +153,10 @@ pub struct BootLookupRecord {
     pub incarnation_id: u64,
 }
 
-/// Metadata for a staged multi-part version upload (group snapshot or typed topic bindings).
+/// Metadata for a staged multi-part typed topic binding generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedVersionMeta {
-    pub owner_key: Vec<u8>,
-    pub kind: StagingKind,
+    pub topic_id: Uuid,
     pub staged_version: u64,
     pub base_version: u64,
     pub expected_records: u32,
@@ -170,17 +167,11 @@ pub struct StagedVersionMeta {
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     pub committed: bool,
-    #[serde(default)]
     pub caller_broker_id: i32,
-    #[serde(default)]
     pub caller_incarnation_id: u64,
-    #[serde(default)]
-    pub operation_id: Option<Uuid>,
-    #[serde(default)]
+    pub operation_id: Uuid,
     pub is_create: bool,
-    #[serde(default)]
-    pub default_filter: Option<String>,
-    #[serde(default)]
+    pub default_filter: String,
     pub claimed: bool,
 }
 

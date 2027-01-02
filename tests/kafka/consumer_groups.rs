@@ -365,7 +365,7 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
     assert_eq!(fc2.coordinators[0].error_code, 0);
     assert_eq!(fc2.coordinators[0].node_id.0, (survivor_idx + 1) as i32);
 
-    // KB-003: DescribeGroups on the cold survivor MUST return persisted member `m1` from MySQL!
+    // KB-003: DescribeGroups on the cold survivor MUST return persisted member `m1` from PM + PS-KV!
     let dg_after: DescribeGroupsResponse = fail_cli
         .call(
             ApiKey::DescribeGroups,
@@ -483,7 +483,7 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
 
 /// Regression test for Kubernetes `Deployment` + shared VIP mode (`KB-008`):
 /// - Two stateless `broker` pods both advertise the same virtual VIP (`kafka.vip.local:9092`)
-///   in `Metadata` and `FindCoordinator`, while registering their own internal addresses in MySQL.
+///   in `Metadata` and `FindCoordinator`, while registering their own internal addresses in PM.
 /// - Consumer 1 connects to Broker 0 while Consumer 2 connects to Broker 1 (simulating L4 VIP load
 ///   balancing landing on different pods!).
 /// - Non-owner pods transparently forward `JoinGroup`/`SyncGroup`/`Heartbeat`/`OffsetCommit`/`OffsetFetch`

@@ -51,7 +51,7 @@ impl AuthzLayer {
         }
     }
 
-    /// Lightweight constructor for isolated unit tests without a MySQL-backed [`TopicCatalog`].
+    /// Lightweight constructor for isolated unit tests without a PM-backed [`TopicCatalog`].
     pub fn with_authorizer(authorizer: Arc<dyn Authorizer>) -> Self {
         Self {
             authorizer,

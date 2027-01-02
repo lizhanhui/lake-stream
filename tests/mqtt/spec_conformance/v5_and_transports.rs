@@ -185,8 +185,8 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
     }
 
     // 3. Policy/Capability Controls + Server Receive Maximum + $SYS telemetry + $share hydration:
-    //    Subscribe `$share/pool/jobs/#` on b1 and flush to MySQL, then spin up a restricted Broker 2
-    //    that hydrates `$share` from MySQL AND enforces policy caps + $SYS!
+    //    Subscribe `$share/pool/jobs/#` on b1 and flush its PS-KV route checkpoint, then spin up a
+    //    restricted Broker 2 that hydrates `$share` from PS-KV/mesh AND enforces policy caps + $SYS!
     let mut sh_sub = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
     sh_sub.send(&connect_v5("share-worker-1", true, 0)).await;
     let _ = sh_sub.recv(Duration::from_secs(3)).await;
@@ -281,13 +281,13 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
     c.send(&Packet::Disconnect(Default::default())).await;
     b1.wait_will_removed("no-retain-will", id).await;
 
-    // Verify Broker 2 hydrated `$share/pool/jobs/#` from MySQL on startup!
+    // Verify Broker 2 hydrated `$share/pool/jobs/#` on startup!
     assert!(
         !b2_ctx
             .sub_router
             .match_shared_targets("jobs/task-1")
             .is_empty(),
-        "newly started broker must hydrate $share weights from broker_shared_sub_route"
+        "newly started broker must hydrate $share weights from PS-KV/mesh route checkpoints"
     );
 
     // Verify Broker 2 CONNACK policy caps, Response Info, capability rejections, UTF-8 check, & $SYS!
