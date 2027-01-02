@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use broker_core::config::BrokerConfig;
 use bytes::Bytes;
 use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::config::ExtentNodeConfig;
 use common::types::StorageClass;
 use confluent_kafka::common::TopicPartition;
 use confluent_kafka::common::serialization::{StringDeserializer, StringSerializer};
@@ -26,7 +26,6 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
-use stream_manager::StreamManager;
 
 use crate::helpers::{RawKafkaClient, encode_idempotent_batch};
 use crate::support;
@@ -42,19 +41,8 @@ use crate::support;
 #[serial]
 async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
     support::init_logging("warn");
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
     let mut ens = Vec::new();
     for idx in 1..=3 {
@@ -70,7 +58,8 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         .await;
         ens.push(en);
     }
-    support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(ens.len(), Duration::from_secs(10))
+        .await;
 
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
     let mut brokers = Vec::new();
@@ -97,18 +86,14 @@ async fn test_idempotent_producer_e2e_dedup_epoch_bump_and_failover() {
         let _ = b.context().registry.refresh_now().await;
     }
 
-    // 0. Concurrent multi-allocator block reservation across block boundaries produces unique IDs.
+    // 0. Concurrent multi-allocator block reservation across PM blocks produces unique IDs.
     {
-        let alloc_a =
-            std::sync::Arc::new(broker_core::producer::ProducerIdAllocator::with_block_size(
-                brokers[0].context().store.clone(),
-                4,
-            ));
-        let alloc_b =
-            std::sync::Arc::new(broker_core::producer::ProducerIdAllocator::with_block_size(
-                brokers[1].context().store.clone(),
-                4,
-            ));
+        let alloc_a = std::sync::Arc::new(broker_core::producer::ProducerIdAllocator::new(
+            brokers[0].context().store.clone(),
+        ));
+        let alloc_b = std::sync::Arc::new(broker_core::producer::ProducerIdAllocator::new(
+            brokers[1].context().store.clone(),
+        ));
         let mut tasks = Vec::new();
         for _ in 0..16 {
             let a = alloc_a.clone();

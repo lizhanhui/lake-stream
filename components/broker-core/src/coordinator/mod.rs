@@ -11,15 +11,15 @@ use std::time::{Duration, Instant};
 
 use log::{error, info};
 use parking_lot::Mutex;
-use snafu::ResultExt;
-use sqlx::Row;
+use partition_client::BrokerClientError;
+use partition_client::broker::{
+    BrokerCaller, BrokerError as PmBrokerError, BrokerMutation, BrokerQuery, BrokerResult,
+    GroupStateKind,
+};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-use self::persistence::{
-    deliver_join_completion, load_persisted_members, persist_group_snapshot_serialized,
-    sweep_groups,
-};
+use self::persistence::{deliver_join_completion, persist_group_snapshot_serialized, sweep_groups};
 pub use self::types::{
     DescribedGroup, DescribedGroupMember, ERR_FENCED_INSTANCE_ID, ERR_ILLEGAL_GENERATION,
     ERR_INCONSISTENT_GROUP_PROTOCOL, ERR_INVALID_GROUP_ID, ERR_INVALID_SESSION_TIMEOUT,
@@ -28,11 +28,11 @@ pub use self::types::{
     GroupState, JoinGroupInput, JoinGroupMemberView, JoinGroupOutput, JoinProtocol,
     LeaveMemberInput, LeaveMemberOutput, ListedGroup, OffsetCommitEntry, SyncGroupOutput,
 };
-use self::types::{GroupEntry, MemberState, PersistLockMap};
+use self::types::{GroupEntry, MemberState, PersistCursor, PersistLockMap};
 use crate::catalog::TopicCatalog;
 use crate::cluster::BrokerRegistry;
 use crate::config::BrokerConfig;
-use crate::errors::{BrokerError, DatabaseSnafu, NotCoordinatorSnafu};
+use crate::errors::{BrokerError, MetadataSnafu, NotCoordinatorSnafu};
 use crate::metadata::BrokerMetadataStore;
 
 /// Stateless Classic Consumer Group Coordinator backed by MySQL durability,
@@ -149,8 +149,7 @@ impl GroupCoordinator {
         Ok(())
     }
 
-    /// Ensure `group_id` is hydrated from MySQL (`broker_consumer_group` + `broker_group_member`)
-    /// so active members, assignments, static instances, and `generation_id` survive failover (`KB-003`).
+    /// Acquire fenced coordinator ownership in PM and hydrate `group_id` from one consistent version.
     pub(super) async fn ensure_group_loaded(&self, group_id: &str) -> Result<(), BrokerError> {
         if self.groups.lock().contains_key(group_id) {
             return Ok(());
@@ -160,41 +159,97 @@ impl GroupCoordinator {
             return Ok(());
         }
 
-        let row = sqlx::query(
-            "SELECT state, generation_id, protocol_type, protocol_name, leader_id
-             FROM broker_consumer_group WHERE group_id = ?",
-        )
-        .bind(group_id)
-        .fetch_optional(self.store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "load broker_consumer_group",
+        let peer = self.registry.local_peer();
+        let mut acq = None;
+        for _ in 0..3 {
+            let kafka_epoch = self.registry.kafka_epoch();
+            match self
+                .store
+                .client()
+                .mutate(
+                    BrokerCaller::Registered(peer),
+                    BrokerMutation::AcquireGroup {
+                        group_id: group_id.to_owned(),
+                        kafka_epoch,
+                        expected_claim_epoch: None,
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok((BrokerResult::AcquireGroup(r), _)) => {
+                    acq = Some(r);
+                    break;
+                }
+                Err(BrokerClientError::Broker(PmBrokerError::Conflict { .. })) => {
+                    let _ = self.registry.refresh_now().await;
+                }
+                Err(BrokerClientError::Broker(PmBrokerError::NotCoordinator)) => {
+                    self.evict_group_as_not_coordinator(group_id);
+                    return NotCoordinatorSnafu {
+                        group_id: group_id.to_string(),
+                    }
+                    .fail();
+                }
+                Err(e) => return Err(e.into()),
+                Ok(other) => {
+                    return MetadataSnafu {
+                        message: format!("unexpected AcquireGroup reply: {other:?}"),
+                    }
+                    .fail();
+                }
+            }
+        }
+        let acq = acq.ok_or_else(|| {
+            NotCoordinatorSnafu {
+                group_id: group_id.to_string(),
+            }
+            .build()
         })?;
 
-        let entry = match row {
-            Some(r) => {
-                let state = GroupState::from_u8(r.get::<u8, _>("state"));
-                let gen_id: i32 = r.get("generation_id");
-                let protocol_type: String = r.get("protocol_type");
-                let protocol_name: String = r.get("protocol_name");
-                let leader_id: String = r.get("leader_id");
+        let read = match self
+            .store
+            .query(BrokerQuery::ReadGroup {
+                group_id: group_id.to_owned(),
+                version: Some(acq.group_version),
+                cursor: None,
+            })
+            .await?
+        {
+            BrokerResult::ReadGroup(r) => r,
+            other => {
+                return MetadataSnafu {
+                    message: format!("unexpected ReadGroup reply: {other:?}"),
+                }
+                .fail();
+            }
+        };
 
-                let member_rows = load_persisted_members(&self.store, group_id).await?;
-                let mut g = GroupEntry::new(group_id.to_string(), gen_id, protocol_type);
-                g.protocol_name = protocol_name.clone();
-                g.leader_id = leader_id;
+        let entry = match read.header {
+            Some(hdr) => {
+                let state = match hdr.state {
+                    GroupStateKind::Empty => GroupState::Empty,
+                    GroupStateKind::PreparingRebalance => GroupState::PreparingRebalance,
+                    GroupStateKind::CompletingRebalance => GroupState::CompletingRebalance,
+                    GroupStateKind::Stable => GroupState::Stable,
+                    GroupStateKind::Dead => GroupState::Dead,
+                };
+                let mut g =
+                    GroupEntry::new(group_id.to_string(), hdr.generation_id, hdr.protocol_type);
+                g.protocol_name = hdr.protocol_name.clone();
+                g.leader_id = hdr.leader_id;
 
                 let now = Instant::now();
-                for m in member_rows {
+                for m in read.members {
                     if let Some(ref inst) = m.group_instance_id {
                         g.static_members.insert(inst.clone(), m.member_id.clone());
                     }
-                    let protocols = if protocol_name.is_empty() {
+                    let protocols = if hdr.protocol_name.is_empty() {
                         Vec::new()
                     } else {
                         vec![JoinProtocol {
-                            name: protocol_name.clone(),
-                            metadata: m.subscription_meta,
+                            name: hdr.protocol_name.clone(),
+                            metadata: m.subscription_meta.unwrap_or_default(),
                         }]
                     };
                     g.members.insert(
@@ -207,7 +262,7 @@ impl GroupCoordinator {
                             session_timeout_ms: m.session_timeout_ms,
                             rebalance_timeout_ms: m.rebalance_timeout_ms,
                             protocols,
-                            assignment: m.assignment,
+                            assignment: m.assignment.unwrap_or_default(),
                             last_heartbeat: now,
                             awaiting_join: None,
                             awaiting_sync: None,
@@ -220,16 +275,16 @@ impl GroupCoordinator {
                 } else if state == GroupState::Stable {
                     g.state = GroupState::Stable;
                 } else {
-                    // Previous coordinator crashed mid-rebalance: prompt surviving members to rejoin.
                     g.enter_preparing_rebalance(None);
                 }
 
                 info!(
-                    "broker={} hydrated group '{}' (state={:?}, gen={}, members={})",
+                    "broker={} hydrated group '{}' from PM (state={:?}, gen={}, ver={}, members={})",
                     self.registry.local().broker_id,
                     group_id,
                     g.state,
                     g.generation_id,
+                    acq.group_version,
                     g.members.len()
                 );
                 g
@@ -237,6 +292,15 @@ impl GroupCoordinator {
             None => GroupEntry::new(group_id.to_string(), 0, String::new()),
         };
 
+        self.persist_locks.lock().insert(
+            group_id.to_string(),
+            Arc::new(tokio::sync::Mutex::new(PersistCursor {
+                state_version: 0,
+                group_version: acq.group_version,
+                offset_revision: acq.offset_revision,
+                token: Some(acq.token),
+            })),
+        );
         self.groups
             .lock()
             .entry(group_id.to_string())

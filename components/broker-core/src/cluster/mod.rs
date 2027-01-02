@@ -5,11 +5,13 @@ mod tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{error, info, warn};
 use parking_lot::RwLock;
-use snafu::ResultExt;
+use partition_client::broker::validate::validate_heartbeat_timing;
+use partition_client::broker::{BrokerPolicy, Peer};
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -17,14 +19,12 @@ use uuid::Uuid;
 
 pub use self::kafka::{KafkaBrokers, rendezvous_score};
 use self::store::{
-    allocate_and_register_broker_node, fetch_live_brokers, mark_dead, update_broker_heartbeat,
-    upsert_broker_node,
+    check_incarnation_live, confirm_target_expired, fetch_live_brokers, register_broker_node,
+    renew_broker_lease, stop_local_peer,
 };
-pub use self::store::{
-    cluster_now_ms, gc_incarnation_deaths_except, owner_death_and_now, owner_death_ms,
-};
+pub use self::store::{cluster_now_ms, gc_incarnation_deaths_except, owner_death_and_now};
 use crate::config::BoundBrokerPorts;
-use crate::errors::{BrokerError, DatabaseSnafu};
+use crate::errors::{BrokerError, InvalidConfigSnafu};
 use crate::metadata::BrokerMetadataStore;
 
 pub const BROKER_STATE_ALIVE: u8 = 1;
@@ -65,7 +65,7 @@ pub struct ExpiredBrokerEvent {
 }
 
 /// A positive topology snapshot is not a renewal. Start the TTL before the
-/// SQL write so connection-pool waits and delayed replies cannot extend it.
+/// PM renewal RPC so network waits and delayed replies cannot extend it.
 #[derive(Clone, Copy)]
 enum Registration {
     ValidUntil(Instant),
@@ -80,7 +80,6 @@ impl Registration {
     }
 
     fn renew(&mut self, start: Instant, ttl: Duration) {
-        // A concurrent refresh may have already observed a replacement.
         if !matches!(self, Self::InvalidatedAt(at) if *at >= start) {
             *self = Self::renewed(start, ttl);
         }
@@ -94,15 +93,16 @@ impl Registration {
     }
 }
 
-/// Manages `broker_node` registration, heartbeats, live cluster membership,
+/// Manages PM broker registration, heartbeats, live cluster membership,
 /// incarnation fencing (`KB-003`), expired-node notifications, and deterministic rendezvous
 /// hashing for partition & group soft-affinity.
 pub struct BrokerRegistry {
     store: BrokerMetadataStore,
     local: BrokerNodeInfo,
     cluster_id: String,
-    broker_ttl: Duration,
+    policy: BrokerPolicy,
     live: Arc<RwLock<Vec<BrokerNodeInfo>>>,
+    kafka_epoch: Arc<AtomicU64>,
     registration: Arc<RwLock<Registration>>,
     fenced_tx: watch::Sender<bool>,
     expired_tx: broadcast::Sender<ExpiredBrokerEvent>,
@@ -122,13 +122,12 @@ pub struct BrokerRegistryConfig {
     pub sqs_enabled: bool,
     pub rack: String,
     pub heartbeat_interval: Duration,
-    pub broker_ttl: Duration,
 }
 
 impl BrokerRegistry {
-    /// Register this broker node in MySQL (auto-allocating a positive `broker_id`
-    /// if `config.configured_broker_id <= 0`), refresh live peers, and spawn background
-    /// heartbeat + topology refresh.
+    /// Fetch PM `BrokerPolicy`, validate timing, register this broker node in PM
+    /// (auto-allocating a positive `broker_id` if `configured_broker_id <= 0`), refresh
+    /// live peers, and spawn background renewal + topology refresh + terminal fence watcher.
     pub async fn start(
         store: BrokerMetadataStore,
         config: BrokerRegistryConfig,
@@ -142,52 +141,42 @@ impl BrokerRegistry {
             sqs_enabled,
             rack,
             heartbeat_interval,
-            broker_ttl,
         } = config;
-        // Also collect history on pure Kafka-only clusters without an MQTT sweeper.
-        if ports.mqtt_port == 0 {
-            let has_mqtt_peers: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM broker_node WHERE mqtt_port > 0)")
-                    .fetch_one(store.pool())
-                    .await
-                    .unwrap_or(true);
-            if !has_mqtt_peers
-                && let Err(e) =
-                    gc_incarnation_deaths_except(&store, &std::collections::HashSet::new()).await
-            {
-                warn!("failed to collect old broker death records: {e}");
+
+        let policy_res = store.client().get_policy().await?;
+        let policy = policy_res.policy;
+        let renewal_budget_ms = partition_client::broker::LIFECYCLE_BUDGET.as_millis() as u64;
+        if let Err(err) = validate_heartbeat_timing(
+            heartbeat_interval.as_millis() as u64,
+            renewal_budget_ms,
+            &policy,
+        ) {
+            return InvalidConfigSnafu {
+                message: format!("invalid broker heartbeat timing vs PM policy: {err:?}"),
             }
+            .fail();
         }
+        let broker_ttl = Duration::from_millis(policy.broker_ttl_ms);
+
+        let boot_id = Uuid::new_v4();
         let incarnation_id = generate_incarnation_id();
         let started = Instant::now();
-        let broker_id = if configured_broker_id > 0 {
-            upsert_broker_node(
-                &store,
-                configured_broker_id,
-                &advertise_host,
-                ports,
-                &ps_endpoint,
-                sqs_enabled,
-                &rack,
-                incarnation_id,
-            )
-            .await?;
-            configured_broker_id
-        } else {
-            allocate_and_register_broker_node(
-                &store,
-                &advertise_host,
-                ports,
-                &ps_endpoint,
-                sqs_enabled,
-                &rack,
-                incarnation_id,
-            )
-            .await?
-        };
+        let reg_outcome = register_broker_node(
+            &store,
+            boot_id,
+            configured_broker_id,
+            &advertise_host,
+            ports,
+            &ps_endpoint,
+            sqs_enabled,
+            &rack,
+            incarnation_id,
+        )
+        .await?;
 
+        store.set_local_peer(reg_outcome.peer);
         let local = BrokerNodeInfo {
-            broker_id,
+            broker_id: reg_outcome.peer.broker_id,
             host: advertise_host,
             kafka_port: ports.kafka_port,
             mqtt_port: ports.mqtt_port,
@@ -195,10 +184,10 @@ impl BrokerRegistry {
             ps_endpoint,
             sqs_enabled,
             rack,
-            incarnation_id,
+            incarnation_id: reg_outcome.peer.incarnation_id,
         };
 
-        let initial_live = fetch_live_brokers(&store, broker_ttl).await?;
+        let (initial_live, initial_kafka_epoch) = fetch_live_brokers(&store).await?;
         let initially_present = initial_live
             .iter()
             .any(|b| b.broker_id == local.broker_id && b.incarnation_id == local.incarnation_id);
@@ -207,6 +196,9 @@ impl BrokerRegistry {
         let (fenced_tx, _) = watch::channel(!initially_present);
         let (expired_tx, _) = broadcast::channel(256);
         let live = Arc::new(RwLock::new(initial_live));
+        let kafka_epoch = Arc::new(AtomicU64::new(
+            initial_kafka_epoch.max(reg_outcome.kafka_epoch),
+        ));
         let registration = Arc::new(RwLock::new(if initially_present {
             Registration::renewed(started, broker_ttl)
         } else {
@@ -217,8 +209,9 @@ impl BrokerRegistry {
             store: store.clone(),
             local: local.clone(),
             cluster_id,
-            broker_ttl,
+            policy,
             live: live.clone(),
+            kafka_epoch: kafka_epoch.clone(),
             registration: registration.clone(),
             fenced_tx: fenced_tx.clone(),
             expired_tx: expired_tx.clone(),
@@ -227,7 +220,6 @@ impl BrokerRegistry {
             fence_task: parking_lot::Mutex::new(None),
         });
 
-        // Single broker-wide fence watcher task (replaces N per-connection sleep timers).
         let fence_reg = Arc::clone(&registration);
         let fence_tx = fenced_tx.clone();
         let mut fence_shutdown_rx = shutdown_tx.subscribe();
@@ -242,8 +234,7 @@ impl BrokerRegistry {
                     let _ = fence_tx.send(true);
                     return;
                 };
-                let now = Instant::now();
-                if until <= now {
+                if until <= Instant::now() {
                     let _ = fence_tx.send(true);
                     return;
                 }
@@ -262,40 +253,51 @@ impl BrokerRegistry {
         *registry.fence_task.lock() = Some(fence_handle);
 
         let bg_store = store;
-        let bg_local = local.clone();
+        let bg_peer = reg_outcome.peer;
         let bg_live = live;
+        let bg_kafka_epoch = kafka_epoch;
         let bg_expired = expired_tx;
         let bg_fenced = fenced_tx;
         let handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(heartbeat_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            ticker.tick().await; // skip immediate tick
+            ticker.tick().await;
+            let mut seq = 0u64;
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        if registration.read().deadline(Instant::now()).is_none() {
+                            let _ = bg_fenced.send(true);
+                            break;
+                        }
+                        seq = seq.saturating_add(1);
                         let started = Instant::now();
-                        match update_broker_heartbeat(&bg_store, bg_local.broker_id, bg_local.incarnation_id).await {
-                            Ok(true) => registration.write().renew(started, broker_ttl),
-                            Ok(false) => {
+                        match renew_broker_lease(&bg_store, bg_peer, seq).await {
+                            Ok(Some(out)) => {
+                                bg_kafka_epoch.fetch_max(out.kafka_epoch, Ordering::AcqRel);
+                                registration.write().renew(started, broker_ttl);
+                            }
+                            Ok(None) => {
                                 let mut guard = registration.write();
                                 if guard.deadline(Instant::now()).is_some() {
                                     error!(
-                                        "broker {} incarnation {} heartbeat matched 0 rows (fenced); stepping down as coordinator",
-                                        bg_local.broker_id, bg_local.incarnation_id
+                                        "broker {} incarnation {} renewal fenced by PM; stepping down",
+                                        bg_peer.broker_id, bg_peer.incarnation_id
                                     );
                                 }
                                 *guard = Registration::InvalidatedAt(Instant::now());
                                 let _ = bg_fenced.send(true);
                             }
                             Err(e) => {
-                                warn!("broker {} heartbeat failed: {e}", bg_local.broker_id);
+                                warn!("broker {} PM renewal failed: {e}", bg_peer.broker_id);
                             }
                         }
-                        match fetch_live_brokers(&bg_store, broker_ttl).await {
-                            Ok(nodes) => {
+                        match fetch_live_brokers(&bg_store).await {
+                            Ok((nodes, ke)) => {
+                                bg_kafka_epoch.fetch_max(ke, Ordering::AcqRel);
                                 let still_present = nodes.iter().any(|b| {
-                                    b.broker_id == bg_local.broker_id
-                                        && b.incarnation_id == bg_local.incarnation_id
+                                    b.broker_id == bg_peer.broker_id
+                                        && b.incarnation_id == bg_peer.incarnation_id
                                 });
                                 if !still_present {
                                     *registration.write() = Registration::InvalidatedAt(Instant::now());
@@ -307,7 +309,7 @@ impl BrokerRegistry {
                                 }
                             }
                             Err(e) => {
-                                warn!("broker {} topology refresh failed: {e}", bg_local.broker_id);
+                                warn!("broker {} PM topology refresh failed: {e}", bg_peer.broker_id);
                             }
                         }
                     }
@@ -323,7 +325,7 @@ impl BrokerRegistry {
         *registry.bg_task.lock() = Some(handle);
 
         info!(
-            "registered broker id={} at {} (kafka={}, mqtt={}, mesh={}, incarnation={})",
+            "registered broker id={} at {} via PM (kafka={}, mqtt={}, mesh={}, incarnation={})",
             local.broker_id,
             local.host,
             local.kafka_port,
@@ -338,8 +340,21 @@ impl BrokerRegistry {
         &self.local
     }
 
-    /// Resolve a live remote SQS-enabled peer's `mesh_addr` by its embedded PS `endpoint`.
-    /// Returns `None` if the owner is this broker, not SQS-enabled, or has no mesh port.
+    pub fn local_peer(&self) -> Peer {
+        Peer {
+            broker_id: self.local.broker_id,
+            incarnation_id: self.local.incarnation_id,
+        }
+    }
+
+    pub fn policy(&self) -> &BrokerPolicy {
+        &self.policy
+    }
+
+    pub fn kafka_epoch(&self) -> u64 {
+        self.kafka_epoch.load(Ordering::Acquire)
+    }
+
     pub fn find_sqs_peer_by_ps_endpoint(&self, ps_endpoint: &str) -> Option<(i32, String)> {
         if ps_endpoint.is_empty() {
             return None;
@@ -368,19 +383,14 @@ impl BrokerRegistry {
         &self.cluster_id
     }
 
-    /// Subscribe to peer expiration events (for `ClusterSubRouter`, `BrokerMesh`, and `WillCoordinator`).
     pub fn subscribe_expired(&self) -> broadcast::Receiver<ExpiredBrokerEvent> {
         self.expired_tx.subscribe()
     }
 
-    /// Subscribe to broker-wide incarnation fencing / shutdown (shared across all connections
-    /// so tens of thousands of idle sockets do not allocate per-connection fence timers).
     pub fn subscribe_fenced(&self) -> watch::Receiver<bool> {
         self.fenced_tx.subscribe()
     }
 
-    /// Local serving deadline for this exact incarnation. Recheck when the
-    /// deadline fires: a later successful heartbeat can advance it.
     pub fn registration_deadline(&self) -> Option<Instant> {
         if *self.shutdown_tx.borrow() {
             return None;
@@ -388,14 +398,28 @@ impl BrokerRegistry {
         self.registration.read().deadline(Instant::now())
     }
 
-    /// False after an unrenewed TTL, even if every topology refresh also fails.
     pub fn is_registered_alive(&self) -> bool {
         self.registration_deadline().is_some()
     }
 
-    /// Force an immediate refresh of live brokers from MySQL (useful after cluster changes).
+    /// Verify exact PM registration status for this broker's own incarnation (used by `/readyz`).
+    pub async fn check_local_registration_live(&self) -> Result<bool, BrokerError> {
+        if !self.is_registered_alive() {
+            return Ok(false);
+        }
+        let live = check_incarnation_live(&self.store, self.local_peer()).await?;
+        if !live {
+            *self.registration.write() = Registration::InvalidatedAt(Instant::now());
+            let _ = self.fenced_tx.send(true);
+            return Ok(false);
+        }
+        Ok(self.is_registered_alive())
+    }
+
+    /// Force an immediate refresh of live brokers from PM.
     pub async fn refresh_now(&self) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
-        let nodes = fetch_live_brokers(&self.store, self.broker_ttl).await?;
+        let (nodes, ke) = fetch_live_brokers(&self.store).await?;
+        self.kafka_epoch.fetch_max(ke, Ordering::AcqRel);
         let still_present = nodes.iter().any(|b| {
             b.broker_id == self.local.broker_id && b.incarnation_id == self.local.incarnation_id
         });
@@ -414,12 +438,7 @@ impl BrokerRegistry {
         self.live.read().clone()
     }
 
-    /// Confirm the loss of an owner missing from a fresh membership snapshot.
-    ///
-    /// Serialize TTL expiry with `update_broker_heartbeat`: a heartbeat which wins
-    /// keeps the owner alive, while a fenced incarnation can no longer heartbeat
-    /// itself back into service. Only the normal membership diff emits events.
-    /// Consumers must still check the exact owner in their own transaction.
+    /// Confirm the loss of an owner missing from a fresh membership snapshot via PM `ConfirmExpired`.
     pub async fn confirm_dead(
         &self,
         broker_id: i32,
@@ -432,62 +451,49 @@ impl BrokerRegistry {
         {
             return Ok(None);
         }
-        mark_dead(
+        confirm_target_expired(
             &self.store,
-            broker_id,
-            incarnation_id,
-            Some(self.broker_ttl),
+            self.local_peer(),
+            Peer {
+                broker_id,
+                incarnation_id,
+            },
         )
         .await
     }
 
-    /// Authoritative cluster wall clock (Unix milliseconds).
+    /// Authoritative cluster wall clock (Unix milliseconds) from PM.
     pub async fn now_ms(&self) -> Result<u64, BrokerError> {
         cluster_now_ms(&self.store).await
     }
 
     /// Read confirmed death timestamp for `(broker_id, incarnation_id)` together with
-    /// the authoritative cluster clock sample.
+    /// the authoritative PM cluster clock sample (never substituting local wall time).
     pub async fn owner_death_and_now_ms(
         &self,
         broker_id: i32,
         incarnation_id: u64,
     ) -> Result<(Option<u64>, u64), BrokerError> {
-        // Fast path: this broker's own active incarnation cannot have a death record while its
-        // local monotonic registration lease is valid.
-        if broker_id == self.local.broker_id
-            && incarnation_id == self.local.incarnation_id
-            && self.is_registered_alive()
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            return Ok((None, now));
-        }
         owner_death_and_now(&self.store, broker_id, incarnation_id).await
     }
 
-    /// Check whether `(broker_id, incarnation_id)` is currently registered `ALIVE` in `broker_node`.
+    /// Check whether `(broker_id, incarnation_id)` is currently registered `ALIVE` in PM.
     pub async fn is_incarnation_alive(
         &self,
         broker_id: i32,
         incarnation_id: u64,
     ) -> Result<bool, BrokerError> {
-        // Fast path: avoid per-CONNECT / per-ACK MySQL round-trips for this broker's own
-        // incarnation, which is already guarded by `BrokerRegistry`'s monotonic heartbeat lease.
         if broker_id == self.local.broker_id && incarnation_id == self.local.incarnation_id {
             return Ok(self.is_registered_alive());
         }
-        let row: Option<(u64, u8)> =
-            sqlx::query_as("SELECT incarnation_id, state FROM broker_node WHERE broker_id = ?")
-                .bind(broker_id)
-                .fetch_optional(self.store.pool())
-                .await
-                .context(DatabaseSnafu {
-                    message: "check broker incarnation liveness",
-                })?;
-        Ok(row == Some((incarnation_id, BROKER_STATE_ALIVE)))
+        check_incarnation_live(
+            &self.store,
+            Peer {
+                broker_id,
+                incarnation_id,
+            },
+        )
+        .await
     }
 
     pub fn find_broker(&self, broker_id: i32) -> Option<BrokerNodeInfo> {
@@ -498,7 +504,6 @@ impl BrokerRegistry {
             .cloned()
     }
 
-    /// Lowest live broker ID for shared cluster duties, independent of Kafka listeners.
     pub fn controller_id(&self) -> i32 {
         self.live
             .read()
@@ -507,20 +512,16 @@ impl BrokerRegistry {
             .unwrap_or(self.local.broker_id)
     }
 
-    /// True iff this broker is currently the lowest-ID live controller broker.
     pub fn is_controller(&self) -> bool {
         self.is_registered_alive() && self.controller_id() == self.local.broker_id
     }
 
-    /// A Kafka group has no coordinator when no live broker serves Kafka.
     pub fn owner_for_group(&self, group_id: &str) -> Option<BrokerNodeInfo> {
         KafkaBrokers::new(&self.live.read())
             .owner_for_group(group_id)
             .cloned()
     }
 
-    /// Returns true iff this exact process incarnation is both registered alive in MySQL
-    /// and selected as the rendezvous coordinator for `group_id` (`KB-003`).
     pub fn is_local_group_coordinator(&self, group_id: &str) -> bool {
         if !self.is_registered_alive() {
             return false;
@@ -531,8 +532,7 @@ impl BrokerRegistry {
         })
     }
 
-    /// Stop background heartbeat loop and mark this broker `Dead` in MySQL so
-    /// peers immediately shift rendezvous affinity away on graceful shutdown.
+    /// Stop background heartbeat loop and deregister this exact incarnation from PM.
     pub async fn stop(&self) {
         self.shutdown_tx.send_replace(true);
         let _ = self.fenced_tx.send(true);
@@ -544,14 +544,7 @@ impl BrokerRegistry {
         if let Some(h) = fence_handle {
             let _ = h.await;
         }
-        let res = mark_dead(
-            &self.store,
-            self.local.broker_id,
-            self.local.incarnation_id,
-            None,
-        )
-        .await;
-        if let Err(e) = res {
+        if let Err(e) = stop_local_peer(&self.store, self.local_peer()).await {
             warn!("failed to deregister broker {}: {e}", self.local.broker_id);
         }
     }

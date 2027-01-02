@@ -1,50 +1,27 @@
-use std::sync::Arc;
 use std::time::Duration;
 
-use common::config::{
-    FailoverConfig, MetadataBackendKind, PartitionManagerConfig, RaftConfig, RaftPeerConfig,
-};
-use partition_manager::PartitionManager;
-use tempfile::TempDir;
-use tokio::net::TcpListener;
+use common::config::FailoverConfig;
 use tokio::time::{sleep, timeout};
 
 use crate::helpers::Cluster;
+use crate::support;
 
-// Exercise PM-owned layout reconciliation without needing an external PM binary,
-// a journal-capable kernel, or a Python environment.
+// Exercise PM-owned layout reconciliation without needing a journal-capable kernel
+// or a Python environment, using the built `partition-manager` binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raft_directory_does_not_publish_an_unopened_sqs_range() {
     let mut cluster = Cluster::new("https://127.0.0.1:9324".into());
-    let dir = TempDir::new().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    cluster.managers.endpoints = vec![addr.clone()];
-    let config = PartitionManagerConfig {
-        listen: addr,
-        cluster: cluster.managers.cluster.clone(),
-        metadata_backend: MetadataBackendKind::Raft,
-        raft_bootstrap: true,
-        raft: RaftConfig {
-            raft_node_id: 1,
-            raft_data_dir: dir.path().display().to_string(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: "127.0.0.1:0".into(),
-                rpc_addr: String::new(),
-            }],
-            ..Default::default()
-        },
-        failover: FailoverConfig {
+    let pm = support::DisposablePm::start_managed(
+        &cluster.managers.cluster,
+        FailoverConfig {
             enabled: true,
             reconcile_interval_ms: 100,
             ..Default::default()
         },
-        tables: cluster.pm_tables(),
-        ..Default::default()
-    };
-    let pm = Arc::new(PartitionManager::start(config).await.unwrap());
-    let task = tokio::spawn(partition_manager::serve(listener, pm.clone()));
+        cluster.pm_tables(),
+    )
+    .await;
+    cluster.managers.endpoints = vec![pm.addr.clone()];
     let directory = timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(dir) = cluster.managers.directory().await
@@ -62,8 +39,7 @@ async fn raft_directory_does_not_publish_an_unopened_sqs_range() {
     assert_eq!(directory.map.tables[&1].len(), 1);
     assert!(directory.map.routes.is_empty());
     assert!(directory.pending.is_empty());
-    task.abort();
-    pm.stop().await.unwrap();
+    pm.stop().await;
 }
 
 pub(super) async fn exercise(cluster: &Cluster) {

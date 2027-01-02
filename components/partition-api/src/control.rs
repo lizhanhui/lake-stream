@@ -386,9 +386,28 @@ pub enum PmRequest {
         cluster: String,
         report: PsHeartbeat,
     },
+    Broker {
+        cluster: String,
+        call: crate::broker::BrokerCall,
+    },
     View,
     Map,
     Execute(Command),
+}
+
+impl PmRequest {
+    pub fn admission_class(&self) -> crate::broker::PmAdmissionClass {
+        match self {
+            Self::Broker { call, .. } => call.admission_class(),
+            Self::Directory { .. }
+            | Self::Publish { .. }
+            | Self::Enroll { .. }
+            | Self::Heartbeat { .. }
+            | Self::View
+            | Self::Map
+            | Self::Execute(_) => crate::broker::PmAdmissionClass::Lifecycle,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -404,6 +423,7 @@ pub enum PmReply {
     Map(PartitionMap),
     Outcome(Outcome),
     HeartbeatAck { term: u64 },
+    Broker(crate::broker::BrokerReply),
     Unavailable,
 }
 

@@ -95,7 +95,7 @@ turning it off and never downgrade a writer against this table.
 ~~~sh
 docker build -f deploy/Dockerfile -t lake-stream:0.32.0 .
 # Or build the same executables locally:
-cargo build --release --locked -p lake-stream -p partition-manager \
+cargo build --release --locked -p lake-stream -p stream-manager -p partition-manager \
   --bin stream-manager --bin partition-manager --bin extent-node --bin lsctl --bin broker
 ~~~
 
@@ -202,9 +202,6 @@ health_port = 9812
 kafka_port = 9092
 mqtt_port = 0
 mesh_port = 9093
-mysql_host = "mysql"
-mysql_user = "lake_broker"
-mysql_database = "lake_stream"
 [partition]
 manager_addrs = ["10.1.0.20:7900"]
 port = 7921

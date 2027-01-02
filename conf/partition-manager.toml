@@ -50,6 +50,13 @@ raft_addr = "127.0.0.1:7911"    # consensus and leader forwarding
 # max_concurrent_recoveries = 2
 # retry_backoff_ms = 2000
 
+# Cluster-wide broker metadata policy persisted once at fresh PM initialization.
+# Not the PM election or PS heartbeat timeout; all voters must agree on these values.
+[broker_metadata]
+broker_ttl_ms = 10000
+atg_generalize_thresholds = [100, 10]
+max_clock_error_ms = 250
+
 # Optional PM-managed tables. Use the same layouts on all voters. This is
 # independent of raft_bootstrap: retain the layouts on every restart. Empty by
 # default; these single-host examples reserve metadata, not storage or a PS.

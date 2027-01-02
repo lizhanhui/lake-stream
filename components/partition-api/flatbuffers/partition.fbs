@@ -3,6 +3,8 @@
 //   2. Partition Manager (PM) control-plane & forwarding RPC: PmControlRequest / PmControlReply /
 //      PmForward / PmAnswer
 
+include "broker.fbs";
+
 namespace lake_stream.partition;
 
 file_identifier "LPKV";
@@ -613,6 +615,7 @@ union PmRequestBody {
     ReqMap,
     ReqExecute,
     ReqHeartbeat,
+    ReqBroker,
 }
 
 table PmControlRequest {
@@ -651,6 +654,7 @@ union PmReplyBody {
     ReplyOutcome,
     ReplyUnavailable,
     ReplyHeartbeatAck,
+    ReplyBroker,
 }
 
 table PmControlReply {

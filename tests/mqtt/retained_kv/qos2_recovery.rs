@@ -445,29 +445,7 @@ async fn qos2_and_will_retained_crash_recovery_and_late_retry_safety() {
         b"after-will-v2"
     );
 
-    // Sanity check: the 6 legacy SQL session/child tables are gone, and only packet 104
-    // (without PUBREL) remains in KV NS_SESSION.
-    for removed in [
-        "broker_mqtt_session",
-        "broker_mqtt_subscription",
-        "broker_mqtt_cursor",
-        "broker_mqtt_filter_floor",
-        "broker_mqtt_inflight",
-        "broker_mqtt_qos2_in",
-    ] {
-        let found: Option<String> = sqlx::query_scalar(
-            "SELECT TABLE_NAME FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?",
-        )
-        .bind(removed)
-        .fetch_optional(b1.ctx.store.pool())
-        .await
-        .unwrap();
-        assert!(
-            found.is_none(),
-            "removed SQL table {removed} must not exist"
-        );
-    }
+    // Sanity check: only packet 104 (without PUBREL) remains in KV NS_SESSION.
     assert!(
         b1.mqtt
             .state_store()

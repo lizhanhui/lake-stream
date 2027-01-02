@@ -1,0 +1,661 @@
+namespace lake_stream.partition;
+
+// ── Shared primitives ───────────────────────────────────────────────────────
+
+table BrokerPeerFb {
+    broker_id: int32 = 0;
+    incarnation_id: uint64 = 0;
+}
+
+table BrokerCursorFb {
+    scope: ubyte = 0;
+    read_version: uint64 = 0;
+    exclusive_last_key: [ubyte];
+}
+
+table BrokerPolicyFb {
+    broker_ttl_ms: uint64 = 10000;
+    atg_generalize_thresholds: [uint32];
+    max_clock_error_ms: uint64 = 250;
+}
+
+enum BrokerCallerKind : ubyte {
+    Boot = 0,
+    Registered = 1,
+}
+
+table BrokerCallerFb {
+    kind: BrokerCallerKind = Boot;
+    boot_id: [ubyte];
+    peer: BrokerPeerFb;
+}
+
+// ── Registry ────────────────────────────────────────────────────────────────
+
+enum BrokerNodeStateKind : ubyte {
+    Alive = 1,
+    Dead = 2,
+}
+
+enum DeathReasonKind : ubyte {
+    Stopped = 1,
+    Expired = 2,
+    Replaced = 3,
+}
+
+table BrokerAdvertisementFb {
+    host: string;
+    kafka_port: uint16 = 0;
+    mqtt_port: uint16 = 0;
+    mesh_port: uint16 = 0;
+    ps_endpoint: string;
+    sqs_enabled: bool = false;
+    rack: string;
+}
+
+table BrokerNodeRecordFb {
+    peer: BrokerPeerFb;
+    boot_id: [ubyte];
+    advertisement: BrokerAdvertisementFb;
+    state: BrokerNodeStateKind = Alive;
+    last_renewal_ms: uint64 = 0;
+    renewal_seq: uint64 = 0;
+    last_kafka_join_epoch: uint64 = 0;
+}
+
+table DeathCandidateFb {
+    broker_id: int32 = 0;
+    incarnation_id: uint64 = 0;
+    died_at_ms: uint64 = 0;
+}
+
+enum BootStatusKind : ubyte {
+    Absent = 0,
+    Active = 1,
+    Replaced = 2,
+}
+
+table BootStatusFb {
+    kind: BootStatusKind = Absent;
+    record: BrokerNodeRecordFb;
+    peer: BrokerPeerFb;
+    current_incarnation_id: uint64 = 0;
+}
+
+enum RegistrationStatusKind : ubyte {
+    Live = 0,
+    Dead = 1,
+    Replaced = 2,
+    Absent = 3,
+}
+
+table RegistrationStatusFb {
+    kind: RegistrationStatusKind = Absent;
+    last_renewal_ms: uint64 = 0;
+    membership_epoch: uint64 = 0;
+    kafka_epoch: uint64 = 0;
+    has_died_at_ms: bool = false;
+    died_at_ms: uint64 = 0;
+    current_incarnation_id: uint64 = 0;
+}
+
+// ── Topics & bindings ───────────────────────────────────────────────────────
+
+enum TopicStateKind : ubyte {
+    Provisioning = 0,
+    Active = 1,
+    Deleting = 2,
+    Aborting = 3,
+    Retired = 4,
+}
+
+table ProvisioningTokenFb {
+    namespace_id: [ubyte];
+    provision_seq: uint64 = 0;
+}
+
+table TopicExtentPolicyFb {
+    min_capacity: uint32 = 0;
+    max_capacity: uint32 = 0;
+    cache: bool = false;
+    scale_factor: uint16 = 0;
+    enable_extent_pool: bool = false;
+}
+
+table TopicSpecFb {
+    name: string;
+    num_partitions: int32 = 0;
+    replication_factor: int16 = 0;
+    storage_class: ubyte = 0;
+    timestamp_type: ubyte = 0;
+    retention_ms: int64 = 0;
+    max_message_bytes: int32 = 0;
+    mqtt_partition_strategy: ubyte = 0;
+    extent_policy: TopicExtentPolicyFb;
+    default_filter: string;
+    initial_custom_filters: [string];
+    has_staged_bindings_gen: bool = false;
+    staged_bindings_gen: uint64 = 0;
+}
+
+table TopicPartitionRecordFb {
+    partition_idx: int32 = 0;
+    stream_id: uint32 = 0;
+}
+
+table TopicDescriptorFb {
+    topic_id: [ubyte];
+    name: string;
+    num_partitions: int32 = 0;
+    replication_factor: int16 = 0;
+    storage_class: ubyte = 0;
+    timestamp_type: ubyte = 0;
+    retention_ms: int64 = 0;
+    max_message_bytes: int32 = 0;
+    mqtt_partition_strategy: ubyte = 0;
+    extent_policy: TopicExtentPolicyFb;
+    state: TopicStateKind = Active;
+    active_bindings_gen: uint64 = 0;
+    bindings_version: uint64 = 0;
+    topic_version: uint64 = 0;
+    partitions: [TopicPartitionRecordFb];
+}
+
+table TopicWorkRecordFb {
+    topic_id: [ubyte];
+    op_id: [ubyte];
+    token: ProvisioningTokenFb;
+    state: TopicStateKind = Provisioning;
+    sm_creates_closed: bool = false;
+    spec: TopicSpecFb;
+    recorded_partitions: [TopicPartitionRecordFb];
+    removed_partitions: [int32];
+    topic_version: uint64 = 0;
+}
+
+enum BindingDestTypeKind : ubyte {
+    Stream = 1,
+    Queue = 2,
+    Subscription = 3,
+}
+
+table BindingRecordFb {
+    binding_id: uint64 = 0;
+    destination_type: BindingDestTypeKind = Stream;
+    destination_id: [ubyte];
+    bindings_gen: uint64 = 0;
+    topic_filter: string;
+    is_default: bool = false;
+}
+
+enum BindingChangeKind : ubyte {
+    Set = 0,
+    Add = 1,
+    Subtract = 2,
+    Clear = 3,
+    CommitStaged = 4,
+}
+
+table BindingChangeFb {
+    kind: BindingChangeKind = Clear;
+    filters: [string];
+    bindings_gen: uint64 = 0;
+}
+
+table TopicLookupKeyFb {
+    by_id: bool = false;
+    name: string;
+    topic_id: [ubyte];
+}
+
+// ── ATG ─────────────────────────────────────────────────────────────────────
+
+enum AtgNamespaceKind : ubyte {
+    Standard = 0,
+    SystemDollar = 1,
+}
+
+enum AtgBranchKindFb : ubyte {
+    ExactSegment = 1,
+    GeneralizedWildcard = 2,
+    TerminalStream = 3,
+}
+
+enum AtgStreamStateKind : ubyte {
+    Provisioning = 0,
+    Ready = 1,
+}
+
+table AtgStreamSpecFb {
+    replication_factor: ubyte = 0;
+    storage_class: ubyte = 0;
+    timestamp_type: ubyte = 0;
+    extent_policy: TopicExtentPolicyFb;
+}
+
+table AtgBranchEntryFb {
+    atg_epoch: uint64 = 0;
+    parent_node_id: uint64 = 0;
+    branch_kind: AtgBranchKindFb = ExactSegment;
+    segment: string;
+    child_node_id: uint64 = 0;
+    has_terminal_stream_id: bool = false;
+    terminal_stream_id: uint32 = 0;
+}
+
+table PendingAtgStreamFb {
+    route_hash: uint64 = 0;
+    parent_node_id: uint64 = 0;
+    route_pattern: string;
+    spec: AtgStreamSpecFb;
+}
+
+// ── Kafka groups & offsets ──────────────────────────────────────────────────
+
+enum GroupStateKindFb : ubyte {
+    Empty = 0,
+    PreparingRebalance = 1,
+    CompletingRebalance = 2,
+    Stable = 3,
+    Dead = 4,
+}
+
+table CoordinatorTokenFb {
+    group_id: string;
+    peer: BrokerPeerFb;
+    coordinator_epoch: uint64 = 0;
+}
+
+table GroupHeaderFb {
+    group_id: string;
+    state: GroupStateKindFb = Empty;
+    generation_id: int32 = 0;
+    protocol_type: string;
+    protocol_name: string;
+    leader_id: string;
+}
+
+table GroupMemberRecordFb {
+    member_id: string;
+    group_instance_id: string;
+    client_id: string;
+    client_host: string;
+    session_timeout_ms: int32 = 0;
+    rebalance_timeout_ms: int32 = 0;
+    has_subscription_meta: bool = false;
+    subscription_meta: [ubyte];
+    has_assignment: bool = false;
+    assignment: [ubyte];
+}
+
+table ListedGroupEntryFb {
+    group_id: string;
+    state: GroupStateKindFb = Empty;
+    protocol_type: string;
+}
+
+table OffsetCommitItemFb {
+    topic_id: [ubyte];
+    partition: int32 = 0;
+    offset: int64 = 0;
+    leader_epoch: int32 = -1;
+    metadata: string;
+}
+
+enum OffsetItemStatusKind : ubyte {
+    Ok = 0,
+    UnknownTopicOrPartition = 1,
+}
+
+table OffsetFetchReqTopicFb {
+    topic_name: string;
+    partitions: [int32];
+}
+
+table FetchedOffsetRecordFb {
+    topic_name: string;
+    topic_id: [ubyte];
+    partition: int32 = 0;
+    offset: int64 = -1;
+    leader_epoch: int32 = -1;
+    metadata: string;
+}
+
+// ── MQTT routes ─────────────────────────────────────────────────────────────
+
+table OrdinaryRouteChangeFb {
+    filter: string;
+    present: bool = false;
+}
+
+table SharedRouteChangeFb {
+    share_group: string;
+    filter: string;
+    local_members: uint32 = 0;
+}
+
+table SharedRouteEntryFb {
+    share_group: string;
+    filter: string;
+    local_members: uint32 = 0;
+}
+
+// ── Staging ─────────────────────────────────────────────────────────────────
+
+enum StagingKindFb : ubyte {
+    GroupSnapshot = 1,
+    TopicBindings = 2,
+}
+
+table BeginVersionReqFb {
+    owner_key: [ubyte];
+    kind: StagingKindFb = GroupSnapshot;
+    base_version: uint64 = 0;
+    expected_records: uint32 = 0;
+    expected_bytes: uint64 = 0;
+    coordinator_token: CoordinatorTokenFb;
+}
+
+table PutPartReqFb {
+    owner_key: [ubyte];
+    kind: StagingKindFb = GroupSnapshot;
+    staged_version: uint64 = 0;
+    ordinal: uint32 = 0;
+    records_in_part: uint32 = 0;
+    payload: [ubyte];
+    payload_sha256: [ubyte];
+}
+
+table CommitVersionReqFb {
+    owner_key: [ubyte];
+    kind: StagingKindFb = GroupSnapshot;
+    staged_version: uint64 = 0;
+    base_version: uint64 = 0;
+    total_sha256: [ubyte];
+    coordinator_token: CoordinatorTokenFb;
+    has_state_version: bool = false;
+    state_version: uint64 = 0;
+    group_header: GroupHeaderFb;
+}
+
+table AbortVersionReqFb {
+    owner_key: [ubyte];
+    kind: StagingKindFb = GroupSnapshot;
+    staged_version: uint64 = 0;
+}
+
+table ReadBlobChunkReqFb {
+    owner_key: [ubyte];
+    kind: StagingKindFb = GroupSnapshot;
+    version: uint64 = 0;
+    record_key: [ubyte];
+    field_tag: ubyte = 0;
+    chunk_ordinal: uint32 = 0;
+}
+
+// ── Query tables & union ────────────────────────────────────────────────────
+
+table QGetBrokerPolicy {}
+table QGetRegistration { broker_id: int32 = 0; }
+table QLookupBoot { boot_id: [ubyte]; }
+table QListLive { cursor: BrokerCursorFb; }
+table QCheckRegistration { peer: BrokerPeerFb; }
+table QClusterNow {}
+table QDeathAndNow { target: BrokerPeerFb; }
+table QListDeathCandidates { after: DeathCandidateFb; limit: uint32 = 0; }
+table QGetTopic { key: TopicLookupKeyFb; }
+table QListTopics { cursor: BrokerCursorFb; }
+table QGetTopicWork { topic_id: [ubyte]; }
+table QListPendingTopics { cursor: BrokerCursorFb; }
+table QListBindings { topic_id: [ubyte]; cursor: BrokerCursorFb; }
+table QReadAtgPage { cursor: BrokerCursorFb; }
+table QListPendingAtgStreams { cursor: BrokerCursorFb; }
+table QReadGroup { group_id: string; has_version: bool = false; version: uint64 = 0; cursor: BrokerCursorFb; }
+table QListGroups { cursor: BrokerCursorFb; }
+table QDescribeGroup { group_id: string; cursor: BrokerCursorFb; }
+table QFetchOffsets { group_id: string; has_requested: bool = false; requested: [OffsetFetchReqTopicFb]; cursor: BrokerCursorFb; }
+table QReadRoutes { peer: BrokerPeerFb; cursor: BrokerCursorFb; }
+table QReadBlobChunk { req: ReadBlobChunkReqFb; }
+
+union BrokerQueryBody {
+    QGetBrokerPolicy,
+    QGetRegistration,
+    QLookupBoot,
+    QListLive,
+    QCheckRegistration,
+    QClusterNow,
+    QDeathAndNow,
+    QListDeathCandidates,
+    QGetTopic,
+    QListTopics,
+    QGetTopicWork,
+    QListPendingTopics,
+    QListBindings,
+    QReadAtgPage,
+    QListPendingAtgStreams,
+    QReadGroup,
+    QListGroups,
+    QDescribeGroup,
+    QFetchOffsets,
+    QReadRoutes,
+    QReadBlobChunk,
+}
+
+// ── Mutation tables & union ─────────────────────────────────────────────────
+
+table MRegister {
+    has_requested_id: bool = false;
+    requested_id: int32 = 0;
+    observed_peer: BrokerPeerFb;
+    incarnation_id: uint64 = 0;
+    advertisement: BrokerAdvertisementFb;
+}
+table MRenew { seq: uint64 = 0; }
+table MStop {}
+table MConfirmExpired { target: BrokerPeerFb; }
+table MCollectDeaths { candidates: [DeathCandidateFb]; }
+table MBeginTopic { op_id: [ubyte]; topic_id: [ubyte]; spec: TopicSpecFb; }
+table MRecordPartition { op_id: [ubyte]; topic_id: [ubyte]; partition_idx: int32 = 0; stream_id: uint32 = 0; }
+table MPublishTopic { op_id: [ubyte]; topic_id: [ubyte]; bindings_gen: uint64 = 0; }
+table MChangeBindings { topic_id: [ubyte]; expected_bindings_version: uint64 = 0; change: BindingChangeFb; }
+table MSetPartitionStrategy { topic_id: [ubyte]; expected_topic_version: uint64 = 0; strategy: ubyte = 0; }
+table MAbortTopic { op_id: [ubyte]; topic_id: [ubyte]; expected_topic_version: uint64 = 0; }
+table MBeginDelete { op_id: [ubyte]; topic_id: [ubyte]; expected_topic_version: uint64 = 0; }
+table MRecordCreatesClosed { op_id: [ubyte]; topic_id: [ubyte]; token: ProvisioningTokenFb; }
+table MRecordStreamRemoved { op_id: [ubyte]; topic_id: [ubyte]; partition_idx: int32 = 0; has_stream_id: bool = false; stream_id: uint32 = 0; }
+table MPurgeTopicPage { op_id: [ubyte]; topic_id: [ubyte]; cursor: BrokerCursorFb; }
+table MFinishDelete { op_id: [ubyte]; topic_id: [ubyte]; }
+table MStepAtg { parent_node_id: uint64 = 0; namespace_root: AtgNamespaceKind = Standard; depth: uint16 = 0; segment: string; }
+table MBeginAtgStream { parent_node_id: uint64 = 0; route_hash: uint64 = 0; route_pattern: string; spec: AtgStreamSpecFb; }
+table MPublishAtgStream { parent_node_id: uint64 = 0; route_hash: uint64 = 0; stream_id: uint32 = 0; }
+table MAcquireGroup { group_id: string; kafka_epoch: uint64 = 0; has_expected_claim_epoch: bool = false; expected_claim_epoch: uint64 = 0; }
+table MPutGroupSnapshot { token: CoordinatorTokenFb; base_version: uint64 = 0; state_version: uint64 = 0; header: GroupHeaderFb; members: [GroupMemberRecordFb]; }
+table MCommitOffsets { token: CoordinatorTokenFb; group_version: uint64 = 0; expected_offset_revision: uint64 = 0; generation_id: int32 = 0; member_id: string; group_instance_id: string; entries: [OffsetCommitItemFb]; }
+table MReserveProducerBlock {}
+table MApplyRouteDelta { base_route_version: uint64 = 0; ordinary: [OrdinaryRouteChangeFb]; shared: [SharedRouteChangeFb]; }
+table MDropRoutes { dead_peer: BrokerPeerFb; cursor: BrokerCursorFb; }
+table MBeginVersion { req: BeginVersionReqFb; }
+table MPutPart { req: PutPartReqFb; }
+table MCommitVersion { req: CommitVersionReqFb; }
+table MAbortVersion { req: AbortVersionReqFb; }
+
+union BrokerMutationBody {
+    MRegister,
+    MRenew,
+    MStop,
+    MConfirmExpired,
+    MCollectDeaths,
+    MBeginTopic,
+    MRecordPartition,
+    MPublishTopic,
+    MChangeBindings,
+    MSetPartitionStrategy,
+    MAbortTopic,
+    MBeginDelete,
+    MRecordCreatesClosed,
+    MRecordStreamRemoved,
+    MPurgeTopicPage,
+    MFinishDelete,
+    MStepAtg,
+    MBeginAtgStream,
+    MPublishAtgStream,
+    MAcquireGroup,
+    MPutGroupSnapshot,
+    MCommitOffsets,
+    MReserveProducerBlock,
+    MApplyRouteDelta,
+    MDropRoutes,
+    MBeginVersion,
+    MPutPart,
+    MCommitVersion,
+    MAbortVersion,
+}
+
+table BrokerCallQuery {
+    query: BrokerQueryBody;
+}
+
+table BrokerCallMutate {
+    request_id: [ubyte];
+    valid_until_ms: uint64 = 0;
+    caller: BrokerCallerFb;
+    op: BrokerMutationBody;
+}
+
+union BrokerCallBody {
+    BrokerCallQuery,
+    BrokerCallMutate,
+}
+
+table ReqBroker {
+    cluster: string;
+    call: BrokerCallBody;
+}
+
+// ── Result tables, errors & reply envelope ──────────────────────────────────
+
+table RAck {}
+table RBrokerPolicy { policy: BrokerPolicyFb; now_ms: uint64 = 0; membership_epoch: uint64 = 0; kafka_epoch: uint64 = 0; }
+table RRegistration { record: BrokerNodeRecordFb; }
+table RBootStatus { status: BootStatusFb; }
+table RRegistrationStatus { status: RegistrationStatusFb; }
+table RRegister { peer: BrokerPeerFb; membership_epoch: uint64 = 0; kafka_epoch: uint64 = 0; broker_ttl_ms: uint64 = 0; committed_at_ms: uint64 = 0; }
+table RRenew { renewal_seq: uint64 = 0; committed_at_ms: uint64 = 0; membership_epoch: uint64 = 0; kafka_epoch: uint64 = 0; }
+table RLivePeers { membership_epoch: uint64 = 0; kafka_epoch: uint64 = 0; eval_time_ms: uint64 = 0; peers: [BrokerNodeRecordFb]; next: BrokerCursorFb; }
+table RClusterNow { now_ms: uint64 = 0; }
+table RDeathAndNow { has_died_at_ms: bool = false; died_at_ms: uint64 = 0; now_ms: uint64 = 0; }
+table RDeathCandidates { now_ms: uint64 = 0; candidates: [DeathCandidateFb]; next: BrokerCursorFb; }
+table RCollectDeaths { deleted: uint32 = 0; }
+table RTopicLookup { topic_visibility_revision: uint64 = 0; topic: TopicDescriptorFb; }
+table RTopics { topic_visibility_revision: uint64 = 0; topics: [TopicDescriptorFb]; next: BrokerCursorFb; }
+table RTopicWork { work: TopicWorkRecordFb; }
+table RPendingTopics { topics: [TopicWorkRecordFb]; next: BrokerCursorFb; }
+table RBindings { bindings_revision: uint64 = 0; bindings: [BindingRecordFb]; next: BrokerCursorFb; }
+table RBeginTopic { topic_id: [ubyte]; op_id: [ubyte]; token: ProvisioningTokenFb; bindings_gen: uint64 = 0; topic_version: uint64 = 0; }
+table RRecordPartition { recorded_count: uint32 = 0; topic_version: uint64 = 0; }
+table RPublishTopic { topic_version: uint64 = 0; topic_visibility_revision: uint64 = 0; bindings_version: uint64 = 0; }
+table RChangeBindings { topic_version: uint64 = 0; active_bindings_gen: uint64 = 0; bindings_version: uint64 = 0; }
+table RPurgeTopicPage { offsets_deleted: uint32 = 0; bindings_deleted: uint32 = 0; partitions_deleted: uint32 = 0; done: bool = false; next: BrokerCursorFb; }
+table RStepAtg { child_node_id: uint64 = 0; used_wildcard: bool = false; atg_epoch: uint64 = 0; }
+table RBeginAtgStream { state: AtgStreamStateKind = Provisioning; has_stream_id: bool = false; stream_id: uint32 = 0; spec: AtgStreamSpecFb; }
+table RPublishAtgStream { stream_id: uint32 = 0; won_race: bool = false; atg_epoch: uint64 = 0; }
+table RAtgPage { read_epoch: uint64 = 0; entries: [AtgBranchEntryFb]; next: BrokerCursorFb; }
+table RPendingAtgStreams { streams: [PendingAtgStreamFb]; next: BrokerCursorFb; }
+table RAcquireGroup { token: CoordinatorTokenFb; group_version: uint64 = 0; offset_revision: uint64 = 0; exists: bool = false; }
+table RReadGroup { header: GroupHeaderFb; group_version: uint64 = 0; offset_revision: uint64 = 0; members: [GroupMemberRecordFb]; next: BrokerCursorFb; }
+table RPutGroupSnapshot { group_version: uint64 = 0; }
+table RListedGroups { groups_revision: uint64 = 0; groups: [ListedGroupEntryFb]; next: BrokerCursorFb; }
+table RDescribedGroup { header: GroupHeaderFb; group_version: uint64 = 0; members: [GroupMemberRecordFb]; next: BrokerCursorFb; }
+table RCommitOffsets { group_version: uint64 = 0; offset_revision: uint64 = 0; item_statuses: [OffsetItemStatusKind]; }
+table RFetchOffsets { offset_revision: uint64 = 0; topic_visibility_revision: uint64 = 0; entries: [FetchedOffsetRecordFb]; next: BrokerCursorFb; }
+table RProducerBlock { start_inclusive: int64 = 0; end_exclusive: int64 = 0; }
+table RApplyRouteDelta { route_version: uint64 = 0; }
+table RReadRoutes { route_version: uint64 = 0; ordinary: [string]; shared: [SharedRouteEntryFb]; next: BrokerCursorFb; }
+table RDropRoutes { deleted: uint32 = 0; done: bool = false; next: BrokerCursorFb; }
+table RBeginVersion { staged_version: uint64 = 0; }
+table RPutPart { staged_version: uint64 = 0; next_ordinal: uint32 = 0; }
+table RCommitVersion { committed_version: uint64 = 0; }
+table RReadBlobChunk { total_bytes: uint64 = 0; chunk: [ubyte]; has_more: bool = false; }
+
+union BrokerResultBody {
+    RAck,
+    RBrokerPolicy,
+    RRegistration,
+    RBootStatus,
+    RRegistrationStatus,
+    RRegister,
+    RRenew,
+    RLivePeers,
+    RClusterNow,
+    RDeathAndNow,
+    RDeathCandidates,
+    RCollectDeaths,
+    RTopicLookup,
+    RTopics,
+    RTopicWork,
+    RPendingTopics,
+    RBindings,
+    RBeginTopic,
+    RRecordPartition,
+    RPublishTopic,
+    RChangeBindings,
+    RPurgeTopicPage,
+    RStepAtg,
+    RBeginAtgStream,
+    RPublishAtgStream,
+    RAtgPage,
+    RPendingAtgStreams,
+    RAcquireGroup,
+    RReadGroup,
+    RPutGroupSnapshot,
+    RListedGroups,
+    RDescribedGroup,
+    RCommitOffsets,
+    RFetchOffsets,
+    RProducerBlock,
+    RApplyRouteDelta,
+    RReadRoutes,
+    RDropRoutes,
+    RBeginVersion,
+    RPutPart,
+    RCommitVersion,
+    RReadBlobChunk,
+}
+
+enum BrokerErrorKind : ubyte {
+    Busy = 0,
+    Fenced = 1,
+    NotCoordinator = 2,
+    Conflict = 3,
+    StaleCursor = 4,
+    Exists = 5,
+    TopicAlreadyActive = 6,
+    TopicInProgress = 7,
+    NotFound = 8,
+    Invalid = 9,
+    Capacity = 10,
+    RequestMismatch = 11,
+    Expired = 12,
+    InvalidGroupId = 13,
+    UnknownMemberId = 14,
+    FencedInstanceId = 15,
+    IllegalGeneration = 16,
+    RebalanceInProgress = 17,
+    UnknownTopicOrPartition = 18,
+}
+
+table BrokerErrorFb {
+    kind: BrokerErrorKind = Invalid;
+    current_version: uint64 = 0;
+    topic_id: [ubyte];
+    op_id: [ubyte];
+    topic_state: TopicStateKind = Provisioning;
+    message: string;
+}
+
+table ReplyBroker {
+    ok: bool = false;
+    replay: bool = false;
+    result: BrokerResultBody;
+    error: BrokerErrorFb;
+}

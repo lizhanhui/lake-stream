@@ -1,5 +1,6 @@
 //! FlatBuffers encoder/decoder for PM control-plane and peer-forwarding RPCs.
 
+mod broker;
 mod catalog;
 mod command;
 mod fields;
@@ -7,6 +8,10 @@ mod fields;
 mod tests;
 
 use flatbuffers::{FlatBufferBuilder, WIPOffset};
+
+use self::broker::{
+    decode_reply_broker, decode_req_broker, encode_reply_broker, encode_req_broker,
+};
 
 use self::catalog::{
     decode_directory, decode_map, decode_view, encode_directory, encode_map, encode_view,
@@ -225,6 +230,10 @@ fn encode_pm_request_body<'a>(
             );
             (fb::PmRequestBody::ReqHeartbeat, r.as_union_value())
         }
+        PmRequest::Broker { cluster, call } => {
+            let r = encode_req_broker(fbb, cluster, call);
+            (fb::PmRequestBody::ReqBroker, r.as_union_value())
+        }
         PmRequest::View => {
             let r = fb::ReqView::create(fbb, &fb::ReqViewArgs {});
             (fb::PmRequestBody::ReqView, r.as_union_value())
@@ -253,6 +262,7 @@ fn decode_pm_request_body(
     as_exec: Option<fb::ReqExecute<'_>>,
     as_hb: Option<fb::ReqHeartbeat<'_>>,
     as_enroll: Option<fb::ReqEnroll<'_>>,
+    as_broker: Option<fb::ReqBroker<'_>>,
 ) -> Result<PmRequest> {
     match req_type {
         fb::PmRequestBody::ReqDirectory => {
@@ -312,6 +322,11 @@ fn decode_pm_request_body(
                     .ok_or_else(|| invalid("missing ReqExecute.command"))?,
             )?))
         }
+        fb::PmRequestBody::ReqBroker => {
+            let r = as_broker.ok_or_else(|| invalid("missing ReqBroker"))?;
+            let (cluster, call) = decode_req_broker(r)?;
+            Ok(PmRequest::Broker { cluster, call })
+        }
         _ => Err(invalid("unknown PmRequestBody")),
     }
 }
@@ -354,6 +369,10 @@ fn encode_pm_reply_table<'a>(
         PmReply::HeartbeatAck { term } => {
             let r = fb::ReplyHeartbeatAck::create(fbb, &fb::ReplyHeartbeatAckArgs { term: *term });
             (fb::PmReplyBody::ReplyHeartbeatAck, r.as_union_value())
+        }
+        PmReply::Broker(reply) => {
+            let r = encode_reply_broker(fbb, reply);
+            (fb::PmReplyBody::ReplyBroker, r.as_union_value())
         }
         PmReply::Unavailable => {
             let r = fb::ReplyUnavailable::create(fbb, &fb::ReplyUnavailableArgs {});
@@ -410,6 +429,12 @@ fn decode_pm_reply_table(reply: fb::PmControlReply<'_>) -> Result<PmReply> {
                 .ok_or_else(|| invalid("missing ReplyHeartbeatAck"))?;
             Ok(PmReply::HeartbeatAck { term: r.term() })
         }
+        fb::PmReplyBody::ReplyBroker => {
+            let r = reply
+                .reply_as_reply_broker()
+                .ok_or_else(|| invalid("missing ReplyBroker"))?;
+            Ok(PmReply::Broker(decode_reply_broker(r)?))
+        }
         fb::PmReplyBody::ReplyUnavailable => Ok(PmReply::Unavailable),
         _ => Err(invalid("unknown PmControlReply.reply_type")),
     }
@@ -441,6 +466,7 @@ pub fn decode_control_request(buf: &[u8]) -> Result<PmControlRequest> {
         req.request_as_req_execute(),
         req.request_as_req_heartbeat(),
         req.request_as_req_enroll(),
+        req.request_as_req_broker(),
     )?;
     Ok(PmControlRequest {
         deadline_ms: req.has_deadline().then(|| req.deadline_ms()),
@@ -490,6 +516,7 @@ pub fn decode_forward(buf: &[u8]) -> Result<PmForward> {
         fwd.request_as_req_execute(),
         fwd.request_as_req_heartbeat(),
         fwd.request_as_req_enroll(),
+        fwd.request_as_req_broker(),
     )?;
     Ok(PmForward {
         cluster: fwd

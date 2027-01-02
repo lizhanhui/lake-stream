@@ -63,11 +63,6 @@ fn stream_manager_config_mysql_url_percent_encodes_oceanbase_tenant_user() {
         url,
         "mysql://root%40test:p%40ss%3Aw%2Frd%231@127.0.0.1:3306/lake_stream"
     );
-    let opts: sqlx::mysql::MySqlConnectOptions = url
-        .parse()
-        .expect("percent-encoded OceanBase tenant URL must parse in sqlx");
-    assert_eq!(opts.get_username(), "root@test");
-    assert_eq!(opts.get_database(), Some("lake_stream"));
 }
 
 #[test]

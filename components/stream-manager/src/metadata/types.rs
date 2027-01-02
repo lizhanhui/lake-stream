@@ -37,6 +37,26 @@ pub struct StreamRow {
     pub last_fenced_prev_epoch: u32,
     pub last_fenced_sealed_epoch: u32,
     pub last_fenced_committed_end: u64,
+    /// Optional broker topic create-fence token (`(namespace_id, provision_seq)`).
+    pub topic_token: Option<common::topic_fence::TopicCreateToken>,
+}
+
+impl StreamRow {
+    pub fn to_describe_spec(&self) -> common::topic_fence::StreamDescribeSpec {
+        common::topic_fence::StreamDescribeSpec {
+            replication_factor: self.replication_factor,
+            storage_class: self.storage_class,
+            timestamp_type: self.timestamp_type,
+            policy: common::types::ExtentPolicy {
+                cache: self.cache_extents,
+                min_capacity: self.min_extent_capacity,
+                max_capacity: self.max_extent_capacity,
+                scale_factor: self.extent_growth_factor,
+                enable_extent_pool: self.enable_extent_pool,
+            },
+            topic_token: self.topic_token,
+        }
+    }
 }
 
 /// Optional atomic managed-WAL fence commit carried inside `bump_epoch_and_seal_allocate`.

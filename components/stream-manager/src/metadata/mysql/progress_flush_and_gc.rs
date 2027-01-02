@@ -1,4 +1,5 @@
-use common::errors::{DatabaseSnafu, StorageError};
+use super::DatabaseSnafu;
+use common::errors::StorageError;
 use common::types::{
     Epoch, ExtentId, ExtentProgressEntry, ExtentState, NodeState, StorageClass, StreamId,
 };

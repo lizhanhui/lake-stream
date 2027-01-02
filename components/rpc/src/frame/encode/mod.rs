@@ -39,6 +39,45 @@ impl Frame {
                 .as_deref()
                 .filter(|s| !s.is_empty())
                 .map(|s| fbb.create_string(s));
+            let topic_token_off = self.topic_token.map(|t| {
+                let ns = fbb.create_vector(&t.namespace_id);
+                fb::TopicCreateTokenFb::create(
+                    &mut fbb,
+                    &fb::TopicCreateTokenFbArgs {
+                        namespace_id: Some(ns),
+                        provision_seq: t.provision_seq,
+                    },
+                )
+            });
+            let stream_spec_off = self.stream_spec.map(|s| {
+                let pol = fb::ExtentPolicy::new(
+                    s.policy.cache,
+                    s.policy.min_capacity,
+                    s.policy.max_capacity,
+                    s.policy.scale_factor,
+                    s.policy.enable_extent_pool,
+                );
+                let tok = s.topic_token.map(|t| {
+                    let ns = fbb.create_vector(&t.namespace_id);
+                    fb::TopicCreateTokenFb::create(
+                        &mut fbb,
+                        &fb::TopicCreateTokenFbArgs {
+                            namespace_id: Some(ns),
+                            provision_seq: t.provision_seq,
+                        },
+                    )
+                });
+                fb::StreamDescribeSpecFb::create(
+                    &mut fbb,
+                    &fb::StreamDescribeSpecFbArgs {
+                        replication_factor: s.replication_factor,
+                        storage_class: helpers::to_fb_storage_class(s.storage_class),
+                        timestamp_type: helpers::to_fb_timestamp_type(s.timestamp_type),
+                        policy: Some(&pol),
+                        topic_token: tok,
+                    },
+                )
+            });
             let meta = fb::FrameMetadata::create(
                 &mut fbb,
                 &fb::FrameMetadataArgs {
@@ -48,6 +87,8 @@ impl Frame {
                     message: Some(msg_offset),
                     error_message: err_msg_off,
                     writer_token: self.writer_token,
+                    topic_token: topic_token_off,
+                    stream_spec: stream_spec_off,
                 },
             );
             fb::finish_frame_metadata_buffer(&mut fbb, meta);
@@ -203,7 +244,10 @@ impl Frame {
             | VariableHeader::RepairStreamRespError { .. }
             | VariableHeader::FenceWalWriterRequest { .. }
             | VariableHeader::FenceWalWriterResp { .. }
-            | VariableHeader::FenceWalWriterRespError { .. }) => {
+            | VariableHeader::FenceWalWriterRespError { .. }
+            | VariableHeader::CloseTopicCreatesRequest { .. }
+            | VariableHeader::CloseTopicCreatesResp { .. }
+            | VariableHeader::CloseTopicCreatesRespError { .. }) => {
                 discovery_and_admin::encode(vh, fbb)
             }
         }

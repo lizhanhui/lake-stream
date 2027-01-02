@@ -31,7 +31,7 @@ mod placement;
 const STORAGE_CLASS_MEMORY: u8 = 0;
 
 /// Snapshot of automatic PS failover controller counters and active blocked reasons.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct FailoverMetricsSnapshot {
     pub recovery_attempts_total: u64,
     pub fencing_grants_total: u64,

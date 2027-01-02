@@ -209,6 +209,7 @@ pub(crate) enum ForwardJob {
 }
 
 /// FIFO data-plane job drained by the stream's single-writer `in_flight` leader.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum StreamJob {
     Append(AppendJob),
     Forward(ForwardJob),

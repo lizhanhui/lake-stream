@@ -170,6 +170,29 @@ impl MetadataStore {
         policy: ExtentPolicy,
         writer_token: u64,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
+        self.create_stream_with_tokens(
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            writer_token,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_stream_with_tokens(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        writer_token: u64,
+        topic_token: Option<common::topic_fence::TopicCreateToken>,
+    ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
         match &self.backend {
             MetadataBackend::MySql(m) => {
                 m.create_stream(
@@ -179,6 +202,7 @@ impl MetadataStore {
                     timestamp_type,
                     policy,
                     writer_token,
+                    topic_token,
                 )
                 .await
             }
@@ -190,9 +214,21 @@ impl MetadataStore {
                     timestamp_type,
                     policy,
                     writer_token,
+                    topic_token,
                 )
                 .await
             }
+        }
+    }
+
+    pub async fn close_topic_creates(
+        &self,
+        namespace_id: [u8; 16],
+        provision_seq: u64,
+    ) -> Result<(), StorageError> {
+        match &self.backend {
+            MetadataBackend::MySql(m) => m.close_topic_creates(namespace_id, provision_seq).await,
+            MetadataBackend::Raft(r) => r.close_topic_creates(namespace_id, provision_seq).await,
         }
     }
 

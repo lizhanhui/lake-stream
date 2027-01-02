@@ -84,17 +84,7 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
     let b1 = cluster.broker(0);
     let b2 = cluster.broker(1);
 
-    // 1. Confirm `broker_mqtt_retained` table no longer exists in MySQL.
-    let tables = sqlx::query("SHOW TABLES LIKE 'broker_mqtt_retained'")
-        .fetch_all(b1.ctx.store.pool())
-        .await
-        .unwrap();
-    assert!(
-        tables.is_empty(),
-        "broker_mqtt_retained SQL table must be removed in M4"
-    );
-
-    // 2. Publish retained records from Broker 1 spanning all 3 ranges:
+    // 1. Publish retained records from Broker 1 spanning all 3 ranges:
     //    Range 1 (B1): -inf .. "factory/"
     //    Range 2 (B2): "factory/" .. "ret/"
     //    Range 3 (B1): "ret/" .. +inf (includes NS_SYSTEM `$SYS/...`)
@@ -417,7 +407,6 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
         health_port: 0,
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
         heartbeat_interval_ms: 400,
-        broker_ttl_ms: 2_500,
         default_replication_factor: 2,
         default_storage_class: StorageClass::Memory.as_u8(),
         partition: PartitionConfig {

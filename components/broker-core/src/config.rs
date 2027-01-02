@@ -17,7 +17,6 @@ pub const DEFAULT_MQTT_WSS_PORT: u16 = 443;
 pub const DEFAULT_MESH_PORT: u16 = 9093;
 pub const DEFAULT_BROKER_HEALTH_PORT: u16 = 9812;
 pub const DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS: u64 = 3_000;
-pub const DEFAULT_BROKER_TTL_MS: u64 = 10_000;
 pub const DEFAULT_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000; // 7 days
 pub const DEFAULT_MAX_MESSAGE_BYTES: i32 = 1_048_588;
 pub const DEFAULT_MAX_REQUEST_BYTES: usize = 100 * 1024 * 1024; // 100 MiB
@@ -81,17 +80,8 @@ pub struct BrokerConfig {
     pub health_port: u16,
     /// LakeStream StreamManager address list (`host:port`).
     pub stream_manager_addrs: Vec<String>,
-    /// MySQL connection parameters for broker metadata.
-    pub mysql_host: String,
-    pub mysql_port: u16,
-    pub mysql_user: String,
-    pub mysql_password: String,
-    pub mysql_database: String,
-    pub mysql_max_connections: u32,
-    /// Broker liveness heartbeat interval (ms).
+    /// Broker liveness heartbeat interval (ms). Policy TTL is owned by Partition Manager.
     pub heartbeat_interval_ms: u64,
-    /// Broker liveness expiry TTL (ms).
-    pub broker_ttl_ms: u64,
     /// Whether Kafka `MetadataRequest` with `allow_auto_topic_creation=true` auto-creates topics.
     pub auto_create_topics_enable: bool,
     /// Default partition count for auto-created topics (or `num_partitions == -1`).
@@ -187,8 +177,6 @@ pub struct BrokerConfig {
     pub audit_log_enabled: bool,
     /// Per-connection bounded FIFO queue depth for pipelined QoS 0 MQTT -> Kafka forwarding.
     pub mqtt_qos0_max_in_flight: usize,
-    /// Per-depth cardinality thresholds for `AdaptiveTrieGeneralization` (`[100, 10]` default).
-    pub atg_generalize_thresholds: Vec<u32>,
     /// Minimum extent arena capacity for `AdaptiveTrieGeneralization` streams (bytes).
     pub atg_min_extent_capacity: u32,
     /// Maximum extent arena capacity for `AdaptiveTrieGeneralization` streams (bytes).
@@ -229,29 +217,7 @@ impl Default for BrokerConfig {
             rack: String::new(),
             health_port: DEFAULT_BROKER_HEALTH_PORT,
             stream_manager_addrs: vec!["127.0.0.1:9800".to_string()],
-            mysql_host: std::env::var("MYSQL_HOST")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "localhost".to_string()),
-            mysql_port: std::env::var("MYSQL_PORT")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(3306),
-            mysql_user: std::env::var("MYSQL_USER")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "root".to_string()),
-            mysql_password: std::env::var("MYSQL_PASSWORD")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "password".to_string()),
-            mysql_database: std::env::var("MYSQL_DATABASE")
-                .ok()
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "lake_stream".to_string()),
-            mysql_max_connections: 32,
             heartbeat_interval_ms: DEFAULT_BROKER_HEARTBEAT_INTERVAL_MS,
-            broker_ttl_ms: DEFAULT_BROKER_TTL_MS,
             auto_create_topics_enable: true,
             default_num_partitions: 1,
             default_replication_factor: 2,
@@ -298,7 +264,6 @@ impl Default for BrokerConfig {
             allow_anonymous: true,
             audit_log_enabled: true,
             mqtt_qos0_max_in_flight: DEFAULT_MQTT_QOS0_MAX_IN_FLIGHT,
-            atg_generalize_thresholds: vec![100, 10],
             atg_min_extent_capacity: DEFAULT_ATG_MIN_EXTENT_CAPACITY,
             atg_max_extent_capacity: DEFAULT_ATG_MAX_EXTENT_CAPACITY,
             default_cache_extents: 0,
@@ -312,15 +277,6 @@ impl Default for BrokerConfig {
 }
 
 impl BrokerConfig {
-    pub fn mysql_url(&self) -> String {
-        let user = urlencoding::encode(&self.mysql_user);
-        let pass = urlencoding::encode(&self.mysql_password);
-        format!(
-            "mysql://{user}:{pass}@{}:{}/{}",
-            self.mysql_host, self.mysql_port, self.mysql_database
-        )
-    }
-
     pub fn kafka_bind_addr(&self) -> String {
         format!("{}:{}", self.bind_ip, self.kafka_port)
     }
@@ -506,12 +462,7 @@ impl fmt::Debug for BrokerConfig {
             .field("rack", &self.rack)
             .field("health_port", &self.health_port)
             .field("stream_manager_addrs", &self.stream_manager_addrs)
-            .field("mysql_host", &self.mysql_host)
-            .field("mysql_port", &self.mysql_port)
-            .field("mysql_user", &self.mysql_user)
-            .field_with("mysql_password", |f| f.write_str("<redacted>"))
-            .field("mysql_database", &self.mysql_database)
-            .field("mysql_max_connections", &self.mysql_max_connections)
+            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
             .field("auto_create_topics_enable", &self.auto_create_topics_enable)
             .field("default_num_partitions", &self.default_num_partitions)
             .field(
@@ -529,7 +480,6 @@ impl fmt::Debug for BrokerConfig {
             .field("mqtt_ws_enabled", &self.mqtt_ws_enabled)
             .field("mqtt_ws_port", &self.mqtt_ws_port)
             .field("mqtt_wss_port", &self.mqtt_wss_port)
-            .field("atg_generalize_thresholds", &self.atg_generalize_thresholds)
             .field("default_cache_extents", &self.default_cache_extents)
             .field(
                 "default_min_extent_capacity",
@@ -579,29 +529,17 @@ mod tests {
     }
 
     #[test]
-    fn debug_redacts_secrets() {
-        let cfg = BrokerConfig {
-            mysql_password: "super-secret-password".to_string(),
-            ..Default::default()
-        };
-        let rendered = format!("{cfg:?}");
-        assert!(!rendered.contains("super-secret-password"));
-        assert!(rendered.contains("<redacted>"));
-    }
-
-    #[test]
-    fn mysql_url_percent_encodes_special_credential_chars() {
-        let cfg = BrokerConfig {
-            mysql_user: "app@user:1".to_string(),
-            mysql_password: "p@ss:w/rd?a#b%\"$".to_string(),
-            mysql_host: "db.internal".to_string(),
-            mysql_port: 3306,
-            mysql_database: "lake_stream".to_string(),
-            ..Default::default()
-        };
-        let url = cfg.mysql_url();
-        let opts = mysql_async::Opts::from_url(&url).expect("percent-encoded URL must parse");
-        assert_eq!(opts.user(), Some("app@user:1"));
-        assert_eq!(opts.pass(), Some("p@ss:w/rd?a#b%\"$"));
+    fn stale_mysql_and_policy_keys_are_rejected_by_deny_unknown_fields() {
+        for bad in [
+            r#"mysql_host = "localhost""#,
+            r#"mysql_password = "secret""#,
+            r#"broker_ttl_ms = 10000"#,
+            r#"atg_generalize_thresholds = [100, 10]"#,
+        ] {
+            assert!(
+                toml::from_str::<BrokerConfig>(bad).is_err(),
+                "broker config must reject legacy SQL/PM policy field: {bad}"
+            );
+        }
     }
 }

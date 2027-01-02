@@ -209,6 +209,9 @@ pub enum Opcode {
     /// Managed WAL compare-and-advance writer fence: Client <-> StreamManager.
     /// Flags: 0x00=request, 0x01=response, 0x80=error.
     FenceWalWriter = 0x44,
+    /// Close a broker topic provisioning create token: Client <-> StreamManager.
+    /// Flags: 0x00=request, 0x01=response, 0x80=error.
+    CloseTopicCreates = 0x45,
 }
 
 impl Opcode {
@@ -245,6 +248,7 @@ impl Opcode {
             0x40 => Some(Opcode::DescribeTransitions),
             0x42 => Some(Opcode::RepairStream),
             0x44 => Some(Opcode::FenceWalWriter),
+            0x45 => Some(Opcode::CloseTopicCreates),
             _ => None,
         }
     }

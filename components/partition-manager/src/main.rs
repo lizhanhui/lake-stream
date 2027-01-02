@@ -13,6 +13,7 @@ async fn main() -> Result<()> {
         .build()
     })?;
     let config: PartitionManagerConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
+    telemetry::init_telemetry("partition-manager", "info", "");
     let socket = TcpListener::bind(&config.listen).await?;
     let pm = Arc::new(PartitionManager::start(config).await?);
     eprintln!("PM internal control endpoint: {}", socket.local_addr()?);
@@ -21,6 +22,7 @@ async fn main() -> Result<()> {
         r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
     };
     pm.stop().await?;
+    telemetry::shutdown_telemetry();
     done
 }
 

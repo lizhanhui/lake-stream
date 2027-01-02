@@ -1,6 +1,9 @@
 //! Internal broker client. Routed dispatchers and direct in-process test engines share the operation contract.
+pub mod broker;
 mod managers;
+mod pool;
 mod router;
+pub use broker::{BrokerClientError, BrokerMetadataClient};
 pub use managers::Managers;
 pub use partition_api::*;
 pub use router::{RouteOwner, RouterMetricsSnapshot};

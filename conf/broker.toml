@@ -34,17 +34,8 @@ health_port = 9812
 # LakeStream StreamManager endpoints (round-robin failover).
 stream_manager_addrs = ["127.0.0.1:9800"]
 
-# MySQL metadata database (inject real credentials via environment / Kubernetes Secret in production).
-mysql_host = "localhost"
-mysql_port = 3306
-mysql_user = "root"
-mysql_password = "CHANGE_ME_STRONG_SECRET"
-mysql_database = "lake_stream"
-mysql_max_connections = 32
-
-# Broker membership heartbeat & liveness TTL (ms).
+# Broker membership heartbeat interval (ms); TTL & ATG policy are owned by Partition Manager.
 heartbeat_interval_ms = 3000
-broker_ttl_ms = 10000
 
 # Unified AuthN / Audit policy (clients sending credentials are rejected until a user authenticator is installed).
 allow_anonymous = true
@@ -170,8 +161,7 @@ mqtt_retained_table_id = 1
 mqtt_retained_scan_page_items = 64      # Bounded items per KV scan page
 mqtt_retained_scan_page_bytes = 1048576 # Bounded bytes per KV scan page (1 MiB)
 
-# AdaptiveTrieGeneralization (ATG) stream density controls.
-atg_generalize_thresholds = [100, 10]
+# AdaptiveTrieGeneralization (ATG) stream extent controls (generalize thresholds live in PM).
 atg_min_extent_capacity = 262144        # 256 KiB per docs/stream-density.md
 atg_max_extent_capacity = 16777216      # 16 MiB
 

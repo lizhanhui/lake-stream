@@ -1,27 +1,70 @@
+use std::fmt::Write as _;
+use std::net::TcpListener as StdTcpListener;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use client::ClusterClient;
+use client::{ClusterClient, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
 use common::config::{
-    ExtentNodeConfig, FailoverConfig, MetadataBackendKind, ObjectStorageConfig, PartitionBound,
-    PartitionManagerConfig, PartitionRangeConfig, PartitionTableConfig, PartitionWalClass,
-    RaftConfig, RaftPeerConfig, StreamManagerConfig,
+    ExtentNodeConfig, ObjectStorageConfig, PartitionBound, PartitionRangeConfig,
+    PartitionTableConfig, PartitionWalClass,
 };
+use common::types::NodeState;
 use extent_node::ExtentNode;
 use partition_client::{
     Managers, PartitionClient, PartitionId, PartitionKey, RangePartition,
-    control::{Change, Command, PartitionSpec, PsHeartbeat, Server},
+    control::{Change, Command, PartitionSpec, PsHeartbeat, Rejection, Server},
     rpc::Auth,
 };
-use partition_manager::PartitionManager;
 use partition_server::{GRANT, HostConfig, ManagedOpen, PartitionServer, WalStorageClass};
-use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
+use tokio::process::{Child, Command as TokioCommand};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::{BENCH_CLUSTER, BenchParams, NS, TABLE, range_prefix};
+
+fn allocate_port() -> u16 {
+    StdTcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral port")
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn find_workspace_bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    // Benches live in `target/<profile>/deps/<bench>-<hash>`; bins live in `target/<profile>/<name>`.
+    for ancestor in exe.ancestors().skip(1).take(3) {
+        let candidate = ancestor.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!(
+        "workspace binary `{name}` not found near {}; run `cargo build --release --locked -p {name}` first",
+        exe.display()
+    );
+}
+
+pub(super) struct ManagedChild {
+    child: Child,
+}
+
+impl ManagedChild {
+    pub(super) async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
 
 pub(super) struct HostedNode {
     pub(super) server: Server,
@@ -31,26 +74,29 @@ pub(super) struct HostedNode {
 }
 
 pub(super) struct BenchCluster {
-    pub(super) sm: StreamManager,
+    pub(super) sm: ManagedChild,
     pub(super) ens: Vec<ExtentNode>,
-    pub(super) pm: Arc<PartitionManager>,
-    pub(super) pm_task: JoinHandle<()>,
+    pub(super) pm: ManagedChild,
     pub(super) nodes: Vec<HostedNode>,
     pub(super) _tmp: TempDir,
 }
 
-async fn pm_exec(pm: &PartitionManager, change: Change) {
-    let view = pm.view().await.expect("pm view");
-    let res = pm
-        .execute(Command {
-            term: view.term,
+async fn pm_exec(managers: &Managers, change: Change) {
+    for _ in 0..32 {
+        let dir = managers.directory().await.expect("pm directory");
+        let cmd = Command {
+            term: dir.term,
             request: Uuid::new_v4(),
-            expected_revision: view.catalog.map.revision,
-            change,
-        })
-        .await
-        .expect("pm execute");
-    assert!(res.is_ok(), "PM command rejected: {res:?}");
+            expected_revision: dir.map.revision,
+            change: change.clone(),
+        };
+        match managers.publish(cmd).await.expect("pm publish") {
+            Ok(_) => return,
+            Err(Rejection::StaleRevision | Rejection::StaleTerm) => continue,
+            Err(r) => panic!("PM command rejected: {r:?}"),
+        }
+    }
+    panic!("PM command exhausted retries");
 }
 
 impl BenchCluster {
@@ -61,33 +107,50 @@ impl BenchCluster {
         std::fs::create_dir_all(&extents_dir).unwrap();
         std::fs::create_dir_all(&kv_dir).unwrap();
 
-        let sm = StreamManager::start(StreamManagerConfig {
-            bind_ip: "127.0.0.1".into(),
-            advertise_ip: "127.0.0.1".into(),
-            port: 0,
-            health_port: 0,
-            controller_interval_ms: 500,
-            leadership_lease_duration_secs: 10,
-            metadata_backend: MetadataBackendKind::Raft,
-            raft: RaftConfig {
-                raft_node_id: 1,
-                raft_port: 0,
-                raft_data_dir: tmp.path().join("sm-raft").to_string_lossy().into_owned(),
-                raft_peers: vec![],
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await;
-        let sm_addr = sm.addr().to_string();
+        let sm_port = allocate_port();
+        let sm_health_port = allocate_port();
+        let sm_raft_port = allocate_port();
+        let sm_addr = format!("127.0.0.1:{sm_port}");
+        let sm_raft_dir = tmp.path().join("sm-raft");
+        let sm_cfg_path = tmp.path().join("sm.toml");
+        let sm_toml = format!(
+            r#"bind_ip = "127.0.0.1"
+advertise_ip = "127.0.0.1"
+port = {sm_port}
+health_port = {sm_health_port}
+controller_interval_ms = 500
+metadata_backend = "raft"
+raft_bootstrap = true
+raft_node_id = 1
+raft_data_dir = {sm_raft_dir:?}
 
-        let sm_meta = sm.metadata_store();
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:{sm_raft_port}"
+rpc_addr = "{sm_addr}"
+"#
+        );
+        std::fs::write(&sm_cfg_path, sm_toml).unwrap();
+        let sm_child = TokioCommand::new(find_workspace_bin("stream-manager"))
+            .arg("--config")
+            .arg(&sm_cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn stream-manager");
+        let sm = ManagedChild { child: sm_child };
+
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !matches!(sm_meta.get_leader().await, Ok(Some(_))) {
-            assert!(
-                Instant::now() < deadline,
-                "SM Raft leader election timed out"
-            );
+        while Instant::now() < deadline {
+            if let Ok(sc) =
+                StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                    .await
+                && sc.describe_node(None).await.is_ok()
+            {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
@@ -123,19 +186,23 @@ impl BenchCluster {
                 .await,
             );
         }
-        while sm_meta
-            .get_alive_nodes()
-            .await
-            .map(|n| n.len())
-            .unwrap_or(0)
-            < params.rf as usize
-        {
+        loop {
+            if let Ok(sc) =
+                StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                    .await
+                && let Ok(nodes) = sc.describe_node(None).await
+                && nodes.iter().filter(|n| n.state == NodeState::Alive).count()
+                    >= params.rf as usize
+            {
+                break;
+            }
             assert!(Instant::now() < deadline, "ExtentNodes failed to register");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
-        let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let pm_addr = pm_listener.local_addr().unwrap().to_string();
+        let pm_port = allocate_port();
+        let pm_raft_port = allocate_port();
+        let pm_addr = format!("127.0.0.1:{pm_port}");
         let managed_wal = match params.storage_class {
             WalStorageClass::JournalS3 => Some(PartitionWalClass::JournalS3),
             WalStorageClass::S3 => Some(PartitionWalClass::S3),
@@ -169,48 +236,88 @@ impl BenchCluster {
             }
             None => Vec::new(),
         };
-        let pm = Arc::new(
-            PartitionManager::start(PartitionManagerConfig {
-                listen: pm_addr.clone(),
-                cluster: BENCH_CLUSTER.into(),
-                metadata_backend: MetadataBackendKind::Raft,
-                raft_bootstrap: true,
-                raft: RaftConfig {
-                    raft_node_id: 1,
-                    raft_data_dir: tmp.path().join("pm-raft").to_string_lossy().into_owned(),
-                    raft_peers: vec![RaftPeerConfig {
-                        node_id: 1,
-                        raft_addr: "127.0.0.1:0".into(),
-                        rpc_addr: String::new(),
-                    }],
-                    ..Default::default()
-                },
-                failover: FailoverConfig {
-                    enabled: managed_wal.is_some(),
-                    reconcile_interval_ms: 100,
-                    ..Default::default()
-                },
-                tables,
-                ..Default::default()
-            })
-            .await
-            .unwrap(),
+
+        let pm_raft_dir = tmp.path().join("pm-raft");
+        let pm_cfg_path = tmp.path().join("pm.toml");
+        let mut pm_toml = format!(
+            r#"listen = "{pm_addr}"
+cluster = {BENCH_CLUSTER:?}
+metadata_backend = "raft"
+raft_bootstrap = true
+raft_node_id = 1
+raft_data_dir = {pm_raft_dir:?}
+
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:{pm_raft_port}"
+rpc_addr = ""
+
+[failover]
+enabled = {fo_enabled}
+reconcile_interval_ms = 100
+"#,
+            fo_enabled = managed_wal.is_some(),
         );
-        let pm_task = {
-            let pm_c = pm.clone();
-            tokio::spawn(async move {
-                let _ = partition_manager::serve(pm_listener, pm_c).await;
-            })
+        for table in &tables {
+            let sc = match table.storage_class {
+                PartitionWalClass::S3 => "s3",
+                PartitionWalClass::JournalS3 => "journal_s3",
+            };
+            let _ = write!(
+                pm_toml,
+                r#"
+[[tables]]
+id = {id}
+base_url = {base_url:?}
+storage_class = "{sc}"
+replication_factor = {rf}
+"#,
+                id = table.id,
+                base_url = table.base_url,
+                rf = table.replication_factor,
+            );
+            for range in &table.ranges {
+                let _ = writeln!(pm_toml, "\n[[tables.ranges]]\nid = {}", range.id);
+                if let Some(lower) = &range.lower {
+                    let _ = writeln!(
+                        pm_toml,
+                        "[tables.ranges.lower]\nnamespace = {}\nkey = {:?}",
+                        lower.namespace, lower.key
+                    );
+                }
+                if let Some(upper) = &range.upper {
+                    let _ = writeln!(
+                        pm_toml,
+                        "[tables.ranges.upper]\nnamespace = {}\nkey = {:?}",
+                        upper.namespace, upper.key
+                    );
+                }
+            }
+        }
+        std::fs::write(&pm_cfg_path, pm_toml).unwrap();
+        let pm_child = TokioCommand::new(find_workspace_bin("partition-manager"))
+            .arg(&pm_cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn partition-manager");
+        let pm = ManagedChild { child: pm_child };
+
+        let managers = Managers {
+            cluster: BENCH_CLUSTER.into(),
+            endpoints: vec![pm_addr.clone()],
         };
-        while pm.view().await.is_err() {
+        while managers.directory().await.is_err() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
 
         if managed_wal.is_some() {
-            while !pm
-                .view()
+            while !managers
+                .directory()
                 .await
-                .is_ok_and(|v| v.catalog.map.tables.contains_key(&TABLE.0))
+                .is_ok_and(|d| d.map.tables.contains_key(&TABLE.0))
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -236,7 +343,7 @@ impl BenchCluster {
                 });
             }
             pm_exec(
-                &pm,
+                &managers,
                 Change::Bootstrap {
                     table: TABLE,
                     partitions: specs,
@@ -252,10 +359,6 @@ impl BenchCluster {
         ))
         .unwrap();
         let cluster_client = Arc::new(ClusterClient::new(vec![sm_addr.clone()]));
-        let managers = Managers {
-            cluster: BENCH_CLUSTER.into(),
-            endpoints: vec![pm_addr.clone()],
-        };
 
         let mut server_listeners = Vec::with_capacity(params.servers);
         let mut servers = Vec::with_capacity(params.servers);
@@ -289,10 +392,10 @@ impl BenchCluster {
         }
 
         if managed_wal.is_some() {
-            while !pm
-                .view()
+            while !managers
+                .directory()
                 .await
-                .is_ok_and(|v| v.catalog.pending.len() == params.ranges)
+                .is_ok_and(|d| d.pending.len() == params.ranges)
             {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -301,7 +404,7 @@ impl BenchCluster {
                 let pid = (idx + 1) as u64;
                 let owner = &servers[idx % params.servers];
                 pm_exec(
-                    &pm,
+                    &managers,
                     Change::Assign {
                         partition: PartitionId(pid),
                         expected_epoch: 0,
@@ -343,7 +446,7 @@ impl BenchCluster {
                 let dir_snap = managers.directory().await.unwrap();
                 let pending = dir_snap.pending[&pid].clone();
                 pm_exec(
-                    &pm,
+                    &managers,
                     Change::Claim {
                         partition: PartitionId(pid),
                         operation: pending.operation,
@@ -368,7 +471,7 @@ impl BenchCluster {
                     .await
                     .unwrap();
                 pm_exec(
-                    &pm,
+                    &managers,
                     Change::Ready {
                         partition: PartitionId(pid),
                         epoch: pending.assignment.epoch,
@@ -413,7 +516,6 @@ impl BenchCluster {
             sm,
             ens,
             pm,
-            pm_task,
             nodes,
             _tmp: tmp,
         }

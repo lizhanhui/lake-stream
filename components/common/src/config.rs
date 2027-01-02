@@ -12,8 +12,8 @@ mod tests;
 
 pub use extent_node::*;
 pub use managers::{
-    FailoverConfig, PartitionBound, PartitionManagerConfig, PartitionRangeConfig,
-    PartitionTableConfig, PartitionWalClass, StreamManagerConfig,
+    BrokerMetadataConfig, FailoverConfig, PartitionBound, PartitionManagerConfig,
+    PartitionRangeConfig, PartitionTableConfig, PartitionWalClass, StreamManagerConfig,
 };
 pub use metadata::{
     DEFAULT_PM_LEASE_MS, DEFAULT_PM_PORT, DEFAULT_PM_RAFT_PORT,

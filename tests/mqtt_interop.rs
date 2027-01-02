@@ -33,7 +33,7 @@ use broker_core::security::{
 use broker_core::{BrokerContext, BrokerStartOptions};
 use common::config::{
     ExtentNodeConfig, FailoverConfig, ObjectStorageConfig, PartitionBound, PartitionRangeConfig,
-    PartitionTableConfig, PartitionWalClass, StreamManagerConfig,
+    PartitionTableConfig, PartitionWalClass,
 };
 use common::types::StorageClass;
 use extent_node::ExtentNode;
@@ -41,7 +41,6 @@ use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::retained::NS_NORMAL;
 use serial_test::serial;
-use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio::process::Command;
@@ -116,7 +115,7 @@ impl InteropBrokerNode {
 }
 
 pub(crate) struct InteropCluster {
-    pub(crate) sm: StreamManager,
+    pub(crate) sm: support::DisposableSm,
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) pm: support::DisposablePm,
     pub(crate) brokers: Vec<InteropBrokerNode>,
@@ -137,23 +136,8 @@ impl InteropCluster {
         std::fs::create_dir_all(&extents_dir).unwrap();
         std::fs::create_dir_all(&kv_dir).unwrap();
 
-        let sm_cfg = StreamManagerConfig {
-            bind_ip: "127.0.0.1".into(),
-            port: 0,
-            health_port: 0,
-            controller_interval_ms: 1_000,
-            // Production default. A 3s lease expires when the CI runner stalls
-            // inside a debug-mode quorum append, and the checker then failover-
-            // storms every stream while the Paho client is waiting for CONNACK.
-            leadership_lease_duration_secs: 10,
-            ..Default::default()
-        };
-        let mysql_url = sm_cfg.mysql_url();
-        let meta = support::clean_database(&mysql_url).await;
-
-        let sm = StreamManager::start(sm_cfg).await;
+        let sm = support::DisposableSm::start().await;
         let sm_addr = sm.addr().to_string();
-        let _leader = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
         let extents_url = url::Url::from_directory_path(&extents_dir)
             .unwrap()
@@ -193,7 +177,8 @@ impl InteropCluster {
             .await;
             ens.push(en);
         }
-        support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
+        sm.wait_alive_nodes(ens.len(), Duration::from_secs(10))
+            .await;
 
         let split = PartitionBound {
             namespace: NS_NORMAL,
@@ -224,8 +209,14 @@ impl InteropCluster {
             grant_expiry_wait_ms: 5_500,
             ..Default::default()
         };
-        let pm =
-            support::DisposablePm::start_managed(INTEROP_CLUSTER_ID, failover, vec![table]).await;
+        let pm = support::DisposablePm::start_with_options(
+            INTEROP_CLUSTER_ID,
+            failover,
+            vec![table],
+            10_000,
+            &[100, 10],
+        )
+        .await;
 
         let mut contexts = Vec::with_capacity(num_brokers);
         for idx in 0..num_brokers {
@@ -248,10 +239,8 @@ impl InteropCluster {
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 heartbeat_interval_ms: 1_000,
-                broker_ttl_ms: 10_000,
                 default_replication_factor: 2,
                 default_storage_class: StorageClass::Memory.as_u8(),
-                atg_generalize_thresholds: vec![100, 10],
                 partition: PartitionConfig {
                     manager_addrs: vec![pm.addr.clone()],
                     rpc_key_env: INTEROP_PS_RPC_KEY_ENV.into(),

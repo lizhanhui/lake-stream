@@ -16,9 +16,6 @@ serde_json = { workspace = true }
 toml = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
-sqlx = { workspace = true }
-refinery = { workspace = true }
-mysql_async = { workspace = true }
 futures-util = { workspace = true }
 papaya = { workspace = true }
 parking_lot = { workspace = true }
@@ -30,7 +27,6 @@ smallvec = { workspace = true }
 crc32fast = { workspace = true }
 crc32c = { workspace = true }
 uuid = { workspace = true }
-urlencoding = { workspace = true }
 kafka-protocol = { workspace = true }
 common = { path = "../common" }
 partition-client = { path = "../partition-client" }

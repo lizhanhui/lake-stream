@@ -77,8 +77,6 @@ async fn broker(pm: &Managers, broker_id: i32, sm: &str, rf: u8) -> Arc<BrokerCo
         mqtt_port: 0,
         health_port: 0,
         stream_manager_addrs: vec![sm.into()],
-        mysql_password: env::var("MYSQL_PASSWORD").unwrap(),
-        mysql_database: env::var("MYSQL_DATABASE").unwrap(),
         partition: PartitionConfig {
             manager_addrs: pm.endpoints.clone(),
             timeout_ms: 5_000,

@@ -2,9 +2,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+pub use crate::rocksdb_store::OpenedRocksDb;
 use common::config::RocksDbConfig;
 use common::errors::{InternalSnafu, StorageError};
-pub use common::rocksdb_store::OpenedRocksDb;
 use common::types::{
     Epoch, ExtentId, ExtentState, NodeMetrics, NodeState, StorageClass, StreamId, TimestampType,
 };
@@ -79,9 +79,16 @@ pub const KEY_SM_LAST_MEMBERSHIP: &[u8] = b"last_membership";
 pub const KEY_SM_COUNTERS: &[u8] = b"counters";
 pub const KEY_SM_INVENTORY: &[u8] = b"inventory";
 
+pub fn topic_fence_key(namespace_id: &[u8; 16]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(12 + 16);
+    k.extend_from_slice(b"topic_fence/");
+    k.extend_from_slice(namespace_id);
+    k
+}
+
 /// SM keeps Raft logs in their own high-churn column family.
 pub fn open_rocksdb_with_config(data_dir: &Path, cfg: &RocksDbConfig) -> io::Result<OpenedRocksDb> {
-    common::rocksdb_store::open_rocksdb(data_dir, cfg, ALL_CFS, Some(CF_RAFT_LOGS))
+    crate::rocksdb_store::open_rocksdb(data_dir, cfg, ALL_CFS, Some(CF_RAFT_LOGS))
 }
 
 /// Open or create the single `rocksdb::DB` instance with default workload-tuned
@@ -387,6 +394,7 @@ pub struct StreamRecord {
     pub last_fenced_prev_epoch: u32,
     pub last_fenced_sealed_epoch: u32,
     pub last_fenced_committed_end: u64,
+    pub topic_token: Option<common::topic_fence::TopicCreateToken>,
 }
 
 impl StreamRecord {
@@ -408,6 +416,7 @@ impl StreamRecord {
             last_fenced_prev_epoch: self.last_fenced_prev_epoch,
             last_fenced_sealed_epoch: self.last_fenced_sealed_epoch,
             last_fenced_committed_end: self.last_fenced_committed_end,
+            topic_token: self.topic_token,
         }
     }
 
@@ -420,6 +429,8 @@ impl StreamRecord {
             .as_deref()
             .filter(|v| !v.is_empty())
             .map(|v| b.create_vector(v));
+        let topic_ns_off = self.topic_token.map(|t| b.create_vector(&t.namespace_id));
+        let topic_seq = self.topic_token.map_or(0, |t| t.provision_seq);
         let root = fb::StoredStream::create(
             &mut b,
             &fb::StoredStreamArgs {
@@ -444,6 +455,8 @@ impl StreamRecord {
                 last_fenced_prev_epoch: self.last_fenced_prev_epoch,
                 last_fenced_sealed_epoch: self.last_fenced_sealed_epoch,
                 last_fenced_committed_end: self.last_fenced_committed_end,
+                topic_namespace_id: topic_ns_off,
+                topic_provision_seq: topic_seq,
             },
         );
         b.finish(root, None);
@@ -457,6 +470,14 @@ impl StreamRecord {
             .producer_state()
             .map(|v| v.bytes().to_vec())
             .filter(|v| !v.is_empty());
+        let topic_token = t.topic_namespace_id().and_then(|ns| {
+            let arr: [u8; 16] = ns.bytes().try_into().ok()?;
+            let seq = t.topic_provision_seq();
+            (seq > 0).then_some(common::topic_fence::TopicCreateToken {
+                namespace_id: arr,
+                provision_seq: seq,
+            })
+        });
         Ok(Self {
             stream_id: StreamId(t.stream_id()),
             stream_name: t.stream_name().unwrap_or_default().to_string(),
@@ -480,6 +501,7 @@ impl StreamRecord {
             last_fenced_prev_epoch: t.last_fenced_prev_epoch(),
             last_fenced_sealed_epoch: t.last_fenced_sealed_epoch(),
             last_fenced_committed_end: t.last_fenced_committed_end(),
+            topic_token,
         })
     }
 }

@@ -43,6 +43,7 @@ impl RaftMetadataBackend {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_stream(
         &self,
         name: &str,
@@ -51,6 +52,7 @@ impl RaftMetadataBackend {
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
         writer_token: u64,
+        topic_token: Option<common::topic_fence::TopicCreateToken>,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
         let spec = StreamSpec {
             name,
@@ -59,12 +61,28 @@ impl RaftMetadataBackend {
             timestamp_type,
             policy,
         };
-        let cmd = build_cmd_declare_stream(self.stamp_now_ms(), &spec, writer_token);
+        let cmd = build_cmd_declare_stream(self.stamp_now_ms(), &spec, writer_token, topic_token);
         self.propose(cmd).await?.into_error_or(|r| match r {
             RaftResponse::StreamDeclared {
                 stream_id,
                 transition,
             } => Ok((StreamId(stream_id), (*transition).into())),
+            other => Err(other),
+        })
+    }
+
+    pub async fn close_topic_creates(
+        &self,
+        namespace_id: [u8; 16],
+        provision_seq: u64,
+    ) -> Result<(), StorageError> {
+        let cmd = super::types::build_cmd_close_topic_creates(
+            self.stamp_now_ms(),
+            namespace_id,
+            provision_seq,
+        );
+        self.propose(cmd).await?.into_error_or(|r| match r {
+            RaftResponse::Unit => Ok(()),
             other => Err(other),
         })
     }

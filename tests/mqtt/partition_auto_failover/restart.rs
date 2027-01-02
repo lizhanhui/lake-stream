@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use broker_core::BrokerContext;
 use common::config::{PartitionRangeConfig, PartitionTableConfig, PartitionWalClass};
-use partition_api::control::{Change, Exclusion, PartitionSpec, PmReply, PmRequest, TransferKind};
+use partition_api::control::{
+    CatalogSnapshot, Change, Exclusion, PartitionSpec, PmReply, PmRequest, TransferKind,
+};
 use partition_api::fb_codec::pm::{decode_control_reply, decode_control_request};
 use partition_api::{PartitionId, RangePartition, TableId};
 use partition_client::{Key, Mutation};
-use partition_manager::{Catalog, PartitionManager};
 use partition_server::WalStorageClass;
 use serial_test::serial;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -25,6 +26,7 @@ use super::fixtures::{
 };
 use super::{bind_ps_server, pm_exec};
 use crate::helpers::ensure_test_ps_rpc_key;
+use crate::support;
 
 fn layout(root: &Path) -> PartitionTableConfig {
     PartitionTableConfig {
@@ -109,8 +111,8 @@ async fn start_owner(
     ps_listener: TcpListener,
     sm_addr: &str,
     pm_addr: &str,
-    pm: &PartitionManager,
-) -> (Arc<BrokerContext>, Catalog) {
+    pm: &support::DisposablePm,
+) -> (Arc<BrokerContext>, CatalogSnapshot) {
     let endpoint = ps_listener.local_addr().unwrap().to_string();
     let cfg = PsBrokerConfig {
         broker_id: 1,
@@ -128,10 +130,14 @@ async fn start_owner(
         }
         ctx
     };
-    let ctx = timeout(Duration::from_secs(25), boot)
-        .await
-        .unwrap_or_else(|_| panic!("PS {endpoint} not serving: {:?}", pm.failover_metrics()));
-    let catalog = pm.view().await.unwrap().catalog;
+    let ctx = match timeout(Duration::from_secs(25), boot).await {
+        Ok(ctx) => ctx,
+        Err(_) => panic!(
+            "PS {endpoint} not serving: {:?}",
+            pm.failover_metrics().await
+        ),
+    };
+    let catalog = pm.view().await.catalog;
     let route = &catalog.map.routes[&1];
     let server = &catalog.map.servers[&route.server_id];
     assert_eq!(ctx.hosted_status(), [(1, route.epoch)]);
@@ -151,7 +157,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     let table = layout(tmp.path());
     let failover = failover_config();
     let grant_wait = Duration::from_millis(failover.grant_expiry_wait_ms);
-    let (pm, pm_addr, pm_task) = start_failover_pm(tmp.path(), failover, vec![table]).await;
+    let (pm, pm_addr) = start_failover_pm(tmp.path(), failover, vec![table]).await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -238,8 +244,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     assert_eq!(updated.value.as_ref(), b"after");
 
     second.stop().await;
-    pm_task.abort();
-    pm.stop().await.unwrap();
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;
@@ -252,7 +257,7 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
     let tmp = tempfile::tempdir().unwrap();
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "late", true).await;
-    let (pm, pm_addr, task) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
+    let (pm, pm_addr) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
     let (first, _unused) = bind_ps_server(1).await;
     pm_exec(&pm, Change::Register(first.clone())).await;
     let cfg = PsBrokerConfig {
@@ -294,7 +299,7 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
         incarnation: first.incarnation,
     };
     pm_exec(&pm, assign).await;
-    let operation = pm.view().await.unwrap().catalog.pending[&1].operation;
+    let operation = pm.view().await.catalog.pending[&1].operation;
     let retarget = Change::RetargetPending {
         partition,
         operation,
@@ -310,7 +315,7 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
     })
     .await
     .expect("late epoch-one assignment did not activate");
-    let catalog = pm.view().await.unwrap().catalog;
+    let catalog = pm.view().await.catalog;
     assert_eq!(catalog.writer_tokens[&1], 2);
     assert_eq!(catalog.map.routes[&1].epoch, 1);
     assert_eq!(catalog.map.routes[&1].server_id, target.id);
@@ -320,8 +325,7 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
         .await
         .unwrap();
     ctx.stop().await;
-    task.abort();
-    pm.stop().await.unwrap();
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;
@@ -335,10 +339,10 @@ async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "blocked", true).await;
     let table = layout(tmp.path());
-    let (pm, pm_addr, task) = start_failover_pm(tmp.path(), failover_config(), vec![table]).await;
+    let (pm, pm_addr) = start_failover_pm(tmp.path(), failover_config(), vec![table]).await;
     let spec = timeout(Duration::from_secs(5), async {
         loop {
-            if let Some(specs) = pm.view().await.unwrap().catalog.map.tables.get(&1) {
+            if let Some(specs) = pm.view().await.catalog.map.tables.get(&1) {
                 break specs[0].clone();
             }
             sleep(Duration::from_millis(50)).await;
@@ -369,17 +373,15 @@ async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
             domain: "az-a",
         };
         let ctx = start_ps_broker(cfg).await;
-        timeout(Duration::from_secs(15), async {
+        let wait_blocked = timeout(Duration::from_secs(15), async {
             loop {
-                let c = pm.view().await.unwrap().catalog;
+                let c = pm.view().await.catalog;
                 assert!(c.map.routes.is_empty());
                 if let Some(p) = c.pending.get(&1)
                     && p.session.is_some()
                     && p.assignment.epoch == epoch
-                    && pm
-                        .failover_metrics()
-                        .blocked_partitions
-                        .get(&1)
+                    && pm.failover_metrics().await["blocked_partitions"]["1"]
+                        .as_str()
                         .is_some_and(|r| r.contains("provisioning blocked") && r.contains(reason))
                 {
                     assert_eq!(p.writer_token, epoch);
@@ -388,8 +390,10 @@ async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
                 sleep(Duration::from_millis(50)).await;
             }
         })
-        .await
-        .unwrap_or_else(|_| panic!("missing blocked reason: {:?}", pm.failover_metrics()));
+        .await;
+        if wait_blocked.is_err() {
+            panic!("missing blocked reason: {:?}", pm.failover_metrics().await);
+        }
         assert!(ctx.hosted_status().is_empty());
         assert_eq!(fs::read(root.join("binding.json")).unwrap(), b"orphan");
         assert!(
@@ -398,8 +402,7 @@ async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
         );
         ctx.stop().await;
     }
-    task.abort();
-    pm.stop().await.unwrap();
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;
@@ -412,7 +415,7 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
     let tmp = tempfile::tempdir().unwrap();
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "drain", true).await;
-    let (pm, pm_addr, task) =
+    let (pm, pm_addr) =
         start_failover_pm(tmp.path(), failover_config(), vec![layout(tmp.path())]).await;
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap().to_string();
@@ -450,7 +453,7 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
     resume.send(()).unwrap();
     stopping.await.unwrap();
     proxy_task.abort();
-    let c = pm.view().await.unwrap().catalog;
+    let c = pm.view().await.catalog;
     assert!(c.map.routes.is_empty());
     assert!(c.pending[&1].session.is_some());
     let root = Url::parse(&c.map.tables[&1][0].binding)
@@ -473,8 +476,7 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
         2
     );
     owner.stop().await;
-    task.abort();
-    pm.stop().await.unwrap();
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;
@@ -487,22 +489,18 @@ async fn sole_broker_mqtt_converges_without_deadlock_and_sql_fencing_closes_ps_r
     let tmp = tempfile::tempdir().unwrap();
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "sole", true).await;
-    let (pm, pm_addr, pm_task) =
+    let (pm, pm_addr) =
         start_failover_pm(tmp.path(), failover_config(), vec![layout(tmp.path())]).await;
 
     // Wait for PM to commit the configured MQTT table layout with zero enrolled servers yet.
     timeout(Duration::from_secs(5), async {
-        while !pm
-            .view()
-            .await
-            .is_ok_and(|v| v.catalog.map.tables.contains_key(&1))
-        {
+        while !pm.view().await.catalog.map.tables.contains_key(&1) {
             sleep(Duration::from_millis(50)).await;
         }
     })
     .await
     .expect("PM did not bootstrap table 1");
-    assert!(pm.view().await.unwrap().catalog.map.routes.is_empty());
+    assert!(pm.view().await.catalog.map.routes.is_empty());
 
     // Start the sole broker and immediately start MqttServer without manual Assign or pre-waiting.
     let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -548,10 +546,32 @@ async fn sole_broker_mqtt_converges_without_deadlock_and_sql_fencing_closes_ps_r
         b"converged"
     );
 
-    // SQL incarnation fencing must stop PS placement/admission and close hosted ranges.
-    sqlx::query("DELETE FROM broker_node WHERE broker_id = ?")
-        .bind(ctx.registry.local().broker_id)
-        .execute(ctx.store.pool())
+    // PM broker incarnation fencing must stop PS placement/admission and close hosted ranges.
+    let local = ctx.registry.local();
+    let pm_broker = pm.broker_client();
+    let now_ms = pm_broker.cluster_now().await.unwrap();
+    let takeover_adv = partition_api::broker::BrokerAdvertisement {
+        host: "127.0.0.1".into(),
+        kafka_port: 0,
+        mqtt_port: 0,
+        mesh_port: 0,
+        ps_endpoint: String::new(),
+        sqs_enabled: false,
+        rack: String::new(),
+    };
+    pm_broker
+        .register(
+            Uuid::new_v4(),
+            now_ms + 30_000,
+            Uuid::new_v4(),
+            Some(local.broker_id),
+            Some(partition_api::broker::Peer {
+                broker_id: local.broker_id,
+                incarnation_id: local.incarnation_id,
+            }),
+            local.incarnation_id + 1,
+            takeover_adv,
+        )
         .await
         .unwrap();
     let _ = ctx.registry.refresh_now().await;
@@ -562,15 +582,14 @@ async fn sole_broker_mqtt_converges_without_deadlock_and_sql_fencing_closes_ps_r
         }
     })
     .await
-    .expect("SQL fencing must retire hosted PS ranges");
+    .expect("PM broker fencing must retire hosted PS ranges");
 
     // Closing protocol server and context after fencing is idempotent.
     mqtt.stop().await;
     ctx.stop().await;
     ctx.stop().await;
 
-    pm_task.abort();
-    pm.stop().await.unwrap();
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;

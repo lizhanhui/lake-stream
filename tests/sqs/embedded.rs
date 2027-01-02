@@ -39,6 +39,9 @@ reconcile_interval_ms = 100
 heartbeat_timeout_ms = 1200
 grant_expiry_wait_ms = 5500
 
+[broker_metadata]
+broker_ttl_ms = 3500
+
 [[tables]]
 id = {sqs_table}
 base_url = "{range_url}"
@@ -71,11 +74,8 @@ cluster_id = "{cluster}"
 stream_manager_addrs = {sm:?}
 bind_ip = "127.0.0.1"
 advertise_host = "127.0.0.1"
-mysql_host = "127.0.0.1"
-mysql_port = 3306
 broker_id = {id}
 heartbeat_interval_ms = 400
-broker_ttl_ms = 2500
 health_port = {health}
 mqtt_port = {mqtt}
 kafka_port = {kafka}

@@ -266,6 +266,28 @@ impl Default for FailoverConfig {
     }
 }
 
+/// Cluster-wide broker metadata policy persisted once at fresh PM initialization.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct BrokerMetadataConfig {
+    /// Broker liveness TTL in milliseconds (default `10000`).
+    pub broker_ttl_ms: u64,
+    /// Adaptive Trie Generalization cardinality thresholds per depth (default `[100, 10]`).
+    pub atg_generalize_thresholds: Vec<u32>,
+    /// Maximum tolerated wall-clock error per PM authority in milliseconds (default `250`).
+    pub max_clock_error_ms: u64,
+}
+
+impl Default for BrokerMetadataConfig {
+    fn default() -> Self {
+        Self {
+            broker_ttl_ms: 10_000,
+            atg_generalize_thresholds: vec![100, 10],
+            max_clock_error_ms: 250,
+        }
+    }
+}
+
 /// Configuration for a Partition Manager process.
 ///
 /// Shares [`MysqlConfig`], [`RaftConfig`], and [`RocksDbConfig`] with
@@ -278,6 +300,8 @@ pub struct PartitionManagerConfig {
     pub tables: Vec<PartitionTableConfig>,
     /// Internal TCP address for broker/PS and administrative control RPCs.
     pub listen: String,
+    /// Optional HTTP `/healthz`, `/readyz`, and `/metrics` bind address (empty disables).
+    pub health_listen: String,
     /// Stable PM cluster name (must match the broker's `managers.cluster`).
     pub cluster: String,
     /// Metadata storage backend (`raft` default, or `mysql`).
@@ -301,6 +325,8 @@ pub struct PartitionManagerConfig {
     pub rocksdb: RocksDbConfig,
     /// Opt-in automatic PS failover controller settings.
     pub failover: FailoverConfig,
+    /// Broker metadata policy persisted once at fresh PM initialization.
+    pub broker_metadata: BrokerMetadataConfig,
 }
 
 impl Default for PartitionManagerConfig {
@@ -308,6 +334,7 @@ impl Default for PartitionManagerConfig {
         Self {
             tables: Vec::new(),
             listen: format!("127.0.0.1:{DEFAULT_PM_PORT}"),
+            health_listen: String::new(),
             cluster: "pm-dev".to_string(),
             metadata_backend: MetadataBackendKind::Raft,
             node_id: 1,
@@ -321,6 +348,7 @@ impl Default for PartitionManagerConfig {
             },
             rocksdb: RocksDbConfig::default(),
             failover: FailoverConfig::default(),
+            broker_metadata: BrokerMetadataConfig::default(),
         }
     }
 }

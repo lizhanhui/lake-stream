@@ -1,4 +1,5 @@
 //! Shared contract for partition clients and serving engines. No storage dependencies.
+pub mod broker;
 pub mod control;
 pub mod errors;
 pub mod fb_codec;

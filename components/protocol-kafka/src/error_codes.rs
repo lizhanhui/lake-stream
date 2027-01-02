@@ -95,9 +95,9 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
             | StorageError::ResourceExhausted { .. } => REQUEST_TIMED_OUT,
             _ => UNKNOWN_SERVER_ERROR,
         },
+        BrokerError::Fenced { .. } => NOT_COORDINATOR,
         BrokerError::Partition { .. }
-        | BrokerError::Database { .. }
-        | BrokerError::Migration { .. }
+        | BrokerError::Metadata { .. }
         | BrokerError::Io { .. }
         | BrokerError::Internal { .. } => UNKNOWN_SERVER_ERROR,
     }

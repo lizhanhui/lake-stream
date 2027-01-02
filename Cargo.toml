@@ -4,6 +4,7 @@ members = [
     "components/snafu-virtstack-macro",
     "components/snafu-virtstack",
     "components/common",
+    "components/telemetry",
     "components/cloud-metadata",
     "components/slatedb-wal",
     "components/rpc",
@@ -105,15 +106,9 @@ clap_complete = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 log = { workspace = true }
-logforth = { workspace = true }
-fastrace = { workspace = true, optional = true }
-fastrace-opentelemetry = { workspace = true, optional = true }
-opentelemetry = { workspace = true, optional = true }
-opentelemetry-otlp = { workspace = true, optional = true }
-opentelemetry_sdk = { workspace = true, optional = true }
+telemetry = { path = "components/telemetry" }
 common = { path = "components/common" }
 extent-node = { path = "components/extent-node" }
-stream-manager = { path = "components/stream-manager" }
 server = { path = "components/server" }
 client = { path = "components/client" }
 rpc = { path = "components/rpc" }
@@ -140,29 +135,16 @@ name = "fault_extent_node"
 path = "scripts/readiness/extent_node.rs"
 required-features = ["fault-injection"]
 
-[[example]]
-name = "fault_stream_manager"
-path = "scripts/readiness/stream_manager.rs"
-required-features = ["fault-injection"]
-
 [features]
 default = []
 fault-injection = ["common/fault-injection", "protocol-mqtt/fault-injection", "protocol-sqs/fault-injection"]
 tracing = [
-    "dep:fastrace",
-    "fastrace/enable",
-    "dep:fastrace-opentelemetry",
-    "dep:opentelemetry",
-    "dep:opentelemetry-otlp",
-    "dep:opentelemetry_sdk",
-    "logforth/append-fastrace",
-    "logforth/diagnostic-fastrace",
+    "telemetry/tracing",
     "extent-node/tracing",
     "broker-core/tracing",
     "protocol-kafka/tracing",
     "protocol-sqs/tracing",
     "server/tracing",
-    "stream-manager/tracing",
 ]
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
@@ -172,7 +154,6 @@ tikv-jemallocator = { workspace = true }
 protocol-mqtt = { path = "components/protocol-mqtt", features = ["fault-injection"] }
 fail = { version = "0.5.1", features = ["failpoints"] }
 futures-util = { workspace = true }
-sqlx = { workspace = true }
 papaya = { workspace = true }
 hdrhistogram = { workspace = true }
 serial_test = "3"
@@ -194,17 +175,8 @@ rustls-pki-types = { workspace = true }
 base64 = { workspace = true }
 aws-lc-rs = { workspace = true }
 tempfile = { workspace = true }
-partition-manager = { path = "components/partition-manager" }
 aws-sdk-sqs = { version = "1.128", features = ["behavior-version-latest"] }
 aws-smithy-http-client = { version = "1.6", features = ["rustls-aws-lc", "rt-tokio"] }
-
-[[bench]]
-name = "concurrent_multi_stream"
-harness = false
-
-[[bench]]
-name = "pipeline_append"
-harness = false
 
 [[bench]]
 name = "pipeline_append_cluster"

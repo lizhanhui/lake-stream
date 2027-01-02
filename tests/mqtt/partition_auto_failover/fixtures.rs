@@ -7,21 +7,16 @@ use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::{BrokerContext, BrokerStartOptions};
 use client::StreamClient;
-use common::config::{
-    ExtentNodeConfig, FailoverConfig, MetadataBackendKind, ObjectStorageConfig,
-    PartitionManagerConfig, PartitionTableConfig, RaftConfig, RaftPeerConfig, StreamManagerConfig,
-};
+use common::config::{ExtentNodeConfig, FailoverConfig, ObjectStorageConfig, PartitionTableConfig};
 use common::types::{NodeState, StorageClass};
 use extent_node::ExtentNode;
-use partition_manager::PartitionManager;
 use partition_server::WalStorageClass;
-use stream_manager::StreamManager;
 use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use url::Url;
 
 use crate::helpers::{TEST_CLUSTER_ID, TEST_PS_RPC_KEY_ENV};
+use crate::support;
 
 pub(super) fn failover_config() -> FailoverConfig {
     FailoverConfig {
@@ -34,36 +29,9 @@ pub(super) fn failover_config() -> FailoverConfig {
     }
 }
 
-pub(super) async fn start_isolated_raft_sm(tmp: &Path) -> (StreamManager, String) {
-    let raft_dir = tmp.join("sm-raft");
-    fs::create_dir_all(&raft_dir).unwrap();
-    let config = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 300,
-        metadata_backend: MetadataBackendKind::Raft,
-        raft: RaftConfig {
-            raft_node_id: 1,
-            raft_port: 0,
-            raft_data_dir: raft_dir.to_string_lossy().into_owned(),
-            raft_peers: vec![],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let sm = StreamManager::start(config).await;
+pub(super) async fn start_isolated_raft_sm(_tmp: &Path) -> (support::DisposableSm, String) {
+    let sm = support::DisposableSm::start().await;
     let addr = sm.addr().to_string();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if let Ok(sc) =
-            StreamClient::connect(&addr, Duration::from_secs(1), Duration::from_secs(2)).await
-            && sc.describe_node(None).await.is_ok()
-        {
-            break;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
     (sm, addr)
 }
 
@@ -126,42 +94,13 @@ pub(super) async fn start_en_pair(
 }
 
 pub(super) async fn start_failover_pm(
-    tmp: &Path,
+    _tmp: &Path,
     failover: FailoverConfig,
     tables: Vec<PartitionTableConfig>,
-) -> (Arc<PartitionManager>, String, JoinHandle<()>) {
-    let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pm_addr = pm_listener.local_addr().unwrap().to_string();
-    let config = PartitionManagerConfig {
-        listen: pm_addr.clone(),
-        cluster: TEST_CLUSTER_ID.into(),
-        metadata_backend: MetadataBackendKind::Raft,
-        raft_bootstrap: true,
-        raft: RaftConfig {
-            raft_node_id: 1,
-            raft_data_dir: tmp.join("pm-raft").to_string_lossy().into_owned(),
-            raft_peers: vec![RaftPeerConfig {
-                node_id: 1,
-                raft_addr: "127.0.0.1:0".into(),
-                rpc_addr: String::new(),
-            }],
-            ..Default::default()
-        },
-        failover,
-        tables,
-        ..Default::default()
-    };
-    let pm = Arc::new(PartitionManager::start(config).await.unwrap());
-    let pm_task = {
-        let pm_c = pm.clone();
-        tokio::spawn(async move {
-            let _ = partition_manager::serve(pm_listener, pm_c).await;
-        })
-    };
-    while pm.view().await.is_err() {
-        sleep(Duration::from_millis(50)).await;
-    }
-    (pm, pm_addr, pm_task)
+) -> (support::DisposablePm, String) {
+    let pm = support::DisposablePm::start_managed(TEST_CLUSTER_ID, failover, tables).await;
+    let addr = pm.addr.clone();
+    (pm, addr)
 }
 
 pub(super) struct PsBrokerConfig<'a> {

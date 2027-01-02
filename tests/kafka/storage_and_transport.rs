@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
 use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::config::ExtentNodeConfig;
 use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
@@ -21,7 +21,6 @@ use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::Compression;
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
-use stream_manager::StreamManager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -65,19 +64,8 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
     }
     let _ = s3.delete_object(&format!("{namespace}/_probe")).await;
 
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start_with_retention(3, 1).await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
     let en = ExtentNode::start(ExtentNodeConfig {
         node_id: "en-kafka-s3-1".into(),
@@ -97,7 +85,7 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         ..Default::default()
     })
     .await;
-    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(1, Duration::from_secs(10)).await;
 
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
     let broker = KafkaServer::start(BrokerConfig {
@@ -276,22 +264,42 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
         "KB2-004: cold read of epoch 1 extent must not lower advertised leader_epoch"
     );
 
-    // 2. KB-002: Run StreamManager retention GC to trim extent 1 (trim_offset -> 5).
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(&mysql_url)
-        .await
-        .unwrap();
-    sqlx::query(
-        "UPDATE extent SET flushed_at = NOW(3) - INTERVAL 7200 SECOND WHERE stream_id = ? AND state = 3",
-    )
-    .bind(stream_id.0)
-    .execute(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
-    let gc = meta.prune_expired_metadata(60, 100).await.unwrap();
-    assert_eq!(gc.extents_pruned, 1);
+    // 2. KB-002: Wait for StreamManager retention GC (retention=3s, interval=1s) to trim extent 1 (trim_offset -> 5).
+    let trim_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        broker
+            .context()
+            .log_manager
+            .invalidate_trim_cache(stream_id);
+        let probe: FetchResponse = cli
+            .call(
+                ApiKey::Fetch,
+                12,
+                &FetchRequest::default()
+                    .with_max_wait_ms(0)
+                    .with_min_bytes(0)
+                    .with_max_bytes(1024 * 1024)
+                    .with_topics(vec![
+                        FetchTopic::default()
+                            .with_topic(TopicName(StrBytes::from_static_str("cold-s3-topic")))
+                            .with_partitions(vec![
+                                FetchPartition::default()
+                                    .with_partition(0)
+                                    .with_fetch_offset(0)
+                                    .with_partition_max_bytes(1024 * 1024),
+                            ]),
+                    ]),
+            )
+            .await;
+        if probe.responses[0].partitions[0].error_code == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < trim_deadline,
+            "SM retention GC did not trim extent 1 within 15s"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 
     // Expire broker's 5s trim TTL immediately to assert immediate post-TTL behavior.
     broker
@@ -431,19 +439,8 @@ async fn test_s3_cold_fetch_hwm_trim_offset_and_delete_cleanup() {
 #[serial]
 async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
     support::init_logging("warn");
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
     let en = ExtentNode::start(ExtentNodeConfig {
         node_id: "en-pipe-1".into(),
@@ -455,7 +452,7 @@ async fn test_pipelined_fragmented_tcp_requests_and_slowloris_timeout() {
         ..Default::default()
     })
     .await;
-    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(1, Duration::from_secs(10)).await;
 
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
     let broker = KafkaServer::start(BrokerConfig {

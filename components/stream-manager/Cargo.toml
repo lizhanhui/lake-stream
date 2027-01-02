@@ -29,13 +29,40 @@ tokio-util = { workspace = true }
 openraft = { workspace = true }
 openraft-rt-tokio = { workspace = true }
 rocksdb = { workspace = true }
-common = { path = "../common", features = ["rocksdb"] }
+common = { path = "../common" }
+telemetry = { path = "../telemetry" }
 rpc = { path = "../rpc" }
 server = { path = "../server" }
 client = { path = "../client" }
 
+[[example]]
+name = "fault_stream_manager"
+path = "../../scripts/readiness/stream_manager.rs"
+required-features = ["fault-injection"]
+
 [dev-dependencies]
 tempfile = { workspace = true }
+extent-node = { path = "../extent-node" }
+fail = { version = "0.5.1", features = ["failpoints"] }
+serial_test = "3"
+object_store = { workspace = true }
+url = { workspace = true }
+hdrhistogram = { workspace = true }
+papaya = { workspace = true }
+env_logger = { workspace = true }
+snafu-virtstack = { workspace = true }
+
+[target.'cfg(not(target_env = "msvc"))'.dev-dependencies]
+tikv-jemallocator = { workspace = true }
+
+[[bench]]
+name = "concurrent_multi_stream"
+harness = false
+
+[[bench]]
+name = "pipeline_append"
+harness = false
 
 [features]
-tracing = ["fastrace/enable"]
+fault-injection = ["common/fault-injection"]
+tracing = ["telemetry/tracing", "fastrace/enable"]

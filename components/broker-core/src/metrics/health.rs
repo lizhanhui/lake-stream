@@ -15,13 +15,10 @@ pub trait ProtocolHealth: Send + Sync {
 }
 
 /// Evaluate full broker readiness (`KB-005`):
-/// 1. MySQL metadata database reachable (`SELECT 1`)
-/// 2. This process's `(broker_id, incarnation_id)` is still registered alive in `broker_node`
+/// 1. Exact PM registration check for this process's `(broker_id, incarnation_id)`
+/// 2. Unexpired local monotonic lease deadline (rechecked after awaits)
 /// 3. LakeStream `StreamManager` reachable
 pub async fn check_readiness(ctx: &BrokerContext) -> Result<(), String> {
-    if let Err(e) = ctx.store.ping().await {
-        return Err(format!("mysql ping failed: {e}"));
-    }
     if !ctx.registry.is_registered_alive() {
         return Err(format!(
             "broker {} incarnation {} is fenced or expired",
@@ -29,16 +26,35 @@ pub async fn check_readiness(ctx: &BrokerContext) -> Result<(), String> {
             ctx.registry.local().incarnation_id
         ));
     }
+    match ctx.registry.check_local_registration_live().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!(
+                "broker {} incarnation {} is fenced or expired in PM",
+                ctx.registry.local().broker_id,
+                ctx.registry.local().incarnation_id
+            ));
+        }
+        Err(e) => return Err(format!("partition-manager unreachable: {e}")),
+    }
     match tokio::time::timeout(
         Duration::from_secs(2),
         ctx.log_manager.cluster_client().ping_sm(),
     )
     .await
     {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(e)) => Err(format!("stream-manager unreachable: {e}")),
-        Err(_) => Err("stream-manager ping timed out".to_string()),
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(format!("stream-manager unreachable: {e}")),
+        Err(_) => return Err("stream-manager ping timed out".to_string()),
     }
+    if !ctx.registry.is_registered_alive() {
+        return Err(format!(
+            "broker {} incarnation {} expired during readiness check",
+            ctx.registry.local().broker_id,
+            ctx.registry.local().incarnation_id
+        ));
+    }
+    Ok(())
 }
 
 /// Lightweight HTTP server exposing `GET /healthz`, `GET /readyz`, and `GET /metrics`.

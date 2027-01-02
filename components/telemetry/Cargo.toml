@@ -1,0 +1,30 @@
+[package]
+name = "telemetry"
+version = { workspace = true }
+edition = { workspace = true }
+rust-version = { workspace = true }
+license = { workspace = true }
+
+[features]
+default = []
+tracing = [
+    "dep:common",
+    "dep:fastrace",
+    "fastrace/enable",
+    "dep:fastrace-opentelemetry",
+    "dep:opentelemetry",
+    "dep:opentelemetry-otlp",
+    "dep:opentelemetry_sdk",
+    "logforth/append-fastrace",
+    "logforth/diagnostic-fastrace",
+]
+
+[dependencies]
+common = { path = "../common", optional = true }
+log = { workspace = true }
+logforth = { workspace = true }
+fastrace = { workspace = true, optional = true }
+fastrace-opentelemetry = { workspace = true, optional = true }
+opentelemetry = { workspace = true, optional = true }
+opentelemetry-otlp = { workspace = true, optional = true }
+opentelemetry_sdk = { workspace = true, optional = true }

@@ -422,6 +422,20 @@ impl Frame {
         )
     }
 
+    pub fn close_topic_creates_resp_error(
+        request_id: u32,
+        error_code: ErrorCode,
+        message: &str,
+    ) -> Frame {
+        Frame::with_error_message(
+            VariableHeader::CloseTopicCreatesRespError {
+                request_id,
+                error_code,
+            },
+            message,
+        )
+    }
+
     pub fn error_from_request(
         request: &Frame,
         error_code: ErrorCode,
@@ -600,6 +614,9 @@ impl Frame {
                 stream_id,
                 ..
             } => Self::fence_wal_writer_resp_error(*request_id, *stream_id, error_code, message),
+            VariableHeader::CloseTopicCreatesRequest { request_id, .. } => {
+                Self::close_topic_creates_resp_error(*request_id, error_code, message)
+            }
             VariableHeader::FlushExtent {
                 request_id,
                 stream_id,

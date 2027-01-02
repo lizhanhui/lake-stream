@@ -26,23 +26,44 @@ impl WillCoordinator {
         let mut schedule = Schedule::new(Cadence::METRICS);
         loop {
             schedule.wait(&self).await;
-            match self.store.list_connected_owners(None, 1024).await {
-                Ok(owners) => {
-                    let active_owners: HashSet<(i32, u64)> = owners.into_iter().collect();
-                    if let Err(e) = broker_core::cluster::gc_incarnation_deaths_except(
-                        &self.ctx.store,
-                        &active_owners,
-                    )
-                    .await
-                    {
-                        warn!("failed to collect old broker death records: {e}");
+            // Paginate ALL connected owners across all shards (never truncating at 1,024!)
+            // before conditionally collecting unreferenced confirmed deaths.
+            let mut active_owners: HashSet<(i32, u64)> = HashSet::new();
+            let mut after: Option<(i32, u64)> = None;
+            let mut complete = true;
+            loop {
+                match self.store.list_connected_owners(after, 1024).await {
+                    Ok(page) => {
+                        let full_page = page.len() >= 1024;
+                        let last = page.last().copied();
+                        active_owners.extend(page);
+                        if !full_page {
+                            break;
+                        }
+                        if last == after {
+                            complete = false;
+                            break;
+                        }
+                        after = last;
+                    }
+                    Err(e) => {
+                        warn!(
+                            "skipping broker death GC because cross-shard owner discovery failed: {e}"
+                        );
+                        complete = false;
+                        break;
                     }
                 }
-                Err(e) => {
-                    warn!(
-                        "skipping broker death GC because cross-shard owner discovery failed: {e}"
-                    );
-                }
+            }
+            if complete
+                && self.ctx.registry.is_registered_alive()
+                && let Err(e) = broker_core::cluster::gc_incarnation_deaths_except(
+                    &self.ctx.store,
+                    &active_owners,
+                )
+                .await
+            {
+                warn!("failed to collect old broker death records: {e}");
             }
             let Ok(now) = self.store.will_now_ms().await else {
                 warn!("failed to sample MQTT Will clock");

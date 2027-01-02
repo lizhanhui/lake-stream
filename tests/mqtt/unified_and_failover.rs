@@ -15,7 +15,6 @@ use protocol_mqtt::codec::{
     SubscribeFilter, SubscribePacket, WillMessage, reason,
 };
 use serial_test::serial;
-use sqlx::Row;
 
 use crate::helpers::{RawKafkaClient, RawMqttClient, UnifiedTestCluster, encode_kafka_batch};
 
@@ -338,12 +337,25 @@ async fn atg_generalization_bounds_streams_across_two_brokers() {
     .expect("wildcard subscriber did not receive all 30 messages");
     assert_eq!(received, 30);
 
-    // Verify ATG bounded LakeStream streams in MySQL to exactly 4 (3 exact + 1 generalized '+')!
-    let row = sqlx::query("SELECT COUNT(*) AS cnt FROM broker_atg_stream")
-        .fetch_one(cluster.broker(0).ctx.store.pool())
+    // Verify ATG bounded LakeStream streams in PM to exactly 4 (3 exact + 1 generalized '+')!
+    let atg_page = match cluster
+        .pm
+        .broker_metadata()
+        .query(
+            partition_api::broker::BrokerQuery::ReadAtgPage { cursor: None },
+            None,
+        )
         .await
-        .unwrap();
-    let stream_count: i64 = row.get("cnt");
+        .unwrap()
+    {
+        partition_api::broker::BrokerResult::AtgPage(p) => p,
+        other => panic!("unexpected ATG query reply: {other:?}"),
+    };
+    let stream_count = atg_page
+        .entries
+        .iter()
+        .filter(|e| e.terminal_stream_id.is_some())
+        .count();
     assert_eq!(
         stream_count, 4,
         "expected 3 exact + 1 generalized ATG stream for 30 devices, got {stream_count}"

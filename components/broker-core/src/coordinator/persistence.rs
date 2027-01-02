@@ -2,22 +2,43 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use log::{error, info, warn};
 use parking_lot::Mutex;
-use snafu::ResultExt;
-use sqlx::Row;
+use partition_client::BrokerClientError;
+use partition_client::broker::{
+    BrokerCaller, BrokerError as PmBrokerError, BrokerMutation, BrokerResult, GroupHeader,
+    GroupMemberRecord, GroupStateKind,
+};
 
 use super::types::{
     ERR_NOT_COORDINATOR, ERR_UNKNOWN_SERVER_ERROR, GroupEntry, GroupState, JoinGroupOutput,
-    PendingJoinCompletion, PersistLockMap, PersistedGroupSnapshot, PersistedMemberSnapshot,
-    SweepWork,
+    PendingJoinCompletion, PersistCursor, PersistLockMap, PersistedGroupSnapshot, SweepWork,
 };
 use crate::cluster::BrokerRegistry;
-use crate::errors::{BrokerError, DatabaseSnafu};
+use crate::errors::{BrokerError, MetadataSnafu, NotCoordinatorSnafu};
 use crate::metadata::BrokerMetadataStore;
 
-/// Durably persist a Join completion snapshot BEFORE delivering `JoinGroupOutput` to waiters (`KB-003`, `KBC-003`).
+pub(super) fn to_pm_group_state(s: GroupState) -> GroupStateKind {
+    match s {
+        GroupState::Empty => GroupStateKind::Empty,
+        GroupState::PreparingRebalance => GroupStateKind::PreparingRebalance,
+        GroupState::CompletingRebalance => GroupStateKind::CompletingRebalance,
+        GroupState::Stable => GroupStateKind::Stable,
+        GroupState::Dead => GroupStateKind::Dead,
+    }
+}
+
+pub(super) fn from_pm_group_state(s: GroupStateKind) -> GroupState {
+    match s {
+        GroupStateKind::Empty => GroupState::Empty,
+        GroupStateKind::PreparingRebalance => GroupState::PreparingRebalance,
+        GroupStateKind::CompletingRebalance => GroupState::CompletingRebalance,
+        GroupStateKind::Stable => GroupState::Stable,
+        GroupStateKind::Dead => GroupState::Dead,
+    }
+}
+
+/// Durably persist a Join completion snapshot to PM BEFORE delivering `JoinGroupOutput` to waiters.
 pub(super) async fn deliver_join_completion(
     store: &BrokerMetadataStore,
     groups: &Mutex<HashMap<String, GroupEntry>>,
@@ -27,6 +48,24 @@ pub(super) async fn deliver_join_completion(
 ) {
     match persist_group_snapshot_serialized(persist_locks, store, &completion.snapshot).await {
         Ok(()) => {
+            if !registry.is_local_group_coordinator(&completion.snapshot.group_id) {
+                if let Some(mut evicted) = groups.lock().remove(&completion.snapshot.group_id) {
+                    evicted.fail_all_waiters(ERR_NOT_COORDINATOR);
+                }
+                persist_locks.lock().remove(&completion.snapshot.group_id);
+                for (tx, out) in completion.deliveries {
+                    let _ = tx.send(JoinGroupOutput {
+                        error_code: ERR_NOT_COORDINATOR,
+                        generation_id: -1,
+                        protocol_type: None,
+                        protocol_name: None,
+                        leader_id: String::new(),
+                        member_id: out.member_id,
+                        members: Vec::new(),
+                    });
+                }
+                return;
+            }
             info!(
                 "broker={} group='{}' completed join phase (gen={}, leader='{}', members={})",
                 registry.local().broker_id,
@@ -40,16 +79,23 @@ pub(super) async fn deliver_join_completion(
             }
         }
         Err(e) => {
+            let err_code = if matches!(e, BrokerError::NotCoordinator { .. }) {
+                ERR_NOT_COORDINATOR
+            } else {
+                ERR_UNKNOWN_SERVER_ERROR
+            };
             error!(
                 "broker={} persist group '{}' after JoinGroup failed (evicting unpersisted state): {e}",
                 registry.local().broker_id,
                 completion.snapshot.group_id
             );
-            groups.lock().remove(&completion.snapshot.group_id);
+            if let Some(mut evicted) = groups.lock().remove(&completion.snapshot.group_id) {
+                evicted.fail_all_waiters(err_code);
+            }
             persist_locks.lock().remove(&completion.snapshot.group_id);
             for (tx, out) in completion.deliveries {
                 let _ = tx.send(JoinGroupOutput {
-                    error_code: ERR_UNKNOWN_SERVER_ERROR,
+                    error_code: err_code,
                     generation_id: -1,
                     protocol_type: None,
                     protocol_name: None,
@@ -76,7 +122,6 @@ pub(super) fn sweep_groups(
     let mut guard = groups.lock();
     let now = Instant::now();
 
-    // Evict groups we no longer own due to rendezvous topology shift or incarnation fencing.
     let unowned: Vec<String> = guard
         .keys()
         .filter(|gid| !registry.is_local_group_coordinator(gid))
@@ -208,46 +253,8 @@ pub(super) fn sweep_groups(
     work
 }
 
-pub(super) async fn load_persisted_members(
-    store: &BrokerMetadataStore,
-    group_id: &str,
-) -> Result<Vec<PersistedMemberSnapshot>, BrokerError> {
-    let rows = sqlx::query(
-        "SELECT member_id, group_instance_id, client_id, client_host,
-                session_timeout_ms, rebalance_timeout_ms, subscription_meta, assignment
-         FROM broker_group_member
-         WHERE group_id = ?
-         ORDER BY member_id ASC",
-    )
-    .bind(group_id)
-    .fetch_all(store.pool())
-    .await
-    .context(DatabaseSnafu {
-        message: "load broker_group_member rows",
-    })?;
-
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let sub: Option<Vec<u8>> = r.get("subscription_meta");
-            let assign: Option<Vec<u8>> = r.get("assignment");
-            PersistedMemberSnapshot {
-                member_id: r.get("member_id"),
-                group_instance_id: r.get("group_instance_id"),
-                client_id: r.get("client_id"),
-                client_host: r.get("client_host"),
-                session_timeout_ms: r.get("session_timeout_ms"),
-                rebalance_timeout_ms: r.get("rebalance_timeout_ms"),
-                subscription_meta: Bytes::from(sub.unwrap_or_default()),
-                assignment: Bytes::from(assign.unwrap_or_default()),
-            }
-        })
-        .collect())
-}
-
-/// Serialize all MySQL snapshot commits per `group_id` and drop superseded snapshots
-/// (`snap.state_version <= committed_version`) so concurrent Join/Sync/Leave/sweeper writes
-/// never overwrite newer state out of order or trigger InnoDB gap-lock deadlocks (`KBC-003`).
+/// Serialize all PM `PutGroupSnapshot` commits per `group_id`, drop superseded local snapshots,
+/// and enforce coordinator claim fencing.
 pub(super) async fn persist_group_snapshot_serialized(
     persist_locks: &PersistLockMap,
     store: &BrokerMetadataStore,
@@ -256,81 +263,78 @@ pub(super) async fn persist_group_snapshot_serialized(
     let lock = {
         let mut map = persist_locks.lock();
         map.entry(snap.group_id.clone())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(0u64)))
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(PersistCursor {
+                    state_version: 0,
+                    group_version: 0,
+                    offset_revision: 0,
+                    token: None,
+                }))
+            })
             .clone()
     };
-    let mut committed_version = lock.lock().await;
-    if snap.state_version <= *committed_version {
+    let mut cur = lock.lock().await;
+    if snap.state_version <= cur.state_version {
         return Ok(());
     }
-    persist_group_snapshot(store, snap).await?;
-    *committed_version = snap.state_version;
-    Ok(())
-}
+    let Some(token) = cur.token.clone() else {
+        return NotCoordinatorSnafu {
+            group_id: snap.group_id.clone(),
+        }
+        .fail();
+    };
+    let peer = store.local_peer()?;
+    let header = GroupHeader {
+        group_id: snap.group_id.clone(),
+        state: to_pm_group_state(snap.state),
+        generation_id: snap.generation_id,
+        protocol_type: snap.protocol_type.clone(),
+        protocol_name: snap.protocol_name.clone(),
+        leader_id: snap.leader_id.clone(),
+    };
+    let members: Vec<GroupMemberRecord> = snap
+        .members
+        .iter()
+        .map(|m| GroupMemberRecord {
+            member_id: m.member_id.clone(),
+            group_instance_id: m.group_instance_id.clone(),
+            client_id: m.client_id.clone(),
+            client_host: m.client_host.clone(),
+            session_timeout_ms: m.session_timeout_ms,
+            rebalance_timeout_ms: m.rebalance_timeout_ms,
+            subscription_meta: Some(m.subscription_meta.clone()),
+            assignment: Some(m.assignment.clone()),
+        })
+        .collect();
 
-async fn persist_group_snapshot(
-    store: &BrokerMetadataStore,
-    snap: &PersistedGroupSnapshot,
-) -> Result<(), BrokerError> {
-    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
-        message: "begin persist_group_snapshot tx",
-    })?;
-
-    sqlx::query(
-        "INSERT INTO broker_consumer_group
-         (group_id, state, generation_id, protocol_type, protocol_name, leader_id)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON DUPLICATE KEY UPDATE
-           state = VALUES(state),
-           generation_id = VALUES(generation_id),
-           protocol_type = VALUES(protocol_type),
-           protocol_name = VALUES(protocol_name),
-           leader_id = VALUES(leader_id)",
-    )
-    .bind(&snap.group_id)
-    .bind(snap.state as u8)
-    .bind(snap.generation_id)
-    .bind(&snap.protocol_type)
-    .bind(&snap.protocol_name)
-    .bind(&snap.leader_id)
-    .execute(&mut *tx)
-    .await
-    .context(DatabaseSnafu {
-        message: "upsert broker_consumer_group",
-    })?;
-
-    sqlx::query("DELETE FROM broker_group_member WHERE group_id = ?")
-        .bind(&snap.group_id)
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "clear broker_group_member",
-        })?;
-
-    for m in &snap.members {
-        sqlx::query(
-            "INSERT INTO broker_group_member
-             (group_id, member_id, group_instance_id, client_id, client_host, session_timeout_ms, rebalance_timeout_ms, subscription_meta, assignment)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    match store
+        .client()
+        .mutate(
+            BrokerCaller::Registered(peer),
+            BrokerMutation::PutGroupSnapshot {
+                token,
+                base_version: cur.group_version,
+                state_version: snap.state_version,
+                header,
+                members,
+            },
+            None,
         )
-        .bind(&snap.group_id)
-        .bind(&m.member_id)
-        .bind(&m.group_instance_id)
-        .bind(&m.client_id)
-        .bind(&m.client_host)
-        .bind(m.session_timeout_ms)
-        .bind(m.rebalance_timeout_ms)
-        .bind(m.subscription_meta.as_ref())
-        .bind(m.assignment.as_ref())
-        .execute(&mut *tx)
         .await
-        .context(DatabaseSnafu {
-            message: "insert broker_group_member",
-        })?;
+    {
+        Ok((BrokerResult::PutGroupSnapshot(res), _)) => {
+            cur.group_version = res.group_version;
+            cur.state_version = snap.state_version;
+            Ok(())
+        }
+        Err(BrokerClientError::Broker(PmBrokerError::NotCoordinator)) => NotCoordinatorSnafu {
+            group_id: snap.group_id.clone(),
+        }
+        .fail(),
+        Err(e) => Err(e.into()),
+        Ok(other) => MetadataSnafu {
+            message: format!("unexpected PutGroupSnapshot reply: {other:?}"),
+        }
+        .fail(),
     }
-
-    tx.commit().await.context(DatabaseSnafu {
-        message: "commit persist_group_snapshot tx",
-    })?;
-    Ok(())
 }

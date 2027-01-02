@@ -2,6 +2,8 @@ use uuid::Uuid;
 
 use super::BrokerNodeInfo;
 
+pub use partition_client::broker::algo::rendezvous_score;
+
 /// Kafka discovery and affinity over one live membership snapshot.
 pub struct KafkaBrokers<'a> {
     live: &'a [BrokerNodeInfo],
@@ -37,23 +39,4 @@ impl<'a> KafkaBrokers<'a> {
         self.iter()
             .max_by_key(|node| (rendezvous_score(key, node.broker_id), node.broker_id))
     }
-}
-
-/// Deterministic 64-bit HRW score combining `key` and `broker_id` (FNV-1a + SplitMix64 finalizer).
-#[inline]
-pub fn rendezvous_score(key: &[u8], broker_id: i32) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in key {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    for b in broker_id.to_be_bytes() {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58476d1ce4e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d049bb133111eb);
-    h ^ (h >> 31)
 }

@@ -46,7 +46,7 @@ COPY . .
 
 # Build release binaries (and optionally the cluster benchmark binary) with --locked.
 RUN mkdir -p /out \
-    && cargo build --release --locked -p lake-stream -p partition-manager \
+    && cargo build --release --locked -p lake-stream -p stream-manager -p partition-manager \
         --bin stream-manager --bin extent-node --bin lsctl --bin broker --bin partition-manager \
     && cp /build/target/release/stream-manager /out/stream-manager \
     && cp /build/target/release/extent-node /out/extent-node \

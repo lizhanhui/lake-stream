@@ -692,6 +692,73 @@ impl StreamClient {
             .map_err(SmRpcError::into_storage_error)
     }
 
+    pub(crate) async fn describe_stream_spec_by_name_classified(
+        &self,
+        name: &str,
+        count: u32,
+        timeout: Duration,
+    ) -> Result<
+        (
+            StreamId,
+            Option<common::topic_fence::StreamDescribeSpec>,
+            Vec<ExtentInfo>,
+        ),
+        SmRpcError,
+    > {
+        let req = Frame::new(
+            VariableHeader::DescribeStream {
+                request_id: self.alloc_request_id(),
+                stream_id: StreamId(0),
+                count,
+                stream_name: Some(Bytes::from(name.to_owned())),
+            },
+            None,
+        );
+        let resp = self.send_frame_classified(req, timeout).await?;
+        let spec = resp.stream_spec();
+        let (stream_id, extents) = match resp.variable_header {
+            VariableHeader::DescribeStreamResp {
+                stream_id, extents, ..
+            } => (stream_id, extents),
+            other => {
+                return Err(SmRpcError::ServerOrProtocol(
+                    InvalidFrameSnafu {
+                        message: format!("expected DescribeStreamResp, got {:?}", other.opcode()),
+                    }
+                    .build(),
+                ));
+            }
+        };
+        self.cache_primary_from_extents(stream_id, &extents).await;
+        Ok((stream_id, spec, extents))
+    }
+
+    pub(crate) async fn close_topic_creates_classified(
+        &self,
+        namespace_id: [u8; 16],
+        provision_seq: u64,
+        timeout: Duration,
+    ) -> Result<(), SmRpcError> {
+        let req = Frame::new(
+            VariableHeader::CloseTopicCreatesRequest {
+                request_id: self.alloc_request_id(),
+                namespace_id,
+                provision_seq,
+            },
+            None,
+        );
+        let resp = self.send_frame_classified(req, timeout).await?;
+        match resp.variable_header {
+            VariableHeader::CloseTopicCreatesResp { .. } => Ok(()),
+            other => Err(SmRpcError::ServerOrProtocol(
+                InvalidFrameSnafu {
+                    message: format!("expected CloseTopicCreatesResp, got {:?}", other.opcode()),
+                }
+                .build(),
+            )),
+        }
+    }
+
     pub(crate) async fn describe_stream_by_name_classified(
         &self,
         name: &str,

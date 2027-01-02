@@ -1,5 +1,6 @@
 //! Common RocksDB options for independent metadata stores. Each caller owns its schema.
-use crate::config::{RocksDbCompression, RocksDbConfig, RocksDbLogLevel, RocksDbStatsLevel};
+//! Compiled privately only inside the two metadata manager crates (`stream-manager`, `partition-manager`).
+use common::config::{RocksDbCompression, RocksDbConfig, RocksDbLogLevel, RocksDbStatsLevel};
 use rocksdb::statistics::StatsLevel;
 use rocksdb::{
     BlockBasedOptions, Cache, ColumnFamilyDescriptor, DB, DBCompressionType, LogLevel, Options,
@@ -10,6 +11,7 @@ use std::{io, path::Path, sync::Arc};
 /// live RocksDB statistics tickers remain queryable when enabled).
 pub struct OpenedRocksDb {
     pub db: Arc<DB>,
+    #[allow(dead_code)]
     pub db_options: Arc<Options>,
 }
 

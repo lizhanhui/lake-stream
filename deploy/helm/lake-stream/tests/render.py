@@ -127,7 +127,9 @@ class RenderTest(unittest.TestCase):
         cfg, pod, container, service, policy = render(**values)
         self.assertEqual(cfg["cluster_id"], "test")
         self.assertEqual(cfg["stream_manager_addrs"], ["sm1:9800", "sm2:9800"])
-        self.assertEqual(cfg["mysql_password"], 'a"b')
+        self.assertNotIn("mysql_host", cfg)
+        self.assertNotIn("mysql_password", cfg)
+        self.assertNotIn("broker_ttl_ms", cfg)
         self.assertEqual(cfg["advertise_host"], "10.0.0.1")
         self.assertEqual(cfg["partition"]["manager_addrs"], ["pm1:7900", "pm2:7900"])
         self.assertEqual(container["envFrom"], [{"secretRef": {"name": "ps-object-store"}}])
@@ -151,7 +153,7 @@ class RenderTest(unittest.TestCase):
             self.assertEqual(container[probe]["httpGet"], {"path": path, "port": "health"})
         refs = {e["name"]: e["valueFrom"]["secretKeyRef"] for e in container["env"] if "secretKeyRef" in e["valueFrom"]}
         self.assertEqual(refs[cfg["partition"]["rpc_key_env"]]["name"], "shared-rpc")
-        self.assertEqual(refs["MYSQL_PASSWORD"]["name"], "db")
+        self.assertNotIn("MYSQL_PASSWORD", refs)
         self.assertNotEqual(refs[sqs["receipt_key_env"]]["name"], refs[sqs["pagination_key_env"]]["name"])
         identity = sqs["identities"][0]
         self.assertEqual(refs[identity["access_key_env"]]["key"], "access")
@@ -170,8 +172,9 @@ class RenderTest(unittest.TestCase):
         self.assertIn(1883, ingress)
         self.assertIn(ports["mesh"], ingress)
         egress = {p["port"]: r.get("to") for r in policy["egress"] for p in r["ports"]}
-        for port in (53, 3306, 9800, 9801, 9092, ports["mesh"]):
+        for port in (53, 9800, 9801, 9092, ports["mesh"]):
             self.assertIn(port, egress)
+        self.assertNotIn(3306, egress)
         for port in (7900, 7921):
             self.assertTrue(egress[port][0]["podSelector"]["matchLabels"])
 
@@ -269,7 +272,7 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(host["cluster_id"], pm["cluster"])
         self.assertEqual(ps["manager_addrs"], ["10.1.0.20:7900"])
         self.assertIn("stream_manager_addrs", host)
-        self.assertIn("mysql_host", host)
+        self.assertNotIn("mysql_host", host)
 
 
 if __name__ == "__main__":

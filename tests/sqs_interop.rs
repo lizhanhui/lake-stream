@@ -11,6 +11,8 @@ mod helpers;
 mod lifecycle;
 #[path = "sqs/recovery.rs"]
 mod recovery;
+#[path = "support/mod.rs"]
+mod support;
 
 use std::fs;
 use std::path::Path;

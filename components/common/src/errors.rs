@@ -216,12 +216,11 @@ pub enum StorageError {
         location: snafu::Location,
     },
 
-    // ── Database errors (wraps sqlx::Error) ──────────────────────────────
-    #[snafu(display("database error: {message}: {error}"))]
+    // ── Database errors (driver-free; managers map SQLx/MySQL causes here) ──
+    #[snafu(display("database error: {message}: {detail}"))]
     Database {
         message: String,
-        #[snafu(source)]
-        error: sqlx::Error,
+        detail: String,
         #[snafu(implicit)]
         location: snafu::Location,
     },

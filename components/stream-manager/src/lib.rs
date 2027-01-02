@@ -4,6 +4,8 @@ mod isolate;
 pub mod metadata;
 pub mod metrics;
 pub mod peer;
+#[path = "../../common/src/rocksdb_store.rs"]
+pub(crate) mod rocksdb_store;
 mod router;
 pub mod store;
 

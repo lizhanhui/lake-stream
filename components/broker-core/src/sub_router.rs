@@ -301,6 +301,38 @@ impl ClusterSubRouter {
         }
     }
 
+    /// Atomically replace all `$share` subscription weights owned by `(broker_id, incarnation_id)`
+    /// (clearing stale entries missed during mesh lag).
+    pub fn replace_broker_shared_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+        entries: &[(String, String, u32)],
+    ) {
+        let mut guard = self.state.write();
+        if !guard.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
+        guard.shared_weights.retain(|_, brokers| {
+            brokers.remove(&(broker_id, incarnation_id));
+            !brokers.is_empty()
+        });
+        guard
+            .live_incarnation
+            .entry(broker_id)
+            .or_insert(incarnation_id);
+        for (share_group, filter, local_members) in entries {
+            if *local_members == 0 {
+                continue;
+            }
+            guard
+                .shared_weights
+                .entry((share_group.clone(), filter.clone()))
+                .or_default()
+                .insert((broker_id, incarnation_id), *local_members);
+        }
+    }
+
     pub fn remove_broker_incarnation(&self, broker_id: i32, incarnation_id: u64) {
         self.state
             .write()

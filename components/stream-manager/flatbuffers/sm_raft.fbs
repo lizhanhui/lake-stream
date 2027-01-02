@@ -43,6 +43,8 @@ table StoredStream {
     last_fenced_prev_epoch: uint32 = 0;
     last_fenced_sealed_epoch: uint32 = 0;
     last_fenced_committed_end: uint64 = 0;
+    topic_namespace_id: [ubyte];
+    topic_provision_seq: uint64 = 0;
 }
 
 table StoredExtent {
@@ -199,6 +201,13 @@ table CmdDeclareStream {
     scale_factor: ubyte;
     enable_extent_pool: bool;
     writer_token: uint64 = 0;
+    topic_namespace_id: [ubyte];
+    topic_provision_seq: uint64 = 0;
+}
+
+table CmdCloseTopicCreates {
+    namespace_id: [ubyte];
+    provision_seq: uint64 = 0;
 }
 
 table CmdAllocateInitialExtent {
@@ -389,6 +398,7 @@ union RaftCommandPayload {
     CmdCompletePhase2,
     CmdNotePhase2Failure,
     CmdScheduleIntent,
+    CmdCloseTopicCreates,
 }
 
 table StampedCommand {

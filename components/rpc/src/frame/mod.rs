@@ -8,6 +8,7 @@ mod error_constructors;
 mod tests;
 
 use bytes::Bytes;
+use common::topic_fence::{StreamDescribeSpec, TopicCreateToken};
 use common::types::{
     EntrySequence, Epoch, ExtentId, FLAG_DESCRIBE_STREAM_BY_NAME, FLAG_EXTENT_FLUSHED,
     FLAG_EXTENT_PROGRESS, FLAG_EXTENT_SEALED, FLAG_FORWARD_APPEND, FLAG_FORWARD_CHECKSUM,
@@ -47,6 +48,10 @@ pub struct Frame {
     pub error_message: Option<String>,
     /// Optional managed-WAL writer token (`0` for unmanaged streams, `>= 1` for managed WAL streams).
     pub writer_token: u64,
+    /// Optional broker topic create-fence token (`(namespace_id, provision_seq)`).
+    pub topic_token: Option<TopicCreateToken>,
+    /// Optional immutable stream spec returned on `DescribeStreamResp`.
+    pub stream_spec: Option<StreamDescribeSpec>,
 }
 
 impl Default for Frame {
@@ -61,6 +66,8 @@ impl Default for Frame {
             payload: None,
             error_message: None,
             writer_token: 0,
+            topic_token: None,
+            stream_spec: None,
         }
     }
 }
@@ -79,6 +86,8 @@ impl Frame {
             payload,
             error_message: None,
             writer_token: 0,
+            topic_token: None,
+            stream_spec: None,
         }
     }
 
@@ -86,6 +95,30 @@ impl Frame {
     pub fn with_writer_token(mut self, writer_token: u64) -> Self {
         self.writer_token = writer_token;
         self
+    }
+
+    /// Attach a broker topic create-fence token to this frame.
+    pub fn with_topic_token(mut self, topic_token: Option<TopicCreateToken>) -> Self {
+        self.topic_token = topic_token;
+        self
+    }
+
+    /// Return the broker topic create-fence token carried on this frame.
+    #[inline]
+    pub fn topic_token(&self) -> Option<TopicCreateToken> {
+        self.topic_token
+    }
+
+    /// Attach immutable stream metadata to a `DescribeStreamResp` frame.
+    pub fn with_stream_spec(mut self, stream_spec: Option<StreamDescribeSpec>) -> Self {
+        self.stream_spec = stream_spec;
+        self
+    }
+
+    /// Return the immutable stream spec carried on a `DescribeStreamResp` frame.
+    #[inline]
+    pub fn stream_spec(&self) -> Option<StreamDescribeSpec> {
+        self.stream_spec
     }
 
     /// Return the managed-WAL writer token carried on this frame (`0` if unmanaged).
@@ -107,6 +140,8 @@ impl Frame {
             payload: None,
             error_message: (!message.is_empty()).then(|| message.to_string()),
             writer_token: 0,
+            topic_token: None,
+            stream_spec: None,
         }
     }
 
@@ -139,6 +174,8 @@ impl Frame {
             payload: None,
             error_message: None,
             writer_token: 0,
+            topic_token: None,
+            stream_spec: None,
         }
     }
 
@@ -224,6 +261,9 @@ impl Frame {
             | VariableHeader::FenceWalWriterRequest { request_id, .. }
             | VariableHeader::FenceWalWriterResp { request_id, .. }
             | VariableHeader::FenceWalWriterRespError { request_id, .. }
+            | VariableHeader::CloseTopicCreatesRequest { request_id, .. }
+            | VariableHeader::CloseTopicCreatesResp { request_id }
+            | VariableHeader::CloseTopicCreatesRespError { request_id, .. }
             | VariableHeader::FlushExtent { request_id, .. }
             | VariableHeader::FlushExtentResp { request_id, .. }
             | VariableHeader::FlushExtentRespError { request_id, .. }
@@ -498,6 +538,7 @@ impl Frame {
             | VariableHeader::DescribeTransitionsRespError { error_code, .. }
             | VariableHeader::RepairStreamRespError { error_code, .. }
             | VariableHeader::FenceWalWriterRespError { error_code, .. }
+            | VariableHeader::CloseTopicCreatesRespError { error_code, .. }
             | VariableHeader::FlushExtentRespError { error_code, .. }
             | VariableHeader::UpdateExtentError { error_code, .. } => *error_code as u16,
             _ => 0,
@@ -539,6 +580,7 @@ impl Frame {
             | VariableHeader::DescribeTransitionsRespError { .. }
             | VariableHeader::RepairStreamRespError { .. }
             | VariableHeader::FenceWalWriterRespError { .. }
+            | VariableHeader::CloseTopicCreatesRespError { .. }
             | VariableHeader::FlushExtentRespError { .. }
             | VariableHeader::UpdateExtentError { .. } => FLAG_RESPONSE_ERROR,
             // ── Success responses: FLAG_RESPONSE (0x01) ──
@@ -567,6 +609,7 @@ impl Frame {
             | VariableHeader::DescribeTransitionsResp { .. }
             | VariableHeader::RepairStreamResp { .. }
             | VariableHeader::FenceWalWriterResp { .. }
+            | VariableHeader::CloseTopicCreatesResp { .. }
             | VariableHeader::FlushExtentResp { .. }
             | VariableHeader::UpdateExtentAck { .. } => FLAG_RESPONSE,
             // ── Per-opcode request-side flags ──

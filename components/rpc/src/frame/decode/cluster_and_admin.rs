@@ -744,6 +744,44 @@ fn decode_inner(meta: &fb::FrameMetadata<'_>) -> Result<VariableHeader, StorageE
                 error_code: from_fb_error_code(m.error_code())?,
             }
         }
+        fb::Message::CloseTopicCreatesRequest => {
+            let m = meta
+                .message_as_close_topic_creates_request()
+                .ok_or_else(missing)?;
+            let ns: [u8; 16] = m
+                .namespace_id()
+                .map(|v| v.bytes())
+                .unwrap_or_default()
+                .try_into()
+                .map_err(|_| {
+                    common::errors::InvalidFrameSnafu {
+                        message: "CloseTopicCreatesRequest.namespace_id must be 16 bytes",
+                    }
+                    .build()
+                })?;
+            VariableHeader::CloseTopicCreatesRequest {
+                request_id: m.request_id(),
+                namespace_id: ns,
+                provision_seq: m.provision_seq(),
+            }
+        }
+        fb::Message::CloseTopicCreatesResp => {
+            let m = meta
+                .message_as_close_topic_creates_resp()
+                .ok_or_else(missing)?;
+            VariableHeader::CloseTopicCreatesResp {
+                request_id: m.request_id(),
+            }
+        }
+        fb::Message::CloseTopicCreatesRespError => {
+            let m = meta
+                .message_as_close_topic_creates_resp_error()
+                .ok_or_else(missing)?;
+            VariableHeader::CloseTopicCreatesRespError {
+                request_id: m.request_id(),
+                error_code: from_fb_error_code(m.error_code())?,
+            }
+        }
         other => {
             return Err(common::errors::InvalidFrameSnafu {
                 message: format!("unknown or missing FlatBuffers message type: {}", other.0),

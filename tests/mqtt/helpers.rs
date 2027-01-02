@@ -10,7 +10,7 @@ use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
 use common::config::{
     ExtentNodeConfig, FailoverConfig, ObjectStorageConfig, PartitionBound, PartitionRangeConfig,
-    PartitionTableConfig, PartitionWalClass, StreamManagerConfig,
+    PartitionTableConfig, PartitionWalClass,
 };
 use common::types::StorageClass;
 use extent_node::ExtentNode;
@@ -18,7 +18,7 @@ use partition_api::{
     PartitionId,
     control::{Change, Server},
 };
-use partition_manager::PartitionManager;
+use partition_client::Managers;
 use protocol_kafka::KafkaServer;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
@@ -26,7 +26,6 @@ use protocol_mqtt::codec::{
 };
 use protocol_mqtt::retained::NS_NORMAL;
 use protocol_mqtt::will::{NS_WILL, WillPair, WillStep, WorkState};
-use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
@@ -148,14 +147,13 @@ impl UnifiedBrokerNode {
 }
 
 pub(crate) struct UnifiedTestCluster {
-    pub(crate) sm: StreamManager,
+    pub(crate) sm: support::DisposableSm,
     pub(crate) ens: Vec<ExtentNode>,
-    pub(crate) pm: Arc<PartitionManager>,
+    pub(crate) pm: Managers,
     pub(crate) pm_handle: Option<support::DisposablePm>,
     pub(crate) pm_addr: String,
     pub(crate) ps_servers: Vec<Server>,
     pub(crate) brokers: Vec<Option<UnifiedBrokerNode>>,
-    pub(crate) mysql_url: String,
     pub(crate) sm_addr: String,
     pub(crate) tmp_dir: TempDir,
 }
@@ -204,20 +202,8 @@ impl UnifiedTestCluster {
         std::fs::create_dir_all(&extents_dir).unwrap();
         std::fs::create_dir_all(&kv_dir).unwrap();
 
-        let sm_cfg = StreamManagerConfig {
-            bind_ip: "127.0.0.1".into(),
-            port: 0,
-            health_port: 0,
-            controller_interval_ms: 500,
-            leadership_lease_duration_secs: 3,
-            ..Default::default()
-        };
-        let mysql_url = sm_cfg.mysql_url();
-        let meta = support::clean_database(&mysql_url).await;
-
-        let sm = StreamManager::start(sm_cfg).await;
+        let sm = support::DisposableSm::start().await;
         let sm_addr = sm.addr().to_string();
-        let _leader = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
         let extents_url = url::Url::from_directory_path(&extents_dir)
             .unwrap()
@@ -251,7 +237,8 @@ impl UnifiedTestCluster {
             .await;
             ens.push(en);
         }
-        support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
+        sm.wait_alive_nodes(ens.len(), Duration::from_secs(10))
+            .await;
 
         // Every UnifiedTestCluster (single- and multi-broker) exercises PM-owned
         // managed table layout creation (`BootstrapManaged` + `map.profiles`) and
@@ -328,9 +315,15 @@ impl UnifiedTestCluster {
             grant_expiry_wait_ms: 5_500,
             ..Default::default()
         };
-        let pm_handle =
-            support::DisposablePm::start_managed(TEST_CLUSTER_ID, failover, managed_tables).await;
-        let pm = pm_handle.pm.clone();
+        let pm_handle = support::DisposablePm::start_with_options(
+            TEST_CLUSTER_ID,
+            failover,
+            managed_tables,
+            3_500,
+            &atg_thresholds,
+        )
+        .await;
+        let pm = pm_handle.managers.clone();
         let pm_addr = pm_handle.addr.clone();
 
         let mut contexts = Vec::with_capacity(num_brokers);
@@ -356,10 +349,8 @@ impl UnifiedTestCluster {
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 heartbeat_interval_ms: 400,
-                broker_ttl_ms: 2_500,
                 default_replication_factor: 2,
                 default_storage_class: StorageClass::Memory.as_u8(),
-                atg_generalize_thresholds: atg_thresholds.clone(),
                 partition: PartitionConfig {
                     manager_addrs: vec![pm_addr.clone()],
                     rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
@@ -424,20 +415,18 @@ impl UnifiedTestCluster {
             pm_addr,
             ps_servers,
             brokers,
-            mysql_url,
             sm_addr,
             tmp_dir,
         }
     }
 
-    pub(crate) async fn pm_exec(pm: &PartitionManager, change: Change) {
-        support::pm_exec(pm, change).await;
+    pub(crate) async fn pm_exec(pm: &Managers, change: Change) {
+        support::pm_exec_via(pm, change).await;
     }
 
     pub(crate) async fn owner_idx(&self, partition_id: u64) -> usize {
-        let view = self.pm.view().await.expect("pm view");
-        let server_id = view
-            .catalog
+        let dir = self.pm.directory().await.expect("pm directory");
+        let server_id = dir
             .map
             .routes
             .get(&partition_id)
@@ -450,9 +439,8 @@ impl UnifiedTestCluster {
     }
 
     pub(crate) async fn begin_move(&self, partition_id: u64, target_broker_idx: usize) -> u64 {
-        let view = self.pm.view().await.expect("pm view");
-        let current_epoch = view
-            .catalog
+        let dir = self.pm.directory().await.expect("pm directory");
+        let current_epoch = dir
             .map
             .routes
             .get(&partition_id)
@@ -479,8 +467,8 @@ impl UnifiedTestCluster {
         target_epoch: u64,
     ) {
         support::wait_for_grants(target, &[(partition_id, target_epoch)]).await;
-        let view = self.pm.view().await.expect("pm view");
-        let route = &view.catalog.map.routes[&partition_id];
+        let dir = self.pm.directory().await.expect("pm directory");
+        let route = &dir.map.routes[&partition_id];
         let owner = target.partition_identity();
         assert_eq!(route.epoch, target_epoch);
         assert_eq!(route.server_id, owner.id);

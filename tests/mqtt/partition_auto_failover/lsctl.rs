@@ -31,7 +31,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
 
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "lsctl", true).await;
-    let (pm, pm_addr, pm_task) = start_failover_pm(
+    let (pm, pm_addr) = start_failover_pm(
         tmp.path(),
         FailoverConfig {
             enabled: true,
@@ -137,7 +137,11 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     // Stop PS-1 -> because managed_failover = false, automatic failover MUST refuse!
     ctx1.stop().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while pm.failover_metrics().blocked_legacy_total == 0 {
+    while pm.failover_metrics().await["blocked_legacy_total"]
+        .as_u64()
+        .unwrap_or(0)
+        == 0
+    {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
@@ -231,11 +235,10 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
         "lsctl set-managed failed: {}",
         String::from_utf8_lossy(&enroll_out.stderr)
     );
-    assert!(pm.view().await.unwrap().catalog.map.tables[&1][0].managed_failover);
+    assert!(pm.view().await.catalog.map.tables[&1][0].managed_failover);
 
     ctx2.stop().await;
-    pm_task.abort();
-    let _ = pm.stop().await;
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;

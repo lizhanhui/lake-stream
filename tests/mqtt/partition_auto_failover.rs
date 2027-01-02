@@ -19,10 +19,9 @@ use client::{AppendEntryInput, ClusterClient};
 use common::config::{ExtentNodeConfig, FailoverConfig};
 use common::types::{ExtentPolicy, StorageClass, TimestampType};
 use extent_node::ExtentNode;
-use partition_api::control::{Change, Command, Exclusion, PartitionSpec, Server};
+use partition_api::control::{Change, Exclusion, PartitionSpec, Server};
 use partition_api::{Assignment, PartitionId, PartitionKey, RangePartition, TableId};
 use partition_client::{Key, Mutation, PartitionClient};
-use partition_manager::PartitionManager;
 use partition_server::{HostConfig, ManagedOpen, WalStorageClass};
 use serial_test::serial;
 use tokio::net::TcpListener;
@@ -33,7 +32,7 @@ use self::fixtures::{
     start_ps_broker, wait_en_alive,
 };
 use crate::helpers::{TEST_CLUSTER_ID, ensure_test_ps_rpc_key};
-use crate::support::wait_for_grants;
+use crate::support::{self, wait_for_grants};
 
 async fn bind_ps_server(id: u64) -> (Server, TcpListener) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -48,18 +47,8 @@ async fn bind_ps_server(id: u64) -> (Server, TcpListener) {
     )
 }
 
-async fn pm_exec(pm: &PartitionManager, change: Change) {
-    let v = pm.view().await.unwrap();
-    let res = pm
-        .execute(Command {
-            term: v.term,
-            request: Uuid::new_v4(),
-            expected_revision: v.catalog.map.revision,
-            change,
-        })
-        .await
-        .unwrap();
-    assert!(res.is_ok(), "PM command failed: {res:?}");
+async fn pm_exec(pm: &support::DisposablePm, change: Change) {
+    pm.exec(change).await;
 }
 
 /// End-to-end abrupt PS power-loss automatic failover qualification WITHOUT manual
@@ -76,7 +65,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let use_journal = matches!(wal_class, WalStorageClass::JournalS3);
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "af-e2e", use_journal).await;
-    let (pm, pm_addr, pm_task) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
+    let (pm, pm_addr) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
 
     let ps1_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ps2_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -209,7 +198,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
     // Wait for PM automatic failover controller to move Range 1 -> Broker 3 (az-b) automatically!
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     loop {
-        let cat = pm.view().await.unwrap().catalog;
+        let cat = pm.view().await.catalog;
         if let Some(route) = cat.map.routes.get(&1)
             && route.server_id == ps3.id
             && route.epoch == 2
@@ -228,11 +217,12 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
             assert_eq!(rec.manifest_compactor_epoch, 2);
             break;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "automatic PS failover ({wal_class:?}) timed out; metrics={:?}",
-            pm.failover_metrics()
-        );
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "automatic PS failover ({wal_class:?}) timed out; metrics={:?}",
+                pm.failover_metrics().await
+            );
+        }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
@@ -266,8 +256,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
 
     ctx3.stop().await;
     ctx2.stop().await;
-    pm_task.abort();
-    let _ = pm.stop().await;
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;
@@ -298,7 +287,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
 
     let (sm, sm_addr) = start_isolated_raft_sm(tmp.path()).await;
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "asym", true).await;
-    let (pm, pm_addr, pm_task) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
+    let (pm, pm_addr) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
 
     // Controllable TCP proxy between Broker 1 and PM to simulate asymmetric PM-only partition.
     let allow_b1_pm = Arc::new(AtomicBool::new(true));
@@ -391,7 +380,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let stream_id = loop {
-        let cat = pm.view().await.unwrap().catalog;
+        let cat = pm.view().await.catalog;
         if let Some(route) = cat.map.routes.get(&1)
             && route.server_id == ps2.id
             && route.epoch == 2
@@ -437,7 +426,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     );
 
     // 3. Delayed managed open attempting stale writer_token = 1 MUST fail closed on manifest & WAL!
-    let stale_map = pm.view().await.unwrap().catalog.map;
+    let stale_map = pm.view().await.catalog.map;
     let stale_host = HostConfig {
         server: ps1.clone(),
         listen: ps1.endpoint.clone(),
@@ -499,8 +488,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     proxy_task.abort();
     ctx1.stop().await;
     ctx2.stop().await;
-    pm_task.abort();
-    let _ = pm.stop().await;
+    pm.stop().await;
     en1.stop().await;
     en2.stop().await;
     sm.stop().await;
@@ -547,7 +535,7 @@ async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
 
     // 2. PM with failover enabled refuses legacy generation (managed_failover=false) and
     //    records blocked_no_spare when a managed range has no live spare.
-    let (pm, _pm_addr, pm_task) = start_failover_pm(
+    let (pm, _pm_addr) = start_failover_pm(
         tmp.path(),
         FailoverConfig {
             enabled: true,
@@ -609,7 +597,7 @@ async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
             },
         )
         .await;
-        let op = pm.view().await.unwrap().catalog.pending[&pid].operation;
+        let op = pm.view().await.catalog.pending[&pid].operation;
         let sess = Uuid::new_v4();
         pm_exec(
             &pm,
@@ -638,11 +626,13 @@ async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let m = pm.failover_metrics();
-        if m.blocked_legacy_total >= 1 && m.blocked_no_spare_total >= 1 {
-            assert!(m.blocked_partitions.contains_key(&1));
-            assert!(m.blocked_partitions.contains_key(&2));
-            assert_eq!(m.recovery_attempts_total, 0);
+        let m = pm.failover_metrics().await;
+        if m["blocked_legacy_total"].as_u64().unwrap_or(0) >= 1
+            && m["blocked_no_spare_total"].as_u64().unwrap_or(0) >= 1
+        {
+            assert!(m["blocked_partitions"].get("1").is_some());
+            assert!(m["blocked_partitions"].get("2").is_some());
+            assert_eq!(m["recovery_attempts_total"].as_u64(), Some(0));
             break;
         }
         assert!(
@@ -651,12 +641,11 @@ async fn automatic_failover_refuses_legacy_memory_and_no_spare() {
         );
         tokio::time::sleep(Duration::from_millis(80)).await;
     }
-    let cat = pm.view().await.unwrap().catalog;
+    let cat = pm.view().await.catalog;
     assert_eq!(cat.map.routes[&1].server_id, s1.id);
     assert_eq!(cat.map.routes[&2].server_id, s1.id);
 
-    pm_task.abort();
-    let _ = pm.stop().await;
+    pm.stop().await;
     en.stop().await;
     sm.stop().await;
 }

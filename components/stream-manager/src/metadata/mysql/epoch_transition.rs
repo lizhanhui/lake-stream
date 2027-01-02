@@ -1,4 +1,5 @@
-use common::errors::{DatabaseSnafu, InternalSnafu, StorageError};
+use super::DatabaseSnafu;
+use common::errors::{InternalSnafu, StorageError};
 use common::types::{Epoch, ExtentId, StreamId};
 use log::warn;
 use snafu::ResultExt;

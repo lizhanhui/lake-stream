@@ -70,6 +70,8 @@ fn unknown_opcode_returns_error() {
             message: None,
             error_message: None,
             writer_token: 0,
+            topic_token: None,
+            stream_spec: None,
         },
     );
     crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);

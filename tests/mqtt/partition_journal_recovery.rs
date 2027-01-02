@@ -3,28 +3,22 @@
 //! - Pre-L0 ExtentNode journal restart + fenced recovery verified against an independent ledger
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::Duration;
 
 use broker_core::config::{BoundBrokerPorts, BrokerConfig};
 use broker_core::partition::PartitionConfig;
 use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
-use common::config::{
-    ExtentNodeConfig, MetadataBackendKind, ObjectStorageConfig, PartitionManagerConfig, RaftConfig,
-    RaftPeerConfig, StreamManagerConfig,
-};
+use common::config::{ExtentNodeConfig, ObjectStorageConfig};
 use common::types::{EntrySequence, ExtentPolicy, StorageClass, TimestampType};
 use extent_node::ExtentNode;
 use partition_api::{
     PartitionId, RangePartition, TableId,
     control::{Change, PartitionSpec},
 };
-use partition_manager::PartitionManager;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{Packet, ProtocolVersion};
 use serial_test::serial;
-use stream_manager::StreamManager;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -51,19 +45,8 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     std::fs::create_dir_all(&extents_dir).unwrap();
     std::fs::create_dir_all(&kv_dir).unwrap();
 
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 5,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
     let extents_url = url::Url::from_directory_path(&extents_dir)
         .unwrap()
@@ -97,46 +80,16 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     let en2 = ExtentNode::start(make_en_cfg(2, 0)).await;
     let en1_port = en1.addr().port();
     let en2_port = en2.addr().port();
-    support::poll_alive_nodes(&meta, 2, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(2, Duration::from_secs(10)).await;
 
     // Start single-voter Raft PM.
-    let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pm_addr = pm_listener.local_addr().unwrap().to_string();
-    let pm = Arc::new(
-        PartitionManager::start(PartitionManagerConfig {
-            listen: pm_addr.clone(),
-            cluster: TEST_CLUSTER_ID.into(),
-            metadata_backend: MetadataBackendKind::Raft,
-            raft_bootstrap: true,
-            raft: RaftConfig {
-                raft_node_id: 1,
-                raft_data_dir: tmp.path().join("pm").to_string_lossy().into_owned(),
-                raft_peers: vec![RaftPeerConfig {
-                    node_id: 1,
-                    raft_addr: "127.0.0.1:0".into(),
-                    rpc_addr: String::new(),
-                }],
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .unwrap(),
-    );
-    let pm_task = {
-        let pm_c = pm.clone();
-        tokio::spawn(async move {
-            let _ = partition_manager::serve(pm_listener, pm_c).await;
-        })
-    };
-    while pm.view().await.is_err() {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let pm = support::DisposablePm::start(TEST_CLUSTER_ID).await;
+    let pm_addr = pm.addr.clone();
 
     let pm_exec = |change: Change| {
-        let pm = pm.clone();
+        let managers = pm.managers.clone();
         async move {
-            support::pm_exec(&pm, change).await;
+            support::pm_exec_via(&managers, change).await;
         }
     };
 
@@ -300,7 +253,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
 
     let en1_restarted = ExtentNode::start(make_en_cfg(1, en1_port)).await;
     let en2_restarted = ExtentNode::start(make_en_cfg(2, en2_port)).await;
-    support::poll_alive_nodes(&meta, 2, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(2, Duration::from_secs(10)).await;
 
     // 5. Enroll fresh Broker 2 incarnation, initiate BeginMove + explicit ConfirmIsolation
     //    (fenced crash recovery procedure), and verify 100% of ledger writes are recovered!
@@ -356,7 +309,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
         incarnation: ps2.incarnation,
     })
     .await;
-    let op = pm.view().await.unwrap().catalog.transfers[&1].operation;
+    let op = pm.view().await.catalog.transfers[&1].operation;
     pm_exec(Change::ConfirmIsolation {
         partition: PartitionId(1),
         operation: op,
@@ -367,7 +320,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
     .await;
 
     support::wait_for_grants(&ctx2, &[(1, 2)]).await;
-    let catalog = pm.view().await.unwrap().catalog;
+    let catalog = pm.view().await.catalog;
     assert_eq!(catalog.map.routes[&1].epoch, 2);
     assert_eq!(catalog.map.routes[&1].server_id, ps2.id);
 
@@ -405,8 +358,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
 
     mqtt2.stop().await;
     ctx2.stop().await;
-    pm_task.abort();
-    let _ = pm.stop().await;
+    pm.stop().await;
     en1_restarted.stop().await;
     en2_restarted.stop().await;
     sm.stop().await;

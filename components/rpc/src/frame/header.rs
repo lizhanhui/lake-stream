@@ -699,6 +699,19 @@ pub enum VariableHeader {
         stream_id: StreamId,
         error_code: ErrorCode,
     },
+    /// Close a broker topic provisioning create token (`0x45`).
+    CloseTopicCreatesRequest {
+        request_id: u32,
+        namespace_id: [u8; 16],
+        provision_seq: u64,
+    },
+    CloseTopicCreatesResp {
+        request_id: u32,
+    },
+    CloseTopicCreatesRespError {
+        request_id: u32,
+        error_code: ErrorCode,
+    },
 }
 
 impl VariableHeader {
@@ -800,6 +813,9 @@ impl VariableHeader {
             VariableHeader::FenceWalWriterRequest { .. }
             | VariableHeader::FenceWalWriterResp { .. }
             | VariableHeader::FenceWalWriterRespError { .. } => Opcode::FenceWalWriter,
+            VariableHeader::CloseTopicCreatesRequest { .. }
+            | VariableHeader::CloseTopicCreatesResp { .. }
+            | VariableHeader::CloseTopicCreatesRespError { .. } => Opcode::CloseTopicCreates,
         }
     }
 }

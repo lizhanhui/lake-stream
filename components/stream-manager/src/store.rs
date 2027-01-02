@@ -571,6 +571,7 @@ impl RequestHandler for StreamManagerStore {
             Opcode::DescribeTransitions => self.handle_describe_transitions(frame).await,
             Opcode::RepairStream => self.handle_repair_stream(frame).await,
             Opcode::FenceWalWriter => self.handle_fence_wal_writer(frame).await,
+            Opcode::CloseTopicCreates => self.handle_close_topic_creates(frame).await,
             Opcode::IsolateNode => self.handle_isolate_node(frame).await,
             Opcode::UnisolateNode => self.handle_unisolate_node(frame).await,
             Opcode::HealReplica => self.handle_heal_replica(frame).await,

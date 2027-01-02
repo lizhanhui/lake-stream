@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::config::ExtentNodeConfig;
 use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
@@ -30,7 +30,6 @@ use kafka_protocol::protocol::{Decodable, Encodable, StrBytes};
 use kafka_protocol::records::Compression;
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
-use stream_manager::StreamManager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -478,19 +477,8 @@ async fn test_kafka_classic_consumer_groups_rebalance_and_broker_failover() {
 #[serial]
 async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
     support::init_logging("warn");
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
     let en = ExtentNode::start(ExtentNodeConfig {
         node_id: "en-vip-1".into(),
@@ -502,7 +490,7 @@ async fn test_stateless_deployment_vip_mode_and_coordinator_forwarding() {
         ..Default::default()
     })
     .await;
-    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(1, Duration::from_secs(10)).await;
 
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
     let mut brokers = Vec::new();

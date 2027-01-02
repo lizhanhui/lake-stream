@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::config::ExtentNodeConfig;
 use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::indexmap::IndexMap;
@@ -15,38 +15,24 @@ use kafka_protocol::records::{
     TimestampType as KafkaTimestampType,
 };
 use protocol_kafka::KafkaServer;
-use stream_manager::StreamManager;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::support;
 
 pub(crate) struct TestCluster {
-    pub(crate) sm: StreamManager,
+    pub(crate) sm: support::DisposableSm,
     pub(crate) pm: support::DisposablePm,
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) brokers: Vec<Option<KafkaServer>>,
-    pub(crate) mysql_url: String,
     pub(crate) sm_addr: String,
 }
 
 impl TestCluster {
     pub(crate) async fn start(num_brokers: usize, cache_extents: u16) -> Self {
         support::init_logging("warn");
-        let sm_cfg = StreamManagerConfig {
-            bind_ip: "127.0.0.1".into(),
-            port: 0,
-            health_port: 0,
-            controller_interval_ms: 500,
-            leadership_lease_duration_secs: 3,
-            ..Default::default()
-        };
-        let mysql_url = sm_cfg.mysql_url();
-        let meta = support::clean_database(&mysql_url).await;
-
-        let sm = StreamManager::start(sm_cfg).await;
+        let sm = support::DisposableSm::start().await;
         let sm_addr = sm.addr().to_string();
-        let _leader = support::poll_leader(&meta, Duration::from_secs(10)).await;
         let pm = support::DisposablePm::start("lake-stream-cluster").await;
 
         let mut ens = Vec::new();
@@ -65,7 +51,8 @@ impl TestCluster {
         }
 
         // Wait for both ExtentNodes to register with StreamManager.
-        support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
+        sm.wait_alive_nodes(ens.len(), Duration::from_secs(10))
+            .await;
 
         let mut brokers = Vec::with_capacity(num_brokers);
         for idx in 1..=num_brokers {
@@ -78,7 +65,6 @@ impl TestCluster {
                 health_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 heartbeat_interval_ms: 500,
-                broker_ttl_ms: 3_000,
                 default_replication_factor: 2,
                 default_cache_extents: cache_extents,
                 default_storage_class: StorageClass::Memory.as_u8(), // StorageClass::Memory for fast hermetic tests
@@ -102,7 +88,6 @@ impl TestCluster {
             pm,
             ens,
             brokers,
-            mysql_url,
             sm_addr,
         }
     }
@@ -149,7 +134,7 @@ impl TestCluster {
             en.stop().await;
         }
         self.sm.stop().await;
-        let _ = (&self.mysql_url, &self.sm_addr);
+        let _ = &self.sm_addr;
     }
 }
 

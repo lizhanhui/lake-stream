@@ -7,8 +7,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
-common = { path = "../common", features = ["rocksdb"] }
+common = { path = "../common" }
+telemetry = { path = "../telemetry" }
 partition-api = { path = "../partition-api" }
+bytes.workspace = true
 openraft.workspace = true
 rocksdb.workspace = true
 sqlx.workspace = true
@@ -25,3 +27,8 @@ aws-lc-rs.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+partition-client = { path = "../partition-client" }
+
+[features]
+default = []
+tracing = ["telemetry/tracing"]

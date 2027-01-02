@@ -26,7 +26,6 @@ use protocol_mqtt::codec::{
     SubscribeFilter, SubscribePacket,
 };
 use serial_test::serial;
-use sqlx::Row;
 
 use crate::helpers::{RawKafkaClient, RawMqttClient, UnifiedTestCluster, encode_kafka_batch};
 
@@ -232,11 +231,24 @@ async fn shared_stream_qos0_1_2_immediate_cross_broker_fetch_wakeup() {
     );
 
     // Verify 0 ATG streams were created because 1:1 shared stream handled all publishes.
-    let row = sqlx::query("SELECT COUNT(*) AS cnt FROM broker_atg_stream")
-        .fetch_one(b1.ctx.store.pool())
+    let atg_page = match cluster
+        .pm
+        .broker_metadata()
+        .query(
+            partition_api::broker::BrokerQuery::ReadAtgPage { cursor: None },
+            None,
+        )
         .await
-        .unwrap();
-    let atg_cnt: i64 = row.get("cnt");
+        .unwrap()
+    {
+        partition_api::broker::BrokerResult::AtgPage(p) => p,
+        other => panic!("unexpected ATG query reply: {other:?}"),
+    };
+    let atg_cnt = atg_page
+        .entries
+        .iter()
+        .filter(|e| e.terminal_stream_id.is_some())
+        .count();
     assert_eq!(
         atg_cnt, 0,
         "1:1 shared stream must not provision ATG streams"
@@ -583,18 +595,29 @@ async fn dynamic_alter_lsctl_admin_delete_cleanup_and_kafka_to_shared_mqtt() {
     assert_eq!(patio_recs.len(), 1);
     assert_eq!(patio_recs[0].1.value.as_deref(), Some(b"on".as_slice()));
 
-    // Delete topic -> verify all `broker_binding` rows are cleaned up in MySQL.
+    // Delete topic -> verify all broker bindings are cleaned up in PM.
     let del_req = DeleteTopicsRequest::default()
         .with_timeout_ms(5000)
         .with_topic_names(vec![TopicName(StrBytes::from_static_str("dyn.exchange"))]);
     let del_resp: DeleteTopicsResponse = kafka_b1.call(ApiKey::DeleteTopics, 5, &del_req).await;
     assert_eq!(del_resp.responses[0].error_code, 0);
-    let row = sqlx::query("SELECT COUNT(*) AS cnt FROM broker_binding")
-        .fetch_one(b1.ctx.store.pool())
+    let bindings_snap = match cluster
+        .pm
+        .broker_metadata()
+        .query(
+            partition_api::broker::BrokerQuery::ListBindings {
+                topic_id: None,
+                cursor: None,
+            },
+            None,
+        )
         .await
-        .unwrap();
-    let remaining_bindings: i64 = row.get("cnt");
-    assert_eq!(remaining_bindings, 0);
+        .unwrap()
+    {
+        partition_api::broker::BrokerResult::Bindings(b) => b,
+        other => panic!("unexpected bindings query reply: {other:?}"),
+    };
+    assert_eq!(bindings_snap.bindings.len(), 0);
 
     // 3. Kafka `Produce` -> `$share/pool/cmd/+` MQTT subscriber immediate delivery!
     let mut shared_sub = RawMqttClient::connect_tcp(b2.mqtt_addr(), ProtocolVersion::V5).await;

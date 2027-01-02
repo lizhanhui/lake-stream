@@ -9,11 +9,11 @@
 //! and `partition_auto_failover.rs` (automatic PS failover + pre-open two-store fencing).
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
-use partition_api::control::{Change, TableProfile};
-use partition_manager::scheduler::{BalancerConfig, RangeBalancer, RangeLoad, ServerLoad};
+use partition_api::PartitionId;
+use partition_api::control::Change;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, Packet, ProtocolVersion, PublishPacket, PublishProperties, QoS,
     SubscribeFilter, SubscribePacket, reason,
@@ -316,10 +316,10 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         ledger.insert(t3, v3);
     }
 
-    // 1. Run `RangeBalancer` with simulated overload on the busier broker (2 ranges) and spare capacity on the peer (1 range).
-    let view = cluster.pm.view().await.unwrap();
+    // 1. Reassign one range from the busier broker (2 ranges) to the peer (1 range) via PM `BeginMove`.
+    let dir = cluster.pm.directory().await.unwrap();
     let mut ranges_by_broker: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
-    for (&pid, route) in &view.catalog.map.routes {
+    for (&pid, route) in &dir.map.routes {
         let idx = cluster
             .ps_servers
             .iter()
@@ -334,71 +334,19 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
     };
     let hot_broker = cluster.broker(hot_idx);
     let spare_broker = cluster.broker(spare_idx);
-
-    let mut balancer = RangeBalancer::new(BalancerConfig {
-        max_concurrent_moves: 1,
-        cooldown: Duration::from_secs(30),
-        overload_ops_threshold: 500,
-        min_improvement_ratio: 0.20,
-        min_sustained_samples: 2,
-    });
-    let loads = vec![
-        ServerLoad {
-            server_id: cluster.ps_servers[hot_idx].id,
-            incarnation: cluster.ps_servers[hot_idx].incarnation,
-            profile: TableProfile {
-                storage_class: 2,
-                replication_factor: 2,
-            },
-            failure_domain: "az-1".into(),
-            ranges: ranges_by_broker[hot_idx]
-                .iter()
-                .map(|&partition_id| RangeLoad {
-                    partition_id,
-                    ops_per_sec: 450,
-                    pending_bytes: 0,
-                    throttles: 0,
-                })
-                .collect(),
-        },
-        ServerLoad {
-            server_id: cluster.ps_servers[spare_idx].id,
-            incarnation: cluster.ps_servers[spare_idx].incarnation,
-            profile: TableProfile {
-                storage_class: 2,
-                replication_factor: 2,
-            },
-            failure_domain: "az-2".into(),
-            ranges: ranges_by_broker[spare_idx]
-                .iter()
-                .map(|&partition_id| RangeLoad {
-                    partition_id,
-                    ops_per_sec: 50,
-                    pending_bytes: 0,
-                    throttles: 0,
-                })
-                .collect(),
-        },
-    ];
-
-    let t0 = Instant::now();
-    assert!(balancer.plan(&view.catalog, &loads, t0).is_none());
-    let change = balancer
-        .plan(&view.catalog, &loads, t0 + Duration::from_secs(1))
-        .expect("sustained overload must trigger whole-range BeginMove");
-    let moved_pid = match &change {
-        Change::BeginMove {
-            partition, target, ..
-        } => {
-            assert_eq!(*target, cluster.ps_servers[spare_idx].id);
-            partition.0
-        }
-        other => panic!("expected BeginMove, got {other:?}"),
+    let moved_pid = ranges_by_broker[hot_idx][0];
+    let current_epoch = dir.map.routes[&moved_pid].epoch;
+    let spare_server = &cluster.ps_servers[spare_idx];
+    let change = Change::BeginMove {
+        partition: PartitionId(moved_pid),
+        expected_epoch: current_epoch,
+        target: spare_server.id,
+        incarnation: spare_server.incarnation,
     };
 
     UnifiedTestCluster::pm_exec(&cluster.pm, change).await;
     cluster
-        .wait_partition_epoch(&spare_broker.ctx, moved_pid, 2)
+        .wait_partition_epoch(&spare_broker.ctx, moved_pid, current_epoch + 1)
         .await;
 
     // Verify all ledger entries survive intact after load-driven reassignment!

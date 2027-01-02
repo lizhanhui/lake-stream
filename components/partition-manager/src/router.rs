@@ -27,7 +27,9 @@ const MAX_HOPS: u8 = 3;
 const MAX_MS: u64 = 10_000;
 const REQUEST_LIMIT: usize = 1024 * 1024 + 4096;
 const REPLY_LIMIT: usize = 4 * 1024 * 1024;
-const LANES: usize = 4;
+const LIFECYCLE_LANES: usize = 4;
+const ORDINARY_LANES: usize = 4;
+const BULK_LANES: usize = 2;
 
 fn to_pm_peer(peer: Peer) -> PmPeer {
     PmPeer {
@@ -89,22 +91,44 @@ impl Local {
 }
 
 type Lane = Mutex<Option<(Peer, TcpStream)>>;
-#[derive(Default)]
 pub(crate) struct PmRequestRouter {
-    lanes: [Lane; LANES],
+    lifecycle_lanes: [Lane; LIFECYCLE_LANES],
+    ordinary_lanes: [Lane; ORDINARY_LANES],
+    bulk_lanes: [Lane; BULK_LANES],
     next: AtomicUsize,
 }
+
+impl Default for PmRequestRouter {
+    fn default() -> Self {
+        Self {
+            lifecycle_lanes: std::array::from_fn(|_| Mutex::new(None)),
+            ordinary_lanes: std::array::from_fn(|_| Mutex::new(None)),
+            bulk_lanes: std::array::from_fn(|_| Mutex::new(None)),
+            next: AtomicUsize::new(0),
+        }
+    }
+}
+
 impl PmRequestRouter {
+    fn lanes_for(&self, class: partition_api::broker::PmAdmissionClass) -> &[Lane] {
+        match class {
+            partition_api::broker::PmAdmissionClass::Lifecycle => &self.lifecycle_lanes,
+            partition_api::broker::PmAdmissionClass::Ordinary => &self.ordinary_lanes,
+            partition_api::broker::PmAdmissionClass::Bulk => &self.bulk_lanes,
+        }
+    }
+
     async fn exchange(&self, peer: &Peer, msg: &PmForward) -> Result<PmAnswer> {
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % LANES;
-        // Prefer a free lane with a live connection. Bound fan-out and queueing.
-        let mut slot = match self.lanes.iter().find_map(|lane| {
+        let lanes = self.lanes_for(msg.request.admission_class());
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % lanes.len();
+        // Prefer a free lane in this admission class with a live connection.
+        let mut slot = match lanes.iter().find_map(|lane| {
             lane.try_lock()
                 .ok()
                 .filter(|g| g.as_ref().is_some_and(|(p, _)| p == peer))
         }) {
             Some(g) => g,
-            None => self.lanes[start].lock().await,
+            None => lanes[start].lock().await,
         };
         // Take before awaiting I/O. Cancellation or framing failures must drop the
         // socket rather than let the next request consume a late response.
@@ -196,17 +220,15 @@ async fn connection(mut io: TcpStream, local: Weak<Local>, slots: Arc<Semaphore>
     if first != FORWARD {
         let local = local.upgrade().ok_or_else(|| StoppedSnafu.build())?;
         if let Backend::Raft(store) = &local.backend {
-            timeout(
-                Duration::from_secs(10),
-                raft::network::handle(
-                    store.node.clone(),
-                    io,
-                    &local.cluster,
-                    local.peer.id,
-                    first as usize,
-                ),
+            raft::network::handle(
+                store.node.clone(),
+                Arc::clone(&store.snapshot_receiver),
+                io,
+                &local.cluster,
+                local.peer.id,
+                first as usize,
             )
-            .await??;
+            .await?;
         }
         return Ok(());
     }

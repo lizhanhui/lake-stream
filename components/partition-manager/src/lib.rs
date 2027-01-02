@@ -1,10 +1,14 @@
 //! Independent control plane for partition maps and opt-in automatic PS failover.
+pub mod broker;
 pub mod controller;
 pub mod errors;
+pub mod health;
 mod layout;
 mod model;
 mod mysql;
 mod raft;
+#[path = "../../common/src/rocksdb_store.rs"]
+pub(crate) mod rocksdb_store;
 mod router;
 pub mod scheduler;
 use router::PmRequestRouter;
@@ -14,8 +18,8 @@ use tokio::net::TcpListener;
 use tokio::sync::RwLock;
 mod wire;
 pub use common::config::{
-    FailoverConfig, MetadataBackendKind, MysqlConfig, PartitionManagerConfig, RaftConfig,
-    RaftPeerConfig, RocksDbConfig,
+    BrokerMetadataConfig, FailoverConfig, MetadataBackendKind, MysqlConfig, PartitionManagerConfig,
+    RaftConfig, RaftPeerConfig, RocksDbConfig,
 };
 use controller::Target;
 pub use controller::{FailoverMetricsSnapshot, LivenessTracker};
@@ -48,16 +52,52 @@ pub struct PartitionManager {
     local: Arc<Local>,
     peer_addr: SocketAddr,
     router: PmRequestRouter,
+    admission: AdmissionControl,
     metrics: Arc<controller::FailoverMetrics>,
+    pm_metrics: Arc<health::PmMetrics>,
     listener: tokio::task::JoinHandle<()>,
+    health_server: Option<tokio::task::JoinHandle<()>>,
     reconciler_stop: tokio::sync::watch::Sender<bool>,
     reconciler: tokio::task::JoinHandle<()>,
+}
+
+/// Per-class admission semaphores reserving PM control capacity for lifecycle/renewal traffic.
+struct AdmissionControl {
+    lifecycle: tokio::sync::Semaphore,
+    ordinary: tokio::sync::Semaphore,
+    bulk: tokio::sync::Semaphore,
+}
+
+impl Default for AdmissionControl {
+    fn default() -> Self {
+        Self {
+            lifecycle: tokio::sync::Semaphore::new(64),
+            ordinary: tokio::sync::Semaphore::new(128),
+            bulk: tokio::sync::Semaphore::new(16),
+        }
+    }
+}
+
+impl AdmissionControl {
+    fn try_acquire(
+        &self,
+        class: partition_api::broker::PmAdmissionClass,
+    ) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        match class {
+            partition_api::broker::PmAdmissionClass::Lifecycle => self.lifecycle.try_acquire().ok(),
+            partition_api::broker::PmAdmissionClass::Ordinary => self.ordinary.try_acquire().ok(),
+            partition_api::broker::PmAdmissionClass::Bulk => self.bulk.try_acquire().ok(),
+        }
+    }
 }
 impl Drop for PartitionManager {
     fn drop(&mut self) {
         let _ = self.reconciler_stop.send(true);
         self.reconciler.abort();
         self.listener.abort();
+        if let Some(h) = &self.health_server {
+            h.abort();
+        }
     }
 }
 impl PartitionManager {
@@ -78,6 +118,18 @@ impl PartitionManager {
             }
             .fail();
         }
+        let policy = broker::policy_from_config(&config.broker_metadata);
+        if let Err(err) = partition_api::broker::validate::validate_policy(&policy) {
+            return InvalidConfigSnafu {
+                message: format!("invalid [broker_metadata]: {err:?}"),
+            }
+            .fail();
+        }
+        let pm_metrics = Arc::new(health::PmMetrics::default());
+        let backend_label = match config.metadata_backend {
+            MetadataBackendKind::Mysql => "mysql",
+            MetadataBackendKind::Raft => "raft",
+        };
         let (backend, peer, socket) = match config.metadata_backend {
             MetadataBackendKind::Mysql => {
                 config
@@ -115,6 +167,7 @@ impl PartitionManager {
                     config.mysql.mysql_max_connections,
                     peer.clone(),
                     Duration::from_millis(config.lease_ms),
+                    policy,
                 )
                 .await?;
                 (Backend::Mysql(store), peer, socket)
@@ -140,6 +193,8 @@ impl PartitionManager {
                     &config.raft,
                     config.raft_bootstrap,
                     &config.rocksdb,
+                    policy,
+                    Arc::clone(&pm_metrics),
                     peer_listener,
                 )
                 .await?;
@@ -159,6 +214,20 @@ impl PartitionManager {
         });
         let listener = tokio::spawn(router::listen(socket, Arc::downgrade(&local)));
         let (reconciler_stop, stop_rx) = tokio::sync::watch::channel(false);
+        let health_server = if !config.health_listen.trim().is_empty() {
+            Some(
+                health::spawn_health_server(
+                    &config.health_listen,
+                    backend_label,
+                    Arc::clone(&pm_metrics),
+                    metrics.clone(),
+                    stop_rx.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let reconciler = controller::spawn_reconciler(
             local.clone(),
             liveness,
@@ -171,8 +240,11 @@ impl PartitionManager {
             local,
             peer_addr,
             router: PmRequestRouter::default(),
+            admission: AdmissionControl::default(),
             metrics,
+            pm_metrics,
             listener,
+            health_server,
             reconciler_stop,
             reconciler,
         })
@@ -196,6 +268,9 @@ impl PartitionManager {
         let _ = self.reconciler_stop.send(true);
         self.reconciler.abort();
         self.listener.abort();
+        if let Some(h) = &self.health_server {
+            h.abort();
+        }
         self.local.stop().await
     }
 }
@@ -326,19 +401,100 @@ impl Local {
             Request::Heartbeat { cluster, report } if cluster == self.cluster => {
                 self.heartbeat(report).await
             }
+            Request::Broker { cluster, call } if cluster == self.cluster => {
+                if let Err(err) =
+                    partition_api::broker::validate::validate_broker_call(&cluster, &call)
+                {
+                    return Ok(Reply::Broker(partition_api::broker::BrokerReply::Rejected(
+                        err,
+                    )));
+                }
+                self.handle_broker(call).await
+            }
             _ => Ok(Reply::Unavailable),
         }
+    }
+
+    async fn handle_broker(&self, call: partition_api::broker::BrokerCall) -> Result<Reply> {
+        let reply = match (&self.backend, &call) {
+            (Backend::Mysql(s), partition_api::broker::BrokerCall::Query(q)) => {
+                s.broker_query(q).await?
+            }
+            (Backend::Mysql(s), partition_api::broker::BrokerCall::Mutate(m)) => {
+                s.broker_mutate(&self.cluster, m).await?
+            }
+            (Backend::Raft(s), partition_api::broker::BrokerCall::Query(q)) => {
+                s.broker_query(q).await?
+            }
+            (Backend::Raft(s), partition_api::broker::BrokerCall::Mutate(m)) => {
+                s.broker_mutate(m).await?
+            }
+        };
+        Ok(Reply::Broker(reply))
     }
 }
 
 async fn control(mut io: tokio::net::TcpStream, pm: Arc<PartitionManager>) -> Result<()> {
-    let start = partition_api::rpc::now_ms()?;
-    let raw = wire::receive_bytes(&mut io, 1024 * 1024).await?;
-    let msg = partition_api::fb_codec::pm::decode_control_request(&raw)?;
-    let deadline = msg.deadline_ms.unwrap_or(start + 5000);
-    let reply = pm.router.dispatch(&pm.local, msg.request, deadline).await;
-    let encoded = partition_api::fb_codec::pm::encode_control_reply(&reply);
-    wire::send_bytes(&mut io, &encoded, 4 * 1024 * 1024).await
+    let _ = io.set_nodelay(true);
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+    loop {
+        let raw =
+            match tokio::time::timeout(IDLE_TIMEOUT, wire::receive_bytes(&mut io, 1024 * 1024))
+                .await
+            {
+                Ok(Ok(raw)) => raw,
+                Ok(Err(_)) | Err(_) => return Ok(()),
+            };
+        let start = partition_api::rpc::now_ms()?;
+        let msg = partition_api::fb_codec::pm::decode_control_request(&raw)?;
+        let deadline = msg.deadline_ms.unwrap_or(start + 5000);
+        let class = msg.request.admission_class();
+        let reply = match pm.admission.try_acquire(class) {
+            Some(_permit) => {
+                let req_timeout =
+                    Duration::from_millis(deadline.saturating_sub(start).clamp(50, 12_000));
+                match tokio::time::timeout(
+                    req_timeout,
+                    pm.router.dispatch(&pm.local, msg.request, deadline),
+                )
+                .await
+                {
+                    Ok(reply) => reply,
+                    Err(_) => Reply::Unavailable,
+                }
+            }
+            None => match msg.request {
+                Request::Broker { .. } => {
+                    Reply::Broker(partition_api::broker::BrokerReply::Rejected(
+                        partition_api::broker::BrokerError::Busy,
+                    ))
+                }
+                _ => Reply::Unavailable,
+            },
+        };
+        let outcome = match &reply {
+            Reply::Unavailable => health::MetricOutcome::Unavailable,
+            Reply::Broker(partition_api::broker::BrokerReply::Rejected(
+                partition_api::broker::BrokerError::Busy,
+            )) => health::MetricOutcome::Busy,
+            Reply::Broker(partition_api::broker::BrokerReply::Rejected(err)) => {
+                if matches!(err, partition_api::broker::BrokerError::Fenced) {
+                    pm.pm_metrics
+                        .fences_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else if matches!(err, partition_api::broker::BrokerError::NotCoordinator) {
+                    pm.pm_metrics
+                        .stale_claims_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                health::MetricOutcome::Rejected
+            }
+            _ => health::MetricOutcome::Ok,
+        };
+        pm.pm_metrics.record_outcome(class, outcome);
+        let encoded = partition_api::fb_codec::pm::encode_control_reply(&reply);
+        wire::send_bytes(&mut io, &encoded, 4 * 1024 * 1024).await?;
+    }
 }
 
 /// Trusted control network only. Forwarded requests use a separate peer framing domain.
@@ -347,9 +503,9 @@ pub async fn serve(socket: TcpListener, pm: Arc<PartitionManager>) -> Result<()>
     loop {
         tokio::select! {
             Some(_)=jobs.join_next()=>{},
-            incoming=socket.accept(),if jobs.len()<64=>{
+            incoming=socket.accept(),if jobs.len()<512=>{
                 let (io,_)=incoming?;
-                jobs.spawn(tokio::time::timeout(Duration::from_secs(12),control(io,pm.clone())));
+                jobs.spawn(control(io,pm.clone()));
             }
         }
     }

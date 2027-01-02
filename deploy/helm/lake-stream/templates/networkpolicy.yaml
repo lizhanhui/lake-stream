@@ -344,17 +344,6 @@ spec:
         - protocol: TCP
           port: {{ .Values.broker.kafkaPort }}
         {{- end }}
-    # External MySQL metadata store
-    - ports:
-        - protocol: TCP
-          port: {{ .Values.mysql.port }}
-      {{- if .Values.networkPolicy.mysqlCidrs }}
-      to:
-        {{- range .Values.networkPolicy.mysqlCidrs }}
-        - ipBlock:
-            cidr: {{ . | quote }}
-        {{- end }}
-      {{- end }}
     {{- if or .Values.broker.otlpEndpoint .Values.networkPolicy.otlpCidrs }}
     # OpenTelemetry OTLP traces egress
     - ports:

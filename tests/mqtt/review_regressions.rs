@@ -817,14 +817,29 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     // MQTT-011b: orphan recovery sweep retries past transient failures and fires Will.
     let dead_broker_id = 999;
     let dead_inc = 7777;
-    sqlx::query(
-        "INSERT INTO broker_node (broker_id, host, incarnation_id) VALUES (?, '127.0.0.1', ?)",
-    )
-    .bind(dead_broker_id)
-    .bind(dead_inc)
-    .execute(b1.ctx.store.pool())
-    .await
-    .unwrap();
+    let pm_broker = cluster.pm.broker_metadata();
+    let now_ms = pm_broker.cluster_now().await.unwrap();
+    let dead_adv = partition_api::broker::BrokerAdvertisement {
+        host: "127.0.0.1".into(),
+        kafka_port: 0,
+        mqtt_port: 0,
+        mesh_port: 0,
+        ps_endpoint: String::new(),
+        sqs_enabled: false,
+        rack: String::new(),
+    };
+    pm_broker
+        .register(
+            uuid::Uuid::new_v4(),
+            now_ms + 30_000,
+            uuid::Uuid::new_v4(),
+            Some(dead_broker_id),
+            None,
+            dead_inc,
+            dead_adv,
+        )
+        .await
+        .unwrap();
     let id = uuid::Uuid::new_v4();
     store.reserve_will("m11-orphan", id, 0).await.unwrap();
     b1.mqtt
@@ -859,13 +874,11 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
         .await
         .unwrap();
     store.arm_fail_orphan_recoveries(2);
-    sqlx::query("UPDATE broker_node SET state = ? WHERE broker_id = ? AND incarnation_id = ?")
-        .bind(broker_core::cluster::BROKER_STATE_DEAD)
-        .bind(dead_broker_id)
-        .bind(dead_inc)
-        .execute(b1.ctx.store.pool())
-        .await
-        .unwrap();
+    let dead_peer = partition_api::broker::Peer {
+        broker_id: dead_broker_id,
+        incarnation_id: dead_inc,
+    };
+    pm_broker.stop_peer(dead_peer).await.unwrap();
     b1.mqtt
         .will_coordinator()
         .sweep_dead_broker(dead_broker_id, dead_inc)
@@ -879,14 +892,13 @@ async fn mqtt_metadata_review_regressions_011_through_015() {
     }
     let orphan_sess = store.load_session("m11-orphan").await.unwrap().unwrap();
     assert!(!orphan_sess.connected);
-    let died_at: u64 = sqlx::query_scalar(
-        "SELECT died_at_ms FROM broker_incarnation_death WHERE broker_id = ? AND incarnation_id = ?",
-    )
-    .bind(dead_broker_id)
-    .bind(dead_inc)
-    .fetch_one(b1.ctx.store.pool())
-    .await
-    .unwrap();
+    let died_at = b1
+        .ctx
+        .registry
+        .confirm_dead(dead_broker_id, dead_inc)
+        .await
+        .unwrap()
+        .expect("dead incarnation must be recorded in PM death log");
     assert_eq!(orphan_sess.disconnected_at_ms, died_at);
     b2.wait_will_removed("m11-orphan", id).await;
 
@@ -1339,20 +1351,35 @@ async fn takeover_after_owner_death_honors_original_deadline_before_recovery_swe
     // Block only the orphan-close transaction. The wire CONNECT and normal
     // dispatch/cleanup paths run unchanged while the old lease is still Armed.
     store.arm_fail_orphan_recoveries(usize::MAX);
-    let pool = broker.ctx.store.pool();
+    let pm_broker = cluster.pm.broker_metadata();
+    let owner_adv = || partition_api::broker::BrokerAdvertisement {
+        host: "127.0.0.1".into(),
+        kafka_port: 0,
+        mqtt_port: 0,
+        mesh_port: 0,
+        ps_endpoint: String::new(),
+        sqs_enabled: false,
+        rack: String::new(),
+    };
     for (owner, client_id, expiry, delay, present) in [
-        (997, "delay-passed", 60, 2, true),
-        (998, "session-ended", 2, 60, false),
+        (997, "delay-passed", 60, 1, true),
+        (998, "session-ended", 1, 60, false),
     ] {
         let id = Uuid::new_v4();
         let topic = format!("will/{client_id}");
-        sqlx::query(
-            "INSERT INTO broker_node (broker_id, host, incarnation_id) VALUES (?, '127.0.0.1', 1)",
-        )
-        .bind(owner)
-        .execute(pool)
-        .await
-        .unwrap();
+        let t0 = pm_broker.cluster_now().await.unwrap();
+        pm_broker
+            .register(
+                Uuid::new_v4(),
+                t0 + 30_000,
+                Uuid::new_v4(),
+                Some(owner),
+                None,
+                1,
+                owner_adv(),
+            )
+            .await
+            .unwrap();
         store.reserve_will(client_id, id, delay).await.unwrap();
         broker
             .mqtt
@@ -1387,17 +1414,32 @@ async fn takeover_after_owner_death_honors_original_deadline_before_recovery_swe
             })
             .await
             .unwrap();
-        // Model a replacement committed three seconds before this reconnect.
-        let death = store.will_now_ms().await.unwrap() - 3_000;
-        let mut tx = pool.begin().await.unwrap();
-        sqlx::query("UPDATE broker_node SET incarnation_id = 2 WHERE broker_id = ?")
-            .bind(owner)
-            .execute(&mut *tx)
+        // Replace incarnation 1 with incarnation 2 via public PM Register so PM records
+        // (owner, 1) death, then let the 1s delay / session expiry elapse before reconnecting.
+        let t1 = pm_broker.cluster_now().await.unwrap();
+        pm_broker
+            .register(
+                Uuid::new_v4(),
+                t1 + 30_000,
+                Uuid::new_v4(),
+                Some(owner),
+                Some(partition_api::broker::Peer {
+                    broker_id: owner,
+                    incarnation_id: 1,
+                }),
+                2,
+                owner_adv(),
+            )
             .await
             .unwrap();
-        sqlx::query("INSERT INTO broker_incarnation_death (broker_id, incarnation_id, died_at_ms) VALUES (?, 1, ?)")
-            .bind(owner).bind(death).execute(&mut *tx).await.unwrap();
-        tx.commit().await.unwrap();
+        let death = broker
+            .ctx
+            .registry
+            .confirm_dead(owner, 1)
+            .await
+            .unwrap()
+            .expect("replaced incarnation must be recorded in PM death log");
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
         assert_eq!(broker.armed_will(client_id).await, id);
         let mut replacement =
             RawMqttClient::connect_tcp(broker.mqtt_addr(), ProtocolVersion::V5).await;

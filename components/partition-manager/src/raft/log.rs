@@ -34,6 +34,22 @@ impl Disk {
         .await
         .map_err(io::Error::other)?
     }
+    pub async fn write_nosync(&self, batch: WriteBatch) -> io::Result<()> {
+        let db = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut opts = WriteOptions::default();
+            opts.set_sync(false);
+            db.write_opt(batch, &opts).map_err(io::Error::other)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+    pub async fn flush_wal(&self) -> io::Result<()> {
+        let db = self.0.clone();
+        tokio::task::spawn_blocking(move || db.flush_wal(true).map_err(io::Error::other))
+            .await
+            .map_err(io::Error::other)?
+    }
     pub async fn put<T: Serialize + Sync>(&self, key: &[u8], value: &T) -> io::Result<()> {
         let mut batch = WriteBatch::default();
         batch.put(key, serde_json::to_vec(value)?);
@@ -165,7 +181,15 @@ mod tests {
         async fn build(&self) -> Result<(TempDir, Disk, Machine), StorageError<C>> {
             let dir = TempDir::new().unwrap();
             let db = Disk(Arc::new(DB::open_default(dir.path()).unwrap()));
-            Ok((dir, db.clone(), Machine::new(db)))
+            let machine = Machine::new(
+                db.clone(),
+                "test".into(),
+                partition_api::broker::BrokerPolicy::default(),
+                dir.path().join("snapshots"),
+                Arc::new(crate::health::PmMetrics::default()),
+            )
+            .unwrap();
+            Ok((dir, db, machine))
         }
     }
     #[test]

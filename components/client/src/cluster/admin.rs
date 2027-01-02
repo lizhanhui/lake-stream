@@ -79,6 +79,42 @@ impl ClusterClient {
         Ok((stream_id, ready))
     }
 
+    /// Resolve `name` to its `StreamId` together with its immutable [`common::topic_fence::StreamDescribeSpec`]
+    /// (available even while the stream is still `Pending`, before any extent is ready).
+    pub async fn describe_stream_spec_by_name(
+        &self,
+        name: &str,
+    ) -> Result<(StreamId, Option<common::topic_fence::StreamDescribeSpec>), StorageError> {
+        let deadline = Instant::now() + self.request_timeout;
+        let (stream_id, spec, extents) = self
+            .execute_sm(
+                deadline,
+                self.sm_retry_attempts(),
+                SmReplayPolicy::ReplayUncertain,
+                |sm, budget| async move {
+                    sm.describe_stream_spec_by_name_classified(name, 1, budget)
+                        .await
+                },
+            )
+            .await?;
+        if let Some(target) = extents.iter().find(|e| e.state == ExtentState::Mutable)
+            && let Some(primary) = target
+                .replicas
+                .iter()
+                .find(|r| r.role == common::types::ROLE_PRIMARY && r.is_alive)
+        {
+            self.cache_route_if_newer(
+                stream_id,
+                StreamRoute {
+                    epoch: target.epoch,
+                    primary_addr: primary.node_addr.clone(),
+                },
+            )
+            .await;
+        }
+        Ok((stream_id, spec))
+    }
+
     /// Resolve `name` to its `StreamId` and opportunistically cache the Primary route
     /// when a ready writable extent is already published.
     ///

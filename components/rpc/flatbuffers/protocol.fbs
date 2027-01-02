@@ -895,6 +895,34 @@ table FenceWalWriterRespError {
     error_code: ErrorCode = InternalError;
 }
 
+table TopicCreateTokenFb {
+    namespace_id: [ubyte];
+    provision_seq: uint64 = 0;
+}
+
+table StreamDescribeSpecFb {
+    replication_factor: ubyte = 0;
+    storage_class: StorageClass = S3;
+    timestamp_type: TimestampType = LogAppendTime;
+    policy: ExtentPolicy;
+    topic_token: TopicCreateTokenFb;
+}
+
+table CloseTopicCreatesRequest {
+    request_id: uint32;
+    namespace_id: [ubyte];
+    provision_seq: uint64 = 0;
+}
+
+table CloseTopicCreatesResp {
+    request_id: uint32;
+}
+
+table CloseTopicCreatesRespError {
+    request_id: uint32;
+    error_code: ErrorCode = InternalError;
+}
+
 // ── Root envelope ────────────────────────────────────────────────────────────
 
 union Message {
@@ -990,6 +1018,9 @@ union Message {
     FenceWalWriterRequest,
     FenceWalWriterResp,
     FenceWalWriterRespError,
+    CloseTopicCreatesRequest,
+    CloseTopicCreatesResp,
+    CloseTopicCreatesRespError,
 }
 
 table FrameMetadata {
@@ -998,6 +1029,8 @@ table FrameMetadata {
     message: Message;
     error_message: string;
     writer_token: uint64 = 0;
+    topic_token: TopicCreateTokenFb;
+    stream_spec: StreamDescribeSpecFb;
 }
 
 root_type FrameMetadata;

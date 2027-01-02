@@ -219,7 +219,6 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
         health_port: 0,
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
         heartbeat_interval_ms: 400,
-        broker_ttl_ms: 2_500,
         default_replication_factor: 2,
         default_storage_class: StorageClass::Memory.as_u8(),
         mqtt_default_receive_maximum: 1,

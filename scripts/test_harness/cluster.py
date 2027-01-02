@@ -212,19 +212,27 @@ class CargoBuilder:
             "extent-node": "fault_extent_node",
             "stream-manager": "fault_stream_manager",
         } if readiness else {}
+        bin_package = {
+            "stream-manager": "stream-manager",
+            "partition-manager": "partition-manager",
+        }
         if not skip_build:
             if bin_list or example_list:
-                args = ["build", "--release"]
-                if readiness:
-                    args.extend(["--locked", "--features", "fault-injection"])
+                pkg_targets: dict[str, list[str]] = {}
                 for b in bin_list:
+                    pkg = bin_package.get(b, "lake-stream")
                     if b in test_daemons:
-                        args.extend(["--example", test_daemons[b]])
+                        pkg_targets.setdefault(pkg, []).extend(["--example", test_daemons[b]])
                     else:
-                        args.extend(["--bin", b])
+                        pkg_targets.setdefault(pkg, []).extend(["--bin", b])
                 for e in example_list:
-                    args.extend(["--example", e])
-                self._run_cargo(args, fault_injection=readiness)
+                    pkg_targets.setdefault("lake-stream", []).extend(["--example", e])
+                for pkg, target_args in sorted(pkg_targets.items()):
+                    args = ["build", "--release", "--package", pkg]
+                    if readiness and pkg in ("lake-stream", "stream-manager"):
+                        args.extend(["--locked", "--features", "fault-injection"])
+                    args.extend(target_args)
+                    self._run_cargo(args, fault_injection=readiness)
 
             # Group benches by optional package for clean cargo bench --no-run invocations.
             by_pkg: dict[str | None, list[str]] = {}

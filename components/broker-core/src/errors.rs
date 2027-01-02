@@ -126,18 +126,15 @@ pub enum BrokerError {
         location: Location,
     },
 
-    #[snafu(display("database error: {message}: {error}"))]
-    Database {
+    #[snafu(display("broker metadata error: {message}"))]
+    Metadata {
         message: String,
-        #[snafu(source)]
-        error: sqlx::Error,
         #[snafu(implicit)]
         location: Location,
     },
 
-    #[snafu(display("migration error: {message}"))]
-    Migration {
-        message: String,
+    #[snafu(display("broker incarnation fenced"))]
+    Fenced {
         #[snafu(implicit)]
         location: Location,
     },
@@ -184,6 +181,23 @@ impl From<std::io::Error> for BrokerError {
         BrokerError::Io {
             error,
             location: snafu::GenerateImplicitData::generate(),
+        }
+    }
+}
+
+impl From<partition_client::BrokerClientError> for BrokerError {
+    #[track_caller]
+    fn from(err: partition_client::BrokerClientError) -> Self {
+        match err {
+            partition_client::BrokerClientError::Broker(
+                partition_client::broker::BrokerError::Fenced,
+            ) => BrokerError::Fenced {
+                location: snafu::GenerateImplicitData::generate(),
+            },
+            other => BrokerError::Metadata {
+                message: other.to_string(),
+                location: snafu::GenerateImplicitData::generate(),
+            },
         }
     }
 }

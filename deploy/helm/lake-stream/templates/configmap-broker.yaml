@@ -5,7 +5,7 @@
 {{- end }}
 {{- if $broker.enabled }}
 {{- $ports := list (int $broker.kafkaPort) (int $broker.meshPort) (int $broker.healthPort) (int $broker.mqttPort) (int $broker.partition.port) | compact }}
-{{- $secrets := list $broker.partition.rpcSecret (include "lake-stream.mysqlSecretName" .) }}
+{{- $secrets := list (include "lake-stream.mysqlSecretName" .) $broker.partition.rpcSecret }}
 {{- with $broker.partition.storageSecret }}
 {{- $secrets = append $secrets . }}
 {{- end }}
@@ -51,10 +51,6 @@ data:
     set -euo pipefail
     umask 077
 
-    # Escape backslashes and double quotes for TOML basic string safety without shell re-evaluation (`KBC-008`).
-    escaped_pw="${MYSQL_PASSWORD//\\/\\\\}"
-    escaped_pw="${escaped_pw//\"/\\\"}"
-
     # - `advertise_host` is the pod IP for peer forwarding and PM enrollment.
     # - `advertise_vip` is the sole endpoint returned to Kafka clients in Metadata / FindCoordinator.
 
@@ -72,10 +68,6 @@ data:
     {{- end }}
     health_port = {{ $broker.healthPort | int64 }}
     stream_manager_addrs = {{ $sm | toJson }}
-    mysql_host = {{ required "mysql.host is required" .Values.mysql.host | quote }}
-    mysql_port = {{ .Values.mysql.port | int64 }}
-    mysql_user = {{ .Values.mysql.username | quote }}
-    mysql_database = {{ .Values.mysql.database | quote }}
     auto_create_topics_enable = {{ $broker.autoCreateTopicsEnable }}
     default_num_partitions = {{ $broker.defaultNumPartitions | int64 }}
     default_replication_factor = {{ $broker.defaultReplicationFactor | int64 }}
@@ -84,13 +76,11 @@ data:
     default_retention_ms = {{ $broker.defaultRetentionMs | int64 }}
     max_message_bytes = {{ $broker.maxMessageBytes | int64 }}
     heartbeat_interval_ms = {{ $broker.heartbeatIntervalMs | int64 }}
-    broker_ttl_ms = {{ $broker.brokerTtlMs | int64 }}
     {{- if $broker.otlpEndpoint }}
     otlp_endpoint = {{ $broker.otlpEndpoint | quote }}
     {{- end }}
     EOF
       printf 'advertise_host = "%s"\n' "${POD_IP}"
-      printf 'mysql_password = "%s"\n' "${escaped_pw}"
     {{- $pm := list }}
     {{- range $broker.partition.pmHosts }}
     {{- $pm = append $pm (printf "%s:7900" .) }}

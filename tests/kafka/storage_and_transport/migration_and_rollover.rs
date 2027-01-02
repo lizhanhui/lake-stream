@@ -3,7 +3,7 @@ use std::time::Duration;
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, BytesMut};
 use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::config::ExtentNodeConfig;
 use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::messages::create_topics_request::CreatableTopic;
@@ -18,7 +18,6 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
-use stream_manager::StreamManager;
 
 use crate::helpers::{RawKafkaClient, encode_batch};
 use crate::support;
@@ -30,19 +29,8 @@ use crate::support;
 #[serial]
 async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migration() {
     support::init_logging("warn");
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
 
     let mut ens = Vec::new();
@@ -59,7 +47,8 @@ async fn test_fetch_and_list_offsets_recover_after_primary_extent_seal_and_migra
         .await;
         ens.push(en);
     }
-    support::poll_alive_nodes(&meta, ens.len(), Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(ens.len(), Duration::from_secs(10))
+        .await;
 
     let mut brokers = Vec::new();
     for idx in 1..=2 {
@@ -542,17 +531,9 @@ async fn memory_rollover_exposes_retained_start_to_fetch_and_list_offsets() {
         .unwrap()
         .stream_id_for_partition(0)
         .unwrap();
+    let sm_client = client::ClusterClient::new(vec![cluster.sm_addr.clone()]);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while cluster
-            .sm
-            .metadata_store()
-            .get_stream(sid)
-            .await
-            .unwrap()
-            .unwrap()
-            .trim_offset
-            == 0
-        {
+        while sm_client.stream_trim_offset(sid).await.unwrap() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

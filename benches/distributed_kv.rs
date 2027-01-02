@@ -153,7 +153,6 @@ async fn main() {
         sm,
         ens,
         pm,
-        pm_task,
         nodes,
         _tmp,
     } = BenchCluster::start(&params).await;
@@ -628,8 +627,7 @@ async fn main() {
         n.listener_task.abort();
         let _ = n.ps.close().await;
     }
-    pm_task.abort();
-    let _ = pm.stop().await;
+    pm.stop().await;
     for en in ens {
         en.stop().await;
     }

@@ -959,6 +959,12 @@ fn dispatch_command(
                 .ok_or("missing CmdDeclareStream")?;
             apply_declare_stream(ctx, cmd)
         }
+        fb::RaftCommandPayload::CmdCloseTopicCreates => {
+            let cmd = stamped
+                .payload_as_cmd_close_topic_creates()
+                .ok_or("missing CmdCloseTopicCreates")?;
+            apply_close_topic_creates(ctx, cmd)
+        }
         fb::RaftCommandPayload::CmdAllocateInitialExtent => {
             let cmd = stamped
                 .payload_as_cmd_allocate_initial_extent()
@@ -1183,6 +1189,7 @@ fn apply_create_stream(
         last_fenced_prev_epoch: 0,
         last_fenced_sealed_epoch: 0,
         last_fenced_committed_end: 0,
+        topic_token: None,
     };
     ctx.put_stream(&stream, true);
 
@@ -1293,6 +1300,37 @@ fn apply_declare_stream(
     cmd: fb::CmdDeclareStream<'_>,
 ) -> Result<RaftResponse, String> {
     let name = cmd.name().unwrap_or_default();
+    let topic_token = cmd.topic_namespace_id().and_then(|ns| {
+        let arr: [u8; 16] = ns.bytes().try_into().ok()?;
+        let seq = cmd.topic_provision_seq();
+        (seq > 0).then_some(common::topic_fence::TopicCreateToken {
+            namespace_id: arr,
+            provision_seq: seq,
+        })
+    });
+    if common::topic_fence::is_topic_stream_name(name) {
+        let Some(tok) = topic_token else {
+            return Ok(RaftResponse::ErrInternal(
+                "reserved t/ stream creation requires a topic provisioning token".to_string(),
+            ));
+        };
+        let fk = super::schema::topic_fence_key(&tok.namespace_id);
+        if let Some(raw) = ctx
+            .db
+            .get_cf(cf(ctx.db, CF_SM_METADATA), &fk)
+            .map_err(|e| format!("read topic_fence: {e}"))?
+        {
+            let set: common::topic_fence::ClosedSeqSet =
+                serde_json::from_slice(&raw).map_err(|e| format!("decode topic_fence: {e}"))?;
+            if set.contains(tok.provision_seq) {
+                return Ok(RaftResponse::ErrInternal(format!(
+                    "topic provisioning token {} is closed",
+                    tok.provision_seq
+                )));
+            }
+        }
+    }
+
     if ctx
         .db
         .get_cf(cf(ctx.db, CF_STREAM_NAMES), name.as_bytes())
@@ -1330,6 +1368,7 @@ fn apply_declare_stream(
         last_fenced_prev_epoch: 0,
         last_fenced_sealed_epoch: 0,
         last_fenced_committed_end: 0,
+        topic_token,
     };
     ctx.put_stream(&stream, true);
 
@@ -1351,6 +1390,38 @@ fn apply_declare_stream(
         stream_id: stream_id.0,
         transition: Box::new(EpochTransitionRowWire::from(inserted.to_row(ctx.now_ms))),
     })
+}
+
+fn apply_close_topic_creates(
+    ctx: &mut ApplyCtx<'_>,
+    cmd: fb::CmdCloseTopicCreates<'_>,
+) -> Result<RaftResponse, String> {
+    let ns_bytes = cmd.namespace_id().map(|v| v.bytes()).unwrap_or_default();
+    let ns: [u8; 16] = ns_bytes
+        .try_into()
+        .map_err(|_| "CmdCloseTopicCreates.namespace_id must be 16 bytes".to_string())?;
+    let seq = cmd.provision_seq();
+    if seq == 0 {
+        return Ok(RaftResponse::ErrInternal(
+            "provision_seq must be >= 1".to_string(),
+        ));
+    }
+    let fk = super::schema::topic_fence_key(&ns);
+    let mut set: common::topic_fence::ClosedSeqSet = match ctx
+        .db
+        .get_cf(cf(ctx.db, CF_SM_METADATA), &fk)
+        .map_err(|e| format!("read topic_fence: {e}"))?
+    {
+        Some(raw) => {
+            serde_json::from_slice(&raw).map_err(|e| format!("decode topic_fence: {e}"))?
+        }
+        None => common::topic_fence::ClosedSeqSet::default(),
+    };
+    if set.insert(seq) {
+        let encoded = serde_json::to_vec(&set).map_err(|e| format!("encode topic_fence: {e}"))?;
+        ctx.batch.put_cf(cf(ctx.db, CF_SM_METADATA), fk, encoded);
+    }
+    Ok(RaftResponse::Unit)
 }
 
 fn apply_allocate_initial_extent(

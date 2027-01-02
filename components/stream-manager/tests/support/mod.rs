@@ -1,0 +1,110 @@
+//! Shared helpers for white-box `stream-manager` integration tests.
+
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use stream_manager::metadata::MetadataStore;
+use tokio::time::sleep;
+
+/// Initialize logging via `logforth`, respecting `RUST_LOG` with fallback to `default_level`.
+pub fn init_logging(default_level: &str) {
+    telemetry::init_logging(default_level);
+}
+
+/// Locate the sibling `lsctl` binary in the same Cargo target profile directory.
+pub fn lsctl_bin() -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_stream-manager")).with_file_name("lsctl");
+    assert!(
+        bin.is_file(),
+        "lsctl binary not found at {}; run `cargo build --locked -p lake-stream --bin lsctl` first",
+        bin.display()
+    );
+    bin
+}
+
+/// Drop all StreamManager metadata tables and re-apply migrations for a clean slate.
+///
+/// Returns a connected [`MetadataStore`] ready for assertions.
+pub async fn clean_database(mysql_url: &str) -> MetadataStore {
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(mysql_url)
+        .await
+        .expect("failed to connect to MySQL for cleanup");
+    for table in &[
+        "topic_create_fence",
+        "stream_replica",
+        "epoch_transition_event",
+        "epoch_transition",
+        "extent",
+        "stream_sequence",
+        "stream",
+        "node_metrics",
+        "stream_manager_leadership",
+        "node",
+        "refinery_schema_history",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
+    }
+    pool.close().await;
+
+    let store = MetadataStore::connect(mysql_url)
+        .await
+        .expect("connect to MySQL for migration");
+    store.migrate().await.expect("database migration failed");
+    store
+}
+
+/// Poll [`MetadataStore`] until any StreamManager acquires leadership, returning its `node_id`.
+pub async fn poll_leader(store: &MetadataStore, timeout: Duration) -> String {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Some(leader)) = store.get_leader().await {
+            return leader;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for leadership acquisition");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Poll [`MetadataStore`] until a specific StreamManager `node_id` holds leadership.
+pub async fn poll_leader_is(store: &MetadataStore, expected: &str, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(Some(leader)) = store.get_leader().await
+            && leader == expected
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {expected} to become leader");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Poll [`MetadataStore`] until at least `expected_count` ExtentNodes are registered as `Alive`.
+pub async fn poll_alive_nodes(store: &MetadataStore, expected_count: usize, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(nodes) = store.get_alive_nodes().await
+            && nodes.len() >= expected_count
+        {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let count = store.get_alive_nodes().await.map(|n| n.len()).unwrap_or(0);
+            panic!(
+                "timed out waiting for {expected_count} alive ExtentNodes (only {count} registered)"
+            );
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}

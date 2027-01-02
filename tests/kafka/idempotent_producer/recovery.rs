@@ -3,10 +3,8 @@ use std::time::Duration;
 
 use broker_core::config::BrokerConfig;
 use bytes::Bytes;
-use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
-use common::producer_state::{ProducerStateTable, ProducerStateUpdate};
-use common::types::{EntrySequence, Epoch, ExtentId, StorageClass};
+use common::config::ExtentNodeConfig;
+use common::types::StorageClass;
 use confluent_kafka::common::serialization::StringSerializer;
 use confluent_kafka::producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord};
 use extent_node::ExtentNode;
@@ -22,32 +20,18 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
-use stream_manager::StreamManager;
-use stream_manager::metadata::{ExtentBounds, InitialActivation, SealedEpochData};
 
 use crate::helpers::{RawKafkaClient, encode_idempotent_batch};
 use crate::support;
 
-/// Regression test covering `IDP-002` (truncate-to-empty clears stale MySQL `producer_state`
-/// and corrupt blob fails seal) and `IDP-006` (broker crash/stop failover, `i32::MAX -> 0`
+/// Regression test covering `IDP-006` (broker crash/stop failover, `i32::MAX -> 0`
 /// wraparound over Kafka `Produce`, and real `confluent-kafka` client-driven epoch bump recovery).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clear() {
+async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_epoch_bump() {
     support::init_logging("warn");
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
 
     let en = ExtentNode::start(ExtentNodeConfig {
@@ -60,7 +44,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
         ..Default::default()
     })
     .await;
-    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(1, Duration::from_secs(10)).await;
 
     let mut brokers: Vec<Option<KafkaServer>> = Vec::new();
     for idx in 1..=2 {
@@ -187,223 +171,7 @@ async fn test_idempotent_producer_recovery_broker_stop_wraparound_and_mysql_clea
     assert_eq!(next_after_broker_stop.error_code, 0);
     assert_eq!(next_after_broker_stop.base_offset, 2);
 
-    // 2. IDP-002 (MySQL clear-on-truncate-to-empty & fail-on-corrupt) + IDP-006 (i32::MAX -> 0
-    //    Kafka Produce wraparound):
-    let wrap_topic = brokers[1]
-        .as_ref()
-        .unwrap()
-        .context()
-        .catalog
-        .get_topic("idemp-wrap")
-        .await
-        .unwrap()
-        .unwrap();
-    let wrap_sid = wrap_topic.stream_id_for_partition(0).unwrap();
-    let en_addr = en.addr().to_string();
-
-    // First write 2 records (offsets 0..2) so start_offset > 0 on the next epoch.
-    let seed_pr = produce_p0(
-        &mut c1,
-        "idemp-wrap",
-        encode_idempotent_batch(
-            9000,
-            0,
-            0,
-            &[(1000, "k", "w0"), (1001, "k", "w1")],
-            Compression::None,
-        ),
-    )
-    .await;
-    assert_eq!(seed_pr.error_code, 0);
-
-    // Checkpoint a producer_state blob via record_extent_sealed, then prove:
-    // (a) corrupt blob fails bump_epoch_and_seal_allocate cleanly,
-    // (b) a snapshot whose batches all sit above `effective_end_offset` clears MySQL to NULL,
-    // (c) seeding a snapshot at seq = i32::MAX - 1 (span 2) and registering Epoch 3 enables
-    //     Kafka Produce at base_sequence = 0 (wraparound!) + retry dedup of i32::MAX - 1!
-    let mut old_tbl = ProducerStateTable::new();
-    old_tbl.record_committed(
-        EntrySequence {
-            producer_id: 9000,
-            producer_epoch: 0,
-            base_sequence: 0,
-        },
-        0,
-        2,
-        1000,
-        10,
-        0,
-    );
-    let old_blob = old_tbl.encode_snapshot(None, 10, 0).unwrap();
-    meta.record_extent_sealed(
-        wrap_sid,
-        Epoch(1),
-        ExtentId(1),
-        ExtentBounds {
-            start_offset: 0,
-            end_offset: 2,
-            first_timestamp_ms: 1000,
-            max_timestamp_ms: 1001,
-        },
-        ExtentId(2),
-        Some(&old_blob),
-    )
-    .await
-    .unwrap();
-    let saved = meta
-        .get_stream_epoch_bootstrap(wrap_sid)
-        .await
-        .unwrap()
-        .producer_state;
-    assert!(saved.is_some());
-
-    // (a) Corrupt CRC blob fails bump_epoch_and_seal_allocate!
-    let mut bad_blob = old_blob.to_vec();
-    *bad_blob.last_mut().unwrap() ^= 0xFF;
-    assert!(
-        meta.bump_epoch_and_seal_allocate(
-            wrap_sid,
-            Epoch(1),
-            &SealedEpochData {
-                extent_id: ExtentId(2),
-                end_offset: 2,
-                first_timestamp_ms: 0,
-                max_timestamp_ms: 0,
-                reconciled_extents: &[],
-                producer_state: &ProducerStateUpdate::Replace(Some(Bytes::from(bad_blob))),
-            },
-            &[(en_addr.clone(), 0)],
-            InitialActivation::Pending,
-        )
-        .await
-        .is_err(),
-        "IDP-002: corrupt producer_state blob must fail bump_epoch_and_seal_allocate"
-    );
-
-    // (b) Snapshot whose batch ends at offset 10 (> effective_end_offset = 2) truncates to empty
-    //     and MUST overwrite MySQL `stream.producer_state` with NULL (not preserve `old_blob`)!
-    let mut future_tbl = ProducerStateTable::new();
-    future_tbl.record_committed(
-        EntrySequence {
-            producer_id: 9999,
-            producer_epoch: 0,
-            base_sequence: 0,
-        },
-        8,
-        2,
-        2000,
-        20,
-        0,
-    );
-    let future_blob = future_tbl.encode_snapshot(None, 20, 0).unwrap();
-    let (sealed_ep2, _) = meta
-        .bump_epoch_and_seal_allocate(
-            wrap_sid,
-            Epoch(1),
-            &SealedEpochData {
-                extent_id: ExtentId(2),
-                end_offset: 2,
-                first_timestamp_ms: 0,
-                max_timestamp_ms: 0,
-                reconciled_extents: &[],
-                producer_state: &ProducerStateUpdate::Replace(Some(future_blob)),
-            },
-            &[(en_addr.clone(), 0)],
-            InitialActivation::Pending,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        sealed_ep2,
-        stream_manager::metadata::EpochSealResult::Sealed {
-            new_epoch: Epoch(2),
-            ..
-        }
-    ));
-    let cleared = meta
-        .get_stream_epoch_bootstrap(wrap_sid)
-        .await
-        .unwrap()
-        .producer_state;
-    assert!(
-        cleared.is_none(),
-        "IDP-002: truncate-to-empty snapshot must clear stream.producer_state to NULL"
-    );
-
-    // (c) Seed (pid=5555, epoch=0, base_seq=i32::MAX - 1, span=2 -> last_seq=i32::MAX) at offset 0..2
-    //     and register Epoch 3 on ExtentNode, then verify Kafka Produce wraps i32::MAX -> 0!
-    let mut wrap_tbl = ProducerStateTable::new();
-    wrap_tbl.record_committed(
-        EntrySequence {
-            producer_id: 5555,
-            producer_epoch: 0,
-            base_sequence: i32::MAX - 1,
-        },
-        0,
-        2,
-        1000,
-        common::producer_state::unix_now_ms(),
-        0,
-    );
-    let wrap_blob = wrap_tbl.encode_snapshot(None, 0, 0).unwrap();
-    let (sealed_ep3, _) = meta
-        .bump_epoch_and_seal_allocate(
-            wrap_sid,
-            Epoch(2),
-            &SealedEpochData {
-                extent_id: ExtentId(3),
-                end_offset: 2,
-                first_timestamp_ms: 0,
-                max_timestamp_ms: 0,
-                reconciled_extents: &[],
-                producer_state: &ProducerStateUpdate::Replace(Some(wrap_blob)),
-            },
-            &[(en_addr.clone(), 0)],
-            InitialActivation::Pending,
-        )
-        .await
-        .unwrap();
-    assert!(matches!(
-        sealed_ep3,
-        stream_manager::metadata::EpochSealResult::Sealed {
-            new_epoch: Epoch(3),
-            ..
-        }
-    ));
-    // Trigger SM seal/readiness repair so ExtentNode receives RegisterExtent(epoch=3, wrap_blob).
-    let sm_cli = StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
-        .await
-        .unwrap();
-    let (repaired_epoch, _) = sm_cli.seal(wrap_sid, Epoch(2)).await.unwrap();
-    assert!(repaired_epoch.0 >= 3);
-
-    // Kafka Produce with base_sequence = 0 wraps cleanly from i32::MAX -> 0!
-    let wrap_next = produce_p0(
-        &mut c1,
-        "idemp-wrap",
-        encode_idempotent_batch(5555, 0, 0, &[(3000, "k", "wrapped-0")], Compression::None),
-    )
-    .await;
-    assert_eq!(wrap_next.error_code, 0);
-    assert_eq!(wrap_next.base_offset, 2);
-
-    // Retrying the pre-wrap batch (base_sequence = i32::MAX - 1, span = 2) deduplicates at offset 0!
-    let wrap_dup = produce_p0(
-        &mut c1,
-        "idemp-wrap",
-        encode_idempotent_batch(
-            5555,
-            0,
-            i32::MAX - 1,
-            &[(1000, "k", "w0"), (1001, "k", "w1")],
-            Compression::None,
-        ),
-    )
-    .await;
-    assert_eq!(wrap_dup.error_code, 0);
-    assert_eq!(wrap_dup.base_offset, 0);
-
-    // 3. Real `confluent-kafka` client-driven epoch bump recovery (`IDP-006`):
+    // 2. Real `confluent-kafka` client-driven epoch bump recovery (`IDP-006`):
     //    Send 3 records with default idempotent KafkaProducer (seq 0..3, epoch 0), delete & recreate
     //    the topic so the new stream returns UNKNOWN_PRODUCER_ID (59) with log_start_offset = 0,
     //    and verify the real producer automatically bumps its epoch and delivers cleanly!

@@ -787,9 +787,11 @@ See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete t
 
 ## Unified Multi-Protocol Broker (`broker`: Kafka, MQTT and SQS)
 
-Run `broker --config conf/broker.toml`. The binary binds the enabled listeners and gives each adapter the same `Arc<BrokerContext>`. Kafka and MQTT keep their existing port switches; an optional `[sqs]` section enables the HTTPS listener. Platform metadata and membership live in the broker metadata database, while Partition KV stores MQTT and SQS state.
+Run `broker --config conf/broker.toml`. The binary binds the enabled listeners and gives each adapter the same `Arc<BrokerContext>`. Kafka and MQTT keep their existing port switches; an optional `[sqs]` section enables the HTTPS listener.
 
-**Proposed change:** [Broker metadata through Partition Manager](plan/broker-metadata.md) describes moving broker metadata and membership behind PM RPCs. The placement catalog stays separate, and MQTT and SQS application state stays in Partition KV. The diagram below shows the current implementation.
+**Broker metadata.** The original broker used MySQL directly. The in-progress PM implementation moves authority behind Partition Manager RPCs, separate from placement. Registration, bindings and ATG must work before embedded PS enrollment. Brokers require no database client in this design.
+
+**Proposed storage split.** [Broker metadata through Partition Manager](plan/broker-metadata.md) moves MQTT route checkpoints to routed PS-KV first, then immutable Kafka subscription and assignment bytes. Live MQTT owners remain authoritative. PM publishes Kafka snapshot references with group membership and retains coordinator fencing, topic lifecycle, producer IDs and offsets. Moving offsets requires separate evidence of PM write contention and a safe handoff design. MQTT application state and SQS queues stay in Partition KV. The diagram shows the target, not deployment status.
 
 Brokers without a bound Kafka listener register `kafka_port = 0`. They remain live for mesh and other protocols but are excluded from Kafka discovery, controller and partition leadership, replica lists and group coordination. VIP forwarding uses the same Kafka-only membership rule.
 
@@ -801,10 +803,11 @@ Brokers without a bound Kafka listener register `kafka_port = 0`. They remain li
       └──── topic routing ──┘                    │
                     │                     private queues
   ───────────────── BrokerContext ───────────────────────
-    SQL membership, catalog, mesh    shared ClusterClient
+    PM client: registry, catalog, group authority, offsets
     PartitionRuntime: routed KV + mandatory embedded PS
-                         │
-      PM assignments · stream managers · journaled ENs/S3
+      ├─ route checkpoints and Kafka snapshot payloads
+      └─ MQTT application state and SQS queues
+    Mesh + shared ClusterClient → SM and journaled ENs/S3
 ~~~
 
 Every `broker` runs an embedded Partition Server (PS) and a routed `PartitionClient` via a required flat `[partition]` block (`manager_addrs`, `port`, `rpc_key_env`), independent of enabled Kafka, MQTT, or SQS listeners (zero client listeners is valid). Having a PS does not imply owning a range: each broker enrolls its bound `(advertise_host, partition.port)` automatically with PartitionManager (PM), and the elected PM leader bootstraps declared `[[tables]]` layouts and assigns ownership—including on a single-voter PM + one-broker deployment using the exact same distributed path. Provision separate MQTT (default 1) and SQS (default 20) tables with unique range IDs, generations, and shared durable prefixes. See the [configuration example](../conf/broker.toml), [broker KV guide](../components/partition-client/README.md), and [bootstrap and fencing procedure](../deploy/helm/lake-stream/SQS.md).

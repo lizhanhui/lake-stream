@@ -1,4 +1,5 @@
-use common::errors::{DatabaseSnafu, InternalSnafu, StorageError};
+use super::DatabaseSnafu;
+use common::errors::{InternalSnafu, StorageError};
 use common::producer_state::ProducerStateUpdate;
 use common::types::{Epoch, ExtentId, ExtentState, NodeState, StreamId};
 use snafu::ResultExt;

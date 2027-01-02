@@ -12,8 +12,9 @@
 //! Run with:
 //!   `cargo run --release --locked --example mqtt_session_bench`
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -22,15 +23,12 @@ use broker_core::partition::PartitionConfig;
 use broker_core::record_batch::MqttRecordMetadata;
 use broker_core::{BrokerContext, BrokerStartOptions};
 use bytes::Bytes;
-use common::config::{
-    ExtentNodeConfig, FailoverConfig, MetadataBackendKind, ObjectStorageConfig, PartitionBound,
-    PartitionManagerConfig, PartitionRangeConfig, PartitionTableConfig, PartitionWalClass,
-    RaftConfig, RaftPeerConfig, StreamManagerConfig,
-};
-use common::types::StorageClass;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
+use common::config::{ExtentNodeConfig, ObjectStorageConfig};
+use common::types::{NodeState, StorageClass};
 use extent_node::ExtentNode;
 use hdrhistogram::Histogram;
-use partition_manager::PartitionManager;
+use partition_client::Managers;
 use protocol_mqtt::MqttServer;
 use protocol_mqtt::codec::{
     AckPacket, ConnectPacket, DisconnectPacket, MqttFrameReader, Packet, ProtocolVersion,
@@ -43,11 +41,32 @@ use protocol_mqtt::session_store::NS_SESSION;
 use protocol_mqtt::store::{
     DurableSub, InflightOut, InflightOutWrite, InflightStep, SubscribeBatch,
 };
-use stream_manager::StreamManager;
-use stream_manager::metadata::MetadataStore;
 use tempfile::TempDir;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::process::Command;
 use uuid::Uuid;
+
+fn allocate_port() -> u16 {
+    StdTcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn find_workspace_bin(name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    for ancestor in exe.ancestors().skip(1).take(3) {
+        let candidate = ancestor.join(name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    panic!(
+        "workspace binary `{name}` not found near {}; build `-p {name}` first",
+        exe.display()
+    );
+}
 
 const BENCH_CLUSTER_ID: &str = "mqtt-session-bench";
 const BENCH_PS_KEY_ENV: &str = "LAKE_MQTT_SESSION_BENCH_KEY";
@@ -122,71 +141,49 @@ async fn main() {
     std::fs::create_dir_all(&kv_dir).unwrap();
     std::fs::create_dir_all(&s3_dir).unwrap();
 
-    // Clean MySQL database.
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 10,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    {
-        let pool = sqlx::mysql::MySqlPoolOptions::new()
-            .max_connections(1)
-            .connect(&mysql_url)
-            .await
-            .expect("connect MySQL");
-        for table in [
-            "broker_mqtt_share_cursor",
-            "broker_mqtt_will_work",
-            "broker_mqtt_purge_work",
-            "broker_mqtt_session_index",
-            "broker_mqtt_will",
-            "broker_mqtt_qos2_in",
-            "broker_mqtt_inflight",
-            "broker_mqtt_filter_floor",
-            "broker_mqtt_cursor",
-            "broker_mqtt_subscription",
-            "broker_mqtt_session",
-            "broker_shared_sub_route",
-            "broker_sub_route",
-            "broker_atg_stream",
-            "broker_atg_branch",
-            "broker_atg_node",
-            "broker_producer_id_block",
-            "broker_committed_offset",
-            "broker_group_member",
-            "broker_consumer_group",
-            "broker_binding",
-            "broker_partition",
-            "broker_topic",
-            "broker_incarnation_death",
-            "broker_node",
-            "broker_schema_history",
-            "stream_replica",
-            "epoch_transition_event",
-            "epoch_transition",
-            "extent",
-            "stream_sequence",
-            "stream",
-            "node_metrics",
-            "stream_manager_leadership",
-            "node",
-            "refinery_schema_history",
-        ] {
-            let _ = sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-                .execute(&pool)
-                .await;
-        }
-    }
-    let meta = MetadataStore::connect(&mysql_url).await.unwrap();
-    meta.migrate().await.unwrap();
+    // Launch single-voter Raft SM binary.
+    let sm_port = allocate_port();
+    let sm_health_port = allocate_port();
+    let sm_raft_port = allocate_port();
+    let sm_addr = format!("127.0.0.1:{sm_port}");
+    let sm_raft_dir = tmp.path().join("sm-raft");
+    let sm_cfg_path = tmp.path().join("sm.toml");
+    std::fs::write(
+        &sm_cfg_path,
+        format!(
+            r#"bind_ip = "127.0.0.1"
+port = {sm_port}
+health_port = {sm_health_port}
+controller_interval_ms = 500
+metadata_backend = "raft"
+raft_bootstrap = true
+raft_node_id = 1
+raft_data_dir = {sm_raft_dir:?}
 
-    let sm = StreamManager::start(sm_cfg).await;
-    let sm_addr = sm.addr().to_string();
-    while meta.get_leader().await.ok().flatten().is_none() {
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:{sm_raft_port}"
+rpc_addr = "{sm_addr}"
+"#
+        ),
+    )
+    .unwrap();
+    let mut sm = Command::new(find_workspace_bin("stream-manager"))
+        .arg("--config")
+        .arg(&sm_cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn stream-manager");
+    loop {
+        if let Ok(sc) =
+            StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await
+            && sc.describe_node(None).await.is_ok()
+        {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
@@ -216,91 +213,100 @@ async fn main() {
             .await,
         );
     }
-    while meta.get_alive_nodes().await.map(|n| n.len()).unwrap_or(0) < 2 {
+    loop {
+        if let Ok(sc) =
+            StreamClient::connect(&sm_addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT).await
+            && let Ok(nodes) = sc.describe_node(None).await
+            && nodes.iter().filter(|n| n.state == NodeState::Alive).count() >= 2
+        {
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    let pm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pm_addr = pm_listener.local_addr().unwrap().to_string();
-    let session_start = PartitionBound {
-        namespace: NS_SESSION,
-        key: Vec::new(),
+    let pm_port = allocate_port();
+    let pm_raft_port = allocate_port();
+    let pm_addr = format!("127.0.0.1:{pm_port}");
+    let pm_raft_dir = tmp.path().join("pm-raft");
+    let kv_url = url::Url::from_directory_path(&kv_dir).unwrap().to_string();
+    let pm_cfg_path = tmp.path().join("pm.toml");
+    std::fs::write(
+        &pm_cfg_path,
+        format!(
+            r#"listen = "{pm_addr}"
+cluster = "{BENCH_CLUSTER_ID}"
+metadata_backend = "raft"
+raft_bootstrap = true
+raft_node_id = 1
+raft_data_dir = {pm_raft_dir:?}
+
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:{pm_raft_port}"
+rpc_addr = ""
+
+[failover]
+enabled = true
+reconcile_interval_ms = 100
+heartbeat_timeout_ms = 1500
+grant_expiry_wait_ms = 5500
+
+[[tables]]
+id = 1
+base_url = {kv_url:?}
+storage_class = "journal_s3"
+replication_factor = 2
+
+[[tables.ranges]]
+id = 1
+[tables.ranges.upper]
+namespace = {NS_SESSION}
+key = []
+
+[[tables.ranges]]
+id = 2
+[tables.ranges.lower]
+namespace = {NS_SESSION}
+key = []
+[tables.ranges.upper]
+namespace = {NS_SESSION}
+key = {mid:?}
+
+[[tables.ranges]]
+id = 3
+[tables.ranges.lower]
+namespace = {NS_SESSION}
+key = {mid:?}
+[tables.ranges.upper]
+namespace = {NS_INDEX}
+key = []
+
+[[tables.ranges]]
+id = 4
+[tables.ranges.lower]
+namespace = {NS_INDEX}
+key = []
+"#,
+            mid = b"8".to_vec(),
+        ),
+    )
+    .unwrap();
+    let mut pm = Command::new(find_workspace_bin("partition-manager"))
+        .arg(&pm_cfg_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn partition-manager");
+    let managers = Managers {
+        cluster: BENCH_CLUSTER_ID.into(),
+        endpoints: vec![pm_addr.clone()],
     };
-    let session_mid = PartitionBound {
-        namespace: NS_SESSION,
-        key: b"8".to_vec(),
-    };
-    let index_start = PartitionBound {
-        namespace: NS_INDEX,
-        key: Vec::new(),
-    };
-    let table = PartitionTableConfig {
-        id: 1,
-        base_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
-        storage_class: PartitionWalClass::JournalS3,
-        replication_factor: 2,
-        ranges: vec![
-            PartitionRangeConfig {
-                id: 1,
-                lower: None,
-                upper: Some(session_start.clone()),
-            },
-            PartitionRangeConfig {
-                id: 2,
-                lower: Some(session_start),
-                upper: Some(session_mid.clone()),
-            },
-            PartitionRangeConfig {
-                id: 3,
-                lower: Some(session_mid),
-                upper: Some(index_start.clone()),
-            },
-            PartitionRangeConfig {
-                id: 4,
-                lower: Some(index_start),
-                upper: None,
-            },
-        ],
-    };
-    let pm = Arc::new(
-        PartitionManager::start(PartitionManagerConfig {
-            listen: pm_addr.clone(),
-            cluster: BENCH_CLUSTER_ID.into(),
-            metadata_backend: MetadataBackendKind::Raft,
-            raft_bootstrap: true,
-            raft: RaftConfig {
-                raft_node_id: 1,
-                raft_data_dir: tmp.path().join("pm").to_string_lossy().into_owned(),
-                raft_peers: vec![RaftPeerConfig {
-                    node_id: 1,
-                    raft_addr: "127.0.0.1:0".into(),
-                    rpc_addr: String::new(),
-                }],
-                ..Default::default()
-            },
-            failover: FailoverConfig {
-                enabled: true,
-                reconcile_interval_ms: 100,
-                heartbeat_timeout_ms: 1_500,
-                grant_expiry_wait_ms: 5_500,
-                ..Default::default()
-            },
-            tables: vec![table],
-            ..Default::default()
-        })
+    while !managers
+        .directory()
         .await
-        .unwrap(),
-    );
-    let pm_task = {
-        let pm_c = pm.clone();
-        tokio::spawn(async move {
-            let _ = partition_manager::serve(pm_listener, pm_c).await;
-        })
-    };
-    while !pm
-        .view()
-        .await
-        .is_ok_and(|v| v.catalog.map.tables.contains_key(&1))
+        .is_ok_and(|d| d.map.tables.contains_key(&1))
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -767,10 +773,11 @@ async fn main() {
         mqtt.stop().await;
         ctx.stop().await;
     }
-    pm_task.abort();
-    let _ = pm.stop().await;
+    let _ = pm.start_kill();
+    let _ = pm.wait().await;
     for en in ens {
         en.stop().await;
     }
-    sm.stop().await;
+    let _ = sm.start_kill();
+    let _ = sm.wait().await;
 }

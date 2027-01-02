@@ -552,9 +552,12 @@ pub fn build_cmd_declare_stream(
     now_ms: u64,
     spec: &StreamSpec<'_>,
     writer_token: u64,
+    topic_token: Option<common::topic_fence::TopicCreateToken>,
 ) -> RaftCommandData {
-    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(192);
+    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(224);
     let name_off = b.create_string(spec.name);
+    let topic_ns_off = topic_token.map(|t| b.create_vector(&t.namespace_id));
+    let topic_seq = topic_token.map_or(0, |t| t.provision_seq);
     let cmd = fb::CmdDeclareStream::create(
         &mut b,
         &fb::CmdDeclareStreamArgs {
@@ -568,12 +571,36 @@ pub fn build_cmd_declare_stream(
             scale_factor: spec.policy.scale_factor,
             enable_extent_pool: spec.policy.enable_extent_pool,
             writer_token,
+            topic_namespace_id: topic_ns_off,
+            topic_provision_seq: topic_seq,
         },
     );
     finish_stamped(
         b,
         now_ms,
         fb::RaftCommandPayload::CmdDeclareStream,
+        cmd.as_union_value(),
+    )
+}
+
+pub fn build_cmd_close_topic_creates(
+    now_ms: u64,
+    namespace_id: [u8; 16],
+    provision_seq: u64,
+) -> RaftCommandData {
+    let mut b = flatbuffers::FlatBufferBuilder::with_capacity(96);
+    let ns_off = b.create_vector(&namespace_id);
+    let cmd = fb::CmdCloseTopicCreates::create(
+        &mut b,
+        &fb::CmdCloseTopicCreatesArgs {
+            namespace_id: Some(ns_off),
+            provision_seq,
+        },
+    );
+    finish_stamped(
+        b,
+        now_ms,
+        fb::RaftCommandPayload::CmdCloseTopicCreates,
         cmd.as_union_value(),
     )
 }

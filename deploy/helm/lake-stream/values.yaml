@@ -265,7 +265,6 @@ broker:
   defaultRetentionMs: 604800000
   maxMessageBytes: 1048588
   heartbeatIntervalMs: 3000
-  brokerTtlMs: 10000
   otlpEndpoint: ""
   terminationGracePeriodSeconds: 30
   prometheusScrapeAnnotations: true

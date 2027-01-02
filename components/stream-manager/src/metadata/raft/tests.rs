@@ -193,6 +193,7 @@ async fn lease_read_fallback_recovers_stale_quorum_ack_and_fails_closed_boundedl
             TimestampType::LogAppendTime,
             ExtentPolicy::default(),
             0,
+            None,
         )
         .await
         .expect("create_stream on Raft leader");
@@ -259,4 +260,130 @@ async fn lease_read_fallback_recovers_stale_quorum_ack_and_fails_closed_boundedl
     );
 
     leader_sm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn topic_create_fence_rejects_untagged_and_closed_tokens_while_leaving_lower_open_usable() {
+    use std::time::Duration;
+
+    use common::config::{MetadataBackendKind, RaftConfig, RaftPeerConfig, StreamManagerConfig};
+    use common::topic_fence::TopicCreateToken;
+    use common::types::{ExtentPolicy, StorageClass, TimestampType};
+
+    use crate::{StreamManager, StreamManagerListeners};
+
+    let dir = tempfile::tempdir().unwrap();
+    let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raft_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_addr = rpc_listener.local_addr().unwrap().to_string();
+    let raft_addr = raft_listener.local_addr().unwrap().to_string();
+    let cfg = StreamManagerConfig {
+        metadata_backend: MetadataBackendKind::Raft,
+        raft: RaftConfig {
+            raft_node_id: 1,
+            raft_data_dir: dir.path().to_string_lossy().to_string(),
+            raft_peers: vec![RaftPeerConfig {
+                node_id: 1,
+                raft_addr,
+                rpc_addr: rpc_addr.clone(),
+            }],
+            raft_heartbeat_interval_ms: 40,
+            raft_election_timeout_min_ms: 120,
+            raft_election_timeout_max_ms: 240,
+            ..RaftConfig::default()
+        },
+        ..StreamManagerConfig::default()
+    };
+    let sm = StreamManager::start_with_listeners(
+        cfg,
+        StreamManagerListeners {
+            rpc: Some(rpc_listener),
+            peer: Some(raft_listener),
+            health: None,
+        },
+    )
+    .await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if sm
+            .metadata_store()
+            .raft_backend()
+            .unwrap()
+            .raft()
+            .current_leader()
+            .await
+            == Some(1)
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "SM leader timeout");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let cc = client::ClusterClient::new(vec![rpc_addr]);
+    let ns = [0x42u8; 16];
+    let tok1 = TopicCreateToken {
+        namespace_id: ns,
+        provision_seq: 1,
+    };
+    let tok2 = TopicCreateToken {
+        namespace_id: ns,
+        provision_seq: 2,
+    };
+
+    // 1. Untagged create in reserved `t/` namespace must be rejected.
+    let untagged = cc
+        .create_stream(
+            "t/00000000-0000-0000-0000-000000000001/p/0",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+        )
+        .await;
+    assert!(untagged.is_err());
+
+    // 2. Close higher sequence 2 while leaving sequence 1 open.
+    cc.close_topic_creates(ns, 2).await.unwrap();
+    // Idempotent second close succeeds.
+    cc.close_topic_creates(ns, 2).await.unwrap();
+
+    // Sequence 2 must be rejected.
+    let closed_err = cc
+        .create_topic_stream(
+            "t/00000000-0000-0000-0000-000000000002/p/0",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+            tok2,
+        )
+        .await;
+    assert!(closed_err.is_err());
+
+    // Lower open sequence 1 must still succeed AND DescribeStreamResp returns immutable spec + token while Pending!
+    let sid = cc
+        .create_topic_stream(
+            "t/00000000-0000-0000-0000-000000000001/p/0",
+            2,
+            StorageClass::S3,
+            TimestampType::CreateTime,
+            ExtentPolicy::default(),
+            tok1,
+        )
+        .await
+        .unwrap();
+    let (desc_sid, spec_opt) = cc
+        .describe_stream_spec_by_name("t/00000000-0000-0000-0000-000000000001/p/0")
+        .await
+        .unwrap();
+    assert_eq!(desc_sid, sid);
+    let spec = spec_opt.expect("DescribeStreamResp must carry StreamDescribeSpec while Pending");
+    assert_eq!(spec.replication_factor, 2);
+    assert_eq!(spec.storage_class, StorageClass::S3);
+    assert_eq!(spec.timestamp_type, TimestampType::CreateTime);
+    assert_eq!(spec.topic_token, Some(tok1));
+
+    sm.stop().await;
 }

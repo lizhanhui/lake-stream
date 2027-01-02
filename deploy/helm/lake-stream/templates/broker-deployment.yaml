@@ -101,11 +101,6 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: status.podIP
-            - name: MYSQL_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "lake-stream.mysqlSecretName" . }}
-                  key: {{ .Values.mysql.existingSecretPasswordKey }}
             - name: LAKE_PS_RPC_KEY
               valueFrom:
                 secretKeyRef: { name: {{ .Values.broker.partition.rpcSecret | quote }}, key: key }

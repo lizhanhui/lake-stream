@@ -793,6 +793,7 @@ impl ClusterClient {
             timestamp_type,
             policy,
             writer_token: initial_writer_token,
+            topic_token: None,
         };
         self.execute_sm(
             deadline,
@@ -800,6 +801,60 @@ impl ClusterClient {
             SmReplayPolicy::BeforeDispatchOnly,
             |sm, budget| async move {
                 sm.create_stream_with_writer_token_classified(spec, budget)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Create a broker topic partition stream (`t/{topic_id}/p/{p}`) carrying its PM-allocated
+    /// [`common::topic_fence::TopicCreateToken`] so late creates are fenced by `CloseTopicCreates`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_topic_stream(
+        &self,
+        name: &str,
+        replication_factor: u8,
+        storage_class: StorageClass,
+        timestamp_type: TimestampType,
+        policy: ExtentPolicy,
+        topic_token: common::topic_fence::TopicCreateToken,
+    ) -> Result<StreamId, StorageError> {
+        let deadline = Instant::now() + self.request_timeout;
+        let spec = CreateStreamSpec {
+            name,
+            replication_factor,
+            storage_class,
+            timestamp_type,
+            policy,
+            writer_token: 0,
+            topic_token: Some(topic_token),
+        };
+        self.execute_sm(
+            deadline,
+            self.sm_retry_attempts(),
+            SmReplayPolicy::BeforeDispatchOnly,
+            |sm, budget| async move {
+                sm.create_stream_with_writer_token_classified(spec, budget)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Idempotently close `(namespace_id, provision_seq)` on StreamManager so no late or
+    /// delayed `CreateStream` for that aborted/deleting topic can commit afterward.
+    pub async fn close_topic_creates(
+        &self,
+        namespace_id: [u8; 16],
+        provision_seq: u64,
+    ) -> Result<(), StorageError> {
+        let deadline = Instant::now() + self.request_timeout;
+        self.execute_sm(
+            deadline,
+            self.sm_retry_attempts(),
+            SmReplayPolicy::ReplayUncertain,
+            |sm, budget| async move {
+                sm.close_topic_creates_classified(namespace_id, provision_seq, budget)
                     .await
             },
         )
@@ -880,6 +935,7 @@ impl ClusterClient {
             timestamp_type: TimestampType::LogAppendTime,
             policy,
             writer_token: 0,
+            topic_token: None,
         };
         let (stream_id, already_ready) = match self
             .execute_sm(

@@ -1,17 +1,9 @@
 use crate::{
-    control::{
-        Change, Command, Directory, Enrollment, PmControlRequest, PmReply, PmRequest, Rejection,
-        Server,
-    },
-    fb_codec::pm,
+    control::{Change, Command, Directory, Enrollment, PmReply, PmRequest, Rejection, Server},
     *,
 };
 use std::time::Duration;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    time::{sleep, timeout},
-};
+use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -24,6 +16,11 @@ pub struct Managers {
 mod tests;
 
 impl Managers {
+    /// Construct a cloneable typed [`crate::BrokerMetadataClient`] sharing these PM endpoints.
+    pub fn broker_metadata(&self) -> crate::BrokerMetadataClient {
+        crate::BrokerMetadataClient::new(self.clone())
+    }
+
     async fn await_directory(&self) -> Result<Directory> {
         loop {
             match self.directory().await {
@@ -106,6 +103,10 @@ impl Managers {
         if self.endpoints.is_empty() || self.endpoints.len() > 16 || self.cluster.is_empty() {
             return Err(invalid("invalid PM endpoints or cluster"));
         }
+        static SHARED_POOL: std::sync::OnceLock<crate::pool::PmConnPool> =
+            std::sync::OnceLock::new();
+        let pool = SHARED_POOL.get_or_init(crate::pool::PmConnPool::new);
+        let class = request.admission_class();
         // Endpoint failover is for outages, not routine leader discovery. Keep
         // all attempts inside the supervisor's two-second renewal budget.
         let end = rpc::now_ms()? + 2_000;
@@ -115,24 +116,9 @@ impl Managers {
             if budget_ms == 0 {
                 break;
             }
-            let data = pm::encode_control_request(&PmControlRequest {
-                deadline_ms: Some(now + budget_ms),
-                request: request.clone(),
-            });
-            let exchange = async {
-                let mut io = TcpStream::connect(addr).await.ok()?;
-                let _ = io.set_nodelay(true);
-                io.write_u32(data.len() as u32).await.ok()?;
-                io.write_all(&data).await.ok()?;
-                let len = io.read_u32().await.ok()? as usize;
-                if len == 0 || len > 4 * 1024 * 1024 {
-                    return None;
-                }
-                let mut buf = vec![0; len];
-                io.read_exact(&mut buf).await.ok()?;
-                pm::decode_control_reply(&buf).ok()
-            };
-            if let Ok(Some(reply)) = timeout(Duration::from_millis(budget_ms), exchange).await
+            if let Some(reply) = pool
+                .exchange(addr, class, &request, Duration::from_millis(budget_ms))
+                .await
                 && !matches!(reply, PmReply::Unavailable)
             {
                 return Ok(reply);
@@ -153,6 +139,14 @@ impl Managers {
         }
     }
 
+    /// Fetch the full controller [`control::ControlView`] (term + catalog snapshot) from PM.
+    pub async fn view(&self) -> Result<control::ControlView> {
+        match self.call(PmRequest::View).await? {
+            PmReply::View(v) => Ok(v),
+            _ => UnavailableSnafu.fail(),
+        }
+    }
+
     /// Forward an ephemeral session-scoped PS liveness/capacity report to the PM leader.
     pub async fn heartbeat(&self, report: control::PsHeartbeat) -> Result<u64> {
         match self
@@ -163,6 +157,20 @@ impl Managers {
             .await?
         {
             PmReply::HeartbeatAck { term } => Ok(term),
+            _ => UnavailableSnafu.fail(),
+        }
+    }
+
+    /// Publish one control-plane [`Command`] to the PM leader.
+    pub async fn publish(&self, command: Command) -> Result<std::result::Result<u64, Rejection>> {
+        match self
+            .call(PmRequest::Publish {
+                cluster: self.cluster.clone(),
+                command,
+            })
+            .await?
+        {
+            PmReply::Outcome(outcome) => Ok(outcome),
             _ => UnavailableSnafu.fail(),
         }
     }

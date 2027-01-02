@@ -499,6 +499,8 @@ fn decode_rejects_invalid_response_and_error_flag_combo() {
             message: Some(hb.as_union_value()),
             error_message: None,
             writer_token: 0,
+            topic_token: None,
+            stream_spec: None,
         },
     );
     crate::fb::lake_stream::rpc::finish_frame_metadata_buffer(&mut fbb, meta);

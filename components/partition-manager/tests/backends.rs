@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use partition_api::{PartitionId, PartitionKey, RangePartition, TableId};
 use partition_manager::*;
 use sqlx::Connection;
@@ -5,14 +7,22 @@ use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::{Duration, sleep, timeout};
 use uuid::Uuid;
 
+#[path = "backends/broker.rs"]
+mod broker;
 #[path = "backends/enrollment.rs"]
 mod enrollment;
 #[path = "backends/failover.rs"]
 mod failover;
+#[path = "backends/groups_and_offsets.rs"]
+mod groups_and_offsets;
 #[path = "backends/managed.rs"]
 mod managed;
 #[path = "backends/moves.rs"]
 mod moves;
+#[path = "backends/routes.rs"]
+mod routes;
+#[path = "backends/topics_and_atg.rs"]
+mod topics_and_atg;
 
 use failover::exercise_auto_failover_with_forwarded_heartbeats;
 use moves::exercise_move_phases_across_leader_changes;
@@ -38,10 +48,35 @@ impl MysqlTestGuard {
             .await
             .expect("acquire MySQL PM test lock");
         assert_eq!(acquired, Some(1), "timed out acquiring MySQL PM test lock");
-        sqlx::query("DROP TABLE IF EXISTS partition_manager")
-            .execute(&mut conn)
-            .await
-            .expect("drop partition_manager");
+        for table in [
+            "pm_broker_shared_sub_route",
+            "pm_broker_sub_route",
+            "pm_broker_route_head",
+            "pm_broker_committed_offset",
+            "pm_broker_group_member",
+            "pm_broker_consumer_group",
+            "pm_broker_atg_stream",
+            "pm_broker_atg_branch",
+            "pm_broker_atg_node",
+            "pm_broker_binding",
+            "pm_broker_topic_removed_part",
+            "pm_broker_partition",
+            "pm_broker_topic",
+            "pm_broker_staged_part",
+            "pm_broker_staged_version",
+            "pm_broker_incarnation_death",
+            "pm_broker_boot",
+            "pm_broker_node",
+            "pm_broker_receipt",
+            "pm_broker_counters",
+            "pm_broker_policy",
+            "partition_manager",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
+                .execute(&mut conn)
+                .await
+                .unwrap_or_else(|e| panic!("drop {table}: {e}"));
+        }
         Self {
             conn: Some(conn),
             _in_process: in_process,
@@ -760,4 +795,193 @@ async fn mysql_and_raft_automatic_failover_with_forwarded_heartbeats() {
         exercise_auto_failover_with_forwarded_heartbeats("auto-failover", raft_nodes).await;
 
     assert_eq!(mysql_res, raft_res);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_and_raft_broker_registry_and_staging_parity() {
+    // 1. MySQL backend (3 nodes).
+    let mysql = MysqlConfig {
+        mysql_max_connections: 8,
+        ..MysqlConfig::default()
+    };
+    let guard = MysqlTestGuard::acquire_and_reset(&mysql).await;
+    let mut mysql_nodes = Vec::new();
+    for id in 1..=3 {
+        mysql_nodes.push(
+            PartitionManager::start(PartitionManagerConfig {
+                cluster: "broker-m2".into(),
+                metadata_backend: MetadataBackendKind::Mysql,
+                node_id: id,
+                peer_addr: "127.0.0.1:0".into(),
+                lease_ms: 1_200,
+                mysql: mysql.clone(),
+                ..PartitionManagerConfig::default()
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let mysql_summary =
+        broker::exercise_broker_registry_and_staging("broker-m2", mysql_nodes).await;
+    guard.release().await;
+
+    // 2. OpenRaft + RocksDB backend (3 voters).
+    let dir = tempfile::tempdir().unwrap();
+    let mut raft_nodes = Vec::new();
+    for (mut cfg, listener) in configs_with_listeners(dir.path(), 3).await {
+        cfg.cluster = "broker-m2".into();
+        raft_nodes.push(
+            PartitionManager::start_with_peer_listener(cfg, Some(listener))
+                .await
+                .unwrap(),
+        );
+    }
+    let raft_summary = broker::exercise_broker_registry_and_staging("broker-m2", raft_nodes).await;
+
+    assert_eq!(
+        mysql_summary, raft_summary,
+        "MySQL and OpenRaft backends must produce identical broker registry and staging outcomes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_lagging_voter_catches_up_from_over_8mib_chunked_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let entries = configs_with_listeners(dir.path(), 3).await;
+    let (configs, listeners): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+    broker::exercise_raft_lagging_voter_large_snapshot_catchup(dir.path(), configs, listeners)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_and_raft_topics_bindings_and_atg_parity() {
+    let policy = BrokerMetadataConfig {
+        broker_ttl_ms: 10_000,
+        atg_generalize_thresholds: vec![2, 0],
+        max_clock_error_ms: 250,
+    };
+
+    // 1. MySQL backend (3 nodes).
+    let mysql = MysqlConfig {
+        mysql_max_connections: 8,
+        ..MysqlConfig::default()
+    };
+    let guard = MysqlTestGuard::acquire_and_reset(&mysql).await;
+    let mut mysql_nodes = Vec::new();
+    for id in 1..=3 {
+        mysql_nodes.push(
+            PartitionManager::start(PartitionManagerConfig {
+                cluster: "topics-m4".into(),
+                metadata_backend: MetadataBackendKind::Mysql,
+                node_id: id,
+                peer_addr: "127.0.0.1:0".into(),
+                lease_ms: 1_200,
+                mysql: mysql.clone(),
+                broker_metadata: policy.clone(),
+                ..PartitionManagerConfig::default()
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let mysql_summary =
+        topics_and_atg::exercise_topics_bindings_and_atg("topics-m4", mysql_nodes).await;
+    guard.release().await;
+
+    // 2. OpenRaft + RocksDB backend (3 voters).
+    let dir = tempfile::tempdir().unwrap();
+    let mut raft_nodes = Vec::new();
+    for (mut cfg, listener) in configs_with_listeners(dir.path(), 3).await {
+        cfg.cluster = "topics-m4".into();
+        cfg.broker_metadata = policy.clone();
+        raft_nodes.push(
+            PartitionManager::start_with_peer_listener(cfg, Some(listener))
+                .await
+                .unwrap(),
+        );
+    }
+    let raft_summary =
+        topics_and_atg::exercise_topics_bindings_and_atg("topics-m4", raft_nodes).await;
+
+    assert_eq!(
+        mysql_summary, raft_summary,
+        "MySQL and OpenRaft backends must produce identical topic, binding, and ATG outcomes"
+    );
+}
+
+async fn start_three_mysql_nodes(cluster: &str, mysql: &MysqlConfig) -> Vec<PartitionManager> {
+    let mut nodes = Vec::with_capacity(3);
+    for id in 1..=3 {
+        nodes.push(
+            PartitionManager::start(PartitionManagerConfig {
+                cluster: cluster.into(),
+                metadata_backend: MetadataBackendKind::Mysql,
+                node_id: id,
+                peer_addr: "127.0.0.1:0".into(),
+                lease_ms: 1_200,
+                mysql: mysql.clone(),
+                ..PartitionManagerConfig::default()
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    nodes
+}
+
+async fn start_three_raft_nodes(cluster: &str, dir: &Path) -> Vec<PartitionManager> {
+    let mut nodes = Vec::with_capacity(3);
+    for (mut cfg, listener) in configs_with_listeners(dir, 3).await {
+        cfg.cluster = cluster.into();
+        nodes.push(
+            PartitionManager::start_with_peer_listener(cfg, Some(listener))
+                .await
+                .unwrap(),
+        );
+    }
+    nodes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_and_raft_groups_offsets_and_producers_parity() {
+    let mysql = MysqlConfig {
+        mysql_max_connections: 8,
+        ..MysqlConfig::default()
+    };
+    let guard = MysqlTestGuard::acquire_and_reset(&mysql).await;
+    let mysql_nodes = start_three_mysql_nodes("groups-m5", &mysql).await;
+    let mysql_summary =
+        groups_and_offsets::exercise_groups_offsets_and_producers("groups-m5", mysql_nodes).await;
+    guard.release().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let raft_nodes = start_three_raft_nodes("groups-m5", dir.path()).await;
+    let raft_summary =
+        groups_and_offsets::exercise_groups_offsets_and_producers("groups-m5", raft_nodes).await;
+
+    assert_eq!(
+        mysql_summary, raft_summary,
+        "MySQL and OpenRaft backends must produce identical group, offset, and producer-block outcomes"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mysql_and_raft_mqtt_routes_parity() {
+    let mysql = MysqlConfig {
+        mysql_max_connections: 8,
+        ..MysqlConfig::default()
+    };
+    let guard = MysqlTestGuard::acquire_and_reset(&mysql).await;
+    let mysql_nodes = start_three_mysql_nodes("routes-m6", &mysql).await;
+    let mysql_summary = routes::exercise_mqtt_routes("routes-m6", mysql_nodes).await;
+    guard.release().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let raft_nodes = start_three_raft_nodes("routes-m6", dir.path()).await;
+    let raft_summary = routes::exercise_mqtt_routes("routes-m6", raft_nodes).await;
+
+    assert_eq!(
+        mysql_summary, raft_summary,
+        "MySQL and OpenRaft backends must produce identical MQTT route checkpoint outcomes"
+    );
 }

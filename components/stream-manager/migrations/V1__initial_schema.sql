@@ -17,8 +17,16 @@ CREATE TABLE stream (
     last_fenced_prev_epoch   INT UNSIGNED NOT NULL DEFAULT 0,
     last_fenced_sealed_epoch INT UNSIGNED NOT NULL DEFAULT 0,
     last_fenced_committed_end BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    topic_namespace_id       BINARY(16) NULL,
+    topic_provision_seq      BIGINT UNSIGNED NOT NULL DEFAULT 0,
     created_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3),
     updated_at           DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)
+);
+
+CREATE TABLE topic_create_fence (
+    namespace_id   BINARY(16) NOT NULL PRIMARY KEY,
+    closed_prefix  BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    intervals_json MEDIUMBLOB NOT NULL
 );
 
 CREATE TABLE stream_replica (

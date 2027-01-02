@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use common::errors::{DatabaseSnafu, StorageError};
+use super::DatabaseSnafu;
+use common::errors::StorageError;
 use common::types::{
     Epoch, ExtentId, ExtentInfo, ExtentState, NodeState, Offset, ReplicaDetail, StreamId,
 };

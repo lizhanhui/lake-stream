@@ -8,12 +8,30 @@ mod progress_flush_and_gc;
 mod schedule;
 mod streams;
 
-use common::errors::{DatabaseSnafu, InternalSnafu, MigrationSnafu, StorageError};
+use common::errors::{InternalSnafu, MigrationSnafu, StorageError};
 use common::types::{ExtentState, NodeState};
 use log::info;
 use snafu::ResultExt;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use sqlx::{MySqlPool, Row};
+
+/// Manager-local SQLx-to-`StorageError::Database` adapter so `common` stays driver-free.
+pub(super) struct DatabaseSnafu<M> {
+    pub(super) message: M,
+}
+
+impl<M: Into<String>> snafu::IntoError<StorageError> for DatabaseSnafu<M> {
+    type Source = sqlx::Error;
+
+    #[track_caller]
+    fn into_error(self, source: Self::Source) -> StorageError {
+        common::errors::DatabaseSnafu {
+            message: self.message.into(),
+            detail: source.to_string(),
+        }
+        .build()
+    }
+}
 
 use crate::metadata::types::{
     ActivationState, AllocatedTransition, AllocationSnapshot, ClusterInventorySnapshot,

@@ -492,6 +492,49 @@ pub(super) fn encode<'a>(
             )
             .as_union_value(),
         ),
+        VariableHeader::CloseTopicCreatesRequest {
+            request_id,
+            namespace_id,
+            provision_seq,
+        } => {
+            let ns = fbb.create_vector(namespace_id);
+            (
+                fb::Message::CloseTopicCreatesRequest,
+                fb::CloseTopicCreatesRequest::create(
+                    fbb,
+                    &fb::CloseTopicCreatesRequestArgs {
+                        request_id: *request_id,
+                        namespace_id: Some(ns),
+                        provision_seq: *provision_seq,
+                    },
+                )
+                .as_union_value(),
+            )
+        }
+        VariableHeader::CloseTopicCreatesResp { request_id } => (
+            fb::Message::CloseTopicCreatesResp,
+            fb::CloseTopicCreatesResp::create(
+                fbb,
+                &fb::CloseTopicCreatesRespArgs {
+                    request_id: *request_id,
+                },
+            )
+            .as_union_value(),
+        ),
+        VariableHeader::CloseTopicCreatesRespError {
+            request_id,
+            error_code,
+        } => (
+            fb::Message::CloseTopicCreatesRespError,
+            fb::CloseTopicCreatesRespError::create(
+                fbb,
+                &fb::CloseTopicCreatesRespErrorArgs {
+                    request_id: *request_id,
+                    error_code: to_fb_error_code(*error_code),
+                },
+            )
+            .as_union_value(),
+        ),
         VariableHeader::IsolateNode {
             request_id,
             target,

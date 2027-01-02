@@ -316,13 +316,14 @@ impl StreamManagerStore {
 
         match self
             .store
-            .create_stream_with_writer_token(
+            .create_stream_with_tokens(
                 &stream_name,
                 replication_factor,
                 storage_class,
                 timestamp_type,
                 policy,
                 writer_token,
+                frame.topic_token(),
             )
             .await
         {
@@ -351,6 +352,44 @@ impl StreamManagerStore {
             }
             Err(e) => {
                 error!("create_stream failed: {e}");
+                Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
+            }
+        }
+    }
+
+    /// Close a broker topic provisioning create token (`Opcode::CloseTopicCreates`).
+    pub(super) async fn handle_close_topic_creates(&self, frame: Frame) -> Frame {
+        let (request_id, namespace_id, provision_seq) = match &frame.variable_header {
+            VariableHeader::CloseTopicCreatesRequest {
+                request_id,
+                namespace_id,
+                provision_seq,
+            } => (*request_id, *namespace_id, *provision_seq),
+            _ => {
+                return Frame::error_from_request(
+                    &frame,
+                    ErrorCode::InvalidRequest,
+                    "invalid CloseTopicCreatesRequest frame",
+                    ExtentId(0),
+                );
+            }
+        };
+        if provision_seq == 0 {
+            return Frame::error_from_request(
+                &frame,
+                ErrorCode::InvalidRequest,
+                "provision_seq must be >= 1",
+                ExtentId(0),
+            );
+        }
+        match self
+            .store
+            .close_topic_creates(namespace_id, provision_seq)
+            .await
+        {
+            Ok(()) => Frame::new(VariableHeader::CloseTopicCreatesResp { request_id }, None),
+            Err(e) => {
+                error!("close_topic_creates failed: {e}");
                 Frame::error_from_request(&frame, e.wire_error_code(), &e.to_string(), ExtentId(0))
             }
         }
@@ -642,15 +681,15 @@ impl StreamManagerStore {
     pub(super) async fn handle_describe_stream(&self, frame: Frame) -> Frame {
         let count = frame.count();
 
-        // Resolve stream_id: by name if FLAG_DESCRIBE_STREAM_BY_NAME, else from header.
-        let (stream_id, verified_exists) = if let VariableHeader::DescribeStream {
+        // Resolve stream_id and immutable stream spec: by name if FLAG_DESCRIBE_STREAM_BY_NAME, else by ID.
+        let (stream_id, mut stream_row) = if let VariableHeader::DescribeStream {
             stream_name: Some(ref name),
             ..
         } = frame.variable_header
         {
             let name_str = String::from_utf8_lossy(name);
             match self.store.get_stream_by_name(&name_str).await {
-                Ok(Some(row)) => (row.stream_id, true),
+                Ok(Some(row)) => (row.stream_id, Some(row)),
                 Ok(None) => {
                     return Frame::error_from_request(
                         &frame,
@@ -670,14 +709,14 @@ impl StreamManagerStore {
                 }
             }
         } else {
-            (frame.stream_id(), false)
+            (frame.stream_id(), None)
         };
 
         match self.store.describe_stream_extents(stream_id, count).await {
             Ok(extents) => {
-                if extents.is_empty() && !verified_exists {
+                if stream_row.is_none() {
                     match self.store.get_stream(stream_id).await {
-                        Ok(Some(_)) => {}
+                        Ok(Some(row)) => stream_row = Some(row),
                         Ok(None) => {
                             return Frame::error_from_request(
                                 &frame,
@@ -697,6 +736,7 @@ impl StreamManagerStore {
                         }
                     }
                 }
+                let spec = stream_row.as_ref().map(|r| r.to_describe_spec());
                 Frame::new(
                     VariableHeader::DescribeStreamResp {
                         request_id: frame.request_id(),
@@ -705,6 +745,7 @@ impl StreamManagerStore {
                     },
                     None,
                 )
+                .with_stream_spec(spec)
             }
             Err(e) => {
                 error!("describe_stream failed: {e}");

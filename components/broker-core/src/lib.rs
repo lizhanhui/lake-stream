@@ -117,7 +117,7 @@ impl BrokerContext {
         let _ = quanta::Instant::now();
 
         // Reject invalid configuration, missing RPC credentials, or unbindable PS port before
-        // connecting to MySQL or creating any SQL/PM side effects.
+        // contacting PM or creating any side effects.
         config.validate_runtime()?;
         let prepared_ps = PartitionRuntime::prepare(&config, options.ps_listener).await?;
         config.validate_runtime_ports(prepared_ps.port())?;
@@ -125,9 +125,8 @@ impl BrokerContext {
         let security = options
             .security
             .unwrap_or_else(|| SecurityServices::from_config(&config));
-        let store =
-            BrokerMetadataStore::connect(&config.mysql_url(), config.mysql_max_connections).await?;
-        store.migrate().await?;
+        let managers = config.partition.managers(&config.cluster_id);
+        let store = BrokerMetadataStore::from_managers(managers);
 
         let mesh_listener = TcpListener::bind(&config.mesh_bind_addr()).await?;
         bound_ports.mesh_port = mesh_listener.local_addr()?.port();
@@ -140,8 +139,6 @@ impl BrokerContext {
         };
 
         let cluster_client = Arc::new(ClusterClient::new(config.stream_manager_addrs.clone()));
-        // Best-effort warm-up of the StreamManager RPC connection so the first Produce
-        // request does not pay a cold TCP handshake on top of route discovery.
         let _ = tokio::time::timeout(Duration::from_millis(500), cluster_client.ping_sm()).await;
         let metrics = Arc::new(BrokerMetrics::default());
         metrics.apply_config(&config.stats_level, config.slow_request_threshold_us);
@@ -155,7 +152,6 @@ impl BrokerContext {
             sqs_enabled: config.sqs.is_some(),
             rack: config.rack.clone(),
             heartbeat_interval: Duration::from_millis(config.heartbeat_interval_ms.max(200)),
-            broker_ttl: Duration::from_millis(config.broker_ttl_ms.max(1_000)),
         };
         let registry = BrokerRegistry::start(store.clone(), registry_config).await?;
 
@@ -174,7 +170,11 @@ impl BrokerContext {
             }
         };
         let bindings = Arc::new(BindingStore::new(store.clone()));
-        let _ = bindings.reload().await;
+        if let Err(err) = bindings.reload().await {
+            mesh.stop().await;
+            registry.stop().await;
+            return Err(err);
+        }
 
         let catalog = Arc::new(TopicCatalog::new(
             store.clone(),
@@ -188,8 +188,13 @@ impl BrokerContext {
             store.clone(),
             cluster_client.clone(),
             &config,
+            registry.policy().atg_generalize_thresholds.clone(),
         ));
-        let _ = atg.reload().await;
+        if let Err(err) = atg.reload().await {
+            mesh.stop().await;
+            registry.stop().await;
+            return Err(err);
+        }
 
         let partition_runtime = match PartitionRuntime::start(
             prepared_ps,
@@ -343,30 +348,21 @@ async fn hydrate_sub_routes(
     for peer in registry.live_brokers() {
         sub_router.set_live_incarnation(peer.broker_id, peer.incarnation_id);
         match store
-            .list_broker_routes(peer.broker_id, peer.incarnation_id)
+            .read_broker_routes(peer.broker_id, peer.incarnation_id)
             .await
         {
-            Ok(filters) => {
+            Ok((_, filters, shared)) => {
                 sub_router.replace_broker_routes(peer.broker_id, peer.incarnation_id, &filters);
+                sub_router.replace_broker_shared_routes(
+                    peer.broker_id,
+                    peer.incarnation_id,
+                    &shared,
+                );
             }
             Err(e) => {
                 debug!(
                     "failed to hydrate sub routes for broker {}: {e}",
                     peer.broker_id
-                );
-            }
-        }
-        if let Ok(shared) = store
-            .list_broker_shared_routes(peer.broker_id, peer.incarnation_id)
-            .await
-        {
-            for (group, filter, members) in shared {
-                sub_router.update_shared_weight(
-                    peer.broker_id,
-                    peer.incarnation_id,
-                    &group,
-                    &filter,
-                    members,
                 );
             }
         }

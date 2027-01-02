@@ -24,6 +24,7 @@ pub(crate) struct CreateStreamSpec<'a> {
     pub(crate) timestamp_type: TimestampType,
     pub(crate) policy: ExtentPolicy,
     pub(crate) writer_token: u64,
+    pub(crate) topic_token: Option<common::topic_fence::TopicCreateToken>,
 }
 
 struct PackedAppendBatch {
@@ -90,6 +91,7 @@ impl StreamClient {
             timestamp_type,
             policy,
             writer_token,
+            topic_token: None,
         };
         self.create_stream_with_writer_token_classified(spec, self.request_timeout)
             .await
@@ -112,7 +114,8 @@ impl StreamClient {
             },
             None,
         )
-        .with_writer_token(spec.writer_token);
+        .with_writer_token(spec.writer_token)
+        .with_topic_token(spec.topic_token);
         let resp = self.send_frame_classified(req, timeout).await?;
 
         match &resp.variable_header {

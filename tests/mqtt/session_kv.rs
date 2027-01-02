@@ -466,19 +466,7 @@ async fn staging_aborted_tombstone_fences_late_connect_and_share_cursor_two_laye
             >= 2
     );
 
-    // 3. Zero `broker_mqtt_*` tables exist in MySQL!
-    let mqtt_tables: Vec<String> = sqlx::query_scalar(
-        "SELECT TABLE_NAME FROM information_schema.TABLES \
-         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME LIKE 'broker_mqtt_%'",
-    )
-    .fetch_all(b1.ctx.store.pool())
-    .await
-    .unwrap();
-    assert!(
-        mqtt_tables.is_empty(),
-        "expected ZERO broker_mqtt_* tables in MySQL, found: {mqtt_tables:?}"
-    );
-
+    // 3. Broker metadata is served exclusively by Partition Manager (zero broker MySQL tables).
     // Confirm KV root exists and Prometheus exports all M6a session metrics cleanly.
     assert!(
         store

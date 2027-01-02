@@ -71,7 +71,7 @@ impl Frame {
         let meta_end = meta_start + metadata_len;
         let bulk_len = total_len - meta_end;
 
-        let (variable_header, opcode, flags, error_message, writer_token) = {
+        let (variable_header, opcode, flags, error_message, writer_token, topic_token, stream_spec) = {
             let metadata_slice = &src[meta_start..meta_end];
             if !fb::frame_metadata_buffer_has_identifier(metadata_slice) {
                 src.advance(total_len);
@@ -115,7 +115,17 @@ impl Frame {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             let writer_token = meta.writer_token();
-            (variable_header, opcode, flags, error_message, writer_token)
+            let topic_token = meta.topic_token().map(decode_topic_token).transpose()?;
+            let stream_spec = meta.stream_spec().map(decode_stream_spec).transpose()?;
+            (
+                variable_header,
+                opcode,
+                flags,
+                error_message,
+                writer_token,
+                topic_token,
+                stream_spec,
+            )
         };
 
         // Advance past frame header + FlatBuffers metadata; only split_to if bulk bytes exist.
@@ -137,6 +147,8 @@ impl Frame {
             payload,
             error_message,
             writer_token,
+            topic_token,
+            stream_spec,
         };
         // Populate canonical computed flags on FixedHeader for consistency.
         frame.header.flags = frame.flags();
@@ -149,4 +161,46 @@ impl Frame {
         }
         cluster_and_admin::decode(meta).unwrap()
     }
+}
+
+fn decode_topic_token(
+    t: fb::TopicCreateTokenFb<'_>,
+) -> Result<common::topic_fence::TopicCreateToken, StorageError> {
+    let ns_bytes = t.namespace_id().map(|v| v.bytes()).unwrap_or_default();
+    let namespace_id: [u8; 16] = ns_bytes.try_into().map_err(|_| {
+        InvalidFrameSnafu {
+            message: "TopicCreateTokenFb.namespace_id must be 16 bytes",
+        }
+        .build()
+    })?;
+    Ok(common::topic_fence::TopicCreateToken {
+        namespace_id,
+        provision_seq: t.provision_seq(),
+    })
+}
+
+fn decode_stream_spec(
+    s: fb::StreamDescribeSpecFb<'_>,
+) -> Result<common::topic_fence::StreamDescribeSpec, StorageError> {
+    let p = s.policy().ok_or_else(|| {
+        InvalidFrameSnafu {
+            message: "missing StreamDescribeSpecFb.policy",
+        }
+        .build()
+    })?;
+    let policy = common::types::ExtentPolicy {
+        min_capacity: p.min_capacity(),
+        max_capacity: p.max_capacity(),
+        cache: p.cache(),
+        scale_factor: p.scale_factor(),
+        enable_extent_pool: p.enable_extent_pool(),
+    };
+    let topic_token = s.topic_token().map(decode_topic_token).transpose()?;
+    Ok(common::topic_fence::StreamDescribeSpec {
+        replication_factor: s.replication_factor(),
+        storage_class: helpers::from_fb_storage_class(s.storage_class())?,
+        timestamp_type: helpers::from_fb_timestamp_type(s.timestamp_type())?,
+        policy,
+        topic_token,
+    })
 }

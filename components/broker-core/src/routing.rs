@@ -4,11 +4,14 @@ use std::time::Duration;
 use quanta::Instant;
 
 use parking_lot::RwLock;
-use snafu::ResultExt;
-use sqlx::Row;
+use partition_client::BrokerClientError;
+use partition_client::broker::{
+    BindingChange, BindingDestinationType, BrokerError as PmBrokerError, BrokerMutation,
+    BrokerQuery, BrokerResult, TopicLookupKey,
+};
 use uuid::Uuid;
 
-use crate::errors::{BrokerError, DatabaseSnafu, InvalidConfigSnafu, InvalidTopicSnafu};
+use crate::errors::{BrokerError, InvalidConfigSnafu, InvalidTopicSnafu, MetadataSnafu};
 use crate::metadata::BrokerMetadataStore;
 
 const BINDING_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -389,44 +392,135 @@ impl BindingStore {
     }
 
     pub async fn reload(&self) -> Result<(), BrokerError> {
-        let rows = sqlx::query(
-            "SELECT binding_id, topic_filter, destination_type, destination_id, is_default
-             FROM broker_binding",
-        )
-        .fetch_all(self.store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "load broker_binding rows",
-        })?;
-
-        let mut loaded = Vec::with_capacity(rows.len());
-        for row in rows {
-            let binding_id: u64 = row.get("binding_id");
-            let filter_str: String = row.get("topic_filter");
-            let dest_type_raw: u8 = row.get("destination_type");
-            let dest_bytes: Vec<u8> = row.get("destination_id");
-            let is_default: i8 = row.get("is_default");
-            let Ok(filter) = TopicFilter::parse(&filter_str) else {
-                continue;
-            };
-            let Some(destination_type) = DestinationType::from_u8(dest_type_raw) else {
-                continue;
-            };
-            let Ok(destination_id) = Uuid::from_slice(&dest_bytes) else {
-                continue;
-            };
-            loaded.push(Binding {
-                binding_id,
-                filter,
-                destination_type,
-                destination_id,
-                is_default: is_default != 0,
-            });
-        }
+        let loaded = self.fetch_bindings_from_pm(None).await?;
         let mut guard = self.cache.write();
         guard.bindings = loaded;
         guard.loaded_at = Some(Instant::now());
         Ok(())
+    }
+
+    async fn fetch_bindings_from_pm(
+        &self,
+        topic_id: Option<Uuid>,
+    ) -> Result<Vec<Binding>, BrokerError> {
+        for _ in 0..4 {
+            let mut loaded = Vec::new();
+            let mut cursor = None;
+            let mut stale = false;
+            loop {
+                match self
+                    .store
+                    .client()
+                    .query(BrokerQuery::ListBindings { topic_id, cursor }, None)
+                    .await
+                {
+                    Ok(BrokerResult::Bindings(page)) => {
+                        for b in page.bindings {
+                            let Ok(filter) = TopicFilter::parse(&b.topic_filter) else {
+                                continue;
+                            };
+                            let destination_type = match b.destination_type {
+                                BindingDestinationType::Stream => DestinationType::Stream,
+                                BindingDestinationType::Queue => DestinationType::Queue,
+                                BindingDestinationType::Subscription => {
+                                    DestinationType::Subscription
+                                }
+                            };
+                            loaded.push(Binding {
+                                binding_id: b.binding_id,
+                                filter,
+                                destination_type,
+                                destination_id: b.destination_id,
+                                is_default: b.is_default,
+                            });
+                        }
+                        cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(BrokerClientError::Broker(PmBrokerError::StaleCursor)) => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(other) => {
+                        return MetadataSnafu {
+                            message: format!("unexpected ListBindings reply: {other:?}"),
+                        }
+                        .fail();
+                    }
+                }
+            }
+            if !stale {
+                return Ok(loaded);
+            }
+        }
+        MetadataSnafu {
+            message: "ListBindings repeatedly hit StaleCursor under churn",
+        }
+        .fail()
+    }
+
+    async fn apply_topic_binding_change(
+        &self,
+        topic_id: Uuid,
+        change: BindingChange,
+    ) -> Result<(), BrokerError> {
+        for _ in 0..4 {
+            let expected_version = match self
+                .store
+                .query(BrokerQuery::GetTopic {
+                    key: TopicLookupKey::Id(topic_id),
+                })
+                .await?
+            {
+                BrokerResult::TopicLookup(tl) => match tl.topic {
+                    Some(t) => t.bindings_version,
+                    None => {
+                        return crate::errors::UnknownTopicIdSnafu { topic_id }.fail();
+                    }
+                },
+                other => {
+                    return MetadataSnafu {
+                        message: format!("unexpected GetTopic reply: {other:?}"),
+                    }
+                    .fail();
+                }
+            };
+            let peer = self.store.local_peer()?;
+            match self
+                .store
+                .client()
+                .mutate(
+                    partition_client::broker::BrokerCaller::Registered(peer),
+                    BrokerMutation::ChangeBindings {
+                        topic_id,
+                        expected_bindings_version: expected_version,
+                        change: change.clone(),
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok((BrokerResult::ChangeBindings(_), _)) => {
+                    let _ = self.reload().await;
+                    return Ok(());
+                }
+                Err(BrokerClientError::Broker(PmBrokerError::Conflict { .. })) => continue,
+                Err(e) => return Err(e.into()),
+                Ok(other) => {
+                    return MetadataSnafu {
+                        message: format!("unexpected ChangeBindings reply: {other:?}"),
+                    }
+                    .fail();
+                }
+            }
+        }
+        MetadataSnafu {
+            message: "ChangeBindings conflicted repeatedly",
+        }
+        .fail()
     }
 
     pub async fn add_binding(
@@ -440,52 +534,21 @@ impl BindingStore {
         } else {
             TopicFilter::parse(topic_filter)?
         };
-        sqlx::query(
-            "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
-             VALUES (?, ?, ?, 0)",
+        self.apply_topic_binding_change(
+            destination_id,
+            BindingChange::Add(vec![parsed.as_str().to_owned()]),
         )
-        .bind(parsed.as_str())
-        .bind(destination_type as u8)
-        .bind(destination_id.as_bytes().as_slice())
-        .execute(self.store.pool())
         .await
-        .context(DatabaseSnafu {
-            message: "insert broker_binding",
-        })?;
-        let _ = self.reload().await;
-        Ok(())
     }
 
-    /// Fetch all bindings for a Kafka stream topic directly from MySQL (fresh admin view).
+    /// Fetch all bindings for a Kafka stream topic directly from PM (fresh admin view).
     pub async fn list_topic_bindings(&self, topic_id: Uuid) -> Result<Vec<Binding>, BrokerError> {
-        let rows = sqlx::query(
-            "SELECT binding_id, topic_filter, destination_type, destination_id, is_default
-             FROM broker_binding
-             WHERE destination_type = ? AND destination_id = ?
-             ORDER BY is_default DESC, topic_filter ASC",
-        )
-        .bind(DestinationType::Stream as u8)
-        .bind(topic_id.as_bytes().as_slice())
-        .fetch_all(self.store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "list topic broker_binding rows",
-        })?;
-
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let filter_str: String = row.get("topic_filter");
-            let Ok(filter) = TopicFilter::parse(&filter_str) else {
-                continue;
-            };
-            out.push(Binding {
-                binding_id: row.get("binding_id"),
-                filter,
-                destination_type: DestinationType::Stream,
-                destination_id: topic_id,
-                is_default: row.get::<i8, _>("is_default") != 0,
-            });
-        }
+        let mut out = self.fetch_bindings_from_pm(Some(topic_id)).await?;
+        out.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.filter.as_str().cmp(b.filter.as_str()))
+        });
         Ok(out)
     }
 
@@ -507,46 +570,12 @@ impl BindingStore {
         topic_id: Uuid,
         filters: &[String],
     ) -> Result<(), BrokerError> {
-        let validated: Vec<TopicFilter> = filters
+        let validated: Vec<String> = filters
             .iter()
-            .map(|f| parse_exchange_filter(f))
+            .map(|f| parse_exchange_filter(f).map(|tf| tf.as_str().to_owned()))
             .collect::<Result<_, _>>()?;
-
-        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
-            message: "begin set_exchange_bindings tx",
-        })?;
-        sqlx::query(
-            "DELETE FROM broker_binding
-             WHERE destination_type = ? AND destination_id = ? AND is_default = 0",
-        )
-        .bind(DestinationType::Stream as u8)
-        .bind(topic_id.as_bytes().as_slice())
-        .execute(&mut *tx)
-        .await
-        .context(DatabaseSnafu {
-            message: "clear old exchange broker_binding rows",
-        })?;
-
-        for f in &validated {
-            sqlx::query(
-                "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
-                 VALUES (?, ?, ?, 0)",
-            )
-            .bind(f.as_str())
-            .bind(DestinationType::Stream as u8)
-            .bind(topic_id.as_bytes().as_slice())
-            .execute(&mut *tx)
+        self.apply_topic_binding_change(topic_id, BindingChange::Set(validated))
             .await
-            .context(DatabaseSnafu {
-                message: "insert exchange broker_binding",
-            })?;
-        }
-
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit set_exchange_bindings tx",
-        })?;
-        let _ = self.reload().await;
-        Ok(())
     }
 
     /// Idempotently append one or more exchange filters (`is_default = 0`) to `topic_id`.
@@ -555,35 +584,15 @@ impl BindingStore {
         topic_id: Uuid,
         filters: &[String],
     ) -> Result<(), BrokerError> {
-        let validated: Vec<TopicFilter> = filters
+        let validated: Vec<String> = filters
             .iter()
-            .map(|f| parse_exchange_filter(f))
+            .map(|f| parse_exchange_filter(f).map(|tf| tf.as_str().to_owned()))
             .collect::<Result<_, _>>()?;
         if validated.is_empty() {
             return Ok(());
         }
-        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
-            message: "begin append_exchange_bindings tx",
-        })?;
-        for f in &validated {
-            sqlx::query(
-                "INSERT IGNORE INTO broker_binding (topic_filter, destination_type, destination_id, is_default)
-                 VALUES (?, ?, ?, 0)",
-            )
-            .bind(f.as_str())
-            .bind(DestinationType::Stream as u8)
-            .bind(topic_id.as_bytes().as_slice())
-            .execute(&mut *tx)
+        self.apply_topic_binding_change(topic_id, BindingChange::Add(validated))
             .await
-            .context(DatabaseSnafu {
-                message: "append exchange broker_binding",
-            })?;
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit append_exchange_bindings tx",
-        })?;
-        let _ = self.reload().await;
-        Ok(())
     }
 
     /// Remove the specified non-default (`is_default = 0`) exchange filters from `topic_id`.
@@ -592,40 +601,21 @@ impl BindingStore {
         topic_id: Uuid,
         filters: &[String],
     ) -> Result<(), BrokerError> {
-        let validated: Vec<TopicFilter> = filters
+        let validated: Vec<String> = filters
             .iter()
-            .map(|f| parse_exchange_filter(f))
+            .map(|f| parse_exchange_filter(f).map(|tf| tf.as_str().to_owned()))
             .collect::<Result<_, _>>()?;
         if validated.is_empty() {
             return Ok(());
         }
-        let mut tx = self.store.pool().begin().await.context(DatabaseSnafu {
-            message: "begin subtract_exchange_bindings tx",
-        })?;
-        for f in &validated {
-            sqlx::query(
-                "DELETE FROM broker_binding
-                 WHERE destination_type = ? AND destination_id = ? AND topic_filter = ? AND is_default = 0",
-            )
-            .bind(DestinationType::Stream as u8)
-            .bind(topic_id.as_bytes().as_slice())
-            .bind(f.as_str())
-            .execute(&mut *tx)
+        self.apply_topic_binding_change(topic_id, BindingChange::Subtract(validated))
             .await
-            .context(DatabaseSnafu {
-                message: "subtract exchange broker_binding",
-            })?;
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit subtract_exchange_bindings tx",
-        })?;
-        let _ = self.reload().await;
-        Ok(())
     }
 
     /// Clear all non-default (`is_default = 0`) exchange bindings for `topic_id`.
     pub async fn clear_exchange_bindings(&self, topic_id: Uuid) -> Result<(), BrokerError> {
-        self.set_exchange_bindings(topic_id, &[]).await
+        self.apply_topic_binding_change(topic_id, BindingChange::Clear)
+            .await
     }
 
     /// Resolve all destinations whose bound filter matches `routing_topic`.

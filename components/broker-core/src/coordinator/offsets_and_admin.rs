@@ -1,23 +1,24 @@
-use std::collections::HashMap;
+use std::sync::Arc;
 
-use snafu::ResultExt;
-use sqlx::Row;
+use partition_client::BrokerClientError;
+use partition_client::broker::{
+    BrokerCaller, BrokerError as PmBrokerError, BrokerMutation, BrokerQuery, BrokerResult,
+    OffsetCommitItem, OffsetFetchRequestTopic, OffsetItemStatus,
+};
 
 use super::GroupCoordinator;
-use super::persistence::load_persisted_members;
+use super::persistence::from_pm_group_state;
 use super::types::{
     DescribedGroup, DescribedGroupMember, ERR_FENCED_INSTANCE_ID, ERR_ILLEGAL_GENERATION,
     ERR_INVALID_GROUP_ID, ERR_NONE, ERR_NOT_COORDINATOR, ERR_REBALANCE_IN_PROGRESS,
     ERR_UNKNOWN_MEMBER_ID, ERR_UNKNOWN_TOPIC_OR_PARTITION, FetchedOffset, GroupState, ListedGroup,
-    OffsetCommitEntry,
+    OffsetCommitEntry, PersistCursor,
 };
-use crate::errors::{BrokerError, DatabaseSnafu};
+use crate::errors::{BrokerError, MetadataSnafu, NotCoordinatorSnafu};
 
 impl GroupCoordinator {
-    /// Handle Kafka `OffsetCommit` (v2..v9), persisting offsets durably to MySQL.
-    ///
-    /// Enforces strict membership, generation, static instance fencing, and `Stable` state
-    /// (`KB-007`, `KBC-004`).
+    /// Handle Kafka `OffsetCommit` (v2..v9), persisting offsets durably through PM with
+    /// continuous coordinator fencing and `expected_offset_revision` CAS.
     pub async fn offset_commit(
         &self,
         group_id: &str,
@@ -35,7 +36,7 @@ impl GroupCoordinator {
         self.ensure_coordinator(group_id)?;
         self.ensure_group_loaded(group_id).await?;
 
-        // Validate member, static instance, generation, and group state (`KBC-004`).
+        // Fast local validation matching PM's authoritative checks.
         {
             let guard = self.groups.lock();
             if let Some(group) = guard.get(group_id) {
@@ -68,7 +69,6 @@ impl GroupCoordinator {
                             .collect());
                     }
                 } else if !group.members.is_empty() {
-                    // Standalone/admin offset commits (generation_id < 0) are only valid on Empty groups.
                     return Ok(entries
                         .into_iter()
                         .map(|e| (e.topic, e.partition, ERR_ILLEGAL_GENERATION))
@@ -77,139 +77,202 @@ impl GroupCoordinator {
             }
         }
 
-        // Ensure group row exists in `broker_consumer_group` for ListGroups/DescribeGroups visibility.
-        sqlx::query(
-            "INSERT IGNORE INTO broker_consumer_group (group_id, state, generation_id)
-             VALUES (?, ?, 0)",
-        )
-        .bind(group_id)
-        .bind(GroupState::Empty as u8)
-        .execute(self.store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "ensure broker_consumer_group row for offset commit",
-        })?;
-
-        let mut results = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let topic = match self.catalog.get_topic(&entry.topic).await? {
-                Some(t) => t,
-                None => {
-                    results.push((entry.topic, entry.partition, ERR_UNKNOWN_TOPIC_OR_PARTITION));
-                    continue;
+        // Resolve names to active topic UUIDs once; keep unresolved names as per-item errors.
+        let mut results: Vec<(String, i32, i16)> = Vec::with_capacity(entries.len());
+        let mut pm_items: Vec<OffsetCommitItem> = Vec::with_capacity(entries.len());
+        let mut pm_item_indices: Vec<usize> = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            match self.catalog.get_topic(&entry.topic).await? {
+                Some(t) if t.stream_id_for_partition(entry.partition).is_some() => {
+                    results.push((entry.topic, entry.partition, ERR_NONE));
+                    pm_item_indices.push(idx);
+                    pm_items.push(OffsetCommitItem {
+                        topic_id: t.topic_id,
+                        partition: entry.partition,
+                        offset: entry.offset,
+                        leader_epoch: entry.leader_epoch,
+                        metadata: entry.metadata,
+                    });
                 }
-            };
-            if topic.stream_id_for_partition(entry.partition).is_none() {
-                results.push((entry.topic, entry.partition, ERR_UNKNOWN_TOPIC_OR_PARTITION));
-                continue;
+                _ => {
+                    results.push((entry.topic, entry.partition, ERR_UNKNOWN_TOPIC_OR_PARTITION));
+                }
             }
-            sqlx::query(
-                "INSERT INTO broker_committed_offset
-                 (group_id, topic_id, partition_idx, committed_offset, leader_epoch, metadata, committed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, NOW(3))
-                 ON DUPLICATE KEY UPDATE
-                   committed_offset = VALUES(committed_offset),
-                   leader_epoch = VALUES(leader_epoch),
-                   metadata = VALUES(metadata),
-                   committed_at = NOW(3)",
-            )
-            .bind(group_id)
-            .bind(topic.topic_id.as_bytes().as_slice())
-            .bind(entry.partition)
-            .bind(entry.offset)
-            .bind(entry.leader_epoch)
-            .bind(&entry.metadata)
-            .execute(self.store.pool())
-            .await
-            .context(DatabaseSnafu {
-                message: "upsert broker_committed_offset",
-            })?;
-            results.push((entry.topic, entry.partition, ERR_NONE));
+        }
+        if pm_items.is_empty() {
+            return Ok(results);
         }
 
-        Ok(results)
+        let lock = {
+            let mut map = self.persist_locks.lock();
+            map.entry(group_id.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(tokio::sync::Mutex::new(PersistCursor {
+                        state_version: 0,
+                        group_version: 0,
+                        offset_revision: 0,
+                        token: None,
+                    }))
+                })
+                .clone()
+        };
+        let mut cur = lock.lock().await;
+        let Some(token) = cur.token.clone() else {
+            drop(cur);
+            self.evict_group_as_not_coordinator(group_id);
+            return NotCoordinatorSnafu {
+                group_id: group_id.to_string(),
+            }
+            .fail();
+        };
+
+        let peer = self.store.local_peer()?;
+        match self
+            .store
+            .client()
+            .mutate(
+                BrokerCaller::Registered(peer),
+                BrokerMutation::CommitOffsets {
+                    token,
+                    group_version: cur.group_version,
+                    expected_offset_revision: cur.offset_revision,
+                    generation_id,
+                    member_id: member_id.to_owned(),
+                    group_instance_id: group_instance_id.map(str::to_owned),
+                    entries: pm_items,
+                },
+                None,
+            )
+            .await
+        {
+            Ok((BrokerResult::CommitOffsets(res), _)) => {
+                cur.group_version = res.group_version;
+                cur.offset_revision = res.offset_revision;
+                for (orig_idx, st) in pm_item_indices.into_iter().zip(res.item_statuses) {
+                    results[orig_idx].2 = match st {
+                        OffsetItemStatus::Ok => ERR_NONE,
+                        OffsetItemStatus::UnknownTopicOrPartition => ERR_UNKNOWN_TOPIC_OR_PARTITION,
+                    };
+                }
+                Ok(results)
+            }
+            Err(BrokerClientError::Broker(PmBrokerError::NotCoordinator)) => {
+                drop(cur);
+                self.evict_group_as_not_coordinator(group_id);
+                NotCoordinatorSnafu {
+                    group_id: group_id.to_string(),
+                }
+                .fail()
+            }
+            Err(BrokerClientError::Broker(PmBrokerError::FencedInstanceId)) => {
+                for r in &mut results {
+                    r.2 = ERR_FENCED_INSTANCE_ID;
+                }
+                Ok(results)
+            }
+            Err(BrokerClientError::Broker(PmBrokerError::UnknownMemberId)) => {
+                for r in &mut results {
+                    r.2 = ERR_UNKNOWN_MEMBER_ID;
+                }
+                Ok(results)
+            }
+            Err(BrokerClientError::Broker(PmBrokerError::IllegalGeneration)) => {
+                for r in &mut results {
+                    r.2 = ERR_ILLEGAL_GENERATION;
+                }
+                Ok(results)
+            }
+            Err(BrokerClientError::Broker(PmBrokerError::RebalanceInProgress)) => {
+                for r in &mut results {
+                    r.2 = ERR_REBALANCE_IN_PROGRESS;
+                }
+                Ok(results)
+            }
+            Err(BrokerClientError::Broker(PmBrokerError::InvalidGroupId)) => {
+                for r in &mut results {
+                    r.2 = ERR_INVALID_GROUP_ID;
+                }
+                Ok(results)
+            }
+            Err(e) => Err(e.into()),
+            Ok(other) => MetadataSnafu {
+                message: format!("unexpected CommitOffsets reply: {other:?}"),
+            }
+            .fail(),
+        }
     }
 
-    /// Handle Kafka `OffsetFetch` (v1..v9).
+    /// Handle Kafka `OffsetFetch` (v1..v9) with PM-side active-topic resolution.
     pub async fn offset_fetch(
         &self,
         group_id: &str,
         requested: Option<Vec<(String, Vec<i32>)>>,
     ) -> Result<Vec<FetchedOffset>, BrokerError> {
         self.ensure_coordinator(group_id)?;
-
-        let rows = sqlx::query(
-            "SELECT t.topic_name, o.partition_idx, o.committed_offset, o.leader_epoch, o.metadata
-             FROM broker_committed_offset o
-             JOIN broker_topic t ON t.topic_id = o.topic_id
-             WHERE o.group_id = ?",
-        )
-        .bind(group_id)
-        .fetch_all(self.store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "query broker_committed_offset",
-        })?;
-
-        let mut committed: HashMap<(String, i32), (i64, i32, String)> = HashMap::new();
-        for r in rows {
-            let topic_name: String = r.get("topic_name");
-            let partition: i32 = r.get("partition_idx");
-            let offset: i64 = r.get("committed_offset");
-            let leader_epoch: i32 = r.get("leader_epoch");
-            let metadata: String = r.get("metadata");
-            committed.insert((topic_name, partition), (offset, leader_epoch, metadata));
-        }
-
-        match requested {
-            None => Ok(committed
+        let req_topics = requested.map(|topics| {
+            topics
                 .into_iter()
-                .map(
-                    |((topic, partition), (offset, leader_epoch, metadata))| FetchedOffset {
-                        topic,
-                        partition,
-                        offset,
-                        leader_epoch,
-                        metadata: if metadata.is_empty() {
-                            None
-                        } else {
-                            Some(metadata)
+                .map(|(topic_name, partitions)| OffsetFetchRequestTopic {
+                    topic_name,
+                    partitions,
+                })
+                .collect::<Vec<_>>()
+        });
+
+        for _ in 0..4 {
+            let mut out = Vec::new();
+            let mut cursor = None;
+            let mut stale = false;
+            loop {
+                match self
+                    .store
+                    .client()
+                    .query(
+                        BrokerQuery::FetchOffsets {
+                            group_id: group_id.to_owned(),
+                            requested: req_topics.clone(),
+                            cursor,
                         },
-                    },
-                )
-                .collect()),
-            Some(topics) => {
-                let mut out = Vec::new();
-                for (topic, partitions) in topics {
-                    for partition in partitions {
-                        if let Some((offset, leader_epoch, metadata)) =
-                            committed.get(&(topic.clone(), partition))
-                        {
+                        None,
+                    )
+                    .await
+                {
+                    Ok(BrokerResult::FetchOffsets(page)) => {
+                        for e in page.entries {
                             out.push(FetchedOffset {
-                                topic: topic.clone(),
-                                partition,
-                                offset: *offset,
-                                leader_epoch: *leader_epoch,
-                                metadata: if metadata.is_empty() {
-                                    None
-                                } else {
-                                    Some(metadata.clone())
-                                },
-                            });
-                        } else {
-                            out.push(FetchedOffset {
-                                topic: topic.clone(),
-                                partition,
-                                offset: -1,
-                                leader_epoch: -1,
-                                metadata: None,
+                                topic: e.topic_name,
+                                partition: e.partition,
+                                offset: e.offset,
+                                leader_epoch: e.leader_epoch,
+                                metadata: e.metadata,
                             });
                         }
+                        cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(BrokerClientError::Broker(PmBrokerError::StaleCursor)) => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(other) => {
+                        return MetadataSnafu {
+                            message: format!("unexpected FetchOffsets reply: {other:?}"),
+                        }
+                        .fail();
                     }
                 }
-                Ok(out)
+            }
+            if !stale {
+                return Ok(out);
             }
         }
+        MetadataSnafu {
+            message: "FetchOffsets repeatedly hit StaleCursor",
+        }
+        .fail()
     }
 
     /// Handle Kafka `ListGroups` (v0..v5).
@@ -217,41 +280,66 @@ impl GroupCoordinator {
         &self,
         states_filter: &[String],
     ) -> Result<Vec<ListedGroup>, BrokerError> {
-        let rows = sqlx::query(
-            "SELECT group_id, state, protocol_type FROM broker_consumer_group ORDER BY group_id ASC",
-        )
-        .fetch_all(self.store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "list broker_consumer_group",
-        })?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            let group_id: String = r.get("group_id");
-            let state = GroupState::from_u8(r.get::<u8, _>("state"));
-            if state == GroupState::Dead {
-                continue;
+        for _ in 0..4 {
+            let mut out = Vec::new();
+            let mut cursor = None;
+            let mut stale = false;
+            loop {
+                match self
+                    .store
+                    .client()
+                    .query(BrokerQuery::ListGroups { cursor }, None)
+                    .await
+                {
+                    Ok(BrokerResult::ListedGroups(page)) => {
+                        for g in page.groups {
+                            let state = from_pm_group_state(g.state);
+                            if state == GroupState::Dead {
+                                continue;
+                            }
+                            let state_str = state.as_kafka_str().to_string();
+                            if !states_filter.is_empty()
+                                && !states_filter
+                                    .iter()
+                                    .any(|f| f.eq_ignore_ascii_case(&state_str))
+                            {
+                                continue;
+                            }
+                            out.push(ListedGroup {
+                                group_id: g.group_id,
+                                protocol_type: g.protocol_type,
+                                group_state: state_str,
+                            });
+                        }
+                        cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(BrokerClientError::Broker(PmBrokerError::StaleCursor)) => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(other) => {
+                        return MetadataSnafu {
+                            message: format!("unexpected ListGroups reply: {other:?}"),
+                        }
+                        .fail();
+                    }
+                }
             }
-            let state_str = state.as_kafka_str().to_string();
-            if !states_filter.is_empty()
-                && !states_filter
-                    .iter()
-                    .any(|f| f.eq_ignore_ascii_case(&state_str))
-            {
-                continue;
+            if !stale {
+                return Ok(out);
             }
-            out.push(ListedGroup {
-                group_id,
-                protocol_type: r.get("protocol_type"),
-                group_state: state_str,
-            });
         }
-        Ok(out)
+        MetadataSnafu {
+            message: "ListGroups repeatedly hit StaleCursor",
+        }
+        .fail()
     }
 
-    /// Handle Kafka `DescribeGroups` (v0..v5), including persisted `broker_group_member` rows
-    /// for unloaded groups (`KB-003`).
+    /// Handle Kafka `DescribeGroups` (v0..v5).
     pub async fn describe_groups(
         &self,
         group_ids: &[String],
@@ -298,49 +386,54 @@ impl GroupCoordinator {
                 continue;
             }
 
-            let row = sqlx::query(
-                "SELECT state, protocol_type, protocol_name FROM broker_consumer_group WHERE group_id = ?",
-            )
-            .bind(gid)
-            .fetch_optional(self.store.pool())
-            .await
-            .context(DatabaseSnafu {
-                message: "describe broker_consumer_group",
-            })?;
-
-            match row {
-                Some(r) => {
-                    let st = GroupState::from_u8(r.get::<u8, _>("state"));
-                    let persisted_members = load_persisted_members(&self.store, gid).await?;
-                    let members = persisted_members
-                        .into_iter()
-                        .map(|m| DescribedGroupMember {
-                            member_id: m.member_id,
-                            group_instance_id: m.group_instance_id,
-                            client_id: m.client_id,
-                            client_host: m.client_host,
-                            metadata: m.subscription_meta,
-                            assignment: m.assignment,
-                        })
-                        .collect();
-                    results.push(DescribedGroup {
-                        error_code: ERR_NONE,
-                        group_id: gid.clone(),
-                        state: st.as_kafka_str().to_string(),
-                        protocol_type: r.get("protocol_type"),
-                        protocol_name: r.get("protocol_name"),
-                        members,
-                    });
-                }
-                None => {
-                    results.push(DescribedGroup {
-                        error_code: ERR_NONE,
-                        group_id: gid.clone(),
-                        state: "Dead".to_string(),
-                        protocol_type: String::new(),
-                        protocol_name: String::new(),
-                        members: Vec::new(),
-                    });
+            match self
+                .store
+                .query(BrokerQuery::DescribeGroup {
+                    group_id: gid.clone(),
+                    cursor: None,
+                })
+                .await?
+            {
+                BrokerResult::DescribedGroup(dg) => match dg.header {
+                    Some(hdr) => {
+                        let st = from_pm_group_state(hdr.state);
+                        let members = dg
+                            .members
+                            .into_iter()
+                            .map(|m| DescribedGroupMember {
+                                member_id: m.member_id,
+                                group_instance_id: m.group_instance_id,
+                                client_id: m.client_id,
+                                client_host: m.client_host,
+                                metadata: m.subscription_meta.unwrap_or_default(),
+                                assignment: m.assignment.unwrap_or_default(),
+                            })
+                            .collect();
+                        results.push(DescribedGroup {
+                            error_code: ERR_NONE,
+                            group_id: gid.clone(),
+                            state: st.as_kafka_str().to_string(),
+                            protocol_type: hdr.protocol_type,
+                            protocol_name: hdr.protocol_name,
+                            members,
+                        });
+                    }
+                    None => {
+                        results.push(DescribedGroup {
+                            error_code: ERR_NONE,
+                            group_id: gid.clone(),
+                            state: "Dead".to_string(),
+                            protocol_type: String::new(),
+                            protocol_name: String::new(),
+                            members: Vec::new(),
+                        });
+                    }
+                },
+                other => {
+                    return MetadataSnafu {
+                        message: format!("unexpected DescribeGroup reply: {other:?}"),
+                    }
+                    .fail();
                 }
             }
         }

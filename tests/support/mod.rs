@@ -1,23 +1,28 @@
-//! Shared helpers for integration tests.
+//! Shared helpers for root E2E integration tests.
+//!
+//! Launches built `stream-manager` and `partition-manager` binaries as isolated
+//! single-voter Raft child processes so root tests exercise only public wire
+//! contracts and keep `lake-stream` free of manager/database crate dependencies.
 
 #![allow(dead_code)]
 
-use std::sync::{Arc, OnceLock};
+use std::fmt::Write as _;
+use std::net::TcpListener as StdTcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::partition::PartitionConfig;
-use common::config::{
-    FailoverConfig, MetadataBackendKind, PartitionManagerConfig, PartitionTableConfig, RaftConfig,
-    RaftPeerConfig,
-};
-use partition_api::control::{Change, Command, Rejection};
-use partition_manager::PartitionManager;
+use client::{DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, StreamClient};
+use common::config::{FailoverConfig, PartitionTableConfig, PartitionWalClass};
+use common::types::NodeState;
+use partition_api::control::{Change, Command as PmCommand, Directory, Rejection};
+use partition_client::{BrokerMetadataClient, Managers};
 use partition_server::WalStorageClass;
-use stream_manager::metadata::MetadataStore;
 use tempfile::TempDir;
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use tokio::process::{Child, Command};
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
@@ -40,36 +45,204 @@ pub fn ensure_test_ps_rpc_key() {
     });
 }
 
-/// Execute one PM control command, retrying on concurrent PS `StaleRevision` updates.
-pub async fn pm_exec(pm: &PartitionManager, change: Change) {
-    for _ in 0..16 {
-        let view = pm.view().await.expect("pm view");
-        let cmd = Command {
-            term: view.term,
+/// Locate a sibling workspace binary (e.g. `stream-manager`, `partition-manager`)
+/// in the same Cargo target profile directory as the `broker` binary.
+pub fn sibling_bin(name: &str) -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_broker")).with_file_name(name);
+    assert!(
+        bin.is_file(),
+        "sibling binary `{name}` not found at {}; run `cargo build --locked -p {name}` first",
+        bin.display()
+    );
+    bin
+}
+
+/// Reserve and release an ephemeral loopback TCP port.
+pub fn allocate_port() -> u16 {
+    StdTcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral loopback port")
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Disposable single-voter Raft `stream-manager` child process.
+pub struct DisposableSm {
+    pub addr: String,
+    pub health_addr: String,
+    child: Child,
+    _tmp: TempDir,
+}
+
+impl DisposableSm {
+    pub async fn start() -> Self {
+        Self::start_with_retention(0, 60).await
+    }
+
+    pub async fn start_with_retention(
+        metadata_retention_secs: u64,
+        metadata_gc_interval_secs: u64,
+    ) -> Self {
+        let tmp = tempfile::tempdir().expect("create SM tempdir");
+        let port = allocate_port();
+        let health_port = allocate_port();
+        let raft_port = allocate_port();
+        let addr = format!("127.0.0.1:{port}");
+        let health_addr = format!("127.0.0.1:{health_port}");
+        let raft_dir = tmp.path().join("sm-raft");
+        let cfg_path = tmp.path().join("sm.toml");
+
+        let toml = format!(
+            r#"bind_ip = "127.0.0.1"
+port = {port}
+health_port = {health_port}
+metadata_backend = "raft"
+raft_bootstrap = true
+controller_interval_ms = 500
+metadata_retention_secs = {metadata_retention_secs}
+metadata_gc_interval_secs = {metadata_gc_interval_secs}
+raft_node_id = 1
+raft_data_dir = {raft_dir:?}
+
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:{raft_port}"
+rpc_addr = "{addr}"
+"#
+        );
+        std::fs::write(&cfg_path, toml).expect("write sm.toml");
+
+        let mut cmd = Command::new(sibling_bin("stream-manager"));
+        cmd.arg("--config")
+            .arg(&cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn stream-manager");
+
+        let instance = Self {
+            addr,
+            health_addr,
+            child,
+            _tmp: tmp,
+        };
+        instance.wait_ready().await;
+        instance
+    }
+
+    pub fn addr(&self) -> &str {
+        &self.addr
+    }
+
+    async fn wait_ready(&self) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(client) =
+                StreamClient::connect(&self.addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                    .await
+                && client.describe_node(None).await.is_ok()
+            {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "disposable stream-manager at {} did not become ready within 15s",
+            self.addr
+        );
+    }
+
+    /// Poll SM via public `StreamClient::describe_node(None)` until at least
+    /// `expected_count` ExtentNodes are registered as `Alive`.
+    pub async fn wait_alive_nodes(&self, expected_count: usize, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut last_count = 0usize;
+        while Instant::now() < deadline {
+            if let Ok(client) =
+                StreamClient::connect(&self.addr, DEFAULT_CONNECT_TIMEOUT, DEFAULT_REQUEST_TIMEOUT)
+                    .await
+                && let Ok(nodes) = client.describe_node(None).await
+            {
+                last_count = nodes.iter().filter(|n| n.state == NodeState::Alive).count();
+                if last_count >= expected_count {
+                    return;
+                }
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!(
+            "timed out waiting for {expected_count} alive ExtentNodes (only {last_count} registered)"
+        );
+    }
+
+    pub async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for DisposableSm {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Execute one PM control command over the public control RPC, retrying on
+/// concurrent PS `StaleRevision`/`StaleTerm` updates.
+pub async fn pm_exec_via(managers: &Managers, change: Change) {
+    for _ in 0..32 {
+        let dir = managers.directory().await.expect("pm directory");
+        let cmd = PmCommand {
+            term: dir.term,
             request: Uuid::new_v4(),
-            expected_revision: view.catalog.map.revision,
+            expected_revision: dir.map.revision,
             change: change.clone(),
         };
-        match pm.execute(cmd).await.expect("pm execute") {
+        match managers.publish(cmd).await.expect("pm publish") {
             Ok(_) => return,
-            Err(Rejection::StaleRevision) => continue,
+            Err(Rejection::StaleRevision | Rejection::StaleTerm) => continue,
             Err(rejection) => panic!("PM command rejected: {rejection:?}"),
         }
     }
     panic!("unable to commit PM command due to concurrent PS updates");
 }
 
-/// Disposable single-voter Raft `PartitionManager` for hermetic integration tests.
+/// Execute one PM control command against a [`DisposablePm`].
+pub async fn pm_exec(pm: &DisposablePm, change: Change) {
+    pm_exec_via(&pm.managers, change).await;
+}
+
+/// Disposable single-voter Raft `partition-manager` child process.
 pub struct DisposablePm {
-    pub pm: Arc<PartitionManager>,
     pub addr: String,
-    serve_task: JoinHandle<()>,
+    pub health_addr: String,
+    pub managers: Managers,
+    child: Child,
     _tmp: TempDir,
 }
 
 impl DisposablePm {
     pub async fn start(cluster: &str) -> Self {
-        Self::start_managed(cluster, FailoverConfig::default(), Vec::new()).await
+        Self::start_with_options(
+            cluster,
+            FailoverConfig::default(),
+            Vec::new(),
+            3_500,
+            &[100, 10],
+        )
+        .await
+    }
+
+    pub async fn start_with_broker_ttl(cluster: &str, broker_ttl_ms: u64) -> Self {
+        Self::start_with_options(
+            cluster,
+            FailoverConfig::default(),
+            Vec::new(),
+            broker_ttl_ms,
+            &[100, 10],
+        )
+        .await
     }
 
     pub async fn start_managed(
@@ -77,47 +250,125 @@ impl DisposablePm {
         failover: FailoverConfig,
         tables: Vec<PartitionTableConfig>,
     ) -> Self {
+        Self::start_with_options(cluster, failover, tables, 3_500, &[100, 10]).await
+    }
+
+    pub async fn start_with_options(
+        cluster: &str,
+        failover: FailoverConfig,
+        tables: Vec<PartitionTableConfig>,
+        broker_ttl_ms: u64,
+        atg_thresholds: &[u32],
+    ) -> Self {
         ensure_test_ps_rpc_key();
         let tmp = tempfile::tempdir().expect("create PM tempdir");
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind PM");
-        let addr = listener.local_addr().unwrap().to_string();
+        let listen_port = allocate_port();
+        let health_port = allocate_port();
+        let raft_port = allocate_port();
+        let addr = format!("127.0.0.1:{listen_port}");
+        let health_addr = format!("127.0.0.1:{health_port}");
+        let raft_dir = tmp.path().join("pm-raft");
+        let cfg_path = tmp.path().join("pm.toml");
         let expected_tables: Vec<u32> = tables.iter().map(|t| t.id).collect();
-        let cfg = PartitionManagerConfig {
-            listen: addr.clone(),
+
+        let mut toml = format!(
+            r#"listen = "{addr}"
+health_listen = "{health_addr}"
+cluster = {cluster:?}
+metadata_backend = "raft"
+raft_bootstrap = true
+raft_node_id = 1
+raft_data_dir = {raft_dir:?}
+
+[[raft_peers]]
+node_id = 1
+raft_addr = "127.0.0.1:{raft_port}"
+rpc_addr = ""
+
+[failover]
+enabled = {fo_enabled}
+reconcile_interval_ms = {fo_interval}
+heartbeat_timeout_ms = {fo_hb}
+grant_expiry_wait_ms = {fo_grant}
+max_concurrent_recoveries = {fo_max}
+retry_backoff_ms = {fo_retry}
+
+[broker_metadata]
+broker_ttl_ms = {broker_ttl_ms}
+atg_generalize_thresholds = {atg_thresholds:?}
+"#,
+            fo_enabled = failover.enabled,
+            fo_interval = failover.reconcile_interval_ms,
+            fo_hb = failover.heartbeat_timeout_ms,
+            fo_grant = failover.grant_expiry_wait_ms,
+            fo_max = failover.max_concurrent_recoveries,
+            fo_retry = failover.retry_backoff_ms,
+        );
+
+        for table in &tables {
+            let sc = match table.storage_class {
+                PartitionWalClass::S3 => "s3",
+                PartitionWalClass::JournalS3 => "journal_s3",
+            };
+            let _ = write!(
+                toml,
+                r#"
+[[tables]]
+id = {id}
+base_url = {base_url:?}
+storage_class = "{sc}"
+replication_factor = {rf}
+"#,
+                id = table.id,
+                base_url = table.base_url,
+                rf = table.replication_factor,
+            );
+            for range in &table.ranges {
+                let _ = writeln!(toml, "\n[[tables.ranges]]\nid = {}", range.id);
+                if let Some(lower) = &range.lower {
+                    let _ = writeln!(
+                        toml,
+                        "[tables.ranges.lower]\nnamespace = {}\nkey = {:?}",
+                        lower.namespace, lower.key
+                    );
+                }
+                if let Some(upper) = &range.upper {
+                    let _ = writeln!(
+                        toml,
+                        "[tables.ranges.upper]\nnamespace = {}\nkey = {:?}",
+                        upper.namespace, upper.key
+                    );
+                }
+            }
+        }
+
+        std::fs::write(&cfg_path, toml).expect("write pm.toml");
+
+        let mut cmd = Command::new(sibling_bin("partition-manager"));
+        cmd.arg(&cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn partition-manager");
+
+        let managers = Managers {
             cluster: cluster.to_owned(),
-            metadata_backend: MetadataBackendKind::Raft,
-            raft_bootstrap: true,
-            raft: RaftConfig {
-                raft_node_id: 1,
-                raft_data_dir: tmp.path().join("pm").to_string_lossy().into_owned(),
-                raft_peers: vec![RaftPeerConfig {
-                    node_id: 1,
-                    raft_addr: "127.0.0.1:0".into(),
-                    rpc_addr: String::new(),
-                }],
-                ..Default::default()
-            },
-            failover,
-            tables,
-            ..Default::default()
+            endpoints: vec![addr.clone()],
         };
-        let pm = Arc::new(PartitionManager::start(cfg).await.expect("start PM"));
-        let pm_serve = pm.clone();
-        let serve_task = tokio::spawn(async move {
-            let _ = partition_manager::serve(listener, pm_serve).await;
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while pm.view().await.is_err() {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while managers.directory().await.is_err() {
             assert!(
                 Instant::now() < deadline,
-                "PM Raft leader election timed out"
+                "PM Raft leader election timed out at {addr}"
             );
             sleep(Duration::from_millis(50)).await;
         }
         let instance = Self {
-            pm,
             addr,
-            serve_task,
+            health_addr,
+            managers,
+            child,
             _tmp: tmp,
         };
         for table in expected_tables {
@@ -126,18 +377,49 @@ impl DisposablePm {
         instance
     }
 
+    /// Fetch the PM failover controller metrics snapshot over HTTP `/failover`.
+    pub async fn failover_metrics(&self) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(&self.health_addr)
+            .await
+            .expect("connect PM health endpoint");
+        s.write_all(b"GET /failover HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write GET /failover");
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).await.expect("read /failover");
+        let text = String::from_utf8_lossy(&raw);
+        let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&text);
+        serde_json::from_str(body).expect("parse /failover JSON")
+    }
+
+    pub async fn directory(&self) -> Directory {
+        self.managers.directory().await.expect("pm directory")
+    }
+
+    pub async fn view(&self) -> partition_api::control::ControlView {
+        self.managers.view().await.expect("pm view")
+    }
+
+    pub fn broker_client(&self) -> BrokerMetadataClient {
+        self.managers.broker_metadata()
+    }
+
+    pub async fn exec(&self, change: Change) {
+        pm_exec_via(&self.managers, change).await;
+    }
+
     pub async fn wait_table_bootstrapped(&self, table: u32) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Ok(view) = self.pm.view().await
-                && view.catalog.map.tables.contains_key(&table)
+            if let Ok(dir) = self.managers.directory().await
+                && dir.map.tables.contains_key(&table)
             {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "PM did not bootstrap managed table {table}: {:?}",
-                self.pm.failover_metrics()
+                "PM did not bootstrap managed table {table}"
             );
             sleep(Duration::from_millis(50)).await;
         }
@@ -146,19 +428,18 @@ impl DisposablePm {
     pub async fn wait_table_routes(&self, table: u32, expected_ranges: usize) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            if let Ok(view) = self.pm.view().await
-                && let Some(specs) = view.catalog.map.tables.get(&table)
+            if let Ok(dir) = self.managers.directory().await
+                && let Some(specs) = dir.map.tables.get(&table)
                 && specs.len() == expected_ranges
                 && specs
                     .iter()
-                    .all(|s| view.catalog.map.routes.contains_key(&s.range.id.0))
+                    .all(|s| dir.map.routes.contains_key(&s.range.id.0))
             {
                 return;
             }
             assert!(
                 Instant::now() < deadline,
-                "PM did not publish {expected_ranges} route(s) for table {table}: {:?}",
-                self.pm.failover_metrics()
+                "PM did not publish {expected_ranges} route(s) for table {table}"
             );
             sleep(Duration::from_millis(50)).await;
         }
@@ -182,9 +463,15 @@ impl DisposablePm {
         }
     }
 
-    pub async fn stop(self) {
-        self.serve_task.abort();
-        let _ = self.pm.stop().await;
+    pub async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+    }
+}
+
+impl Drop for DisposablePm {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
     }
 }
 
@@ -221,115 +508,4 @@ pub async fn wait_for_initial_grants(
 /// Initialize logging via `logforth`, respecting `RUST_LOG` with fallback to `default_level`.
 pub fn init_logging(default_level: &str) {
     lake_stream::telemetry::init_logging(default_level);
-}
-
-/// Drop all Lake Stream metadata tables and re-apply migrations for a clean slate.
-///
-/// Returns a connected [`MetadataStore`] ready for assertions.
-pub async fn clean_database(mysql_url: &str) -> MetadataStore {
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(mysql_url)
-        .await
-        .expect("failed to connect to MySQL for cleanup");
-    for table in &[
-        "broker_mqtt_share_cursor",
-        "broker_mqtt_will_work",
-        "broker_mqtt_purge_work",
-        "broker_mqtt_session_index",
-        // Drop any legacy pre-M6a session/child/Will tables left over from older branches.
-        "broker_mqtt_will",
-        "broker_mqtt_qos2_in",
-        "broker_mqtt_inflight",
-        "broker_mqtt_filter_floor",
-        "broker_mqtt_cursor",
-        "broker_mqtt_subscription",
-        "broker_mqtt_session",
-        "broker_shared_sub_route",
-        "broker_sub_route",
-        "broker_atg_stream",
-        "broker_atg_branch",
-        "broker_atg_node",
-        "broker_producer_id_block",
-        "broker_committed_offset",
-        "broker_group_member",
-        "broker_consumer_group",
-        "broker_binding",
-        "broker_partition",
-        "broker_topic",
-        "broker_incarnation_death",
-        "broker_node",
-        "broker_schema_history",
-        "stream_replica",
-        "epoch_transition_event",
-        "epoch_transition",
-        "extent",
-        "stream_sequence",
-        "stream",
-        "node_metrics",
-        "stream_manager_leadership",
-        "node",
-        "refinery_schema_history",
-    ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
-            .execute(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("drop {table}: {e}"));
-    }
-    pool.close().await;
-
-    let store = MetadataStore::connect(mysql_url)
-        .await
-        .expect("connect to MySQL for migration");
-    store.migrate().await.expect("database migration failed");
-    store
-}
-
-/// Poll [`MetadataStore`] until any StreamManager acquires leadership, returning its `node_id`.
-pub async fn poll_leader(store: &MetadataStore, timeout: Duration) -> String {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(Some(leader)) = store.get_leader().await {
-            return leader;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for leadership acquisition");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Poll [`MetadataStore`] until a specific StreamManager `node_id` holds leadership.
-pub async fn poll_leader_is(store: &MetadataStore, expected: &str, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(Some(leader)) = store.get_leader().await
-            && leader == expected
-        {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            panic!("timed out waiting for {expected} to become leader");
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-/// Poll [`MetadataStore`] until at least `expected_count` ExtentNodes are registered as `Alive`.
-pub async fn poll_alive_nodes(store: &MetadataStore, expected_count: usize, timeout: Duration) {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        if let Ok(nodes) = store.get_alive_nodes().await
-            && nodes.len() >= expected_count
-        {
-            return;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            let count = store.get_alive_nodes().await.map(|n| n.len()).unwrap_or(0);
-            panic!(
-                "timed out waiting for {expected_count} alive ExtentNodes (only {count} registered)"
-            );
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
 }

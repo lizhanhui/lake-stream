@@ -3,8 +3,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use broker_core::cluster::BROKER_STATE_DEAD;
-use broker_core::config::BrokerConfig;
 use client::ClusterClient;
 use common::errors::StorageError;
 use kafka_protocol::messages::fetch_request::{FetchPartition, FetchTopic};
@@ -17,7 +15,6 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{Compression, RecordBatchDecoder};
 use partition_client::control::{Change, PmReply, Rejection};
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, QoS};
-use sqlx::MySqlPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::Command;
@@ -101,7 +98,7 @@ impl Cluster {
 
     pub(super) async fn reject_bad_peer(&self) {
         // MQTT TLS loads after SQS starts. A failed startup must unwind both
-        // admission and SQL membership before the real peer reuses its ports.
+        // admission and PM broker membership before the real peer reuses its ports.
         let config = format!(
             "mqtt_tls_cert_path = 'missing.pem'\nmqtt_tls_key_path = 'key.pem'\n{}",
             self.broker_config(1, false)
@@ -114,14 +111,17 @@ impl Cluster {
                 .unwrap()
                 .success()
         );
-        let config: BrokerConfig = toml::from_str(&self.broker_config(1, false)).unwrap();
-        let pool = MySqlPool::connect(&config.mysql_url()).await.unwrap();
-        let state: u8 = sqlx::query_scalar("SELECT state FROM broker_node WHERE broker_id = 2")
-            .fetch_one(&pool)
+        let live = self
+            .managers
+            .broker_metadata()
+            .list_live(None)
             .await
             .unwrap();
-        assert_eq!(state, BROKER_STATE_DEAD);
-        pool.close().await;
+        assert!(
+            live.peers.iter().all(|b| b.peer.broker_id != 2),
+            "failed broker 2 must not remain live in PM: {:?}",
+            live.peers
+        );
     }
 
     pub(super) async fn check_broker_ready(&self) {

@@ -1,8 +1,7 @@
 use std::collections::HashSet;
 
-use common::errors::{
-    DatabaseSnafu, InternalSnafu, StorageError, StreamAlreadyExistsSnafu, UnknownStreamSnafu,
-};
+use super::DatabaseSnafu;
+use common::errors::{InternalSnafu, StorageError, StreamAlreadyExistsSnafu, UnknownStreamSnafu};
 use common::types::{
     Epoch, ExtentId, ExtentPolicy, ExtentState, NodeState, StorageClass, StreamId, TimestampType,
 };
@@ -211,6 +210,7 @@ impl MySqlMetadataBackend {
     /// Declaratively create a stream specification at `Epoch(0)` with no initial
     /// extent or replica placement yet, and record a `Pending` `Epoch(0)` `Advance`
     /// transition (`new_extent_id = None`) for the reconciler to place and activate.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_stream(
         &self,
         name: &str,
@@ -219,16 +219,67 @@ impl MySqlMetadataBackend {
         timestamp_type: TimestampType,
         policy: ExtentPolicy,
         writer_token: u64,
+        topic_token: Option<common::topic_fence::TopicCreateToken>,
     ) -> Result<(StreamId, EpochTransitionRow), StorageError> {
+        if common::topic_fence::is_topic_stream_name(name) && topic_token.is_none() {
+            return InternalSnafu {
+                message: "reserved t/ stream creation requires a topic provisioning token",
+            }
+            .fail();
+        }
         let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
             message: "acquire connection",
         })?;
+        if let Some(tok) = topic_token {
+            // Ensure fence row exists outside or before locking FOR SHARE so concurrent
+            // creates never deadlock on S->X upgrade while still serializing with CloseTopicCreates.
+            sqlx::query(
+                "INSERT IGNORE INTO topic_create_fence (namespace_id, closed_prefix, intervals_json)
+                 VALUES (?, 0, '[]')",
+            )
+            .bind(tok.namespace_id.as_slice())
+            .execute(&mut *conn)
+            .await
+            .context(DatabaseSnafu {
+                message: "ensure topic_create_fence row",
+            })?;
+        }
         let mut tx = conn.begin().await.context(DatabaseSnafu {
             message: "begin transaction",
         })?;
 
+        if let Some(tok) = topic_token {
+            let fence_row = sqlx::query(
+                "SELECT closed_prefix, intervals_json FROM topic_create_fence
+                 WHERE namespace_id = ? FOR SHARE",
+            )
+            .bind(tok.namespace_id.as_slice())
+            .fetch_one(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "lock topic_create_fence FOR SHARE",
+            })?;
+            let closed_prefix: u64 = fence_row.get("closed_prefix");
+            let intervals_raw: Vec<u8> = fence_row.get("intervals_json");
+            let intervals: Vec<(u64, u64)> =
+                serde_json::from_slice(&intervals_raw).unwrap_or_default();
+            let set = common::topic_fence::ClosedSeqSet {
+                closed_prefix,
+                intervals,
+            };
+            if set.contains(tok.provision_seq) {
+                let _ = tx.rollback().await;
+                return InternalSnafu {
+                    message: format!("topic provisioning token {} is closed", tok.provision_seq),
+                }
+                .fail();
+            }
+        }
+
+        let ns_opt: Option<&[u8]> = topic_token.as_ref().map(|t| t.namespace_id.as_slice());
+        let seq_val: u64 = topic_token.map_or(0, |t| t.provision_seq);
         let result = sqlx::query(
-            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch, writer_token) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+            "INSERT INTO stream (stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, epoch, writer_token, topic_namespace_id, topic_provision_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
         )
         .bind(name)
         .bind(replication_factor)
@@ -240,6 +291,8 @@ impl MySqlMetadataBackend {
         .bind(storage_class.as_u8())
         .bind(timestamp_type.as_u8())
         .bind(writer_token)
+        .bind(ns_opt)
+        .bind(seq_val)
         .execute(&mut *tx)
         .await
         .map_err(|err| {
@@ -516,42 +569,89 @@ impl MySqlMetadataBackend {
         })
     }
 
+    /// Idempotently close `(namespace_id, provision_seq)` in `topic_create_fence` under `FOR UPDATE`.
+    pub async fn close_topic_creates(
+        &self,
+        namespace_id: [u8; 16],
+        provision_seq: u64,
+    ) -> Result<(), StorageError> {
+        if provision_seq == 0 {
+            return InternalSnafu {
+                message: "provision_seq must be >= 1",
+            }
+            .fail();
+        }
+        let mut conn = self.pool.acquire().await.context(DatabaseSnafu {
+            message: "acquire connection for close_topic_creates",
+        })?;
+        sqlx::query(
+            "INSERT IGNORE INTO topic_create_fence (namespace_id, closed_prefix, intervals_json)
+             VALUES (?, 0, '[]')",
+        )
+        .bind(namespace_id.as_slice())
+        .execute(&mut *conn)
+        .await
+        .context(DatabaseSnafu {
+            message: "ensure topic_create_fence row",
+        })?;
+        let mut tx = conn.begin().await.context(DatabaseSnafu {
+            message: "begin close_topic_creates tx",
+        })?;
+        let row = sqlx::query(
+            "SELECT closed_prefix, intervals_json FROM topic_create_fence
+             WHERE namespace_id = ? FOR UPDATE",
+        )
+        .bind(namespace_id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .context(DatabaseSnafu {
+            message: "lock topic_create_fence FOR UPDATE",
+        })?;
+        let closed_prefix: u64 = row.get("closed_prefix");
+        let intervals_raw: Vec<u8> = row.get("intervals_json");
+        let intervals: Vec<(u64, u64)> = serde_json::from_slice(&intervals_raw).unwrap_or_default();
+        let mut set = common::topic_fence::ClosedSeqSet {
+            closed_prefix,
+            intervals,
+        };
+        if set.insert(provision_seq) {
+            let encoded = serde_json::to_vec(&set.intervals).unwrap_or_else(|_| b"[]".to_vec());
+            sqlx::query(
+                "UPDATE topic_create_fence SET closed_prefix = ?, intervals_json = ?
+                 WHERE namespace_id = ?",
+            )
+            .bind(set.closed_prefix)
+            .bind(&encoded)
+            .bind(namespace_id.as_slice())
+            .execute(&mut *tx)
+            .await
+            .context(DatabaseSnafu {
+                message: "update topic_create_fence",
+            })?;
+        }
+        tx.commit().await.context(DatabaseSnafu {
+            message: "commit close_topic_creates",
+        })?;
+        Ok(())
+    }
+
     /// Get a stream by ID.
     pub async fn get_stream(&self, id: StreamId) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset, writer_token, wal_data_loss, last_fenced_prev_epoch, last_fenced_sealed_epoch, last_fenced_committed_end FROM stream WHERE stream_id = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset, writer_token, wal_data_loss, last_fenced_prev_epoch, last_fenced_sealed_epoch, last_fenced_committed_end, topic_namespace_id, topic_provision_seq FROM stream WHERE stream_id = ?",
         )
         .bind(id.0 as i64)
         .fetch_optional(&self.pool)
         .await
         .context(DatabaseSnafu { message: "get_stream" })?;
 
-        Ok(row.map(|r| StreamRow {
-            stream_id: StreamId(r.get::<u32, _>("stream_id")),
-            stream_name: r.get("stream_name"),
-            replication_factor: r.get::<u8, _>("replication_factor"),
-            min_extent_capacity: r.get::<i32, _>("min_extent_capacity") as u32,
-            max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
-            cache_extents: r.get::<u16, _>("cache_extents"),
-            extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
-            enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
-            storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
-                .unwrap_or(StorageClass::S3),
-            timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
-                .unwrap_or(TimestampType::LogAppendTime),
-            trim_offset: r.get::<u64, _>("trim_offset"),
-            writer_token: r.get::<u64, _>("writer_token"),
-            wal_data_loss: r.get::<u8, _>("wal_data_loss") != 0,
-            last_fenced_prev_epoch: r.get::<u32, _>("last_fenced_prev_epoch"),
-            last_fenced_sealed_epoch: r.get::<u32, _>("last_fenced_sealed_epoch"),
-            last_fenced_committed_end: r.get::<u64, _>("last_fenced_committed_end"),
-        }))
+        Ok(row.map(|r| decode_stream_row(&r)))
     }
 
     /// Get a stream by name.
     pub async fn get_stream_by_name(&self, name: &str) -> Result<Option<StreamRow>, StorageError> {
         let row = sqlx::query(
-            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset, writer_token, wal_data_loss, last_fenced_prev_epoch, last_fenced_sealed_epoch, last_fenced_committed_end FROM stream WHERE stream_name = ?",
+            "SELECT stream_id, stream_name, replication_factor, min_extent_capacity, max_extent_capacity, cache_extents, extent_growth_factor, enable_extent_pool, storage_class, timestamp_type, trim_offset, writer_token, wal_data_loss, last_fenced_prev_epoch, last_fenced_sealed_epoch, last_fenced_committed_end, topic_namespace_id, topic_provision_seq FROM stream WHERE stream_name = ?",
         )
         .bind(name)
         .fetch_optional(&self.pool)
@@ -560,26 +660,7 @@ impl MySqlMetadataBackend {
             message: "get_stream_by_name",
         })?;
 
-        Ok(row.map(|r| StreamRow {
-            stream_id: StreamId(r.get::<u32, _>("stream_id")),
-            stream_name: r.get("stream_name"),
-            replication_factor: r.get::<u8, _>("replication_factor"),
-            min_extent_capacity: r.get::<i32, _>("min_extent_capacity") as u32,
-            max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
-            cache_extents: r.get::<u16, _>("cache_extents"),
-            extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
-            enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
-            storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
-                .unwrap_or(StorageClass::S3),
-            timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
-                .unwrap_or(TimestampType::LogAppendTime),
-            trim_offset: r.get::<u64, _>("trim_offset"),
-            writer_token: r.get::<u64, _>("writer_token"),
-            wal_data_loss: r.get::<u8, _>("wal_data_loss") != 0,
-            last_fenced_prev_epoch: r.get::<u32, _>("last_fenced_prev_epoch"),
-            last_fenced_sealed_epoch: r.get::<u32, _>("last_fenced_sealed_epoch"),
-            last_fenced_committed_end: r.get::<u64, _>("last_fenced_committed_end"),
-        }))
+        Ok(row.map(|r| decode_stream_row(&r)))
     }
 
     /// Get all streams that have at least one active extent.
@@ -796,5 +877,38 @@ impl MySqlMetadataBackend {
             })?;
 
         Ok(row.get::<u8, _>("extent_growth_factor"))
+    }
+}
+
+fn decode_stream_row(r: &sqlx::mysql::MySqlRow) -> StreamRow {
+    let ns_opt: Option<Vec<u8>> = r.try_get("topic_namespace_id").ok().flatten();
+    let seq: u64 = r.try_get("topic_provision_seq").unwrap_or(0);
+    let topic_token = ns_opt.and_then(|bytes| {
+        let arr: [u8; 16] = bytes.try_into().ok()?;
+        (seq > 0).then_some(common::topic_fence::TopicCreateToken {
+            namespace_id: arr,
+            provision_seq: seq,
+        })
+    });
+    StreamRow {
+        stream_id: StreamId(r.get::<u32, _>("stream_id")),
+        stream_name: r.get("stream_name"),
+        replication_factor: r.get::<u8, _>("replication_factor"),
+        min_extent_capacity: r.get::<i32, _>("min_extent_capacity") as u32,
+        max_extent_capacity: r.get::<i32, _>("max_extent_capacity") as u32,
+        cache_extents: r.get::<u16, _>("cache_extents"),
+        extent_growth_factor: r.get::<u8, _>("extent_growth_factor"),
+        enable_extent_pool: r.get::<u8, _>("enable_extent_pool") != 0,
+        storage_class: StorageClass::from_u8(r.get::<u8, _>("storage_class"))
+            .unwrap_or(StorageClass::S3),
+        timestamp_type: TimestampType::from_u8(r.get::<u8, _>("timestamp_type"))
+            .unwrap_or(TimestampType::LogAppendTime),
+        trim_offset: r.get::<u64, _>("trim_offset"),
+        writer_token: r.get::<u64, _>("writer_token"),
+        wal_data_loss: r.get::<u8, _>("wal_data_loss") != 0,
+        last_fenced_prev_epoch: r.get::<u32, _>("last_fenced_prev_epoch"),
+        last_fenced_sealed_epoch: r.get::<u32, _>("last_fenced_sealed_epoch"),
+        last_fenced_committed_end: r.get::<u64, _>("last_fenced_committed_end"),
+        topic_token,
     }
 }

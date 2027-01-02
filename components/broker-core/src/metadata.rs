@@ -1,44 +1,27 @@
+//! Narrow typed facade over Partition Manager's [`BrokerMetadataClient`].
+//!
+//! Owns the client handle, local peer identity (bound upon registration), route-checkpoint
+//! version tracking, and deterministic fault-injection hooks above transport. Contains no SQL,
+//! pools, or migrations.
+
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use log::info;
-use snafu::ResultExt;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
-use sqlx::{MySqlPool, Row};
+use parking_lot::RwLock;
+use partition_client::broker::{
+    BrokerCaller, BrokerError as PmBrokerError, BrokerMutation, BrokerQuery, BrokerResult,
+    OrdinaryRouteChange, Peer, SharedRouteChange,
+};
+use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
 
-use crate::errors::{BrokerError, DatabaseSnafu, InternalSnafu, MigrationSnafu};
+use crate::errors::{BrokerError, FencedSnafu, InternalSnafu, MetadataSnafu};
 
-mod embedded {
-    use refinery::embed_migrations;
-    embed_migrations!("./migrations");
-}
-
-/// Returns `true` for transient MySQL / OceanBase InnoDB lock or serialization errors
-/// (`1213` deadlock, `1205` lock wait timeout, SQLSTATE `40001`).
-pub fn is_retryable_mysql_lock_error(err: &BrokerError) -> bool {
-    let BrokerError::Database { error, .. } = err else {
-        return false;
-    };
-    if let sqlx::Error::Database(db_err) = error {
-        matches!(
-            db_err.code().as_deref(),
-            Some("1213") | Some("1205") | Some("40001")
-        )
-    } else {
-        false
-    }
-}
-
-/// MySQL / OceanBase (MySQL-mode) metadata store for the stateless `broker` tier.
-///
-/// Uses an isolated refinery migration history table (`broker_schema_history`)
-/// and dedicated advisory lock (`lake_broker_migrate`) so it cleanly coexists
-/// alongside LakeStream's `StreamManager` tables in the same database.
+/// Partition Manager-backed metadata store for the stateless `broker` tier.
 #[derive(Clone)]
 pub struct BrokerMetadataStore {
-    pool: MySqlPool,
-    /// Base URL (without `charset=...`) retained for Refinery migrations (`mysql_async`).
-    url: String,
+    client: BrokerMetadataClient,
+    local_peer: Arc<RwLock<Option<Peer>>>,
+    route_version: Arc<AtomicU64>,
     /// Deterministic test failpoint: remaining route-delta writes to fail.
     fail_next_route_writes: Arc<AtomicUsize>,
     /// Counter of injected route-delta failures (for regression assertions).
@@ -46,44 +29,46 @@ pub struct BrokerMetadataStore {
 }
 
 impl BrokerMetadataStore {
-    pub async fn connect(url: &str, max_connections: u32) -> Result<Self, BrokerError> {
-        // MySQL/OceanBase servers with binary collations return VARCHAR columns as VARBINARY,
-        // which sqlx refuses to decode into Rust String. Force utf8mb4 on both URL & options
-        // (matching StreamManager's MetadataStore::connect).
-        let sqlx_url = if url.contains('?') {
-            format!("{url}&charset=utf8mb4")
-        } else {
-            format!("{url}?charset=utf8mb4")
-        };
-        let options: MySqlConnectOptions = sqlx_url
-            .parse::<MySqlConnectOptions>()
-            .map_err(|e| {
-                InternalSnafu {
-                    message: format!("parse broker metadata MySQL URL: {e}"),
-                }
-                .build()
-            })?
-            .charset("utf8mb4")
-            // Keep below OceanBase's default `open_cursors = 50` per session.
-            .statement_cache_capacity(32);
-
-        let pool = MySqlPoolOptions::new()
-            .max_connections(max_connections.max(2))
-            .connect_with(options)
-            .await
-            .context(DatabaseSnafu {
-                message: "connect broker metadata MySQL pool",
-            })?;
-        Ok(Self {
-            pool,
-            url: url.to_string(),
-            fail_next_route_writes: Arc::new(AtomicUsize::new(0)),
-            route_write_failures_injected: Arc::new(AtomicUsize::new(0)),
-        })
+    pub fn from_managers(managers: Managers) -> Self {
+        Self::new(managers.broker_metadata())
     }
 
-    pub fn pool(&self) -> &MySqlPool {
-        &self.pool
+    pub fn new(client: BrokerMetadataClient) -> Self {
+        Self {
+            client,
+            local_peer: Arc::new(RwLock::new(None)),
+            route_version: Arc::new(AtomicU64::new(0)),
+            fail_next_route_writes: Arc::new(AtomicUsize::new(0)),
+            route_write_failures_injected: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn client(&self) -> &BrokerMetadataClient {
+        &self.client
+    }
+
+    pub fn set_local_peer(&self, peer: Peer) {
+        *self.local_peer.write() = Some(peer);
+        self.route_version.store(0, Ordering::Release);
+    }
+
+    pub fn local_peer(&self) -> Result<Peer, BrokerError> {
+        self.local_peer.read().ok_or_else(|| FencedSnafu.build())
+    }
+
+    pub async fn query(&self, q: BrokerQuery) -> Result<BrokerResult, BrokerError> {
+        self.client.query(q, None).await.map_err(BrokerError::from)
+    }
+
+    pub async fn mutate_registered(
+        &self,
+        op: BrokerMutation,
+    ) -> Result<(BrokerResult, bool), BrokerError> {
+        let peer = self.local_peer()?;
+        self.client
+            .mutate(BrokerCaller::Registered(peer), op, None)
+            .await
+            .map_err(BrokerError::from)
     }
 
     /// Arm a deterministic transient failure on the next `count` calls to
@@ -97,36 +82,87 @@ impl BrokerMetadataStore {
         self.route_write_failures_injected.load(Ordering::Relaxed)
     }
 
-    /// List all persisted subscription route filters for `(broker_id, incarnation_id)`.
+    /// List all persisted ordinary and shared subscription routes for `(broker_id, incarnation_id)`
+    /// at one consistent per-incarnation `route_version`.
+    pub async fn read_broker_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<(u64, Vec<String>, Vec<(String, String, u32)>), BrokerError> {
+        let peer = Peer {
+            broker_id,
+            incarnation_id,
+        };
+        for _ in 0..4 {
+            let mut ordinary = Vec::new();
+            let mut shared = Vec::new();
+            let mut cursor = None;
+            let mut read_version = 0u64;
+            let mut stale = false;
+            loop {
+                match self
+                    .client
+                    .query(BrokerQuery::ReadRoutes { peer, cursor }, None)
+                    .await
+                {
+                    Ok(BrokerResult::ReadRoutes(page)) => {
+                        read_version = page.route_version;
+                        ordinary.extend(page.ordinary);
+                        shared.extend(
+                            page.shared
+                                .into_iter()
+                                .map(|s| (s.share_group, s.filter, s.local_members)),
+                        );
+                        cursor = page.next;
+                        if cursor.is_none() {
+                            break;
+                        }
+                    }
+                    Err(BrokerClientError::Broker(PmBrokerError::StaleCursor)) => {
+                        stale = true;
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(other) => {
+                        return MetadataSnafu {
+                            message: format!("unexpected ReadRoutes reply: {other:?}"),
+                        }
+                        .fail();
+                    }
+                }
+            }
+            if !stale {
+                return Ok((read_version, ordinary, shared));
+            }
+        }
+        MetadataSnafu {
+            message: "ReadRoutes repeatedly hit StaleCursor under churn",
+        }
+        .fail()
+    }
+
+    /// List all persisted ordinary subscription route filters for `(broker_id, incarnation_id)`.
     pub async fn list_broker_routes(
         &self,
         broker_id: i32,
         incarnation_id: u64,
     ) -> Result<Vec<String>, BrokerError> {
-        let rows = sqlx::query(
-            "SELECT topic_filter FROM broker_sub_route \
-             WHERE broker_id = ? AND incarnation_id = ?",
-        )
-        .bind(broker_id)
-        .bind(incarnation_id)
-        .fetch_all(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "list broker subscription routes",
-        })?;
-        let mut filters = Vec::with_capacity(rows.len());
-        for row in rows {
-            let bytes: Vec<u8> = row.try_get("topic_filter").context(DatabaseSnafu {
-                message: "decode broker_sub_route.topic_filter",
-            })?;
-            if let Ok(s) = String::from_utf8(bytes) {
-                filters.push(s);
-            }
-        }
-        Ok(filters)
+        let (_, ordinary, _) = self.read_broker_routes(broker_id, incarnation_id).await?;
+        Ok(ordinary)
     }
 
-    /// Persist `0 -> 1` and `1 -> 0` broker subscription route deltas atomically in MySQL.
+    /// List all persisted `$share` subscription weights for `(broker_id, incarnation_id)`.
+    pub async fn list_broker_shared_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<Vec<(String, String, u32)>, BrokerError> {
+        let (_, _, shared) = self.read_broker_routes(broker_id, incarnation_id).await?;
+        Ok(shared)
+    }
+
+    /// Persist `0 -> 1` / `1 -> 0` ordinary route deltas (and optional shared weights) atomically
+    /// through PM using per-incarnation `base_route_version` CAS.
     pub async fn apply_broker_route_deltas(
         &self,
         broker_id: i32,
@@ -157,106 +193,19 @@ impl BrokerMetadataStore {
             }
         }
 
-        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
-            message: "begin broker_sub_route delta txn",
-        })?;
-        for f in added {
-            sqlx::query(
-                "INSERT IGNORE INTO broker_sub_route (broker_id, incarnation_id, topic_filter) \
-                 VALUES (?, ?, ?)",
-            )
-            .bind(broker_id)
-            .bind(incarnation_id)
-            .bind(f.as_bytes())
-            .execute(&mut *tx)
+        let ordinary: Vec<OrdinaryRouteChange> = added
+            .iter()
+            .map(|f| OrdinaryRouteChange {
+                filter: f.clone(),
+                present: true,
+            })
+            .chain(removed.iter().map(|f| OrdinaryRouteChange {
+                filter: f.clone(),
+                present: false,
+            }))
+            .collect();
+        self.apply_route_batch(broker_id, incarnation_id, ordinary, Vec::new())
             .await
-            .context(DatabaseSnafu {
-                message: "insert broker_sub_route",
-            })?;
-        }
-        for f in removed {
-            sqlx::query(
-                "DELETE FROM broker_sub_route \
-                 WHERE broker_id = ? AND incarnation_id = ? AND topic_filter = ?",
-            )
-            .bind(broker_id)
-            .bind(incarnation_id)
-            .bind(f.as_bytes())
-            .execute(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "delete broker_sub_route",
-            })?;
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit broker_sub_route delta txn",
-        })?;
-        Ok(())
-    }
-
-    /// Delete all persisted subscription routes (normal and shared) owned by a dead broker incarnation.
-    pub async fn delete_broker_routes(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-    ) -> Result<(), BrokerError> {
-        sqlx::query("DELETE FROM broker_sub_route WHERE broker_id = ? AND incarnation_id = ?")
-            .bind(broker_id)
-            .bind(incarnation_id)
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "delete dead broker subscription routes",
-            })?;
-        sqlx::query(
-            "DELETE FROM broker_shared_sub_route WHERE broker_id = ? AND incarnation_id = ?",
-        )
-        .bind(broker_id)
-        .bind(incarnation_id)
-        .execute(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "delete dead broker shared subscription routes",
-        })?;
-        Ok(())
-    }
-
-    /// List all persisted `$share` subscription weights for `(broker_id, incarnation_id)`.
-    pub async fn list_broker_shared_routes(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-    ) -> Result<Vec<(String, String, u32)>, BrokerError> {
-        let rows = sqlx::query(
-            "SELECT share_group, topic_filter, local_members FROM broker_shared_sub_route \
-             WHERE broker_id = ? AND incarnation_id = ?",
-        )
-        .bind(broker_id)
-        .bind(incarnation_id)
-        .fetch_all(&self.pool)
-        .await
-        .context(DatabaseSnafu {
-            message: "list broker shared subscription routes",
-        })?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let group_bytes: Vec<u8> = row.try_get("share_group").context(DatabaseSnafu {
-                message: "decode broker_shared_sub_route.share_group",
-            })?;
-            let filter_bytes: Vec<u8> = row.try_get("topic_filter").context(DatabaseSnafu {
-                message: "decode broker_shared_sub_route.topic_filter",
-            })?;
-            let members: u32 = row.try_get("local_members").context(DatabaseSnafu {
-                message: "decode broker_shared_sub_route.local_members",
-            })?;
-            if let (Ok(g), Ok(f)) = (
-                String::from_utf8(group_bytes),
-                String::from_utf8(filter_bytes),
-            ) {
-                out.push((g, f, members));
-            }
-        }
-        Ok(out)
     }
 
     /// Persist updated `$share` subscription weights (`0` deletes, `> 0` upserts) for a broker.
@@ -269,113 +218,97 @@ impl BrokerMetadataStore {
         if updates.is_empty() {
             return Ok(());
         }
-        let mut tx = self.pool.begin().await.context(DatabaseSnafu {
-            message: "begin broker_shared_sub_route delta txn",
-        })?;
-        for (group, filter, members) in updates {
-            if *members == 0 {
-                sqlx::query(
-                    "DELETE FROM broker_shared_sub_route \
-                     WHERE broker_id = ? AND incarnation_id = ? \
-                       AND share_group = ? AND topic_filter = ?",
-                )
-                .bind(broker_id)
-                .bind(incarnation_id)
-                .bind(group.as_bytes())
-                .bind(filter.as_bytes())
-                .execute(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "delete broker_shared_sub_route",
-                })?;
-            } else {
-                sqlx::query(
-                    "INSERT INTO broker_shared_sub_route \
-                     (broker_id, incarnation_id, share_group, topic_filter, local_members) \
-                     VALUES (?, ?, ?, ?, ?) \
-                     ON DUPLICATE KEY UPDATE local_members = VALUES(local_members)",
-                )
-                .bind(broker_id)
-                .bind(incarnation_id)
-                .bind(group.as_bytes())
-                .bind(filter.as_bytes())
-                .bind(*members)
-                .execute(&mut *tx)
-                .await
-                .context(DatabaseSnafu {
-                    message: "upsert broker_shared_sub_route",
-                })?;
-            }
-        }
-        tx.commit().await.context(DatabaseSnafu {
-            message: "commit broker_shared_sub_route delta txn",
-        })?;
-        Ok(())
+        let shared: Vec<SharedRouteChange> = updates
+            .iter()
+            .map(|(g, f, m)| SharedRouteChange {
+                share_group: g.clone(),
+                filter: f.clone(),
+                local_members: *m,
+            })
+            .collect();
+        self.apply_route_batch(broker_id, incarnation_id, Vec::new(), shared)
+            .await
     }
 
-    pub async fn ping(&self) -> Result<(), BrokerError> {
-        sqlx::query("SELECT 1")
-            .execute(&self.pool)
-            .await
-            .context(DatabaseSnafu {
-                message: "ping broker metadata database",
-            })?;
-        Ok(())
-    }
-
-    /// Apply embedded broker schema migrations under a dedicated MySQL advisory lock.
-    pub async fn migrate(&self) -> Result<(), BrokerError> {
-        let mut lock_conn = self.pool.acquire().await.context(DatabaseSnafu {
-            message: "acquire connection for broker migration lock",
-        })?;
-        let lock_row = sqlx::query("SELECT GET_LOCK('lake_broker_migrate', 30) AS acquired")
-            .fetch_one(&mut *lock_conn)
-            .await
-            .context(DatabaseSnafu {
-                message: "acquire MySQL advisory lock 'lake_broker_migrate'",
-            })?;
-        let acquired = lock_row
-            .try_get::<Option<i64>, _>("acquired")
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        if acquired != 1 {
-            return MigrationSnafu {
-                message: "timed out waiting for MySQL advisory lock 'lake_broker_migrate'",
-            }
-            .fail();
-        }
-
-        let migrate_result = async {
-            let opts = mysql_async::Opts::from_url(&self.url).map_err(|e| {
-                MigrationSnafu {
-                    message: format!("parse mysql url: {e}"),
+    async fn apply_route_batch(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+        ordinary: Vec<OrdinaryRouteChange>,
+        shared: Vec<SharedRouteChange>,
+    ) -> Result<(), BrokerError> {
+        let peer = Peer {
+            broker_id,
+            incarnation_id,
+        };
+        for _ in 0..3 {
+            let base = self.route_version.load(Ordering::Acquire);
+            match self
+                .client
+                .mutate(
+                    BrokerCaller::Registered(peer),
+                    BrokerMutation::ApplyRouteDelta {
+                        base_route_version: base,
+                        ordinary: ordinary.clone(),
+                        shared: shared.clone(),
+                    },
+                    None,
+                )
+                .await
+            {
+                Ok((BrokerResult::ApplyRouteDelta(res), _)) => {
+                    self.route_version
+                        .store(res.route_version, Ordering::Release);
+                    return Ok(());
                 }
-                .build()
-            })?;
-            let mut pool = mysql_async::Pool::new(opts);
-            let run_res = embedded::migrations::runner()
-                .set_migration_table_name("broker_schema_history")
-                .run_async(&mut pool)
-                .await
-                .map_err(|e| {
-                    MigrationSnafu {
-                        message: format!("broker migration failed: {e}"),
+                Err(BrokerClientError::Broker(PmBrokerError::Conflict { current_version })) => {
+                    self.route_version.store(current_version, Ordering::Release);
+                }
+                Err(e) => return Err(e.into()),
+                Ok(other) => {
+                    return MetadataSnafu {
+                        message: format!("unexpected ApplyRouteDelta reply: {other:?}"),
                     }
-                    .build()
-                });
-            let _ = pool.disconnect().await;
-            run_res?;
-            Ok::<(), BrokerError>(())
+                    .fail();
+                }
+            }
         }
-        .await;
+        MetadataSnafu {
+            message: "ApplyRouteDelta conflicted repeatedly",
+        }
+        .fail()
+    }
 
-        let _ = sqlx::query("SELECT RELEASE_LOCK('lake_broker_migrate')")
-            .execute(&mut *lock_conn)
-            .await;
-
-        migrate_result?;
-        info!("broker metadata migrations applied");
-        Ok(())
+    /// Delete all persisted subscription routes (ordinary and shared) owned by a confirmed-dead
+    /// broker incarnation in bounded pages.
+    pub async fn delete_broker_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Result<(), BrokerError> {
+        let dead_peer = Peer {
+            broker_id,
+            incarnation_id,
+        };
+        let mut cursor = None;
+        loop {
+            let (res, _) = self
+                .mutate_registered(BrokerMutation::DropRoutes { dead_peer, cursor })
+                .await?;
+            match res {
+                BrokerResult::DropRoutes(r) => {
+                    if r.done {
+                        return Ok(());
+                    }
+                    cursor = r.next;
+                }
+                other => {
+                    return MetadataSnafu {
+                        message: format!("unexpected DropRoutes reply: {other:?}"),
+                    }
+                    .fail();
+                }
+            }
+        }
     }
 }

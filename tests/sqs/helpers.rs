@@ -69,20 +69,17 @@ pub(super) async fn trace_isolated_run(test: &str) -> bool {
         log.push('\n');
     }
     assert!(log.contains("sin_port=htons("), "no traced connections");
-    assert!(
-        log.contains("htons(3306)"),
-        "expected the loopback broker metadata DB"
-    );
     for line in log.lines() {
-        // mysql_async may probe the container's advertised socket before
-        // using loopback TCP. It must not connect to a host-side database.
-        if line.contains("/var/run/mysqld/lake-") {
-            assert!(line.contains("ENOENT"), "unexpected socket access: {line}");
-        }
         assert!(
-            !["htons(2881)", "htons(2883)", "mysql.sock", "mysqld.sock"]
-                .iter()
-                .any(|port| line.contains(port)),
+            ![
+                "htons(3306)",
+                "htons(2881)",
+                "htons(2883)",
+                "mysql.sock",
+                "mysqld.sock"
+            ]
+            .iter()
+            .any(|port| line.contains(port)),
             "unexpected database connection: {line}"
         );
     }
@@ -379,12 +376,19 @@ journal_direct_io = false
                     self.raft_config("pm", i, fresh),
                 )
             }
-            Member::Sm(i) => self.spawn(
-                Path::new(env!("CARGO_BIN_EXE_stream-manager")),
-                &format!("sm-{i}"),
-                &["--config"],
-                self.raft_config("sm", i, fresh),
-            ),
+            Member::Sm(i) => {
+                let sm_bin = Path::new(BROKER).with_file_name("stream-manager");
+                assert!(
+                    sm_bin.is_file(),
+                    "cargo build --locked -p stream-manager first"
+                );
+                self.spawn(
+                    &sm_bin,
+                    &format!("sm-{i}"),
+                    &["--config"],
+                    self.raft_config("sm", i, fresh),
+                )
+            }
             Member::En(i) => self.spawn(
                 Path::new(env!("CARGO_BIN_EXE_extent-node")),
                 &format!("en-{i}"),

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use broker_core::config::BrokerConfig;
 use bytes::{Bytes, BytesMut};
-use common::config::{ExtentNodeConfig, StreamManagerConfig};
+use common::config::ExtentNodeConfig;
 use common::types::StorageClass;
 use confluent_kafka::common::serialization::StringSerializer;
 use confluent_kafka::producer::{KafkaProducer, Producer, ProducerConfig, ProducerRecord};
@@ -30,7 +30,6 @@ use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::Compression;
 use protocol_kafka::KafkaServer;
 use serial_test::serial;
-use stream_manager::StreamManager;
 
 use crate::helpers::{RawKafkaClient, TestCluster, encode_batch};
 use crate::support;
@@ -215,18 +214,46 @@ async fn test_fencing_readiness_kip74_metrics_and_idempotence_opt_out() {
         let _ = producer.close().await;
     }
 
-    // 5. KB-003 & KB-005: Incarnation fencing in MySQL causes heartbeat to detect loss,
-    // `/readyz` to return Err (503), and coordinator RPCs to return NOT_COORDINATOR (16).
-    let pool = sqlx::mysql::MySqlPoolOptions::new()
-        .max_connections(1)
-        .connect(&cluster.mysql_url)
+    // 5. KB-003 & KB-005: Incarnation fencing via PM takeover (a new process reclaiming
+    // broker_id = 1) causes heartbeat to detect loss, `/readyz` to return Err (503), and
+    // coordinator RPCs to return NOT_COORDINATOR (16).
+    let old_incarnation = broker_ctx
+        .registry
+        .live_brokers()
+        .into_iter()
+        .find(|b| b.broker_id == 1)
+        .expect("broker 1 must be live before takeover")
+        .incarnation_id;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let takeover_adv = partition_api::broker::BrokerAdvertisement {
+        host: "127.0.0.1".into(),
+        kafka_port: 19092,
+        mqtt_port: 0,
+        mesh_port: 0,
+        ps_endpoint: String::new(),
+        sqs_enabled: false,
+        rack: String::new(),
+    };
+    cluster
+        .pm
+        .broker_client()
+        .register(
+            uuid::Uuid::new_v4(),
+            now_ms + 30_000,
+            uuid::Uuid::new_v4(),
+            Some(1),
+            Some(partition_api::broker::Peer {
+                broker_id: 1,
+                incarnation_id: old_incarnation,
+            }),
+            old_incarnation + 1,
+            takeover_adv,
+        )
         .await
-        .unwrap();
-    sqlx::query("UPDATE broker_node SET incarnation_id = incarnation_id + 1 WHERE broker_id = 1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
+        .expect("reclaim broker_id = 1 to fence incarnation");
 
     // Wait for background heartbeat tick (500ms) to detect fencing.
     let fence_deadline = Instant::now() + Duration::from_secs(3);
@@ -274,19 +301,8 @@ async fn test_fencing_readiness_kip74_metrics_and_idempotence_opt_out() {
 #[serial]
 async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validation() {
     support::init_logging("warn");
-    let sm_cfg = StreamManagerConfig {
-        bind_ip: "127.0.0.1".into(),
-        port: 0,
-        health_port: 0,
-        controller_interval_ms: 500,
-        leadership_lease_duration_secs: 3,
-        ..Default::default()
-    };
-    let mysql_url = sm_cfg.mysql_url();
-    let meta = support::clean_database(&mysql_url).await;
-    let sm = StreamManager::start(sm_cfg).await;
+    let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
-    let _ = support::poll_leader(&meta, Duration::from_secs(10)).await;
 
     let en = ExtentNode::start(ExtentNodeConfig {
         node_id: "en-kbc-1".into(),
@@ -298,7 +314,7 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
         ..Default::default()
     })
     .await;
-    support::poll_alive_nodes(&meta, 1, Duration::from_secs(10)).await;
+    sm.wait_alive_nodes(1, Duration::from_secs(10)).await;
 
     let pm = support::DisposablePm::start("lake-stream-cluster").await;
     let mut brokers = Vec::new();

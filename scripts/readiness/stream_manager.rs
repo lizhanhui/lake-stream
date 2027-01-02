@@ -1,7 +1,7 @@
 //! Test-only daemon. Reuse the production entry point without modifying it.
 mod control;
 mod daemon {
-    include!("../../src/bin/stream-manager.rs");
+    include!("../../components/stream-manager/src/main.rs");
     pub(super) fn run() {
         main();
     }

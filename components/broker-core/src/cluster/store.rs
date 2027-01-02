@@ -1,355 +1,204 @@
+//! Partition Manager-backed registry, clock, liveness, and incarnation-death client helpers.
+
 use std::collections::HashSet;
-use std::time::Duration;
 
-use snafu::ResultExt;
-use sqlx::{MySqlConnection, Row};
+use partition_client::BrokerClientError;
+use partition_client::broker::{
+    BrokerAdvertisement, BrokerError as PmBrokerError, BrokerNodeRecord, DeathCandidate, Peer,
+    RegisterOutcome, RegistrationStatus, RenewOutcome,
+};
+use uuid::Uuid;
 
-use super::{BROKER_STATE_ALIVE, BROKER_STATE_DEAD, BrokerNodeInfo};
+use super::BrokerNodeInfo;
 use crate::config::BoundBrokerPorts;
-use crate::errors::{BrokerError, DatabaseSnafu, InternalSnafu};
+use crate::errors::{BrokerError, MetadataSnafu};
 use crate::metadata::BrokerMetadataStore;
 
-/// In a session transaction, check the locked registry row and return the
-/// first confirmed death time, never the time of this particular takeover.
-/// An absent row or an apparently stale heartbeat is not a death decision.
-pub async fn owner_death_ms(
-    conn: &mut MySqlConnection,
-    broker_id: i32,
-    incarnation_id: u64,
-) -> Result<Option<u64>, BrokerError> {
-    let row: Option<(u64, u8)> = sqlx::query_as(
-        "SELECT incarnation_id, state FROM broker_node WHERE broker_id = ? LOCK IN SHARE MODE",
-    )
-    .bind(broker_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .context(DatabaseSnafu {
-        message: "check broker incarnation",
-    })?;
-    if !row.is_some_and(|(current, state)| current != incarnation_id || state == BROKER_STATE_DEAD)
-    {
-        return Ok(None);
+pub(super) fn node_info_from_record(rec: BrokerNodeRecord) -> BrokerNodeInfo {
+    BrokerNodeInfo {
+        broker_id: rec.peer.broker_id,
+        host: rec.advertisement.host,
+        kafka_port: rec.advertisement.kafka_port,
+        mqtt_port: rec.advertisement.mqtt_port,
+        mesh_port: rec.advertisement.mesh_port,
+        ps_endpoint: rec.advertisement.ps_endpoint,
+        sqs_enabled: rec.advertisement.sqs_enabled,
+        rack: rec.advertisement.rack,
+        incarnation_id: rec.peer.incarnation_id,
     }
-    // Explicit administrative fencing may have changed the row directly.
-    // The unique key serializes competing first observations in that case.
-    record_death(conn, broker_id, incarnation_id).await?;
-    sqlx::query_scalar(
-        "SELECT died_at_ms FROM broker_incarnation_death
-         WHERE broker_id = ? AND incarnation_id = ? LOCK IN SHARE MODE",
-    )
-    .bind(broker_id)
-    .bind(incarnation_id)
-    .fetch_one(conn)
-    .await
-    .map(Some)
-    .context(DatabaseSnafu {
-        message: "read confirmed broker death time",
-    })
 }
 
-async fn record_death(
-    conn: &mut MySqlConnection,
-    broker_id: i32,
-    incarnation_id: u64,
-) -> Result<(), BrokerError> {
-    sqlx::query(
-        "INSERT INTO broker_incarnation_death (broker_id, incarnation_id, died_at_ms)
-         VALUES (?, ?, CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED))
-         ON DUPLICATE KEY UPDATE died_at_ms = died_at_ms",
-    )
-    .bind(broker_id)
-    .bind(incarnation_id)
-    .execute(conn)
-    .await
-    .context(DatabaseSnafu {
-        message: "record first broker incarnation death",
-    })?;
-    Ok(())
-}
-
-/// `ttl = None` is reserved for explicit shutdown of the local incarnation.
-pub(super) async fn mark_dead(
-    store: &BrokerMetadataStore,
-    broker_id: i32,
-    incarnation_id: u64,
-    ttl: Option<Duration>,
-) -> Result<Option<u64>, BrokerError> {
-    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
-        message: "begin broker death decision",
-    })?;
-    sqlx::query(
-        "UPDATE broker_node SET state = ?
-         WHERE broker_id = ? AND incarnation_id = ? AND state = ?
-           AND (? OR last_heartbeat < DATE_SUB(NOW(3), INTERVAL ? MICROSECOND))",
-    )
-    .bind(BROKER_STATE_DEAD)
-    .bind(broker_id)
-    .bind(incarnation_id)
-    .bind(BROKER_STATE_ALIVE)
-    .bind(ttl.is_none())
-    .bind(ttl.map(ttl_micros).unwrap_or_default())
-    .execute(&mut *tx)
-    .await
-    .context(DatabaseSnafu {
-        message: "fence broker incarnation",
-    })?;
-    let died_at = owner_death_ms(&mut tx, broker_id, incarnation_id).await?;
-    tx.commit().await.context(DatabaseSnafu {
-        message: "commit broker death decision",
-    })?;
-    Ok(died_at)
-}
-
-/// Authoritative cluster wall clock (Unix milliseconds) from the metadata store.
+/// Authoritative cluster wall clock (Unix milliseconds) from Partition Manager.
 pub async fn cluster_now_ms(store: &BrokerMetadataStore) -> Result<u64, BrokerError> {
-    sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)")
-        .fetch_one(store.pool())
+    store
+        .client()
+        .cluster_now()
         .await
-        .context(DatabaseSnafu {
-            message: "read authoritative cluster clock",
-        })
+        .map_err(BrokerError::from)
 }
 
-/// Read confirmed incarnation death time together with the authoritative cluster clock.
+/// Read confirmed incarnation death time together with the authoritative PM cluster clock.
 pub async fn owner_death_and_now(
     store: &BrokerMetadataStore,
     broker_id: i32,
     incarnation_id: u64,
 ) -> Result<(Option<u64>, u64), BrokerError> {
-    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
-        message: "begin broker death/clock read",
-    })?;
-    let death = owner_death_ms(&mut tx, broker_id, incarnation_id).await?;
-    let now: u64 =
-        sqlx::query_scalar("SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED)")
-            .fetch_one(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "read cluster clock with broker death",
-            })?;
-    let _ = tx.rollback().await;
-    Ok((death, now))
+    let res = store
+        .client()
+        .death_and_now(Peer {
+            broker_id,
+            incarnation_id,
+        })
+        .await?;
+    Ok((res.died_at_ms, res.now_ms))
 }
 
-/// Collect expired `broker_incarnation_death` rows (> 24 h old) except any `(broker_id,
-/// incarnation_id)` still referenced by active sessions or staging Wills in `active_owners`.
+/// Collect expired confirmed death records (> 24 h old) except any `(broker_id, incarnation_id)`
+/// still referenced by active sessions or staging Wills in `active_owners`.
 pub async fn gc_incarnation_deaths_except(
     store: &BrokerMetadataStore,
     active_owners: &HashSet<(i32, u64)>,
 ) -> Result<(), BrokerError> {
-    let expired: Vec<(i32, u64, u64)> = sqlx::query_as(
-        "SELECT d.broker_id, d.incarnation_id, d.died_at_ms FROM broker_incarnation_death d
-         WHERE d.died_at_ms < CAST(UNIX_TIMESTAMP(NOW(3) - INTERVAL 1 DAY) * 1000 AS UNSIGNED)
-         ORDER BY d.died_at_ms LIMIT 256",
-    )
-    .fetch_all(store.pool())
-    .await
-    .context(DatabaseSnafu {
-        message: "discover unreferenced broker deaths",
-    })?;
-    let deletable: Vec<(i32, u64, u64)> = expired
+    let caller = store.local_peer()?;
+    let page = store.client().list_death_candidates(None, 256).await?;
+    let deletable: Vec<DeathCandidate> = page
+        .candidates
         .into_iter()
-        .filter(|(broker, incarnation, _)| !active_owners.contains(&(*broker, *incarnation)))
+        .filter(|c| !active_owners.contains(&(c.broker_id, c.incarnation_id)))
         .collect();
     if deletable.is_empty() {
         return Ok(());
     }
-    let mut delete = sqlx::QueryBuilder::<sqlx::MySql>::new(
-        "DELETE FROM broker_incarnation_death WHERE (broker_id, incarnation_id, died_at_ms) IN",
-    );
-    delete.push_tuples(deletable, |mut row, (broker, incarnation, when)| {
-        row.push_bind(broker).push_bind(incarnation).push_bind(when);
-    });
-    delete
-        .build()
-        .persistent(false)
-        .execute(store.pool())
-        .await
-        .context(DatabaseSnafu {
-            message: "collect unreferenced broker deaths",
-        })?;
+    store.client().collect_deaths(caller, deletable).await?;
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn upsert_broker_node(
+pub(super) async fn register_broker_node(
     store: &BrokerMetadataStore,
-    broker_id: i32,
+    boot_id: Uuid,
+    configured_broker_id: i32,
     host: &str,
     ports: BoundBrokerPorts,
     ps_endpoint: &str,
     sqs_enabled: bool,
     rack: &str,
     incarnation_id: u64,
-) -> Result<(), BrokerError> {
-    let mut tx = store.pool().begin().await.context(DatabaseSnafu {
-        message: "begin broker registration",
-    })?;
-    // Acquire an exclusive lock even when two new processes start with the
-    // same configured ID. Do not overwrite an incarnation before recording it.
-    sqlx::query(
-        "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, ps_endpoint, sqs_enabled, rack, incarnation_id, last_heartbeat, state)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), ?)
-         ON DUPLICATE KEY UPDATE broker_id = broker_id",
-    )
-    .bind(broker_id)
-    .bind(host)
-    .bind(ports.kafka_port)
-    .bind(ports.mqtt_port)
-    .bind(ports.mesh_port)
-    .bind(ps_endpoint)
-    .bind(u8::from(sqs_enabled))
-    .bind(rack)
-    .bind(incarnation_id)
-    .bind(BROKER_STATE_ALIVE)
-    .execute(&mut *tx)
-    .await
-    .context(DatabaseSnafu {
-        message: "upsert broker_node",
-    })?;
-    let previous: u64 =
-        sqlx::query_scalar("SELECT incarnation_id FROM broker_node WHERE broker_id = ? FOR UPDATE")
-            .bind(broker_id)
-            .fetch_one(&mut *tx)
-            .await
-            .context(DatabaseSnafu {
-                message: "read previous broker incarnation",
-            })?;
-    if previous != incarnation_id {
-        record_death(&mut tx, broker_id, previous).await?;
-        sqlx::query(
-            "UPDATE broker_node SET host = ?, kafka_port = ?, mqtt_port = ?, mesh_port = ?,
-                    ps_endpoint = ?, sqs_enabled = ?, rack = ?, incarnation_id = ?, last_heartbeat = NOW(3), state = ?
-             WHERE broker_id = ?",
+) -> Result<RegisterOutcome, BrokerError> {
+    let requested_id = (configured_broker_id > 0).then_some(configured_broker_id);
+    // Read observed predecessor ONCE per boot; never rebase an in-flight boot on a concurrent winner.
+    let observed_peer = match requested_id {
+        Some(id) => store
+            .client()
+            .get_registration(id)
+            .await?
+            .map(|rec| rec.peer),
+        None => None,
+    };
+    let adv = BrokerAdvertisement {
+        host: host.to_owned(),
+        kafka_port: ports.kafka_port,
+        mqtt_port: ports.mqtt_port,
+        mesh_port: ports.mesh_port,
+        ps_endpoint: ps_endpoint.to_owned(),
+        sqs_enabled,
+        rack: rack.to_owned(),
+    };
+    let request_id = Uuid::new_v4();
+    let valid_until_ms = store.client().next_valid_until_ms().await?;
+    let (outcome, _) = store
+        .client()
+        .register(
+            request_id,
+            valid_until_ms,
+            boot_id,
+            requested_id,
+            observed_peer,
+            incarnation_id,
+            adv,
         )
-        .bind(host)
-        .bind(ports.kafka_port)
-        .bind(ports.mqtt_port)
-        .bind(ports.mesh_port)
-        .bind(ps_endpoint)
-        .bind(u8::from(sqs_enabled))
-        .bind(rack)
-        .bind(incarnation_id)
-        .bind(BROKER_STATE_ALIVE)
-        .bind(broker_id)
-        .execute(&mut *tx)
+        .await?;
+    Ok(outcome)
+}
+
+pub(super) async fn renew_broker_lease(
+    store: &BrokerMetadataStore,
+    peer: Peer,
+    seq: u64,
+) -> Result<Option<RenewOutcome>, BrokerError> {
+    let request_id = Uuid::new_v4();
+    let valid_until_ms = store.client().next_valid_until_ms().await?;
+    match store
+        .client()
+        .renew(request_id, valid_until_ms, peer, seq)
         .await
-        .context(DatabaseSnafu {
-            message: "replace broker incarnation",
-        })?;
+    {
+        Ok((outcome, _)) => Ok(Some(outcome)),
+        Err(BrokerClientError::Broker(PmBrokerError::Fenced)) => Ok(None),
+        Err(err) => Err(err.into()),
     }
-    tx.commit().await.context(DatabaseSnafu {
-        message: "commit broker registration",
-    })
-}
-
-pub(super) async fn allocate_and_register_broker_node(
-    store: &BrokerMetadataStore,
-    host: &str,
-    ports: BoundBrokerPorts,
-    ps_endpoint: &str,
-    sqs_enabled: bool,
-    rack: &str,
-    incarnation_id: u64,
-) -> Result<i32, BrokerError> {
-    for _ in 0..16 {
-        let row = sqlx::query("SELECT COALESCE(MAX(broker_id), 0) + 1 AS next_id FROM broker_node")
-            .fetch_one(store.pool())
-            .await
-            .context(DatabaseSnafu {
-                message: "select next broker_id",
-            })?;
-        let candidate: i64 = row.try_get("next_id").unwrap_or(1);
-        let broker_id = candidate.max(1) as i32;
-
-        let res = sqlx::query(
-            "INSERT INTO broker_node (broker_id, host, kafka_port, mqtt_port, mesh_port, ps_endpoint, sqs_enabled, rack, incarnation_id, last_heartbeat, state)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(3), ?)",
-        )
-        .bind(broker_id)
-        .bind(host)
-        .bind(ports.kafka_port)
-        .bind(ports.mqtt_port)
-        .bind(ports.mesh_port)
-        .bind(ps_endpoint)
-        .bind(u8::from(sqs_enabled))
-        .bind(rack)
-        .bind(incarnation_id)
-        .bind(BROKER_STATE_ALIVE)
-        .execute(store.pool())
-        .await;
-
-        match res {
-            Ok(_) => return Ok(broker_id),
-            Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => continue,
-            Err(e) => {
-                return Err(e).context(DatabaseSnafu {
-                    message: "insert auto-allocated broker_node",
-                });
-            }
-        }
-    }
-    InternalSnafu {
-        message: "failed to allocate unique broker_id after 16 attempts",
-    }
-    .fail()
-}
-
-pub(super) async fn update_broker_heartbeat(
-    store: &BrokerMetadataStore,
-    broker_id: i32,
-    incarnation_id: u64,
-) -> Result<bool, BrokerError> {
-    let res = sqlx::query(
-        "UPDATE broker_node SET last_heartbeat = NOW(3), state = ?
-         WHERE broker_id = ? AND incarnation_id = ? AND state = ?",
-    )
-    .bind(BROKER_STATE_ALIVE)
-    .bind(broker_id)
-    .bind(incarnation_id)
-    .bind(BROKER_STATE_ALIVE)
-    .execute(store.pool())
-    .await
-    .context(DatabaseSnafu {
-        message: "update broker_node heartbeat",
-    })?;
-    Ok(res.rows_affected() > 0)
-}
-
-fn ttl_micros(ttl: Duration) -> i64 {
-    ttl.as_micros().min(i64::MAX as u128) as i64
 }
 
 pub(super) async fn fetch_live_brokers(
     store: &BrokerMetadataStore,
-    broker_ttl: Duration,
-) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
-    let rows = sqlx::query(
-        "SELECT broker_id, host, kafka_port, mqtt_port, mesh_port, ps_endpoint, sqs_enabled, rack, incarnation_id
-         FROM broker_node
-         WHERE state = ? AND last_heartbeat >= DATE_SUB(NOW(3), INTERVAL ? MICROSECOND)
-         ORDER BY broker_id ASC",
-    )
-    .bind(BROKER_STATE_ALIVE)
-    .bind(ttl_micros(broker_ttl))
-    .fetch_all(store.pool())
-    .await
-    .context(DatabaseSnafu {
-        message: "fetch live broker_node rows",
-    })?;
+) -> Result<(Vec<BrokerNodeInfo>, u64), BrokerError> {
+    for _ in 0..4 {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        let mut kafka_epoch = 0u64;
+        let mut stale = false;
+        loop {
+            match store.client().list_live(cursor).await {
+                Ok(page) => {
+                    kafka_epoch = page.kafka_epoch;
+                    out.extend(page.peers.into_iter().map(node_info_from_record));
+                    cursor = page.next;
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                Err(BrokerClientError::Broker(PmBrokerError::StaleCursor)) => {
+                    stale = true;
+                    break;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if !stale {
+            return Ok((out, kafka_epoch));
+        }
+    }
+    MetadataSnafu {
+        message: "ListLive repeatedly hit StaleCursor under churn",
+    }
+    .fail()
+}
 
-    Ok(rows
-        .into_iter()
-        .map(|r| BrokerNodeInfo {
-            broker_id: r.get("broker_id"),
-            host: r.get("host"),
-            kafka_port: r.get::<u16, _>("kafka_port"),
-            mqtt_port: r.get::<u16, _>("mqtt_port"),
-            mesh_port: r.get::<u16, _>("mesh_port"),
-            ps_endpoint: r.get("ps_endpoint"),
-            sqs_enabled: r.get::<i8, _>("sqs_enabled") != 0,
-            rack: r.get("rack"),
-            incarnation_id: r.get("incarnation_id"),
-        })
-        .collect())
+pub(super) async fn check_incarnation_live(
+    store: &BrokerMetadataStore,
+    peer: Peer,
+) -> Result<bool, BrokerError> {
+    match store.client().check_registration(peer).await? {
+        RegistrationStatus::Live { .. } => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+pub(super) async fn confirm_target_expired(
+    store: &BrokerMetadataStore,
+    caller: Peer,
+    target: Peer,
+) -> Result<Option<u64>, BrokerError> {
+    let res = store.client().confirm_expired(caller, target).await?;
+    Ok(res.died_at_ms)
+}
+
+pub(super) async fn stop_local_peer(
+    store: &BrokerMetadataStore,
+    peer: Peer,
+) -> Result<(), BrokerError> {
+    match store.client().stop_peer(peer).await {
+        Ok(()) | Err(BrokerClientError::Broker(PmBrokerError::Fenced)) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }

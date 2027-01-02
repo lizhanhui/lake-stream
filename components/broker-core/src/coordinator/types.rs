@@ -517,4 +517,12 @@ pub(super) struct SweepWork {
     pub(super) snapshots: Vec<PersistedGroupSnapshot>,
 }
 
-pub(super) type PersistLockMap = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<u64>>>>>;
+pub(super) struct PersistCursor {
+    pub(super) state_version: u64,
+    pub(super) group_version: u64,
+    pub(super) offset_revision: u64,
+    pub(super) token: Option<partition_client::broker::CoordinatorToken>,
+}
+
+pub(super) type PersistLockMap =
+    Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<PersistCursor>>>>>;

@@ -75,10 +75,13 @@ jobs:
         cache-prefix: release
         target-path: target/release
         restore-registry: "false"
-    - name: Check formatting & lints
+    - name: Check formatting, lints & dependency isolation
       run: |
         cargo fmt --all -- --check
         cargo clippy --locked --workspace --all-targets -- -D warnings
+        python3 scripts/check_dep_graph.py --self-test
+        python3 scripts/check_dep_graph.py
+        python3 deploy/helm/lake-stream/tests/render.py
     - name: Build
       run: cargo build --locked --workspace --verbose
     - name: Run tests
@@ -86,7 +89,7 @@ jobs:
     - name: Run Benchmarks
       env:
         RUST_LOG: "warn"
-      run: cargo bench --locked --bench pipeline_append
+      run: cargo bench --locked -p stream-manager --bench pipeline_append
     - name: Save Cargo registry & debug target cache
       if: always()
       uses: ./.github/actions/rust-cache-save
