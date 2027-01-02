@@ -36,6 +36,7 @@ async fn clean_database(mysql_url: &str) {
         .await
         .expect("failed to connect to MySQL for cleanup");
     for table in &[
+        "topic_create_fence",
         "epoch_transition_event",
         "epoch_transition",
         "stream_replica",
