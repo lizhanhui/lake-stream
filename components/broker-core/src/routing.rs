@@ -15,6 +15,9 @@ use crate::errors::{BrokerError, InvalidConfigSnafu, InvalidTopicSnafu, Metadata
 use crate::metadata::BrokerMetadataStore;
 
 const BINDING_CACHE_TTL: Duration = Duration::from_secs(2);
+/// Maximum time a warm-cache `ensure_fresh` check may wait on PM before serving the cached
+/// bindings stale-while-PM-unavailable (prevents 10s publish stalls during PM outages/restarts).
+const BINDING_SWR_REFRESH_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// Partition key & routing strategy for MQTT messages forwarded into a Kafka topic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -378,16 +381,29 @@ impl BindingStore {
         }
     }
 
-    /// Reload bindings from MySQL if the local cache has exceeded `BINDING_CACHE_TTL` (2s).
+    /// Reload bindings from PM if the local cache has exceeded `BINDING_CACHE_TTL` (2s).
+    ///
+    /// Once populated, refresh waits at most `BINDING_SWR_REFRESH_TIMEOUT` so a transient PM
+    /// outage never stalls warm-route MQTT publishes for the full RPC retry budget.
     pub async fn ensure_fresh(&self) {
-        let needs_reload = {
+        let (has_cache, needs_reload) = {
             let guard = self.cache.read();
-            guard
-                .loaded_at
-                .is_none_or(|t| t.elapsed() >= BINDING_CACHE_TTL)
+            match guard.loaded_at {
+                None => (false, true),
+                Some(t) => (true, t.elapsed() >= BINDING_CACHE_TTL),
+            }
         };
-        if needs_reload {
+        if !needs_reload {
+            return;
+        }
+        if !has_cache {
             let _ = self.reload().await;
+            return;
+        }
+        let refreshed = tokio::time::timeout(BINDING_SWR_REFRESH_TIMEOUT, self.reload()).await;
+        if !matches!(refreshed, Ok(Ok(()))) {
+            // Back off next refresh attempt for `BINDING_CACHE_TTL` while serving cached bindings.
+            self.cache.write().loaded_at = Some(Instant::now());
         }
     }
 

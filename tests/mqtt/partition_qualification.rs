@@ -283,7 +283,12 @@ async fn warm_route_zero_pm_concurrent_writers_backpressure_and_metrics() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn load_driven_reassignment_and_lease_loss_fencing() {
-    let mut cluster = UnifiedTestCluster::start(2, vec![100, 10]).await;
+    // Use depth-1 ATG threshold 6 so seeding 8 `ret/item-*` topics generalizes `ret/+` before
+    // PM is stopped, keeping post-stop `ret/during-grant` & `ret/after-grant` publishes purely
+    // on the warm PS route (zero PM ATG RPCs needed while testing PS GRANT expiry).
+    // Use production broker_ttl_ms = 10_000 (> partition_server::GRANT = 5s) so PS GRANT expires
+    // first while the broker session is still live, exercising PubAck(>=0x80) and SubAck(0x80).
+    let mut cluster = UnifiedTestCluster::start_with_ttl(2, vec![100, 6], 10_000).await;
     let b1 = cluster.broker(0);
 
     let mut cli = RawMqttClient::connect_tcp(b1.mqtt_addr(), ProtocolVersion::V5).await;
@@ -316,10 +321,19 @@ async fn load_driven_reassignment_and_lease_loss_fencing() {
         ledger.insert(t3, v3);
     }
 
-    // 1. Reassign one range from the busier broker (2 ranges) to the peer (1 range) via PM `BeginMove`.
+    // 1. Reassign one Table 1 MQTT range from the busier broker to the peer via PM `BeginMove`.
     let dir = cluster.pm.directory().await.unwrap();
+    let table1_pids: std::collections::HashSet<u64> = dir
+        .map
+        .tables
+        .get(&1)
+        .map(|specs| specs.iter().map(|s| s.range.id.0).collect())
+        .unwrap_or_default();
     let mut ranges_by_broker: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
     for (&pid, route) in &dir.map.routes {
+        if !table1_pids.contains(&pid) {
+            continue;
+        }
         let idx = cluster
             .ps_servers
             .iter()

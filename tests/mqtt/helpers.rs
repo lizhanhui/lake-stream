@@ -188,11 +188,36 @@ impl UnifiedTestCluster {
         Self::start_with_kv(num_brokers, atg_thresholds, security, TestKv::Routed).await
     }
 
+    pub(crate) async fn start_with_ttl(
+        num_brokers: usize,
+        atg_thresholds: Vec<u32>,
+        broker_ttl_ms: u64,
+    ) -> Self {
+        Self::start_with_kv_and_ttl(
+            num_brokers,
+            atg_thresholds,
+            None,
+            TestKv::Routed,
+            broker_ttl_ms,
+        )
+        .await
+    }
+
     pub(crate) async fn start_with_kv(
         num_brokers: usize,
         atg_thresholds: Vec<u32>,
         security: Option<Arc<broker_core::security::SecurityServices>>,
         kv: TestKv,
+    ) -> Self {
+        Self::start_with_kv_and_ttl(num_brokers, atg_thresholds, security, kv, 3_500).await
+    }
+
+    async fn start_with_kv_and_ttl(
+        num_brokers: usize,
+        atg_thresholds: Vec<u32>,
+        security: Option<Arc<broker_core::security::SecurityServices>>,
+        kv: TestKv,
+        broker_ttl_ms: u64,
     ) -> Self {
         assert!(!matches!(kv, TestKv::SplitWills | TestKv::RetainDisabledPeer) || num_brokers >= 2);
         support::init_logging("warn");
@@ -337,7 +362,7 @@ impl UnifiedTestCluster {
             TEST_CLUSTER_ID,
             failover,
             managed_tables,
-            3_500,
+            broker_ttl_ms,
             &atg_thresholds,
             2,
         )

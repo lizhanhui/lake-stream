@@ -12,7 +12,6 @@ mod lsctl;
 mod restart;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use client::{AppendEntryInput, ClusterClient};
@@ -292,23 +291,28 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     let (en1, en2) = start_en_pair(tmp.path(), &sm_addr, "asym", true).await;
     let (pm, pm_addr) = start_failover_pm(tmp.path(), failover_config(), vec![]).await;
 
-    // Controllable TCP proxy between Broker 1 and PM to simulate asymmetric PM-only partition.
-    let allow_b1_pm = Arc::new(AtomicBool::new(true));
+    // Controllable TCP proxy between Broker 1 and PM to simulate asymmetric PM-only partition,
+    // immediately severing both new accepts AND existing pooled TCP connections when cut.
+    let (allow_b1_pm_tx, allow_b1_pm_rx) = tokio::sync::watch::channel(true);
     let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let b1_pm_proxy_addr = proxy_listener.local_addr().unwrap().to_string();
     let proxy_task = {
-        let allow = allow_b1_pm.clone();
+        let allow_rx = allow_b1_pm_rx.clone();
         let target = pm.lifecycle_addr.clone();
         tokio::spawn(async move {
             while let Ok((mut inbound, _)) = proxy_listener.accept().await {
-                if !allow.load(Ordering::Acquire) {
+                if !*allow_rx.borrow() {
                     drop(inbound);
                     continue;
                 }
                 let target = target.clone();
+                let mut conn_rx = allow_rx.clone();
                 tokio::spawn(async move {
                     if let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await {
-                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                        tokio::select! {
+                            _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                            _ = conn_rx.changed() => {}
+                        }
                     }
                 });
             }
@@ -381,7 +385,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         .unwrap();
 
     // Cut ONLY Broker 1 <-> PM while Broker 1 stays 100% ALIVE with live EN & object store access!
-    allow_b1_pm.store(false, Ordering::Release);
+    let _ = allow_b1_pm_tx.send(false);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
     let stream_id = loop {

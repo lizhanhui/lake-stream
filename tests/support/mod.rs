@@ -199,7 +199,7 @@ pub async fn pm_exec_via(managers: &Managers, change: Change) {
             expected_revision: dir.map.revision,
             change: change.clone(),
         };
-        match managers.publish(cmd).await.expect("pm publish") {
+        match managers.execute(cmd).await.expect("pm execute") {
             Ok(_) => return,
             Err(Rejection::StaleRevision | Rejection::StaleTerm) => continue,
             Err(rejection) => panic!("PM command rejected: {rejection:?}"),

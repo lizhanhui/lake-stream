@@ -218,7 +218,7 @@ impl Managers {
         }
     }
 
-    /// Publish one control-plane [`Command`] to the PM leader.
+    /// Publish one PS-originated control-plane [`Command`] (`Ready`/`Release`/`Claim`/`RecordWalFence`).
     pub async fn publish(&self, command: Command) -> Result<std::result::Result<u64, Rejection>> {
         match self
             .call(PmRequest::Publish {
@@ -227,6 +227,15 @@ impl Managers {
             })
             .await?
         {
+            PmReply::Outcome(outcome) => Ok(outcome),
+            _ => UnavailableSnafu.fail(),
+        }
+    }
+
+    /// Execute one administrative PM control [`Command`] (such as `BeginMove`, `BeginFailover`,
+    /// `ConfirmIsolation`, or `Assign`) over the lifecycle listener.
+    pub async fn execute(&self, command: Command) -> Result<std::result::Result<u64, Rejection>> {
+        match self.call(PmRequest::Execute(command)).await? {
             PmReply::Outcome(outcome) => Ok(outcome),
             _ => UnavailableSnafu.fail(),
         }

@@ -446,6 +446,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
         mesh_port: 0,
         health_port: 0,
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
+        heartbeat_interval_ms: 400,
         mqtt_retained_table_id: 99,
         mqtt_server_reference: Some("broker-2.example.com:1883".into()),
         partition: cluster.partition_config(),
@@ -514,6 +515,7 @@ async fn v5_enhanced_auth_scram_reauth_outbound_aliases_policy_redirection_sys_a
             mqtt_retain_available: false,
             mqtt_retained_table_id: 99,
             stream_manager_addrs: vec![cluster.sm_addr.clone()],
+            heartbeat_interval_ms: 400,
             partition: cluster.partition_config(),
             ..Default::default()
         },
@@ -691,6 +693,7 @@ async fn mqtt_tls_mtls_websocket_and_wss_transports() {
         mesh_port: 0,
         health_port: 0,
         stream_manager_addrs: vec![cluster.sm_addr.clone()],
+        heartbeat_interval_ms: 400,
         partition: cluster.partition_config(),
         ..Default::default()
     };
