@@ -64,8 +64,10 @@ async fn ttl_evicted_secondary_handles_resumed_rollover_and_higher_extent_seal()
         let crc = {
             let g = store.streams.pin();
             let s = g.get(&stream_id).unwrap();
-            s.with_extent(ExtentId(eid), |e| crc32fast::hash(&e.committed_data()))
-                .unwrap()
+            s.with_extent(ExtentId(eid), |e| {
+                crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &e.committed_data()) as u32
+            })
+            .unwrap()
         };
         store
             .handle_forward_checksum(Frame::new(

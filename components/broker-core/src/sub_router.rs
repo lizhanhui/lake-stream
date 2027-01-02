@@ -42,7 +42,7 @@ pub fn compute_routes_crc32(filters: &[String], shared: &[(String, String, u32)]
     sorted_f.dedup();
     let mut sorted_s = active_shared;
     sorted_s.sort_unstable();
-    let mut hasher = crc32fast::Hasher::new();
+    let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
     for f in sorted_f {
         hasher.update(f.as_bytes());
         hasher.update(&[0]);
@@ -57,7 +57,7 @@ pub fn compute_routes_crc32(filters: &[String], shared: &[(String, String, u32)]
             hasher.update(&m.to_be_bytes());
         }
     }
-    hasher.finalize()
+    hasher.finalize() as u32
 }
 
 #[derive(Default)]

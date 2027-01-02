@@ -112,7 +112,7 @@ async fn racing_fence_replays_intervening_append_and_survives_reopen() {
 fn legacy_fence_accepts_stale_prediction_only_for_empty_frames() {
     let mut legacy = codec::fence(7, 2).to_vec();
     legacy[28..36].copy_from_slice(&10u64.to_be_bytes());
-    let checksum = crc32fast::hash(&legacy[..48]);
+    let checksum = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &legacy[..48]) as u32;
     legacy[48..].copy_from_slice(&checksum.to_be_bytes());
     let bytes = Bytes::from(legacy);
     assert!(codec::decode(bytes.clone(), 7, 11).unwrap().rows.is_empty());

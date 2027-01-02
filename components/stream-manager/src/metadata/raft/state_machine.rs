@@ -319,7 +319,7 @@ impl RocksStateMachine {
             ));
         }
         let body_len = total_len - 4;
-        let mut hasher = crc32fast::Hasher::new();
+        let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
         let mut remaining = body_len;
         let mut buf = [0u8; 64 * 1024];
         while remaining > 0 {
@@ -331,7 +331,7 @@ impl RocksStateMachine {
         let mut crc_bytes = [0u8; 4];
         f.read_exact(&mut crc_bytes)?;
         let expected_crc = u32::from_be_bytes(crc_bytes);
-        let actual_crc = hasher.finalize();
+        let actual_crc = hasher.finalize() as u32;
         if expected_crc != actual_crc {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -360,23 +360,23 @@ impl RocksStateMachine {
     }
 }
 
-/// Wrapper around `BufWriter<File>` that updates a `crc32fast::Hasher` on every write.
+/// Wrapper around `BufWriter<File>` that updates a `crc_fast::Digest` on every write.
 struct HashingWriter<W: Write> {
     inner: W,
-    hasher: crc32fast::Hasher,
+    hasher: crc_fast::Digest,
 }
 
 impl<W: Write> HashingWriter<W> {
     fn new(inner: W) -> Self {
         Self {
             inner,
-            hasher: crc32fast::Hasher::new(),
+            hasher: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc),
         }
     }
 
     fn finish(mut self) -> io::Result<(W, u32)> {
         self.inner.flush()?;
-        Ok((self.inner, self.hasher.finalize()))
+        Ok((self.inner, self.hasher.finalize() as u32))
     }
 }
 

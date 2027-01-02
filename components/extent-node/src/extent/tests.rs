@@ -755,7 +755,10 @@ fn concurrent_writer_and_lock_free_readers_with_seal_soundness() {
     assert_eq!(reader.readable_end_offset().0, sealed_end);
     let data = reader.committed_data();
     assert_eq!(data.len(), sealed_end as usize * (ENTRY_HEADER_SIZE + 48));
-    assert_eq!(reader.finalized_crc32(), Some(crc32fast::hash(&data)));
+    assert_eq!(
+        reader.finalized_crc32(),
+        Some(crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &data) as u32)
+    );
 }
 
 #[test]

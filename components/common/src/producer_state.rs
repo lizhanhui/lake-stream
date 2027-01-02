@@ -824,7 +824,7 @@ impl ProducerStateTable {
             }
         }
 
-        let crc = crc32fast::hash(&buf);
+        let crc = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &buf) as u32;
         buf.put_u32(crc);
         Some(buf.freeze())
     }
@@ -851,7 +851,8 @@ impl ProducerStateTable {
         }
         let payload_end = data.len() - 4;
         let expected_crc = u32::from_be_bytes(data[payload_end..].try_into().unwrap());
-        let actual_crc = crc32fast::hash(&data[..payload_end]);
+        let actual_crc =
+            crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &data[..payload_end]) as u32;
         if actual_crc != expected_crc {
             return Err(format!(
                 "producer_state snapshot CRC32 mismatch: expected {expected_crc:#010x}, got {actual_crc:#010x}"

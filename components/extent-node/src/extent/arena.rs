@@ -7,7 +7,7 @@
 //! - [`ArenaShared`] (`Send + Sync`, shared via `Arc<ExtentShared>`): 100% lock-free
 //!   read-only views strictly bounded by `committed_bytes` (`Ordering::Acquire`).
 //! - [`ArenaWriter`] (`Send`, **`!Sync`**, **`!Clone`**): unique exclusive writer
-//!   owning the incremental `crc32fast::Hasher` and tail write cursor (`&mut self`).
+//!   owning the incremental `crc_fast::Digest` and tail write cursor (`&mut self`).
 //!
 //! # Memory Model & Soundness Invariants
 //!
@@ -136,7 +136,7 @@ impl ArenaShared {
             committed_bytes: AtomicU64::new(0),
         };
         let writer = ArenaWriter {
-            hasher: crc32fast::Hasher::new(),
+            hasher: crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc),
             committed: 0,
             written_end: 0,
             _not_sync: PhantomData,
@@ -219,7 +219,7 @@ impl ArenaShared {
 /// tail write frontier directly with **zero `Mutex` overhead**; Rust's borrow
 /// checker statically enforces exclusive mutable access (`&mut self`).
 pub(super) struct ArenaWriter {
-    hasher: crc32fast::Hasher,
+    hasher: crc_fast::Digest,
     /// Cached committed frontier (kept in sync by `commit_bytes`).
     committed: usize,
     /// High-water mark of contiguously initialized bytes in the paired `ArenaShared`.
@@ -235,15 +235,15 @@ impl ArenaWriter {
         self.committed as u64
     }
 
-    /// Borrow the incremental CRC32 hasher for finalization / cloning.
+    /// Borrow the incremental CRC32 hasher for finalization.
     #[inline(always)]
-    pub(super) fn hasher(&self) -> &crc32fast::Hasher {
+    pub(super) fn hasher(&self) -> &crc_fast::Digest {
         &self.hasher
     }
 
     /// Mutably borrow the incremental CRC32 hasher for appending bytes.
     #[inline(always)]
-    pub(super) fn hasher_mut(&mut self) -> &mut crc32fast::Hasher {
+    pub(super) fn hasher_mut(&mut self) -> &mut crc_fast::Digest {
         &mut self.hasher
     }
 
@@ -412,7 +412,7 @@ impl ArenaWriter {
 
     /// Reset the writer's CRC32 hasher and frontier cursors during O(1) extent recycling.
     pub(super) fn reset(&mut self) {
-        self.hasher = crc32fast::Hasher::new();
+        self.hasher.reset();
         self.committed = 0;
         self.written_end = 0;
     }

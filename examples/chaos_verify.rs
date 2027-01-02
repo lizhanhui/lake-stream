@@ -62,13 +62,13 @@ fn build_payload(stream_id: u32, sender_id: u32, seq: u64, total_len: usize) -> 
         body.push((seed.wrapping_add(i as u64) & 0xFF) as u8);
     }
 
-    let mut hasher = crc32fast::Hasher::new();
+    let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
     hasher.update(&MAGIC.to_be_bytes());
     hasher.update(&stream_id.to_be_bytes());
     hasher.update(&sender_id.to_be_bytes());
     hasher.update(&seq.to_be_bytes());
     hasher.update(&body);
-    let crc = hasher.finalize();
+    let crc = hasher.finalize() as u32;
 
     let mut buf = BytesMut::with_capacity(total_len);
     buf.put_u32(MAGIC);
@@ -99,10 +99,10 @@ fn verify_payload(expected_stream_id: u32, raw: &[u8]) -> Result<(u32, u64), Str
     let stored_crc = u32::from_be_bytes(raw[20..24].try_into().unwrap());
     let body = &raw[24..];
 
-    let mut hasher = crc32fast::Hasher::new();
+    let mut hasher = crc_fast::Digest::new(crc_fast::CrcAlgorithm::Crc32IsoHdlc);
     hasher.update(&raw[0..20]);
     hasher.update(body);
-    let computed = hasher.finalize();
+    let computed = hasher.finalize() as u32;
     if computed != stored_crc {
         return Err(format!(
             "CRC32 mismatch for sender={sender_id} seq={seq}: stored={stored_crc:#x}, computed={computed:#x}"

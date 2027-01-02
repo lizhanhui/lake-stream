@@ -37,7 +37,7 @@ server = { path = "../server" }
 client = { path = "../client" }
 quanta = { workspace = true }
 crossbeam-channel = { workspace = true }
-crc32fast = { workspace = true }
+crc-fast = { workspace = true }
 snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 core_affinity = { workspace = true }

@@ -24,7 +24,6 @@ async-trait = { workspace = true }
 aws-lc-rs = { workspace = true }
 base64 = { workspace = true }
 smallvec = { workspace = true }
-crc32fast = { workspace = true }
 crc-fast = { workspace = true }
 uuid = { workspace = true }
 kafka-protocol = { workspace = true }

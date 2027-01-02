@@ -343,7 +343,7 @@ pub fn encode_entry_header(
 /// - [`Extent`] (`Clone + Send + Sync`): lock-free read-only handle + atomic
 ///   lifecycle flags. Readers never block writers and never touch a `Mutex`.
 /// - [`ExtentWriter`] (`Send`, **`!Sync`**, **`!Clone`**): unique exclusive
-///   writer owning the incremental `crc32fast::Hasher` and arena tail cursor.
+///   writer owning the incremental `crc_fast::Digest` and arena tail cursor.
 ///   All mutating, primary-seal, checksum-verification, and recycling operations
 ///   require `&mut ExtentWriter`, enforcing single-writer exclusivity at compile time.
 pub struct ExtentShared {
@@ -435,7 +435,7 @@ impl Deref for Extent {
 
 /// Unique exclusive writer handle for an extent (`Send`, **`!Sync`**, **`!Clone`**).
 ///
-/// Owns the incremental `crc32fast::Hasher` and arena tail write frontier directly
+/// Owns the incremental `crc_fast::Digest` and arena tail write frontier directly
 /// with **zero `Mutex` overhead**. Dereferences to [`Extent`] for read/getter access.
 pub struct ExtentWriter {
     reader: Extent,

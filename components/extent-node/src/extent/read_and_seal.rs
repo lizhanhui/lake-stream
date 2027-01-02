@@ -742,7 +742,7 @@ impl ExtentWriter {
                 Err(existing) => return existing,
             }
 
-            let crc = self.arena_writer.hasher().clone().finalize();
+            let crc = self.arena_writer.hasher().finalize() as u32;
             self.reader.finalized_crc32.store(crc, Ordering::Release);
             final_offset
         }
@@ -784,7 +784,7 @@ impl ExtentWriter {
             return None;
         }
 
-        let local_crc = self.arena_writer.hasher().clone().finalize();
+        let local_crc = self.arena_writer.hasher().finalize() as u32;
         let primary_crc = ext.finalized_crc32.load(Ordering::Acquire);
         Some(local_crc == primary_crc)
     }

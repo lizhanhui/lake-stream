@@ -7,7 +7,7 @@ use slatedb::{RowEntry, ValueDeletable};
 pub(crate) const MAX_FRAME: usize = 1024 * 1024;
 
 fn finish(mut buf: BytesMut) -> Bytes {
-    buf.put_u32(crc32fast::hash(&buf));
+    buf.put_u32(crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &buf) as u32);
     buf.freeze()
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn decode(mut b: Bytes, generation: u128, id: u64) -> Result<Frame> {
         return Err(invalid("invalid frame length"));
     }
     let mut checksum = b.split_off(b.len() - 4);
-    if crc32fast::hash(&b) != checksum.get_u32()
+    if crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &b) as u32 != checksum.get_u32()
         || &b.split_to(4)[..] != b"LSW\x01"
         || b.get_u128() != generation
     {

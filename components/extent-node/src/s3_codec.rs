@@ -54,7 +54,7 @@ pub const S3_EXTENT_FOOTER_SIZE: usize = 128;
 /// Uniform RocksDB-style block trailer size: `[compression_type: u8][crc32: u32 BE]`.
 pub const BLOCK_TRAILER_SIZE: usize = 5;
 
-/// Checksum algorithm tag stored in `S3ExtentFooter::checksum_type` (`1` = CRC32 via `crc32fast`).
+/// Checksum algorithm tag stored in `S3ExtentFooter::checksum_type` (`1` = CRC32 via `crc-fast`).
 pub const S3_CHECKSUM_CRC32: u8 = 1;
 
 /// Default uncompressed target size for each Data Block (128 KiB).
@@ -368,7 +368,7 @@ impl S3ExtentFooter {
     pub fn compute_crc32(&self) -> u32 {
         let mut buf = [0u8; S3_EXTENT_FOOTER_SIZE];
         self.encode_body(&mut buf);
-        crc32fast::hash(&buf[..116])
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &buf[..116]) as u32
     }
 
     /// Encode this footer into a fixed 128-byte array, computing `footer_crc32`
@@ -376,7 +376,7 @@ impl S3ExtentFooter {
     pub fn encode(&self) -> [u8; S3_EXTENT_FOOTER_SIZE] {
         let mut buf = [0u8; S3_EXTENT_FOOTER_SIZE];
         self.encode_body(&mut buf);
-        let crc32 = crc32fast::hash(&buf[..116]);
+        let crc32 = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &buf[..116]) as u32;
         buf[116..120].copy_from_slice(&crc32.to_be_bytes());
         buf[120..128].copy_from_slice(&self.magic.to_be_bytes());
         buf
@@ -400,7 +400,7 @@ impl S3ExtentFooter {
         }
 
         let footer_crc32 = u32::from_be_bytes(f[116..120].try_into().unwrap());
-        let actual_crc = crc32fast::hash(&f[..116]);
+        let actual_crc = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &f[..116]) as u32;
         if actual_crc != footer_crc32 {
             return Err(CorruptDataSnafu {
                 message: format!(
@@ -681,7 +681,7 @@ pub fn encode_block_into(out: &mut Vec<u8>, raw: &[u8], preferred: Compression) 
     let body: &[u8] = compressed_owned.as_deref().unwrap_or(raw);
     out.extend_from_slice(body);
     out.push(actual_comp as u8);
-    let crc = crc32fast::hash(&out[start_len..]);
+    let crc = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &out[start_len..]) as u32;
     out.extend_from_slice(&crc.to_be_bytes());
     u32::try_from(out.len() - start_len).expect("encoded block exceeds u32::MAX bytes")
 }
@@ -700,7 +700,8 @@ pub fn decode_block(stored: &[u8], max_decompressed_size: usize) -> Result<Vec<u
     }
     let crc_pos = stored.len() - 4;
     let expected_crc = u32::from_be_bytes(stored[crc_pos..].try_into().unwrap());
-    let actual_crc = crc32fast::hash(&stored[..crc_pos]);
+    let actual_crc =
+        crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32IsoHdlc, &stored[..crc_pos]) as u32;
     if actual_crc != expected_crc {
         return Err(CorruptDataSnafu {
             message: format!(
