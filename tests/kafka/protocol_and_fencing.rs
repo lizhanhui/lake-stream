@@ -467,7 +467,7 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
     let mut txn_batch = BytesMut::from(&valid_batch[..]);
     let attrs = u16::from_be_bytes(txn_batch[21..23].try_into().unwrap()) | (1 << 4);
     txn_batch[21..23].copy_from_slice(&attrs.to_be_bytes());
-    let crc = crc32c::crc32c(&txn_batch[21..]);
+    let crc = crc_fast::checksum(crc_fast::CrcAlgorithm::Crc32Iscsi, &txn_batch[21..]) as u32;
     txn_batch[17..21].copy_from_slice(&crc.to_be_bytes());
     let pr_txn: ProduceResponse = cli
         .call(

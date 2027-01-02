@@ -384,7 +384,7 @@ The `client` crate is used internally by both process types: Extent Node uses it
 | `io-uring` + `crc-fast` | Linux `io_uring` `WriteFixed` + `O_DIRECT` + `RWF_DSYNC` ring-buffer journal reactor and SIMD-accelerated CRC32C (`Crc32Iscsi`) batch/superblock checksums (`components/journal`) |
 | `zstd` | Zstandard compression for S3 extent chunks |
 | `lz4` | LZ4 compression for S3 extent chunks (alternative to zstd) |
-| `kafka-protocol` + `crc32c` | Kafka TCP wire protocol framing and hardware-accelerated `RecordBatch v2` CRC32C validation/patching |
+| `kafka-protocol` + `crc-fast` | Kafka TCP wire protocol framing and SIMD hardware-accelerated `RecordBatch v2` CRC32C validation/patching |
 | `arc-swap` | Lock-free `StreamView` snapshots, `DownstreamPool` shard map, `ExtentShared::sealed_producer_state`, and `AdaptiveTrieGeneralization` RAM snapshots |
 | `slatedb` + `foyer` | Embedded LSM-tree engine powering each `PartitionStore` range over `slatedb-wal` + object storage SSTs/manifests, paired with a shared host-level Foyer `SplitCache` (in-memory metadata cache + RAM/optional local SSD hybrid data-block cache) |
 | `openraft` + `rocksdb` | Embedded Raft consensus + persistent log/state machine backing Raft-mode `StreamManager` and `PartitionManager` |

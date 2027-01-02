@@ -1,5 +1,6 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use common::types::TimestampType;
+use crc_fast::CrcAlgorithm;
 use kafka_protocol::indexmap::IndexMap;
 use kafka_protocol::protocol::StrBytes;
 use kafka_protocol::records::{
@@ -206,7 +207,10 @@ fn validate_batch(
     }
 
     let expected_crc = u32::from_be_bytes(slice[OFF_CRC..OFF_CRC + 4].try_into().unwrap());
-    let actual_crc = crc32c::crc32c(&slice[OFF_ATTRIBUTES..batch_total_len]);
+    let actual_crc = crc_fast::checksum(
+        CrcAlgorithm::Crc32Iscsi,
+        &slice[OFF_ATTRIBUTES..batch_total_len],
+    ) as u32;
     if actual_crc != expected_crc {
         return InvalidRecordBatchSnafu {
             message: format!(
@@ -406,7 +410,7 @@ pub fn patch_record_batch_for_fetch(
         batch[OFF_ATTRIBUTES..OFF_ATTRIBUTES + 2].copy_from_slice(&attrs.to_be_bytes());
         batch[OFF_MAX_TIMESTAMP..OFF_MAX_TIMESTAMP + 8]
             .copy_from_slice(&log_append_time_ms.to_be_bytes());
-        let new_crc = crc32c::crc32c(&batch[OFF_ATTRIBUTES..]);
+        let new_crc = crc_fast::checksum(CrcAlgorithm::Crc32Iscsi, &batch[OFF_ATTRIBUTES..]) as u32;
         batch[OFF_CRC..OFF_CRC + 4].copy_from_slice(&new_crc.to_be_bytes());
     }
 
@@ -966,7 +970,7 @@ mod tests {
         let mutate = |f: fn(&mut [u8])| -> Bytes {
             let mut m = BytesMut::from(&valid[..]);
             f(&mut m);
-            let crc = crc32c::crc32c(&m[OFF_ATTRIBUTES..]);
+            let crc = crc_fast::checksum(CrcAlgorithm::Crc32Iscsi, &m[OFF_ATTRIBUTES..]) as u32;
             m[OFF_CRC..OFF_CRC + 4].copy_from_slice(&crc.to_be_bytes());
             m.freeze()
         };

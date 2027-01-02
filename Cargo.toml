@@ -63,7 +63,6 @@ zstd = { version = "0.14" }
 lz4 = { version = "1.23.1" }
 flatbuffers = "26.12.11"
 kafka-protocol = { version = "0.19", default-features = false, features = ["broker", "client", "gzip", "snappy", "lz4", "zstd"] }
-crc32c = "0.6"
 crc-fast = "1.10"
 uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1"
@@ -163,7 +162,7 @@ snafu = { workspace = true }
 snafu-virtstack = { workspace = true }
 env_logger = { workspace = true }
 crc32fast = { workspace = true }
-crc32c = { workspace = true }
+crc-fast = { workspace = true }
 kafka-protocol = { workspace = true }
 confluent-kafka = { version = "1", default-features = false, features = ["gzip", "snappy", "lz4", "zstd"] }
 rumqttc = { version = "0.25", default-features = false }
