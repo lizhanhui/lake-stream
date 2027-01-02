@@ -7,14 +7,14 @@ use partition_api::broker::{
     BrokerNodeRecord, BrokerNodeState, BrokerPolicy, BrokerPolicyResult, BrokerQuery, BrokerResult,
     CollectDeathsResult, DEATH_GC_MIN_AGE_MS, DeathAndNowResult, DeathCandidate,
     DeathCandidatesPage, DeathReason, LivePeersPage, MAX_BROKER_PAGE_ROWS, Peer, RegisterOutcome,
-    RegistrationStatus, RenewOutcome,
+    RegistrationStatus, RenewOutcome, RouteCleanupState,
 };
 use rocksdb::{DB, Direction, IteratorMode, SnapshotWithThreadMode, WriteBatch};
 
 use super::{BatchOps, batch_put, db_get, snap_get};
 use crate::broker::keys::{
     KEY_POLICY, PREFIX_DEATH_TIME, PREFIX_NODE, boot_key, death_key, death_time_key,
-    kafka_join_key, node_key, parse_death_time_key,
+    kafka_join_key, node_key, parse_death_time_key, route_cleanup_pending_key,
 };
 use crate::broker::{
     BootLookupRecord, BrokerCounters, BrokerPolicyRecord, DeathRecord, is_peer_expired,
@@ -36,6 +36,7 @@ pub(super) fn execute_query(
             now_ms,
             membership_epoch: counters.membership_epoch,
             kafka_epoch: counters.kafka_epoch,
+            ever_served_mqtt: policy_rec.ever_served_mqtt,
         }))),
         BrokerQuery::GetRegistration { broker_id } => {
             let rec: Option<BrokerNodeRecord> = snap_get(snap, &node_key(*broker_id))?;
@@ -108,6 +109,7 @@ pub(super) fn execute_query(
                 membership_epoch: counters.membership_epoch,
                 kafka_epoch: counters.kafka_epoch,
                 eval_time_ms: now_ms,
+                ever_served_mqtt: policy_rec.ever_served_mqtt,
                 peers,
                 next,
             })))
@@ -236,15 +238,27 @@ pub(super) fn settle_due_expiries(
 
         let dk = death_key(node.peer.broker_id, node.peer.incarnation_id);
         if db_get::<DeathRecord>(db, &dk)?.is_none() {
+            let route_cleanup_state = if node.advertisement.mqtt_port != 0 {
+                RouteCleanupState::Pending
+            } else {
+                RouteCleanupState::NotApplicable
+            };
             let rec = DeathRecord {
                 died_at_ms: now_ms,
                 reason: DeathReason::Expired,
+                route_cleanup_state,
             };
             batch_put(batch, &dk, &rec)?;
             batch.put(
                 death_time_key(now_ms, node.peer.broker_id, node.peer.incarnation_id),
                 [],
             );
+            if route_cleanup_state == RouteCleanupState::Pending {
+                batch.put(
+                    route_cleanup_pending_key(node.peer.broker_id, node.peer.incarnation_id),
+                    now_ms.to_be_bytes(),
+                );
+            }
         }
         counters.membership_epoch = counters.membership_epoch.saturating_add(1);
         if was_kafka {
@@ -328,15 +342,30 @@ pub(super) fn apply_mutation(
                     prev.state == BrokerNodeState::Alive && prev.advertisement.kafka_port != 0;
                 let dk = death_key(prev.peer.broker_id, prev.peer.incarnation_id);
                 if db_get::<DeathRecord>(db, &dk)?.is_none() {
+                    let route_cleanup_state = if prev.advertisement.mqtt_port != 0 {
+                        RouteCleanupState::Pending
+                    } else {
+                        RouteCleanupState::NotApplicable
+                    };
                     let death = DeathRecord {
                         died_at_ms: now_ms,
                         reason: DeathReason::Replaced,
+                        route_cleanup_state,
                     };
                     ops.put(dk, &death)?;
                     ops.put_raw(
                         death_time_key(now_ms, prev.peer.broker_id, prev.peer.incarnation_id),
                         Vec::new(),
                     );
+                    if route_cleanup_state == RouteCleanupState::Pending {
+                        ops.put_raw(
+                            route_cleanup_pending_key(
+                                prev.peer.broker_id,
+                                prev.peer.incarnation_id,
+                            ),
+                            now_ms.to_be_bytes().to_vec(),
+                        );
+                    }
                 }
             }
 
@@ -453,15 +482,27 @@ pub(super) fn apply_mutation(
             let died_at = if let Some(existing) = db_get::<DeathRecord>(db, &dk)? {
                 existing.died_at_ms
             } else {
+                let route_cleanup_state = if node.advertisement.mqtt_port != 0 {
+                    RouteCleanupState::Pending
+                } else {
+                    RouteCleanupState::NotApplicable
+                };
                 let death = DeathRecord {
                     died_at_ms: now_ms,
                     reason: DeathReason::Stopped,
+                    route_cleanup_state,
                 };
                 ops.put(dk, &death)?;
                 ops.put_raw(
                     death_time_key(now_ms, peer.broker_id, peer.incarnation_id),
                     Vec::new(),
                 );
+                if route_cleanup_state == RouteCleanupState::Pending {
+                    ops.put_raw(
+                        route_cleanup_pending_key(peer.broker_id, peer.incarnation_id),
+                        now_ms.to_be_bytes().to_vec(),
+                    );
+                }
                 now_ms
             };
             if node.state == BrokerNodeState::Alive {
@@ -486,6 +527,7 @@ pub(super) fn apply_mutation(
                     now_ms: now_ms.max(existing.died_at_ms),
                 })));
             }
+            let mut route_cleanup_state = RouteCleanupState::NotApplicable;
             if let Some(mut node) = db_get::<BrokerNodeRecord>(db, &node_key(target.broker_id))?
                 && node.peer == *target
             {
@@ -496,6 +538,9 @@ pub(super) fn apply_mutation(
                         died_at_ms: None,
                         now_ms,
                     })));
+                }
+                if node.advertisement.mqtt_port != 0 {
+                    route_cleanup_state = RouteCleanupState::Pending;
                 }
                 if node.state == BrokerNodeState::Alive {
                     let was_kafka = node.advertisement.kafka_port != 0;
@@ -512,12 +557,19 @@ pub(super) fn apply_mutation(
             let death = DeathRecord {
                 died_at_ms: now_ms,
                 reason: DeathReason::Expired,
+                route_cleanup_state,
             };
             ops.put(dk, &death)?;
             ops.put_raw(
                 death_time_key(now_ms, target.broker_id, target.incarnation_id),
                 Vec::new(),
             );
+            if route_cleanup_state == RouteCleanupState::Pending {
+                ops.put_raw(
+                    route_cleanup_pending_key(target.broker_id, target.incarnation_id),
+                    now_ms.to_be_bytes().to_vec(),
+                );
+            }
             Ok(Ok(BrokerResult::DeathAndNow(DeathAndNowResult {
                 died_at_ms: Some(now_ms),
                 now_ms,
@@ -544,8 +596,8 @@ pub(super) fn apply_mutation(
                 if existing.died_at_ms != cand.died_at_ms || existing.died_at_ms >= cutoff {
                     continue;
                 }
-                // Retain death record until route checkpoints for this incarnation are fully dropped.
-                if super::routes::has_remaining_routes(db, cand.broker_id, cand.incarnation_id)? {
+                // Retain death record until PS-KV route cleanup is acknowledged (`Done` or `NotApplicable`).
+                if existing.route_cleanup_state == RouteCleanupState::Pending {
                     continue;
                 }
                 ops.delete(dk);

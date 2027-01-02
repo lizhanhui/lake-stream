@@ -1,18 +1,26 @@
 //! RocksDB executor for bounded multi-part version staging (`BeginVersion`, `PutPart`,
-//! `CommitVersion`, `AbortVersion`, `ReadBlobChunk`).
+//! `CommitVersion`, `AbortVersion`, `ReadBlobChunk`), including typed binding materialization.
 
+use std::collections::HashSet;
 use std::io;
 
 use aws_lc_rs::digest;
 use bytes::Bytes;
 use partition_api::broker::{
-    BeginVersionResult, BrokerError, BrokerMutation, BrokerResult, CommitVersionResult,
-    MAX_BROKER_BLOB_CHUNK_BYTES, PutPartResult, ReadBlobChunkRequest, ReadBlobChunkResult,
+    BeginVersionResult, BindingDestinationType, BindingRecord, BrokerCaller, BrokerError,
+    BrokerMutation, BrokerResult, CommitVersionResult, MAX_BROKER_BLOB_CHUNK_BYTES, PutPartResult,
+    ReadBlobChunkRequest, ReadBlobChunkResult, StagingKind, TopicState,
+    encode_binding_part_canonical,
 };
 use rocksdb::{DB, Direction, IteratorMode, SnapshotWithThreadMode};
+use uuid::Uuid;
 
+use super::topics::{TopicStateRecord, alloc_binding_id};
 use super::{BatchOps, db_get, snap_get};
-use crate::broker::keys::{PREFIX_STAGE_META, stage_expiry_key, stage_meta_key, stage_part_key};
+use crate::broker::keys::{
+    PREFIX_STAGE_META, binding_gen_prefix, binding_key, stage_expiry_key, stage_meta_key,
+    stage_part_key, topic_key,
+};
 use crate::broker::{
     BrokerCounters, MAX_STAGED_BYTES_CLUSTER, MAX_STAGED_BYTES_PER_OWNER,
     MAX_STAGED_BYTES_PER_UPLOAD, STAGED_UPLOAD_TTL_MS, StagedVersionMeta,
@@ -68,6 +76,109 @@ fn snap_get_part(
         .transpose()
 }
 
+pub(super) fn caller_peer(caller: &BrokerCaller) -> Result<(i32, u64), BrokerError> {
+    match caller {
+        BrokerCaller::Registered(p) => Ok((p.broker_id, p.incarnation_id)),
+        BrokerCaller::Boot(_) => Err(BrokerError::Invalid {
+            message: "staging requires a registered broker caller".into(),
+        }),
+    }
+}
+
+pub(super) fn delete_generation_bindings(
+    db: &DB,
+    ops: &mut BatchOps,
+    topic_id: Uuid,
+    bindings_gen: u64,
+) -> io::Result<()> {
+    let prefix = binding_gen_prefix(BindingDestinationType::Stream as u8, topic_id, bindings_gen);
+    for item in db.iterator(IteratorMode::From(&prefix, Direction::Forward)) {
+        let (k, _) = item.map_err(io::Error::other)?;
+        if !k.starts_with(&prefix) {
+            break;
+        }
+        ops.delete(k.to_vec());
+    }
+    Ok(())
+}
+
+/// Verify and atomically claim a sealed `TopicBindings` generation for `BeginTopic` (create)
+/// or `ChangeBindings(CommitStaged)` (replacement).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn claim_sealed_binding_generation(
+    db: &DB,
+    ops: &mut BatchOps,
+    caller: &BrokerCaller,
+    topic_id: Uuid,
+    bindings_gen: u64,
+    is_create: bool,
+    expected_op_id: Option<Uuid>,
+    expected_base_version: u64,
+    expected_default_filter: &str,
+    now_ms: u64,
+) -> io::Result<Result<(), BrokerError>> {
+    let (caller_bid, caller_inc) = match caller_peer(caller) {
+        Ok(p) => p,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mk = stage_meta_key(
+        StagingKind::TopicBindings,
+        topic_id.as_bytes(),
+        bindings_gen,
+    );
+    let Some(mut meta): Option<StagedVersionMeta> = db_get(db, &mk)? else {
+        return Ok(Err(BrokerError::NotFound));
+    };
+    if !meta.committed || meta.claimed {
+        return Ok(Err(BrokerError::Conflict {
+            current_version: meta.base_version,
+        }));
+    }
+    if meta.expires_at_ms <= now_ms {
+        return Ok(Err(BrokerError::Expired));
+    }
+    if meta.caller_broker_id != caller_bid || meta.caller_incarnation_id != caller_inc {
+        return Ok(Err(BrokerError::Fenced));
+    }
+    if meta.is_create != is_create || meta.base_version != expected_base_version {
+        return Ok(Err(BrokerError::Conflict {
+            current_version: meta.base_version,
+        }));
+    }
+    if let Some(op_id) = expected_op_id
+        && meta.operation_id != Some(op_id)
+    {
+        return Ok(Err(BrokerError::Conflict {
+            current_version: meta.base_version,
+        }));
+    }
+    if meta.default_filter.as_deref() != Some(expected_default_filter) {
+        return Ok(Err(BrokerError::Invalid {
+            message: "staged default_filter does not match topic default_filter".into(),
+        }));
+    }
+    let def_k = binding_key(
+        BindingDestinationType::Stream as u8,
+        topic_id,
+        bindings_gen,
+        expected_default_filter,
+    );
+    let Some(def_row) = db_get::<BindingRecord>(db, &def_k)? else {
+        return Ok(Err(BrokerError::Invalid {
+            message: "sealed staged generation missing protected default binding".into(),
+        }));
+    };
+    if !def_row.is_default {
+        return Ok(Err(BrokerError::Invalid {
+            message: "staged default binding is not marked protected".into(),
+        }));
+    }
+    meta.claimed = true;
+    ops.put(mk, &meta)?;
+    ops.delete(stage_expiry_key(meta.expires_at_ms, meta.staged_version));
+    Ok(Ok(()))
+}
+
 pub(super) fn execute_read_blob_chunk(
     snap: &SnapshotWithThreadMode<'_, DB>,
     req: &ReadBlobChunkRequest,
@@ -92,9 +203,14 @@ pub(super) fn apply_mutation(
     db: &DB,
     ops: &mut BatchOps,
     counters: &mut BrokerCounters,
+    caller: &BrokerCaller,
     op: &BrokerMutation,
     now_ms: u64,
 ) -> io::Result<Result<BrokerResult, BrokerError>> {
+    let (caller_bid, caller_inc) = match caller_peer(caller) {
+        Ok(p) => p,
+        Err(e) => return Ok(Err(e)),
+    };
     match op {
         BrokerMutation::BeginVersion(req) => {
             if req.expected_bytes > MAX_STAGED_BYTES_PER_UPLOAD {
@@ -114,7 +230,48 @@ pub(super) fn apply_mutation(
                 }));
             }
 
-            let staged_version = counters.next_staged_version;
+            let topic_id_for_bindings = if req.kind == StagingKind::TopicBindings {
+                let Ok(tid) = Uuid::from_slice(&req.owner_key) else {
+                    return Ok(Err(BrokerError::Invalid {
+                        message: "TopicBindings owner_key must be 16-byte topic UUID".into(),
+                    }));
+                };
+                let Some(def_filter) = req.default_filter.as_deref() else {
+                    return Ok(Err(BrokerError::Invalid {
+                        message: "TopicBindings BeginVersion requires default_filter".into(),
+                    }));
+                };
+                if req.is_create {
+                    if req.base_version != 0 {
+                        return Ok(Err(BrokerError::Invalid {
+                            message: "TopicBindings create intent requires base_version == 0"
+                                .into(),
+                        }));
+                    }
+                    if db_get::<TopicStateRecord>(db, &topic_key(tid))?.is_some() {
+                        return Ok(Err(BrokerError::Exists));
+                    }
+                } else {
+                    let Some(rec) = db_get::<TopicStateRecord>(db, &topic_key(tid))? else {
+                        return Ok(Err(BrokerError::NotFound));
+                    };
+                    if rec.state != TopicState::Active || rec.bindings_version != req.base_version {
+                        return Ok(Err(BrokerError::Conflict {
+                            current_version: rec.bindings_version,
+                        }));
+                    }
+                    if rec.spec.default_filter != def_filter {
+                        return Ok(Err(BrokerError::Invalid {
+                            message: "default_filter mismatch on replacement BeginVersion".into(),
+                        }));
+                    }
+                }
+                Some((tid, def_filter.to_owned()))
+            } else {
+                None
+            };
+
+            let staged_version = counters.next_staged_version.max(2);
             let Some(next) = staged_version.checked_add(1) else {
                 return Ok(Err(BrokerError::Capacity {
                     message: "staged version counter exhausted".into(),
@@ -136,22 +293,70 @@ pub(super) fn apply_mutation(
                 created_at_ms: now_ms,
                 expires_at_ms,
                 committed: false,
+                caller_broker_id: caller_bid,
+                caller_incarnation_id: caller_inc,
+                operation_id: req.operation_id,
+                is_create: req.is_create,
+                default_filter: req.default_filter.clone(),
+                claimed: false,
             };
             let mk = stage_meta_key(req.kind, &req.owner_key, staged_version);
             ops.put(mk.clone(), &meta)?;
             ops.put_raw(stage_expiry_key(expires_at_ms, staged_version), mk);
+
+            if let Some((tid, def_filter)) = topic_id_for_bindings {
+                let bid = alloc_binding_id(counters)?;
+                let def_row = BindingRecord {
+                    binding_id: bid,
+                    destination_type: BindingDestinationType::Stream,
+                    destination_id: tid,
+                    bindings_gen: staged_version,
+                    topic_filter: def_filter.clone(),
+                    is_default: true,
+                };
+                ops.put(
+                    binding_key(
+                        BindingDestinationType::Stream as u8,
+                        tid,
+                        staged_version,
+                        &def_filter,
+                    ),
+                    &def_row,
+                )?;
+            }
 
             Ok(Ok(BrokerResult::BeginVersion(BeginVersionResult {
                 staged_version,
             })))
         }
         BrokerMutation::PutPart(req) => {
-            if req.payload.len() > MAX_BROKER_BLOB_CHUNK_BYTES {
-                return Ok(Err(BrokerError::Invalid {
-                    message: "staged part exceeds 64 KiB chunk limit".into(),
+            let mk = stage_meta_key(req.kind, &req.owner_key, req.staged_version);
+            let Some(mut meta): Option<StagedVersionMeta> = db_get(db, &mk)? else {
+                return Ok(Err(BrokerError::NotFound));
+            };
+            if meta.caller_broker_id != caller_bid || meta.caller_incarnation_id != caller_inc {
+                return Ok(Err(BrokerError::Fenced));
+            }
+            if meta.committed || meta.claimed {
+                return Ok(Err(BrokerError::Conflict {
+                    current_version: meta.staged_version,
                 }));
             }
-            let actual_sha: [u8; 32] = digest::digest(&digest::SHA256, &req.payload)
+            if meta.expires_at_ms <= now_ms {
+                return Ok(Err(BrokerError::Expired));
+            }
+
+            let part_bytes: Vec<u8> = if req.kind == StagingKind::TopicBindings {
+                encode_binding_part_canonical(&req.filters)
+            } else {
+                if req.payload.len() > MAX_BROKER_BLOB_CHUNK_BYTES {
+                    return Ok(Err(BrokerError::Invalid {
+                        message: "staged part exceeds 64 KiB chunk limit".into(),
+                    }));
+                }
+                req.payload.to_vec()
+            };
+            let actual_sha: [u8; 32] = digest::digest(&digest::SHA256, &part_bytes)
                 .as_ref()
                 .try_into()
                 .expect("SHA-256 is 32 bytes");
@@ -160,64 +365,99 @@ pub(super) fn apply_mutation(
                     message: "staged part SHA-256 mismatch".into(),
                 }));
             }
-            let mk = stage_meta_key(req.kind, &req.owner_key, req.staged_version);
-            let Some(mut meta): Option<StagedVersionMeta> = db_get(db, &mk)? else {
-                return Ok(Err(BrokerError::NotFound));
-            };
-            if meta.committed {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: meta.staged_version,
-                }));
-            }
-            if meta.expires_at_ms <= now_ms {
-                return Ok(Err(BrokerError::Expired));
-            }
-            let pk = stage_part_key(req.kind, &req.owner_key, req.staged_version, req.ordinal);
+
+            // Duplicate part check: identical retry returns idempotent ack without allocating IDs.
             if req.ordinal < meta.next_ordinal {
-                let Some(existing) = db_get_part(db, &pk)? else {
-                    return Ok(Err(BrokerError::Invalid {
-                        message: "missing prior staged part".into(),
-                    }));
-                };
-                if existing.payload_sha256 == req.payload_sha256
-                    && existing.records_in_part == req.records_in_part
-                    && existing.payload == req.payload.as_ref()
-                {
-                    return Ok(Ok(BrokerResult::PutPart(PutPartResult {
-                        staged_version: meta.staged_version,
-                        next_ordinal: meta.next_ordinal,
-                    })));
+                let pk = stage_part_key(req.kind, &req.owner_key, req.staged_version, req.ordinal);
+                if let Some(existing) = db_get_part(db, &pk)? {
+                    if existing.payload_sha256 == req.payload_sha256
+                        && existing.records_in_part == req.records_in_part
+                    {
+                        return Ok(Ok(BrokerResult::PutPart(PutPartResult {
+                            staged_version: meta.staged_version,
+                            next_ordinal: meta.next_ordinal,
+                        })));
+                    }
+                    return Ok(Err(BrokerError::RequestMismatch));
                 }
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: meta.next_ordinal as u64,
-                }));
             }
-            if req.ordinal > meta.next_ordinal {
+            if req.ordinal != meta.next_ordinal {
                 return Ok(Err(BrokerError::Invalid {
                     message: format!(
-                        "non-sequential staged part ordinal {} (expected {})",
+                        "non-sequential part ordinal {}, expected {}",
                         req.ordinal, meta.next_ordinal
                     ),
                 }));
             }
-            let new_bytes = meta.uploaded_bytes.saturating_add(req.payload.len() as u64);
+
+            let part_logical_bytes: u64 = if req.kind == StagingKind::TopicBindings {
+                req.filters.iter().map(|f| f.len() as u64).sum()
+            } else {
+                req.payload.len() as u64
+            };
+            let new_bytes = meta.uploaded_bytes.saturating_add(part_logical_bytes);
             let new_records = meta.uploaded_records.saturating_add(req.records_in_part);
             if new_bytes > meta.expected_bytes || new_records > meta.expected_records {
-                return Ok(Err(BrokerError::Invalid {
-                    message: "staged part exceeds declared expected_bytes or expected_records"
-                        .into(),
+                return Ok(Err(BrokerError::Capacity {
+                    message: "staged part exceeds declared expected_bytes/expected_records".into(),
                 }));
             }
-            meta.uploaded_bytes = new_bytes;
-            meta.uploaded_records = new_records;
-            meta.next_ordinal += 1;
+
+            if req.kind == StagingKind::TopicBindings {
+                let tid = Uuid::from_slice(&req.owner_key).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt TopicBindings owner_key",
+                    )
+                })?;
+                let def_filter = meta.default_filter.as_deref().unwrap_or("");
+                let dest = BindingDestinationType::Stream as u8;
+                let mut seen_in_part = HashSet::with_capacity(req.filters.len());
+                for f in &req.filters {
+                    if f == def_filter {
+                        return Ok(Err(BrokerError::Invalid {
+                            message: "staged custom binding cannot override protected default"
+                                .into(),
+                        }));
+                    }
+                    if !seen_in_part.insert(f.as_str()) {
+                        return Ok(Err(BrokerError::Invalid {
+                            message: format!("duplicate filter '{f}' within staged part"),
+                        }));
+                    }
+                    let bk = binding_key(dest, tid, req.staged_version, f);
+                    if db_get::<BindingRecord>(db, &bk)?.is_some() {
+                        return Ok(Err(BrokerError::Invalid {
+                            message: format!("duplicate filter '{f}' across staged parts"),
+                        }));
+                    }
+                }
+                for f in &req.filters {
+                    let bid = alloc_binding_id(counters)?;
+                    let row = BindingRecord {
+                        binding_id: bid,
+                        destination_type: BindingDestinationType::Stream,
+                        destination_id: tid,
+                        bindings_gen: req.staged_version,
+                        topic_filter: f.clone(),
+                        is_default: false,
+                    };
+                    ops.put(binding_key(dest, tid, req.staged_version, f), &row)?;
+                }
+            }
+
+            let pk = stage_part_key(req.kind, &req.owner_key, req.staged_version, req.ordinal);
             let part = StagedPartRecord {
                 records_in_part: req.records_in_part,
                 payload_sha256: req.payload_sha256,
-                payload: req.payload.to_vec(),
+                payload: part_bytes,
             };
             ops.put_raw(pk, part.encode());
+            meta.uploaded_bytes = new_bytes;
+            meta.uploaded_records = new_records;
+            meta.next_ordinal += 1;
             ops.put(mk, &meta)?;
+
             Ok(Ok(BrokerResult::PutPart(PutPartResult {
                 staged_version: meta.staged_version,
                 next_ordinal: meta.next_ordinal,
@@ -228,6 +468,14 @@ pub(super) fn apply_mutation(
             let Some(mut meta): Option<StagedVersionMeta> = db_get(db, &mk)? else {
                 return Ok(Err(BrokerError::NotFound));
             };
+            if meta.caller_broker_id != caller_bid || meta.caller_incarnation_id != caller_inc {
+                return Ok(Err(BrokerError::Fenced));
+            }
+            if meta.claimed {
+                return Ok(Err(BrokerError::Conflict {
+                    current_version: meta.staged_version,
+                }));
+            }
             if meta.committed {
                 return Ok(Ok(BrokerResult::CommitVersion(CommitVersionResult {
                     committed_version: meta.staged_version,
@@ -245,7 +493,13 @@ pub(super) fn apply_mutation(
                 || meta.uploaded_records != meta.expected_records
             {
                 return Ok(Err(BrokerError::Invalid {
-                    message: "staged upload incomplete".into(),
+                    message: format!(
+                        "staged upload incomplete: uploaded {}/{} bytes, {}/{} records",
+                        meta.uploaded_bytes,
+                        meta.expected_bytes,
+                        meta.uploaded_records,
+                        meta.expected_records
+                    ),
                 }));
             }
             let mut hasher = digest::Context::new(&digest::SHA256);
@@ -268,9 +522,33 @@ pub(super) fn apply_mutation(
                     message: "staged upload rolling digest mismatch".into(),
                 }));
             }
+            if req.kind == StagingKind::TopicBindings {
+                let tid = Uuid::from_slice(&req.owner_key).map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "corrupt TopicBindings owner_key",
+                    )
+                })?;
+                let def_filter = meta.default_filter.as_deref().unwrap_or("");
+                let def_k = binding_key(
+                    BindingDestinationType::Stream as u8,
+                    tid,
+                    req.staged_version,
+                    def_filter,
+                );
+                if db_get::<BindingRecord>(db, &def_k)?.is_none() {
+                    return Ok(Err(BrokerError::Invalid {
+                        message: "protected default binding missing at seal".into(),
+                    }));
+                }
+            }
             meta.committed = true;
             ops.put(mk, &meta)?;
-            ops.delete(stage_expiry_key(meta.expires_at_ms, meta.staged_version));
+            // For GroupSnapshot (legacy M2 test), drop expiry on commit; for TopicBindings, keep
+            // expiry until claimed by BeginTopic / ChangeBindings(CommitStaged) so abandoned seals expire.
+            if req.kind != StagingKind::TopicBindings {
+                ops.delete(stage_expiry_key(meta.expires_at_ms, meta.staged_version));
+            }
             Ok(Ok(BrokerResult::CommitVersion(CommitVersionResult {
                 committed_version: meta.staged_version,
             })))
@@ -280,7 +558,10 @@ pub(super) fn apply_mutation(
             let Some(meta): Option<StagedVersionMeta> = db_get(db, &mk)? else {
                 return Ok(Ok(BrokerResult::Ack));
             };
-            if meta.committed {
+            if meta.caller_broker_id != caller_bid || meta.caller_incarnation_id != caller_inc {
+                return Ok(Err(BrokerError::Fenced));
+            }
+            if meta.claimed || (meta.kind != StagingKind::TopicBindings && meta.committed) {
                 return Ok(Err(BrokerError::Conflict {
                     current_version: meta.staged_version,
                 }));
@@ -294,6 +575,11 @@ pub(super) fn apply_mutation(
                     req.staged_version,
                     ord,
                 ));
+            }
+            if req.kind == StagingKind::TopicBindings
+                && let Ok(tid) = Uuid::from_slice(&req.owner_key)
+            {
+                delete_generation_bindings(db, ops, tid, req.staged_version)?;
             }
             Ok(Ok(BrokerResult::Ack))
         }
@@ -312,12 +598,16 @@ fn sum_active_staging_bytes(db: &DB, owner_key: &[u8]) -> io::Result<(u64, u64)>
             break;
         }
         let meta: StagedVersionMeta = serde_json::from_slice(&v).map_err(io::Error::other)?;
-        if meta.committed {
-            continue;
-        }
-        cluster_bytes = cluster_bytes.saturating_add(meta.expected_bytes);
-        if meta.owner_key.as_slice() == owner_key {
-            owner_bytes = owner_bytes.saturating_add(meta.expected_bytes);
+        let counts_against_quota = if meta.kind == StagingKind::TopicBindings {
+            !meta.claimed
+        } else {
+            !meta.committed
+        };
+        if counts_against_quota {
+            cluster_bytes = cluster_bytes.saturating_add(meta.expected_bytes);
+            if meta.owner_key.as_slice() == owner_key {
+                owner_bytes = owner_bytes.saturating_add(meta.expected_bytes);
+            }
         }
     }
     Ok((owner_bytes, cluster_bytes))

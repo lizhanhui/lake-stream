@@ -47,6 +47,9 @@ pub async fn check_readiness(ctx: &BrokerContext) -> Result<(), String> {
         Ok(Err(e)) => return Err(format!("stream-manager unreachable: {e}")),
         Err(_) => return Err("stream-manager ping timed out".to_string()),
     }
+    if !ctx.is_route_admission_open() {
+        return Err("MQTT route hydration still in progress".to_string());
+    }
     if !ctx.registry.is_registered_alive() {
         return Err(format!(
             "broker {} incarnation {} expired during readiness check",

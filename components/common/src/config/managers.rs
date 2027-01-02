@@ -6,8 +6,9 @@ use crate::schedule::ScheduleConfig;
 use super::{
     DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_METADATA_GC_BATCH_SIZE, DEFAULT_METADATA_GC_INTERVAL_SECS,
     DEFAULT_METADATA_RETENTION_SECS, DEFAULT_METRICS_EXPORT_INTERVAL_SECS, DEFAULT_PM_LEASE_MS,
-    DEFAULT_PM_PORT, DEFAULT_PM_RAFT_PORT, DEFAULT_SM_RAFT_PORT, DEFAULT_SM_REQUEST_TIMEOUT_MS,
-    MetadataBackendKind, MysqlConfig, RaftConfig, RocksDbConfig, resolve_advertise_ip,
+    DEFAULT_PM_LIFECYCLE_PORT, DEFAULT_PM_PORT, DEFAULT_PM_RAFT_PORT, DEFAULT_SM_RAFT_PORT,
+    DEFAULT_SM_REQUEST_TIMEOUT_MS, MetadataBackendKind, MysqlConfig, RaftConfig, RocksDbConfig,
+    resolve_advertise_ip,
 };
 
 fn default_flush_staleness_threshold_ms() -> u32 {
@@ -276,6 +277,17 @@ pub struct BrokerMetadataConfig {
     pub atg_generalize_thresholds: Vec<u32>,
     /// Maximum tolerated wall-clock error per PM authority in milliseconds (default `250`).
     pub max_clock_error_ms: u64,
+    /// Managed PS-KV table ID for MQTT route checkpoints (default `2`).
+    pub mqtt_routes_table_id: u32,
+    /// Fixed bucket count for `mqtt_routes` barrier/partition hashing (default `256`).
+    pub mqtt_routes_buckets: u32,
+    /// Managed PS-KV table ID for Kafka group member payloads (default `3`).
+    pub kafka_group_payloads_table_id: u32,
+    /// Fixed bucket count for `kafka_group_payloads` barrier/partition hashing (default `256`).
+    pub kafka_group_payloads_buckets: u32,
+    /// Development-only replication factor exception (`0` disables / production requires RF >= 3;
+    /// `1` or `2` permits matching RF exclusively for the two offload tables on JournalS3).
+    pub offload_dev_rf: u8,
 }
 
 impl Default for BrokerMetadataConfig {
@@ -284,6 +296,11 @@ impl Default for BrokerMetadataConfig {
             broker_ttl_ms: 10_000,
             atg_generalize_thresholds: vec![100, 10],
             max_clock_error_ms: 250,
+            mqtt_routes_table_id: 2,
+            mqtt_routes_buckets: 256,
+            kafka_group_payloads_table_id: 3,
+            kafka_group_payloads_buckets: 256,
+            offload_dev_rf: 0,
         }
     }
 }
@@ -298,9 +315,12 @@ impl Default for BrokerMetadataConfig {
 pub struct PartitionManagerConfig {
     /// Immutable table layouts reconciled by the elected PM leader.
     pub tables: Vec<PartitionTableConfig>,
-    /// Internal TCP address for broker/PS and administrative control RPCs.
+    /// Internal TCP address for general (ordinary/bulk) broker control RPCs.
     pub listen: String,
-    /// Optional HTTP `/healthz`, `/readyz`, and `/metrics` bind address (empty disables).
+    /// Dedicated internal TCP address for lifecycle RPCs (placement, PS heartbeats, broker
+    /// registration/renewal, and `lsctl` inspection/failover). Must be distinct from `listen`.
+    pub lifecycle_listen: String,
+    /// Optional HTTP `/healthz`, `/readyz`, `/metrics`, and `/failover` bind address (empty disables).
     pub health_listen: String,
     /// Stable PM cluster name (must match the broker's `managers.cluster`).
     pub cluster: String,
@@ -334,6 +354,7 @@ impl Default for PartitionManagerConfig {
         Self {
             tables: Vec::new(),
             listen: format!("127.0.0.1:{DEFAULT_PM_PORT}"),
+            lifecycle_listen: format!("127.0.0.1:{DEFAULT_PM_LIFECYCLE_PORT}"),
             health_listen: String::new(),
             cluster: "pm-dev".to_string(),
             metadata_backend: MetadataBackendKind::Raft,

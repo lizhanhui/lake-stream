@@ -285,11 +285,15 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # External PM control for every embedded PS.
+    # External PM general and lifecycle control ports for every broker/PS.
     - to:
         - podSelector:
             matchLabels: { lake-storage: pm }
-      ports: [{ protocol: TCP, port: 7900 }]
+      ports:
+        - protocol: TCP
+          port: {{ .Values.broker.partition.pmPort | int }}
+        - protocol: TCP
+          port: {{ .Values.broker.partition.pmLifecyclePort | int }}
     {{- if .Values.networkPolicy.s3Cidrs }}
     # PS checkpoints and manifests, restricted to configured object storage.
     - to:

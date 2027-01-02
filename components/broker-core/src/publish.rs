@@ -18,13 +18,14 @@ use futures_util::future;
 
 use crate::atg::AdaptiveTrieGeneralization;
 use crate::catalog::{TopicCatalog, TopicInfo};
-use crate::errors::BrokerError;
+use crate::errors::{BrokerError, RouteAdmissionClosedSnafu};
 use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::record_batch::{
     COPY_HEADER_KEY, CanonicalMessage, MQTT_META_HEADER_KEY, MqttRecordMetadata, TOPIC_HEADER_KEY,
     decode_record_batch_to_canonical, encode_canonical_to_record_batch,
     parse_and_validate_record_batch,
 };
+use crate::route_sync::RouteSyncCoordinator;
 use crate::routing::{
     BindingStore, MqttPartitionStrategy, TopicFilter, kafka_topic_to_routing_filter,
     murmur2_topic_partition,
@@ -62,6 +63,7 @@ pub struct PublishRouter {
     log_manager: Arc<PartitionLogManager>,
     sub_router: Arc<ClusterSubRouter>,
     mesh: Arc<BrokerMesh>,
+    route_sync: Arc<RouteSyncCoordinator>,
     rr_partition_counter: AtomicU64,
 }
 
@@ -73,6 +75,7 @@ impl PublishRouter {
         log_manager: Arc<PartitionLogManager>,
         sub_router: Arc<ClusterSubRouter>,
         mesh: Arc<BrokerMesh>,
+        route_sync: Arc<RouteSyncCoordinator>,
     ) -> Self {
         Self {
             catalog,
@@ -81,6 +84,7 @@ impl PublishRouter {
             log_manager,
             sub_router,
             mesh,
+            route_sync,
             rr_partition_counter: AtomicU64::new(0),
         }
     }
@@ -220,6 +224,9 @@ impl PublishRouter {
         &self,
         input: MqttPublishInput,
     ) -> Result<MqttPublishOutcome, BrokerError> {
+        if !self.route_sync.is_admission_open() {
+            return RouteAdmissionClosedSnafu.fail();
+        }
         let now_ms = unix_now_ms() as i64;
         self.bindings.ensure_fresh().await;
 

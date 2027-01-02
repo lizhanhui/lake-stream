@@ -18,8 +18,11 @@ pub const DEFAULT_RAFT_ELECTION_TIMEOUT_MAX_MS: u64 = 900;
 /// Default OpenRaft log threshold before triggering a compaction snapshot.
 pub const DEFAULT_RAFT_SNAPSHOT_LOGS_THRESHOLD: u64 = 10_000;
 
-/// Default TCP port for the Partition Manager control endpoint.
+/// Default TCP port for the Partition Manager general (ordinary/bulk) control endpoint.
 pub const DEFAULT_PM_PORT: u16 = 7900;
+
+/// Default TCP port for the Partition Manager dedicated lifecycle control endpoint.
+pub const DEFAULT_PM_LIFECYCLE_PORT: u16 = 7901;
 
 /// Default internal PM-to-PM peer / Raft port.
 pub const DEFAULT_PM_RAFT_PORT: u16 = 7911;

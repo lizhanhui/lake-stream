@@ -1,9 +1,31 @@
 //! Bounded version-staging DTOs for large atomic group snapshots and binding replacements.
 
+use aws_lc_rs::digest;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::groups::{CoordinatorToken, GroupHeader};
+
+/// Deterministic byte encoding of a binding part's custom filters for SHA-256 verification.
+pub fn encode_binding_part_canonical(filters: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(filters.len() as u32).to_be_bytes());
+    for f in filters {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f.as_bytes());
+    }
+    out
+}
+
+/// SHA-256 digest of a typed binding part's custom filters.
+pub fn sha256_binding_filters(filters: &[String]) -> [u8; 32] {
+    let encoded = encode_binding_part_canonical(filters);
+    digest::digest(&digest::SHA256, &encoded)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes")
+}
 
 /// Allowed domain targets for multi-part staged versions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -34,6 +56,13 @@ pub struct BeginVersionRequest {
     pub expected_bytes: u64,
     /// Optional coordinator token when staging a group snapshot.
     pub coordinator_token: Option<CoordinatorToken>,
+    /// Required for `StagingKind::TopicBindings`: binds create or replacement intent.
+    pub operation_id: Option<Uuid>,
+    /// For `StagingKind::TopicBindings`: `true` = pre-`BeginTopic` create intent (`base_version == 0`,
+    /// topic absent); `false` = replacement on an `Active` topic matching `base_version`.
+    pub is_create: bool,
+    /// Required for `StagingKind::TopicBindings`: canonical protected default filter written once by PM.
+    pub default_filter: Option<String>,
 }
 
 /// Result of `BeginVersion`.
@@ -52,8 +81,10 @@ pub struct PutPartRequest {
     pub records_in_part: u32,
     /// Encoded records or raw blob chunk (bounded by `MAX_BROKER_BLOB_CHUNK_BYTES`).
     pub payload: Bytes,
-    /// SHA-256 digest of `payload` for duplicate-part verification.
+    /// SHA-256 digest of `payload` (or canonical `filters` for `TopicBindings`) for duplicate-part verification.
     pub payload_sha256: [u8; 32],
+    /// Normalized custom binding filters materialized directly into `broker_binding` for `TopicBindings`.
+    pub filters: Vec<String>,
 }
 
 /// Result of `PutPart`.

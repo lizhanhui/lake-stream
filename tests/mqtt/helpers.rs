@@ -152,6 +152,7 @@ pub(crate) struct UnifiedTestCluster {
     pub(crate) pm: Managers,
     pub(crate) pm_handle: Option<support::DisposablePm>,
     pub(crate) pm_addr: String,
+    pub(crate) pm_lifecycle_addr: String,
     pub(crate) ps_servers: Vec<Server>,
     pub(crate) brokers: Vec<Option<UnifiedBrokerNode>>,
     pub(crate) sm_addr: String,
@@ -300,14 +301,31 @@ impl UnifiedTestCluster {
                 upper: None,
             });
         }
+        let routes_dir = tmp_dir.path().join("mqtt-routes-kv");
+        std::fs::create_dir_all(&routes_dir).expect("create mqtt-routes-kv dir");
         let expected_ranges = ranges.len();
-        let managed_tables = vec![PartitionTableConfig {
-            id: 1,
-            base_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
-            storage_class: PartitionWalClass::JournalS3,
-            replication_factor: 2,
-            ranges,
-        }];
+        let managed_tables = vec![
+            PartitionTableConfig {
+                id: 1,
+                base_url: url::Url::from_directory_path(&kv_dir).unwrap().to_string(),
+                storage_class: PartitionWalClass::JournalS3,
+                replication_factor: 2,
+                ranges,
+            },
+            PartitionTableConfig {
+                id: 2,
+                base_url: url::Url::from_directory_path(&routes_dir)
+                    .unwrap()
+                    .to_string(),
+                storage_class: PartitionWalClass::JournalS3,
+                replication_factor: 2,
+                ranges: vec![PartitionRangeConfig {
+                    id: 100,
+                    lower: None,
+                    upper: None,
+                }],
+            },
+        ];
         let failover = FailoverConfig {
             enabled: true,
             reconcile_interval_ms: 100,
@@ -315,16 +333,18 @@ impl UnifiedTestCluster {
             grant_expiry_wait_ms: 5_500,
             ..Default::default()
         };
-        let pm_handle = support::DisposablePm::start_with_options(
+        let pm_handle = support::DisposablePm::start_with_offload(
             TEST_CLUSTER_ID,
             failover,
             managed_tables,
             3_500,
             &atg_thresholds,
+            2,
         )
         .await;
         let pm = pm_handle.managers.clone();
         let pm_addr = pm_handle.addr.clone();
+        let pm_lifecycle_addr = pm_handle.lifecycle_addr.clone();
 
         let mut contexts = Vec::with_capacity(num_brokers);
         let mut ps_servers = Vec::with_capacity(num_brokers);
@@ -353,6 +373,7 @@ impl UnifiedTestCluster {
                 default_storage_class: StorageClass::Memory.as_u8(),
                 partition: PartitionConfig {
                     manager_addrs: vec![pm_addr.clone()],
+                    lifecycle_manager_addrs: vec![pm_lifecycle_addr.clone()],
                     rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
                     timeout_ms: 5_000,
                     replication_factor: 2,
@@ -377,13 +398,15 @@ impl UnifiedTestCluster {
 
         // Wait for PM automatic placement and local serving-grant activation across all ranges.
         pm_handle.wait_table_routes(1, expected_ranges).await;
+        pm_handle.wait_table_routes(2, 1).await;
+        let expected_total = expected_ranges + 1;
         tokio::time::timeout(Duration::from_secs(30), async {
             loop {
                 let total: usize = contexts
                     .iter()
                     .map(|(c, _, _)| c.hosted_status().len())
                     .sum();
-                if total == expected_ranges {
+                if total == expected_total {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -402,9 +425,17 @@ impl UnifiedTestCluster {
             brokers.push(Some(UnifiedBrokerNode { ctx, kafka, mqtt }));
         }
 
-        // Refresh topology across all pods so BrokerMesh sees every peer's mesh_port immediately.
+        // Refresh topology across all pods so BrokerMesh sees every peer's mesh_port immediately,
+        // and wait for async MQTT route hydration to open admission.
         for b in brokers.iter().flatten() {
             let _ = b.ctx.registry.refresh_now().await;
+        }
+        for b in brokers.iter().flatten() {
+            assert!(
+                b.ctx.wait_route_admission(Duration::from_secs(10)).await,
+                "broker {} did not open MQTT route admission",
+                b.ctx.registry.local().broker_id
+            );
         }
 
         Self {
@@ -413,6 +444,7 @@ impl UnifiedTestCluster {
             pm,
             pm_handle: Some(pm_handle),
             pm_addr,
+            pm_lifecycle_addr,
             ps_servers,
             brokers,
             sm_addr,
@@ -478,6 +510,7 @@ impl UnifiedTestCluster {
     pub(crate) fn partition_config(&self) -> PartitionConfig {
         PartitionConfig {
             manager_addrs: vec![self.pm_addr.clone()],
+            lifecycle_manager_addrs: vec![self.pm_lifecycle_addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             timeout_ms: 5_000,
             replication_factor: 2,

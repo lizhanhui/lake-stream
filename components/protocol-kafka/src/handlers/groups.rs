@@ -580,11 +580,28 @@ pub async fn handle_describe_groups(
     req: DescribeGroupsRequest,
 ) -> DescribeGroupsResponse {
     let gids: Vec<String> = req.groups.iter().map(|g| g.0.to_string()).collect();
-    let described = ctx
-        .coordinator
-        .describe_groups(&gids)
-        .await
-        .unwrap_or_default();
+    let described = match ctx.coordinator.describe_groups(&gids).await {
+        Ok(list) => list,
+        Err(err) => {
+            let code = if err.to_string().contains("integrity")
+                || err.to_string().contains("missing/closed")
+            {
+                crate::error_codes::UNKNOWN_SERVER_ERROR
+            } else {
+                crate::error_codes::COORDINATOR_NOT_AVAILABLE
+            };
+            gids.into_iter()
+                .map(|gid| broker_core::coordinator::DescribedGroup {
+                    error_code: code,
+                    group_id: gid,
+                    state: "Dead".to_string(),
+                    protocol_type: String::new(),
+                    protocol_name: String::new(),
+                    members: Vec::new(),
+                })
+                .collect()
+        }
+    };
 
     let groups = described
         .into_iter()

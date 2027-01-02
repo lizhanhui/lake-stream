@@ -221,8 +221,10 @@ broker:
   # Empty uses this release's StreamManager. Otherwise list existing SM hosts (no port).
   smHosts: []
   partition:
-    # External PM voters (port 7900) must use clusterId. No tables needed for Kafka alone.
+    # External PM voters must use clusterId and expose both general (pmPort) and lifecycle (pmLifecyclePort) ports.
     pmHosts: [lake-pm]
+    pmPort: 7900
+    pmLifecyclePort: 7901
     port: 7921  # Internal pod-to-pod RPC; never exposed on a shared Service.
     rpcSecret: lake-ps-rpc  # Existing Secret containing key, shared by all brokers.
     # Optional dedicated Secret with object-store environment for PM-managed tables.

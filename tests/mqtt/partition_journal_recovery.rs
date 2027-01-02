@@ -128,6 +128,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             default_storage_class: StorageClass::JournalS3.as_u8(),
             partition: PartitionConfig {
                 manager_addrs: vec![pm_addr.clone()],
+                lifecycle_manager_addrs: vec![pm.lifecycle_addr.clone()],
                 rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
                 timeout_ms: 5_000,
                 replication_factor: 2,
@@ -274,6 +275,7 @@ async fn producer_expiry_isolation_and_pre_l0_journal_recovery_ledger() {
             default_storage_class: StorageClass::JournalS3.as_u8(),
             partition: PartitionConfig {
                 manager_addrs: vec![pm_addr.clone()],
+                lifecycle_manager_addrs: vec![pm.lifecycle_addr.clone()],
                 rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
                 timeout_ms: 5_000,
                 replication_factor: 2,

@@ -75,7 +75,9 @@ class RenderTest(unittest.TestCase):
                 helm("lint", values)
                 cfg, _, container, service, policy = render(**values)
                 self.assertEqual(cfg["advertise_host"], "10.0.0.1")
-                self.assertEqual(cfg["partition"], {"manager_addrs": ["lake-pm:7900"], "port": 7950,
+                self.assertEqual(cfg["partition"], {"manager_addrs": ["lake-pm:7900"],
+                                                "lifecycle_manager_addrs": ["lake-pm:7901"],
+                                                "port": 7950,
                                                     "rpc_key_env": "LAKE_PS_RPC_KEY", "timeout_ms": 5000})
                 self.assertEqual(cfg["kafka_port"], kafka)
                 self.assertEqual("advertise_vip" in cfg, bool(kafka))
@@ -175,8 +177,22 @@ class RenderTest(unittest.TestCase):
         for port in (53, 9800, 9801, 9092, ports["mesh"]):
             self.assertIn(port, egress)
         self.assertNotIn(3306, egress)
-        for port in (7900, 7921):
+        for port in (7900, 7901, 7921):
             self.assertTrue(egress[port][0]["podSelector"]["matchLabels"])
+
+    def test_custom_external_pm_ports(self):
+        cfg, _, _, _, policy = render(
+            partition={"pmHosts": ["pm1", "pm2"], "pmPort": 17900, "pmLifecyclePort": 17901}
+        )
+        self.assertEqual(cfg["partition"]["manager_addrs"], ["pm1:17900", "pm2:17900"])
+        self.assertEqual(
+            cfg["partition"]["lifecycle_manager_addrs"], ["pm1:17901", "pm2:17901"]
+        )
+        egress = {p["port"]: r.get("to") for r in policy["egress"] for p in r["ports"]}
+        for port in (17900, 17901):
+            self.assertTrue(egress[port][0]["podSelector"]["matchLabels"])
+        self.assertNotIn(7900, egress)
+        self.assertNotIn(7901, egress)
 
     def test_rotation_and_multiple_principals(self):
         other = IDENTITY | {"secret": "alternate", "principal": "other", "sessionToken": True,
@@ -196,6 +212,7 @@ class RenderTest(unittest.TestCase):
 
     def test_invalid_partition(self):
         for override in [{"port": 0}, {"port": 9812}, {"port": 9092}, {"port": 9093}, {"pmHosts": []},
+                         {"pmPort": 7901, "pmLifecyclePort": 7901}, {"pmLifecyclePort": 0},
                          {"rpcSecret": ""}, {"rpcSecret": "db"}, {"storageSecret": "lake-ps-rpc"},
                          {"managers": {}}, {"host": {}}]:
             with self.subTest(override=override):

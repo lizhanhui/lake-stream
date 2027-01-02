@@ -7,7 +7,7 @@ use partition_api::broker::{
     BrokerMutation, BrokerNodeRecord, BrokerNodeState, BrokerPolicyResult, BrokerQuery,
     BrokerResult, CollectDeathsResult, DEATH_GC_MIN_AGE_MS, DeathAndNowResult, DeathCandidate,
     DeathCandidatesPage, DeathReason, LivePeersPage, MAX_BROKER_PAGE_ROWS, Peer, RegisterOutcome,
-    RegistrationStatus, RenewOutcome,
+    RegistrationStatus, RenewOutcome, RouteCleanupState,
 };
 use sqlx::{Connection, MySql, MySqlPool, Row, Transaction};
 use uuid::Uuid;
@@ -140,15 +140,21 @@ pub(super) async fn settle_due_expiries_if_needed(
             .bind(id)
             .execute(&mut *wtx)
             .await?;
+        let cleanup_state = if node.advertisement.mqtt_port != 0 {
+            RouteCleanupState::Pending
+        } else {
+            RouteCleanupState::NotApplicable
+        };
         sqlx::query(
             "INSERT IGNORE INTO pm_broker_incarnation_death
-             (broker_id, incarnation_id, died_at_ms, reason)
-             VALUES (?, ?, ?, ?)",
+             (broker_id, incarnation_id, died_at_ms, reason, route_cleanup_state)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(node.peer.broker_id)
         .bind(node.peer.incarnation_id)
         .bind(now_ms)
         .bind(DeathReason::Expired as u8)
+        .bind(cleanup_state as u8)
         .execute(&mut *wtx)
         .await?;
         counters.membership_epoch = counters.membership_epoch.saturating_add(1);
@@ -181,6 +187,7 @@ pub(super) async fn execute_query(
             now_ms,
             membership_epoch: counters.membership_epoch,
             kafka_epoch: counters.kafka_epoch,
+            ever_served_mqtt: policy_rec.ever_served_mqtt,
         }))),
         BrokerQuery::GetRegistration { broker_id } => {
             let rec = load_node_tx(tx, *broker_id, false).await?;
@@ -275,6 +282,7 @@ pub(super) async fn execute_query(
                 membership_epoch: counters.membership_epoch,
                 kafka_epoch: counters.kafka_epoch,
                 eval_time_ms: now_ms,
+                ever_served_mqtt: policy_rec.ever_served_mqtt,
                 peers,
                 next,
             })))
@@ -480,15 +488,21 @@ pub(super) async fn apply_mutation(
                 prev_kafka_join_epoch = prev.last_kafka_join_epoch;
                 prev_was_live_kafka =
                     prev.state == BrokerNodeState::Alive && prev.advertisement.kafka_port != 0;
+                let cleanup_state = if prev.advertisement.mqtt_port != 0 {
+                    RouteCleanupState::Pending
+                } else {
+                    RouteCleanupState::NotApplicable
+                };
                 sqlx::query(
                     "INSERT IGNORE INTO pm_broker_incarnation_death
-                     (broker_id, incarnation_id, died_at_ms, reason)
-                     VALUES (?, ?, ?, ?)",
+                     (broker_id, incarnation_id, died_at_ms, reason, route_cleanup_state)
+                     VALUES (?, ?, ?, ?, ?)",
                 )
                 .bind(prev.peer.broker_id)
                 .bind(prev.peer.incarnation_id)
                 .bind(now_ms)
                 .bind(DeathReason::Replaced as u8)
+                .bind(cleanup_state as u8)
                 .execute(&mut **tx)
                 .await?;
             }
@@ -628,15 +642,21 @@ pub(super) async fn apply_mutation(
             if node.peer != peer {
                 return Ok(Err(BrokerError::Fenced));
             }
+            let cleanup_state = if node.advertisement.mqtt_port != 0 {
+                RouteCleanupState::Pending
+            } else {
+                RouteCleanupState::NotApplicable
+            };
             sqlx::query(
                 "INSERT IGNORE INTO pm_broker_incarnation_death
-                 (broker_id, incarnation_id, died_at_ms, reason)
-                 VALUES (?, ?, ?, ?)",
+                 (broker_id, incarnation_id, died_at_ms, reason, route_cleanup_state)
+                 VALUES (?, ?, ?, ?, ?)",
             )
             .bind(peer.broker_id)
             .bind(peer.incarnation_id)
             .bind(now_ms)
             .bind(DeathReason::Stopped as u8)
+            .bind(cleanup_state as u8)
             .execute(&mut **tx)
             .await?;
             let died_at: u64 = sqlx::query_scalar(
@@ -678,6 +698,7 @@ pub(super) async fn apply_mutation(
                     now_ms: now_ms.max(d),
                 })));
             }
+            let mut cleanup_state = RouteCleanupState::NotApplicable;
             if let Some(node) = load_node_tx(tx, target.broker_id, true).await?
                 && node.peer == *target
             {
@@ -688,6 +709,9 @@ pub(super) async fn apply_mutation(
                         died_at_ms: None,
                         now_ms,
                     })));
+                }
+                if node.advertisement.mqtt_port != 0 {
+                    cleanup_state = RouteCleanupState::Pending;
                 }
                 if node.state == BrokerNodeState::Alive {
                     sqlx::query("UPDATE pm_broker_node SET state = ? WHERE broker_id = ?")
@@ -703,13 +727,14 @@ pub(super) async fn apply_mutation(
             }
             sqlx::query(
                 "INSERT IGNORE INTO pm_broker_incarnation_death
-                 (broker_id, incarnation_id, died_at_ms, reason)
-                 VALUES (?, ?, ?, ?)",
+                 (broker_id, incarnation_id, died_at_ms, reason, route_cleanup_state)
+                 VALUES (?, ?, ?, ?, ?)",
             )
             .bind(target.broker_id)
             .bind(target.incarnation_id)
             .bind(now_ms)
             .bind(DeathReason::Expired as u8)
+            .bind(cleanup_state as u8)
             .execute(&mut **tx)
             .await?;
             Ok(Ok(BrokerResult::DeathAndNow(DeathAndNowResult {
@@ -730,19 +755,16 @@ pub(super) async fn apply_mutation(
                 {
                     continue;
                 }
-                if super::routes::has_remaining_routes_tx(tx, cand.broker_id, cand.incarnation_id)
-                    .await?
-                {
-                    continue;
-                }
                 let res = sqlx::query(
                     "DELETE FROM pm_broker_incarnation_death
-                     WHERE broker_id = ? AND incarnation_id = ? AND died_at_ms = ? AND died_at_ms < ?",
+                     WHERE broker_id = ? AND incarnation_id = ? AND died_at_ms = ?
+                       AND died_at_ms < ? AND route_cleanup_state != ?",
                 )
                 .bind(cand.broker_id)
                 .bind(cand.incarnation_id)
                 .bind(cand.died_at_ms)
                 .bind(cutoff)
+                .bind(RouteCleanupState::Pending as u8)
                 .execute(&mut **tx)
                 .await?;
                 deleted += res.rows_affected() as u32;

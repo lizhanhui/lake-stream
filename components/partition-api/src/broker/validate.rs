@@ -73,6 +73,30 @@ pub fn validate_policy(policy: &BrokerPolicy) -> Result<(), BrokerError> {
             "2 * max_clock_error_ms must be strictly less than broker_ttl_ms",
         ));
     }
+    if policy.offload_dev_rf > 2 {
+        return Err(invalid("offload_dev_rf must be 0, 1, or 2"));
+    }
+    if policy.mqtt_routes_buckets == 0 || policy.kafka_group_payloads_buckets == 0 {
+        return Err(invalid("offload table bucket counts must be positive"));
+    }
+    for (name, id) in [
+        ("mqtt_routes_table_id", policy.mqtt_routes_table_id),
+        (
+            "kafka_group_payloads_table_id",
+            policy.kafka_group_payloads_table_id,
+        ),
+    ] {
+        if id == 0 || id == 1 || id == 20 {
+            return Err(invalid(format!(
+                "{name} ({id}) must be nonzero and distinct from MQTT state table (1) and SQS table (20)"
+            )));
+        }
+    }
+    if policy.mqtt_routes_table_id == policy.kafka_group_payloads_table_id {
+        return Err(invalid(
+            "mqtt_routes_table_id and kafka_group_payloads_table_id must be distinct",
+        ));
+    }
     Ok(())
 }
 
@@ -219,7 +243,8 @@ fn validate_query(q: &BrokerQuery) -> Result<(), BrokerError> {
             }
             Ok(())
         }
-        BrokerQuery::ReadRoutes { peer, .. } => validate_peer(*peer),
+        BrokerQuery::ListPendingRouteCleanups { .. }
+        | BrokerQuery::ListRetiredGroupUploads { .. } => Ok(()),
         BrokerQuery::ReadBlobChunk(req) => {
             if req.owner_key.is_empty() || req.version == 0 {
                 return Err(invalid("invalid blob chunk request"));
@@ -433,8 +458,45 @@ fn validate_mutate(req: &BrokerMutateRequest) -> Result<(), BrokerError> {
             }
             check_str("group_id", group_id, MAX_GROUP_ID_BYTES, false)
         }
+        BrokerMutation::BeginGroupUpload {
+            token,
+            persist_seq,
+            upload_id,
+            ..
+        } => {
+            if token.group_id.is_empty() {
+                return Err(BrokerError::InvalidGroupId);
+            }
+            check_str("group_id", &token.group_id, MAX_GROUP_ID_BYTES, false)?;
+            validate_peer(token.peer)?;
+            if token.coordinator_epoch == 0 {
+                return Err(invalid("coordinator_epoch must be nonzero"));
+            }
+            if *persist_seq == 0 {
+                return Err(invalid("persist_seq must be nonzero"));
+            }
+            if upload_id.is_nil() {
+                return Err(invalid("upload_id must be non-nil"));
+            }
+            Ok(())
+        }
+        BrokerMutation::AbortGroupUpload { token, upload_id } => {
+            if token.group_id.is_empty() {
+                return Err(BrokerError::InvalidGroupId);
+            }
+            check_str("group_id", &token.group_id, MAX_GROUP_ID_BYTES, false)?;
+            validate_peer(token.peer)?;
+            if token.coordinator_epoch == 0 {
+                return Err(invalid("coordinator_epoch must be nonzero"));
+            }
+            if upload_id.is_nil() {
+                return Err(invalid("upload_id must be non-nil"));
+            }
+            Ok(())
+        }
         BrokerMutation::PutGroupSnapshot {
             token,
+            persist_seq,
             header,
             members,
             ..
@@ -446,6 +508,9 @@ fn validate_mutate(req: &BrokerMutateRequest) -> Result<(), BrokerError> {
             validate_peer(token.peer)?;
             if token.coordinator_epoch == 0 {
                 return Err(invalid("coordinator_epoch must be nonzero"));
+            }
+            if *persist_seq == 0 {
+                return Err(invalid("persist_seq must be nonzero"));
             }
             check_str(
                 "protocol_type",
@@ -460,11 +525,60 @@ fn validate_mutate(req: &BrokerMutateRequest) -> Result<(), BrokerError> {
                 true,
             )?;
             check_str("leader_id", &header.leader_id, MAX_MEMBER_ID_BYTES, true)?;
+            let total_bytes = match &header.manifest {
+                Some(manifest) => {
+                    if manifest.upload_id.is_nil() {
+                        return Err(invalid("manifest upload_id must be non-nil"));
+                    }
+                    if manifest.format != super::GROUP_PAYLOAD_FORMAT_V1 {
+                        return Err(invalid("unsupported group payload manifest format"));
+                    }
+                    if manifest.total_bytes == 0 || manifest.chunk_count == 0 {
+                        return Err(invalid(
+                            "non-empty manifest requires positive total_bytes and chunk_count",
+                        ));
+                    }
+                    manifest.total_bytes
+                }
+                None => 0,
+            };
             for m in members {
                 check_str("member_id", &m.member_id, MAX_MEMBER_ID_BYTES, false)?;
                 if let Some(inst) = &m.group_instance_id {
                     check_str("group_instance_id", inst, MAX_MEMBER_ID_BYTES, false)?;
                 }
+                if !m.sub_meta_present && (m.sub_meta_offset != 0 || m.sub_meta_len != 0) {
+                    return Err(invalid(
+                        "absent subscription_meta must have zero offset/len",
+                    ));
+                }
+                if !m.assignment_present && (m.assignment_offset != 0 || m.assignment_len != 0) {
+                    return Err(invalid("absent assignment must have zero offset/len"));
+                }
+                if m.sub_meta_len > 0 {
+                    let end = m
+                        .sub_meta_offset
+                        .checked_add(u64::from(m.sub_meta_len))
+                        .ok_or_else(|| invalid("sub_meta range overflow"))?;
+                    if end > total_bytes {
+                        return Err(invalid("sub_meta range exceeds manifest total_bytes"));
+                    }
+                }
+                if m.assignment_len > 0 {
+                    let end = m
+                        .assignment_offset
+                        .checked_add(u64::from(m.assignment_len))
+                        .ok_or_else(|| invalid("assignment range overflow"))?;
+                    if end > total_bytes {
+                        return Err(invalid("assignment range exceeds manifest total_bytes"));
+                    }
+                }
+            }
+            Ok(())
+        }
+        BrokerMutation::AckGroupUploadRetired { upload_id } => {
+            if upload_id.is_nil() {
+                return Err(invalid("upload_id must be non-nil"));
             }
             Ok(())
         }
@@ -495,36 +609,64 @@ fn validate_mutate(req: &BrokerMutateRequest) -> Result<(), BrokerError> {
             }
             Ok(())
         }
-        BrokerMutation::ApplyRouteDelta {
-            ordinary, shared, ..
-        } => {
-            for item in ordinary {
-                check_str("topic_filter", &item.filter, MAX_FILTER_BYTES, false)?;
-            }
-            for item in shared {
-                check_str(
-                    "share_group",
-                    &item.share_group,
-                    MAX_SHARE_GROUP_BYTES,
-                    false,
-                )?;
-                check_str("topic_filter", &item.filter, MAX_FILTER_BYTES, false)?;
+        BrokerMutation::RecordRoutesCleared { target, died_at_ms } => {
+            validate_peer(*target)?;
+            if *died_at_ms == 0 {
+                return Err(invalid("died_at_ms must be nonzero"));
             }
             Ok(())
         }
-        BrokerMutation::DropRoutes { dead_peer, .. } => validate_peer(*dead_peer),
         BrokerMutation::BeginVersion(r) => {
-            if r.owner_key.is_empty() || r.expected_bytes == 0 {
-                return Err(invalid("invalid BeginVersion parameters"));
+            if r.owner_key.is_empty() {
+                return Err(invalid("BeginVersion owner_key must be nonempty"));
+            }
+            match r.kind {
+                super::StagingKind::TopicBindings => {
+                    if r.owner_key.len() != 16 {
+                        return Err(invalid(
+                            "TopicBindings owner_key must be 16-byte topic UUID",
+                        ));
+                    }
+                    if r.operation_id.is_none_or(|id| id.is_nil()) {
+                        return Err(invalid(
+                            "TopicBindings BeginVersion requires non-nil operation_id",
+                        ));
+                    }
+                    if r.is_create && r.base_version != 0 {
+                        return Err(invalid(
+                            "TopicBindings create intent requires base_version == 0",
+                        ));
+                    }
+                    let Some(def) = r.default_filter.as_deref() else {
+                        return Err(invalid(
+                            "TopicBindings BeginVersion requires default_filter",
+                        ));
+                    };
+                    check_str("default_filter", def, MAX_FILTER_BYTES, false)?;
+                }
+                super::StagingKind::GroupSnapshot => {
+                    if r.expected_bytes == 0 {
+                        return Err(invalid("invalid BeginVersion parameters"));
+                    }
+                }
             }
             Ok(())
         }
         BrokerMutation::PutPart(r) => {
-            if r.owner_key.is_empty()
-                || r.staged_version == 0
-                || r.payload.len() > MAX_BROKER_BLOB_CHUNK_BYTES
-            {
+            if r.owner_key.is_empty() || r.staged_version == 0 {
                 return Err(invalid("invalid PutPart parameters"));
+            }
+            if r.kind == super::StagingKind::TopicBindings {
+                if r.filters.len() != r.records_in_part as usize {
+                    return Err(invalid(
+                        "TopicBindings PutPart records_in_part must match filters.len()",
+                    ));
+                }
+                for f in &r.filters {
+                    check_str("topic_filter", f, MAX_FILTER_BYTES, false)?;
+                }
+            } else if r.payload.len() > MAX_BROKER_BLOB_CHUNK_BYTES {
+                return Err(invalid("PutPart payload exceeds chunk limit"));
             }
             Ok(())
         }

@@ -17,6 +17,11 @@ CREATE TABLE IF NOT EXISTS pm_broker_policy (
     broker_ttl_ms BIGINT UNSIGNED NOT NULL,
     atg_thresholds_json VARBINARY(1024) NOT NULL,
     max_clock_error_ms BIGINT UNSIGNED NOT NULL,
+    mqtt_routes_table_id INT UNSIGNED NOT NULL DEFAULT 2,
+    mqtt_routes_buckets INT UNSIGNED NOT NULL DEFAULT 256,
+    kafka_group_payloads_table_id INT UNSIGNED NOT NULL DEFAULT 3,
+    kafka_group_payloads_buckets INT UNSIGNED NOT NULL DEFAULT 256,
+    offload_dev_rf TINYINT UNSIGNED NOT NULL DEFAULT 0,
     ever_served_mqtt TINYINT(1) NOT NULL DEFAULT 0
 ) ENGINE=InnoDB;
 
@@ -33,7 +38,7 @@ CREATE TABLE IF NOT EXISTS pm_broker_counters (
     atg_head BIGINT UNSIGNED NOT NULL DEFAULT 0,
     next_provision_seq BIGINT UNSIGNED NOT NULL DEFAULT 1,
     next_producer_id BIGINT NOT NULL DEFAULT 1000,
-    next_staged_version BIGINT UNSIGNED NOT NULL DEFAULT 1,
+    next_staged_version BIGINT UNSIGNED NOT NULL DEFAULT 2,
     next_binding_id BIGINT UNSIGNED NOT NULL DEFAULT 1
 ) ENGINE=InnoDB;
 
@@ -75,8 +80,10 @@ CREATE TABLE IF NOT EXISTS pm_broker_incarnation_death (
     incarnation_id BIGINT UNSIGNED NOT NULL,
     died_at_ms BIGINT UNSIGNED NOT NULL,
     reason TINYINT UNSIGNED NOT NULL,
+    route_cleanup_state TINYINT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (broker_id, incarnation_id),
-    INDEX idx_pm_death_time (died_at_ms, broker_id, incarnation_id)
+    INDEX idx_pm_death_time (died_at_ms, broker_id, incarnation_id),
+    INDEX idx_pm_death_route_cleanup (route_cleanup_state, broker_id, incarnation_id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pm_broker_staged_version (
@@ -92,6 +99,12 @@ CREATE TABLE IF NOT EXISTS pm_broker_staged_version (
     created_at_ms BIGINT UNSIGNED NOT NULL,
     expires_at_ms BIGINT UNSIGNED NOT NULL,
     committed TINYINT(1) NOT NULL DEFAULT 0,
+    caller_broker_id INT NOT NULL DEFAULT 0,
+    caller_incarnation_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    operation_id BINARY(16) NULL,
+    is_create TINYINT(1) NOT NULL DEFAULT 0,
+    default_filter VARBINARY(512) NULL,
+    claimed TINYINT(1) NOT NULL DEFAULT 0,
     PRIMARY KEY (kind, owner_key, staged_version),
     INDEX idx_pm_stage_exp (expires_at_ms, staged_version)
 ) ENGINE=InnoDB;
@@ -193,7 +206,15 @@ CREATE TABLE IF NOT EXISTS pm_broker_consumer_group (
     checked_kafka_epoch BIGINT UNSIGNED NOT NULL DEFAULT 0,
     last_state_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
     group_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    offset_revision BIGINT UNSIGNED NOT NULL DEFAULT 0
+    offset_revision BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    highest_persist_seq BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    published_persist_seq BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    pending_upload_id BINARY(16) NULL,
+    manifest_upload_id BINARY(16) NULL,
+    manifest_format TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    manifest_total_bytes BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    manifest_chunk_count INT UNSIGNED NOT NULL DEFAULT 0,
+    manifest_sha256 BINARY(32) NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pm_broker_group_member (
@@ -205,9 +226,21 @@ CREATE TABLE IF NOT EXISTS pm_broker_group_member (
     client_host VARBINARY(255) NOT NULL DEFAULT '',
     session_timeout_ms INT NOT NULL DEFAULT 30000,
     rebalance_timeout_ms INT NOT NULL DEFAULT 60000,
-    subscription_meta MEDIUMBLOB NULL,
-    assignment MEDIUMBLOB NULL,
+    sub_meta_present TINYINT(1) NOT NULL DEFAULT 0,
+    sub_meta_offset BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    sub_meta_len INT UNSIGNED NOT NULL DEFAULT 0,
+    assignment_present TINYINT(1) NOT NULL DEFAULT 0,
+    assignment_offset BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    assignment_len INT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, group_version, member_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS pm_broker_group_retired_upload (
+    upload_id BINARY(16) NOT NULL PRIMARY KEY,
+    group_id VARBINARY(255) NOT NULL,
+    retired_at_ms BIGINT UNSIGNED NOT NULL,
+    eligible_after_ms BIGINT UNSIGNED NOT NULL,
+    INDEX idx_pm_group_retired_eligible (eligible_after_ms, upload_id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS pm_broker_committed_offset (
@@ -220,27 +253,4 @@ CREATE TABLE IF NOT EXISTS pm_broker_committed_offset (
     committed_at_ms BIGINT UNSIGNED NOT NULL DEFAULT 0,
     PRIMARY KEY (group_id, topic_id, partition_idx),
     INDEX idx_pm_offset_topic (topic_id, group_id, partition_idx)
-) ENGINE=InnoDB;
-
-CREATE TABLE IF NOT EXISTS pm_broker_route_head (
-    broker_id INT NOT NULL,
-    incarnation_id BIGINT UNSIGNED NOT NULL,
-    route_version BIGINT UNSIGNED NOT NULL DEFAULT 0,
-    PRIMARY KEY (broker_id, incarnation_id)
-) ENGINE=InnoDB;
-
-CREATE TABLE IF NOT EXISTS pm_broker_sub_route (
-    broker_id INT NOT NULL,
-    incarnation_id BIGINT UNSIGNED NOT NULL,
-    topic_filter VARBINARY(512) NOT NULL,
-    PRIMARY KEY (broker_id, incarnation_id, topic_filter)
-) ENGINE=InnoDB;
-
-CREATE TABLE IF NOT EXISTS pm_broker_shared_sub_route (
-    broker_id INT NOT NULL,
-    incarnation_id BIGINT UNSIGNED NOT NULL,
-    share_group VARBINARY(255) NOT NULL,
-    topic_filter VARBINARY(512) NOT NULL,
-    local_members INT UNSIGNED NOT NULL,
-    PRIMARY KEY (broker_id, incarnation_id, share_group, topic_filter)
 ) ENGINE=InnoDB;

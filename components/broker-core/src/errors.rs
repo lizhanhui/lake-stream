@@ -139,6 +139,12 @@ pub enum BrokerError {
         location: Location,
     },
 
+    #[snafu(display("broker MQTT route hydration in progress (not ready for publish/produce)"))]
+    RouteAdmissionClosed {
+        #[snafu(implicit)]
+        location: Location,
+    },
+
     #[snafu(display("I/O error: {error}"))]
     Io {
         #[snafu(source)]

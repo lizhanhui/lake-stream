@@ -182,17 +182,30 @@ pub(super) fn encode_query<'a>(
             );
             (fb::BrokerQueryBody::QFetchOffsets, t.as_union_value())
         }
-        BrokerQuery::ReadRoutes { peer, cursor } => {
-            let peer = encode_peer(fbb, *peer);
+        BrokerQuery::ListPendingRouteCleanups { cursor } => {
             let cursor = cursor.as_ref().map(|c| encode_cursor(fbb, c));
-            let t = fb::QReadRoutes::create(
+            let t = fb::QListPendingRouteCleanups::create(
                 fbb,
-                &fb::QReadRoutesArgs {
-                    peer: Some(peer),
+                &fb::QListPendingRouteCleanupsArgs { cursor },
+            );
+            (
+                fb::BrokerQueryBody::QListPendingRouteCleanups,
+                t.as_union_value(),
+            )
+        }
+        BrokerQuery::ListRetiredGroupUploads { cursor, limit } => {
+            let cursor = cursor.as_ref().map(|c| encode_cursor(fbb, c));
+            let t = fb::QListRetiredGroupUploads::create(
+                fbb,
+                &fb::QListRetiredGroupUploadsArgs {
                     cursor,
+                    limit: *limit,
                 },
             );
-            (fb::BrokerQueryBody::QReadRoutes, t.as_union_value())
+            (
+                fb::BrokerQueryBody::QListRetiredGroupUploads,
+                t.as_union_value(),
+            )
         }
         BrokerQuery::ReadBlobChunk(req) => {
             let req = encode_read_blob_chunk(fbb, req);
@@ -377,16 +390,21 @@ pub(super) fn decode_query(q: fb::BrokerCallQuery<'_>) -> Result<BrokerQuery> {
                 cursor: r.cursor().map(decode_cursor),
             })
         }
-        fb::BrokerQueryBody::QReadRoutes => {
+        fb::BrokerQueryBody::QListPendingRouteCleanups => {
             let r = q
-                .query_as_qread_routes()
-                .ok_or_else(|| invalid("missing QReadRoutes"))?;
-            Ok(BrokerQuery::ReadRoutes {
-                peer: decode_peer(
-                    r.peer()
-                        .ok_or_else(|| invalid("missing QReadRoutes.peer"))?,
-                ),
+                .query_as_qlist_pending_route_cleanups()
+                .ok_or_else(|| invalid("missing QListPendingRouteCleanups"))?;
+            Ok(BrokerQuery::ListPendingRouteCleanups {
                 cursor: r.cursor().map(decode_cursor),
+            })
+        }
+        fb::BrokerQueryBody::QListRetiredGroupUploads => {
+            let r = q
+                .query_as_qlist_retired_group_uploads()
+                .ok_or_else(|| invalid("missing QListRetiredGroupUploads"))?;
+            Ok(BrokerQuery::ListRetiredGroupUploads {
+                cursor: r.cursor().map(decode_cursor),
+                limit: r.limit(),
             })
         }
         fb::BrokerQueryBody::QReadBlobChunk => {

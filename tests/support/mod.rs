@@ -216,6 +216,7 @@ pub async fn pm_exec(pm: &DisposablePm, change: Change) {
 /// Disposable single-voter Raft `partition-manager` child process.
 pub struct DisposablePm {
     pub addr: String,
+    pub lifecycle_addr: String,
     pub health_addr: String,
     pub managers: Managers,
     child: Child,
@@ -228,7 +229,7 @@ impl DisposablePm {
             cluster,
             FailoverConfig::default(),
             Vec::new(),
-            3_500,
+            10_000,
             &[100, 10],
         )
         .await
@@ -250,7 +251,7 @@ impl DisposablePm {
         failover: FailoverConfig,
         tables: Vec<PartitionTableConfig>,
     ) -> Self {
-        Self::start_with_options(cluster, failover, tables, 3_500, &[100, 10]).await
+        Self::start_with_options(cluster, failover, tables, 10_000, &[100, 10]).await
     }
 
     pub async fn start_with_options(
@@ -260,12 +261,25 @@ impl DisposablePm {
         broker_ttl_ms: u64,
         atg_thresholds: &[u32],
     ) -> Self {
+        Self::start_with_offload(cluster, failover, tables, broker_ttl_ms, atg_thresholds, 0).await
+    }
+
+    pub async fn start_with_offload(
+        cluster: &str,
+        failover: FailoverConfig,
+        tables: Vec<PartitionTableConfig>,
+        broker_ttl_ms: u64,
+        atg_thresholds: &[u32],
+        offload_dev_rf: u8,
+    ) -> Self {
         ensure_test_ps_rpc_key();
         let tmp = tempfile::tempdir().expect("create PM tempdir");
         let listen_port = allocate_port();
+        let lifecycle_port = allocate_port();
         let health_port = allocate_port();
         let raft_port = allocate_port();
         let addr = format!("127.0.0.1:{listen_port}");
+        let lifecycle_addr = format!("127.0.0.1:{lifecycle_port}");
         let health_addr = format!("127.0.0.1:{health_port}");
         let raft_dir = tmp.path().join("pm-raft");
         let cfg_path = tmp.path().join("pm.toml");
@@ -273,6 +287,7 @@ impl DisposablePm {
 
         let mut toml = format!(
             r#"listen = "{addr}"
+lifecycle_listen = "{lifecycle_addr}"
 health_listen = "{health_addr}"
 cluster = {cluster:?}
 metadata_backend = "raft"
@@ -296,6 +311,7 @@ retry_backoff_ms = {fo_retry}
 [broker_metadata]
 broker_ttl_ms = {broker_ttl_ms}
 atg_generalize_thresholds = {atg_thresholds:?}
+offload_dev_rf = {offload_dev_rf}
 "#,
             fo_enabled = failover.enabled,
             fo_interval = failover.reconcile_interval_ms,
@@ -355,6 +371,7 @@ replication_factor = {rf}
         let managers = Managers {
             cluster: cluster.to_owned(),
             endpoints: vec![addr.clone()],
+            lifecycle_endpoints: vec![lifecycle_addr.clone()],
         };
         let deadline = Instant::now() + Duration::from_secs(15);
         while managers.directory().await.is_err() {
@@ -366,6 +383,7 @@ replication_factor = {rf}
         }
         let instance = Self {
             addr,
+            lifecycle_addr,
             health_addr,
             managers,
             child,
@@ -456,6 +474,7 @@ replication_factor = {rf}
     ) -> PartitionConfig {
         PartitionConfig {
             manager_addrs: vec![self.addr.clone()],
+            lifecycle_manager_addrs: vec![self.lifecycle_addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             replication_factor,
             storage_class,

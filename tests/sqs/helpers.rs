@@ -96,6 +96,7 @@ struct Ports {
     sm_peers: [SocketAddr; 3],
     sm_health: [SocketAddr; 3],
     pm: [SocketAddr; 3],
+    pm_lifecycle: [SocketAddr; 3],
     pm_peers: [SocketAddr; 3],
     en: [SocketAddr; 3],
     ps: [SocketAddr; 2],
@@ -120,6 +121,7 @@ impl Ports {
             sm_peers: array::from_fn(&mut reserve),
             sm_health: array::from_fn(&mut reserve),
             pm: array::from_fn(&mut reserve),
+            pm_lifecycle: array::from_fn(&mut reserve),
             pm_peers: array::from_fn(&mut reserve),
             en: array::from_fn(&mut reserve),
             ps: array::from_fn(&mut reserve),
@@ -164,6 +166,7 @@ impl Cluster {
         let managers = Managers {
             cluster: format!("lake-{}", Uuid::new_v4().simple()),
             endpoints: ports.pm.map(|a| a.to_string()).to_vec(),
+            lifecycle_endpoints: ports.pm_lifecycle.map(|a| a.to_string()).to_vec(),
         };
         Self {
             processes: BTreeMap::new(),
@@ -260,10 +263,12 @@ controller_interval_ms = 500
                 format!(
                     r#"
 listen = "{}"
+lifecycle_listen = "{}"
 cluster = "{}"
 raft_bootstrap = {}
 "#,
                     p.pm[index],
+                    p.pm_lifecycle[index],
                     self.managers.cluster,
                     fresh && index == 0,
                 ),

@@ -55,7 +55,7 @@ EXAMPLES:
   lsctl repair stream --all --dry-run
 
   # Inspect or manually fail over KV Partition Layer ranges
-  lsctl --pm-addr 127.0.0.1:7900 partition status
+  lsctl --pm-addr 127.0.0.1:7901 partition status
   lsctl partition failover 1 --target 2 --mode external \\
     --wal-evidence \"old PS-1 isolated\" --manifest-evidence \"old PS-1 stopped\" --wait
 
@@ -73,12 +73,12 @@ pub(crate) struct Cli {
     )]
     pub(crate) sm_addr: String,
 
-    /// PartitionManager TCP address(es) for `partition` commands, comma-separated for failover.
+    /// PartitionManager lifecycle TCP address(es) for `partition` commands, comma-separated for failover.
     #[arg(
         short = 'p',
         long = "pm-addr",
         env = "LS_PM_ADDR",
-        default_value = "127.0.0.1:7900",
+        default_value = "127.0.0.1:7901",
         global = true
     )]
     pub(crate) pm_addr: String,
@@ -182,7 +182,7 @@ EXAMPLES:
         visible_alias = "part",
         after_help = "\
 EXAMPLES:
-  lsctl --pm-addr 127.0.0.1:7900 partition status
+  lsctl --pm-addr 127.0.0.1:7901 partition status
   lsctl partition move 1 --target 2 --wait
   lsctl partition failover 1 --target 2 --mode external \\
     --wal-evidence \"old PS-1 stopped\" --manifest-evidence \"old PS-1 isolated\" --wait

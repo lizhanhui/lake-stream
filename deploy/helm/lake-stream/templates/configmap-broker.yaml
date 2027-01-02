@@ -81,14 +81,22 @@ data:
     {{- end }}
     EOF
       printf 'advertise_host = "%s"\n' "${POD_IP}"
+    {{- $pmPort := int $broker.partition.pmPort }}
+    {{- $pmLifecyclePort := int $broker.partition.pmLifecyclePort }}
+    {{- if eq $pmPort $pmLifecyclePort }}
+    {{- fail "broker.partition.pmPort and broker.partition.pmLifecyclePort must be distinct" }}
+    {{- end }}
     {{- $pm := list }}
+    {{- $pmLifecycle := list }}
     {{- range $broker.partition.pmHosts }}
-    {{- $pm = append $pm (printf "%s:7900" .) }}
+    {{- $pm = append $pm (printf "%s:%d" . $pmPort) }}
+    {{- $pmLifecycle = append $pmLifecycle (printf "%s:%d" . $pmLifecyclePort) }}
     {{- end }}
       cat <<'EOF'
 
     [partition]
     manager_addrs = {{ $pm | toJson }}
+    lifecycle_manager_addrs = {{ $pmLifecycle | toJson }}
     port = {{ $broker.partition.port | int }}
     rpc_key_env = "LAKE_PS_RPC_KEY"
     timeout_ms = 5000

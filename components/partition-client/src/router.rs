@@ -805,6 +805,7 @@ mod tests {
             Managers {
                 cluster: "test".into(),
                 endpoints: vec!["127.0.0.1:1".into()],
+                lifecycle_endpoints: vec!["127.0.0.1:2".into()],
             },
             map,
             None,
@@ -903,6 +904,7 @@ mod tests {
             Managers {
                 cluster: "test".into(),
                 endpoints: vec!["127.0.0.1:1".into()],
+                lifecycle_endpoints: vec!["127.0.0.1:2".into()],
             },
             map.clone(),
             Some((server.clone(), dispatcher.clone())),
@@ -933,6 +935,7 @@ mod tests {
             Managers {
                 cluster: "test".into(),
                 endpoints: vec!["127.0.0.1:1".into()],
+                lifecycle_endpoints: vec!["127.0.0.1:2".into()],
             },
             map,
             Some((server, always_busy)),

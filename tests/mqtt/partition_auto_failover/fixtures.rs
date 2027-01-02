@@ -108,6 +108,7 @@ pub(super) struct PsBrokerConfig<'a> {
     pub(super) ps_listener: TcpListener,
     pub(super) sm_addr: &'a str,
     pub(super) pm_addr: &'a str,
+    pub(super) pm_lifecycle_addr: &'a str,
     pub(super) wal_class: WalStorageClass,
     pub(super) domain: &'a str,
 }
@@ -118,6 +119,7 @@ pub(super) async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContex
         ps_listener,
         sm_addr,
         pm_addr,
+        pm_lifecycle_addr,
         wal_class,
         domain,
     } = cfg;
@@ -134,6 +136,7 @@ pub(super) async fn start_ps_broker(cfg: PsBrokerConfig<'_>) -> Arc<BrokerContex
         default_storage_class: StorageClass::JournalS3.as_u8(),
         partition: PartitionConfig {
             manager_addrs: vec![pm_addr.to_string()],
+            lifecycle_manager_addrs: vec![pm_lifecycle_addr.to_string()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             timeout_ms: 5_000,
             replication_factor: 2,

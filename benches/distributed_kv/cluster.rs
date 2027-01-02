@@ -201,8 +201,10 @@ rpc_addr = "{sm_addr}"
         }
 
         let pm_port = allocate_port();
+        let pm_lifecycle_port = allocate_port();
         let pm_raft_port = allocate_port();
         let pm_addr = format!("127.0.0.1:{pm_port}");
+        let pm_lifecycle_addr = format!("127.0.0.1:{pm_lifecycle_port}");
         let managed_wal = match params.storage_class {
             WalStorageClass::JournalS3 => Some(PartitionWalClass::JournalS3),
             WalStorageClass::S3 => Some(PartitionWalClass::S3),
@@ -241,6 +243,7 @@ rpc_addr = "{sm_addr}"
         let pm_cfg_path = tmp.path().join("pm.toml");
         let mut pm_toml = format!(
             r#"listen = "{pm_addr}"
+lifecycle_listen = "{pm_lifecycle_addr}"
 cluster = {BENCH_CLUSTER:?}
 metadata_backend = "raft"
 raft_bootstrap = true
@@ -308,6 +311,7 @@ replication_factor = {rf}
         let managers = Managers {
             cluster: BENCH_CLUSTER.into(),
             endpoints: vec![pm_addr.clone()],
+            lifecycle_endpoints: vec![pm_lifecycle_addr.clone()],
         };
         while managers.directory().await.is_err() {
             tokio::time::sleep(Duration::from_millis(50)).await;

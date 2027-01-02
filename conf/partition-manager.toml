@@ -1,7 +1,8 @@
 # Partition Manager: single-voter development instance, internal network only.
 # Run from the repository root: cargo run --locked -p partition-manager -- conf/partition-manager.toml
-listen = "127.0.0.1:7900"       # broker/PS and administrative control RPCs
-cluster = "lake-stream-cluster" # must match the broker cluster ID
+listen = "127.0.0.1:7900"           # general (ordinary/bulk) broker control RPCs
+lifecycle_listen = "127.0.0.1:7901" # dedicated lifecycle listener (placement, heartbeats, renewals, lsctl)
+cluster = "lake-stream-cluster"     # must match the broker cluster ID
 
 # Metadata backend: "raft" (embedded OpenRaft + RocksDB) or "mysql".
 metadata_backend = "raft"
@@ -56,6 +57,11 @@ raft_addr = "127.0.0.1:7911"    # consensus and leader forwarding
 broker_ttl_ms = 10000
 atg_generalize_thresholds = [100, 10]
 max_clock_error_ms = 250
+mqtt_routes_table_id = 2
+mqtt_routes_buckets = 256
+kafka_group_payloads_table_id = 3
+kafka_group_payloads_buckets = 256
+offload_dev_rf = 0              # 0 = production (RF >= 3); set 1 or 2 only in isolated dev/test clusters
 
 # Optional PM-managed tables. Use the same layouts on all voters. This is
 # independent of raft_bootstrap: retain the layouts on every restart. Empty by

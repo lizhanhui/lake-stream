@@ -7,13 +7,15 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use super::GroupCoordinator;
-use super::persistence::{deliver_join_completion, persist_group_snapshot_serialized};
+use super::persistence::{
+    deliver_join_completion, evict_group_if_token_matches, persist_group_snapshot_serialized,
+};
 use super::types::{
     ERR_FENCED_INSTANCE_ID, ERR_ILLEGAL_GENERATION, ERR_INCONSISTENT_GROUP_PROTOCOL,
     ERR_INVALID_GROUP_ID, ERR_INVALID_SESSION_TIMEOUT, ERR_MEMBER_ID_REQUIRED, ERR_NONE,
     ERR_NOT_COORDINATOR, ERR_REBALANCE_IN_PROGRESS, ERR_UNKNOWN_MEMBER_ID,
-    ERR_UNKNOWN_SERVER_ERROR, GroupEntry, GroupState, JoinGroupInput, JoinGroupMemberView,
-    JoinGroupOutput, LeaveMemberInput, LeaveMemberOutput, MemberState, PendingJoinCompletion,
+    ERR_UNKNOWN_SERVER_ERROR, GroupState, JoinGroupInput, JoinGroupMemberView, JoinGroupOutput,
+    LeaveMemberInput, LeaveMemberOutput, MemberState, PendingJoinCompletion,
     PersistedGroupSnapshot, SyncGroupOutput,
 };
 use crate::errors::BrokerError;
@@ -66,15 +68,23 @@ impl GroupCoordinator {
             StaticFastRejoin(Box<(JoinGroupOutput, PersistedGroupSnapshot)>),
             Await {
                 rx: oneshot::Receiver<JoinGroupOutput>,
-                completion: Option<PendingJoinCompletion>,
+                completion: Option<Box<PendingJoinCompletion>>,
             },
         }
 
         let action = {
             let mut guard = self.groups.lock();
-            let group = guard
-                .entry(input.group_id.clone())
-                .or_insert_with(|| GroupEntry::new(input.group_id.clone(), 0, String::new()));
+            let Some(group) = guard.get_mut(&input.group_id) else {
+                return Ok(JoinGroupOutput {
+                    error_code: ERR_NOT_COORDINATOR,
+                    generation_id: -1,
+                    protocol_type: None,
+                    protocol_name: None,
+                    leader_id: String::new(),
+                    member_id: input.member_id,
+                    members: Vec::new(),
+                });
+            };
 
             let now = Instant::now();
             group.pending_members.retain(|_, exp| *exp > now);
@@ -292,7 +302,7 @@ impl GroupCoordinator {
                     .unwrap_or(true);
 
                 let completion = if group.all_members_joined() && delay_ready {
-                    group.prepare_join_completion()
+                    group.prepare_join_completion().map(Box::new)
                 } else {
                     None
                 };
@@ -304,16 +314,28 @@ impl GroupCoordinator {
         match action {
             JoinAction::StaticFastRejoin(boxed) => {
                 let (out, snap) = *boxed;
-                if let Err(e) =
-                    persist_group_snapshot_serialized(&self.persist_locks, &self.store, &snap).await
+                if let Err(e) = persist_group_snapshot_serialized(
+                    &self.persist_locks,
+                    &self.groups,
+                    &self.store,
+                    &self.payload_store,
+                    &self.registry,
+                    &snap,
+                )
+                .await
                 {
                     error!(
                         "broker={} persist static fast-rejoin for group '{}' failed: {e}",
                         self.registry.local().broker_id,
                         snap.group_id
                     );
-                    self.groups.lock().remove(&snap.group_id);
-                    self.persist_locks.lock().remove(&snap.group_id);
+                    evict_group_if_token_matches(
+                        &self.groups,
+                        &self.persist_locks,
+                        &snap.group_id,
+                        snap.origin_token.as_ref(),
+                        ERR_NOT_COORDINATOR,
+                    );
                     return Err(e);
                 }
                 info!(
@@ -329,10 +351,11 @@ impl GroupCoordinator {
                 if let Some(c) = completion {
                     deliver_join_completion(
                         &self.store,
+                        &self.payload_store,
                         &self.groups,
                         &self.persist_locks,
                         &self.registry,
-                        c,
+                        *c,
                     )
                     .await;
                 }
@@ -514,7 +537,10 @@ impl GroupCoordinator {
                 let commit = *commit;
                 match persist_group_snapshot_serialized(
                     &self.persist_locks,
+                    &self.groups,
                     &self.store,
+                    &self.payload_store,
+                    &self.registry,
                     &commit.snapshot,
                 )
                 .await
@@ -538,8 +564,13 @@ impl GroupCoordinator {
                             self.registry.local().broker_id,
                             commit.snapshot.group_id
                         );
-                        self.groups.lock().remove(&commit.snapshot.group_id);
-                        self.persist_locks.lock().remove(&commit.snapshot.group_id);
+                        evict_group_if_token_matches(
+                            &self.groups,
+                            &self.persist_locks,
+                            &commit.snapshot.group_id,
+                            commit.snapshot.origin_token.as_ref(),
+                            ERR_UNKNOWN_SERVER_ERROR,
+                        );
                         for (tx, _) in commit.follower_deliveries {
                             let _ = tx.send(SyncGroupOutput {
                                 error_code: ERR_UNKNOWN_SERVER_ERROR,
@@ -705,6 +736,7 @@ impl GroupCoordinator {
         if let Some(c) = completion_to_deliver {
             deliver_join_completion(
                 &self.store,
+                &self.payload_store,
                 &self.groups,
                 &self.persist_locks,
                 &self.registry,
@@ -712,15 +744,27 @@ impl GroupCoordinator {
             )
             .await;
         } else if let Some(snap) = snap_to_persist {
-            if let Err(e) =
-                persist_group_snapshot_serialized(&self.persist_locks, &self.store, &snap).await
+            if let Err(e) = persist_group_snapshot_serialized(
+                &self.persist_locks,
+                &self.groups,
+                &self.store,
+                &self.payload_store,
+                &self.registry,
+                &snap,
+            )
+            .await
             {
                 error!(
                     "broker={} persist group '{group_id}' after LeaveGroup failed: {e}",
                     self.registry.local().broker_id
                 );
-                self.groups.lock().remove(group_id);
-                self.persist_locks.lock().remove(group_id);
+                evict_group_if_token_matches(
+                    &self.groups,
+                    &self.persist_locks,
+                    group_id,
+                    snap.origin_token.as_ref(),
+                    ERR_NOT_COORDINATOR,
+                );
                 return Err(e);
             }
             info!(

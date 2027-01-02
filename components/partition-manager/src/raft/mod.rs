@@ -349,6 +349,8 @@ impl Store {
         if matches!(
             req.op,
             partition_api::broker::BrokerMutation::AcquireGroup { .. }
+                | partition_api::broker::BrokerMutation::BeginGroupUpload { .. }
+                | partition_api::broker::BrokerMutation::AbortGroupUpload { .. }
                 | partition_api::broker::BrokerMutation::PutGroupSnapshot { .. }
                 | partition_api::broker::BrokerMutation::CommitOffsets { .. }
         ) {

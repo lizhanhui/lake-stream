@@ -1,5 +1,5 @@
 use partition_manager::{
-    InvalidConfigSnafu, PartitionManager, PartitionManagerConfig, Result, serve,
+    InvalidConfigSnafu, PartitionManager, PartitionManagerConfig, Result, serve_dual,
 };
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -13,13 +13,27 @@ async fn main() -> Result<()> {
         .build()
     })?;
     let config: PartitionManagerConfig = toml::from_str(&std::fs::read_to_string(path)?)?;
+    if config.listen.trim().is_empty()
+        || config.lifecycle_listen.trim().is_empty()
+        || config.listen.trim() == config.lifecycle_listen.trim()
+    {
+        return InvalidConfigSnafu {
+            message: "partition-manager requires distinct non-empty `listen` and `lifecycle_listen` addresses",
+        }
+        .fail();
+    }
     telemetry::init_telemetry("partition-manager", "info", "");
     let socket = TcpListener::bind(&config.listen).await?;
+    let lifecycle_socket = TcpListener::bind(&config.lifecycle_listen).await?;
     let pm = Arc::new(PartitionManager::start(config).await?);
-    eprintln!("PM internal control endpoint: {}", socket.local_addr()?);
+    eprintln!(
+        "PM internal control endpoint: {} (lifecycle: {})",
+        socket.local_addr()?,
+        lifecycle_socket.local_addr()?
+    );
     let done = tokio::select! {
-        r=serve(socket,pm.clone())=>r,
-        r=tokio::signal::ctrl_c()=>r.map_err(Into::into),
+        r = serve_dual(socket, lifecycle_socket, pm.clone()) => r,
+        r = tokio::signal::ctrl_c() => r.map_err(Into::into),
     };
     pm.stop().await?;
     telemetry::shutdown_telemetry();

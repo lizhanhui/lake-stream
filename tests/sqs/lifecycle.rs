@@ -22,6 +22,7 @@ async fn raft_directory_does_not_publish_an_unopened_sqs_range() {
     )
     .await;
     cluster.managers.endpoints = vec![pm.addr.clone()];
+    cluster.managers.lifecycle_endpoints = vec![pm.lifecycle_addr.clone()];
     let directory = timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(dir) = cluster.managers.directory().await

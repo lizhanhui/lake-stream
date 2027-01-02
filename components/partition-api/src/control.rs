@@ -368,6 +368,7 @@ pub struct PsHeartbeat {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum PmRequest {
     Directory {
         cluster: String,

@@ -31,6 +31,39 @@ pub async fn handle_produce(
         .add_ticker(&ctx.metrics.produce_requests_total, 1);
 
     let acks = req.acks;
+    if !ctx.is_route_admission_open() {
+        drop(produce_gate);
+        if acks == 0 {
+            return None;
+        }
+        let responses = req
+            .topic_data
+            .into_iter()
+            .map(|td| {
+                let partition_responses = td
+                    .partition_data
+                    .into_iter()
+                    .map(|pd| {
+                        build_partition_error(
+                            api_version,
+                            pd.index,
+                            error_codes::NOT_LEADER_OR_FOLLOWER,
+                            -1,
+                            Some("broker MQTT route hydration in progress".to_string()),
+                        )
+                    })
+                    .collect();
+                TopicProduceResponse::default()
+                    .with_name(td.name)
+                    .with_partition_responses(partition_responses)
+            })
+            .collect();
+        return Some(
+            ProduceResponse::default()
+                .with_responses(responses)
+                .with_throttle_time_ms(0),
+        );
+    }
     if req.transactional_id.is_some() {
         drop(produce_gate);
         if acks == 0 {

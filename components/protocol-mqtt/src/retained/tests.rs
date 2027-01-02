@@ -145,6 +145,7 @@ async fn build_multi_range_retained(page_items: usize) -> Arc<RetainedStore> {
         partition_client::Managers {
             cluster: "test".into(),
             endpoints: vec!["127.0.0.1:1".into()],
+            lifecycle_endpoints: vec!["127.0.0.1:2".into()],
         },
         map,
         Some((server, Arc::new(MultiRangeDispatcher { stores }))),

@@ -12,7 +12,7 @@ mod helpers;
 #[path = "mqtt/unified_and_failover.rs"]
 mod unified_and_failover;
 
-#[path = "mqtt/review_regressions.rs"]
+#[path = "mqtt/review_regressions/mod.rs"]
 mod review_regressions;
 
 #[path = "mqtt/exchange_forwarding.rs"]
@@ -41,3 +41,6 @@ mod partition_journal_recovery;
 
 #[path = "mqtt/partition_auto_failover.rs"]
 mod partition_auto_failover;
+
+#[path = "mqtt/route_offload.rs"]
+mod route_offload;

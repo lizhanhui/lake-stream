@@ -10,7 +10,7 @@ use bytes::{BufMut, Bytes, BytesMut};
 use super::atg::AtgBranchKind;
 use super::{
     BindingChange, BrokerCaller, BrokerMutateRequest, BrokerMutation, DeathCandidate,
-    GroupMemberRecord, OffsetCommitItem, OrdinaryRouteChange, Peer, SharedRouteChange,
+    GroupMemberDescriptor, GroupPayloadManifest, OffsetCommitItem, Peer,
 };
 
 /// Deterministic 64-bit HRW score combining `key` and `broker_id` (FNV-1a + SplitMix64 finalizer).
@@ -206,16 +206,6 @@ impl Hasher {
         }
     }
 
-    fn opt_bytes(&mut self, b: Option<&[u8]>) {
-        match b {
-            Some(v) => {
-                self.u8(1);
-                self.bytes(v);
-            }
-            None => self.u8(0),
-        }
-    }
-
     fn uuid(&mut self, u: &uuid::Uuid) {
         self.0.update(u.as_bytes());
     }
@@ -293,6 +283,14 @@ fn hash_token(h: &mut Hasher, t: &super::CoordinatorToken) {
     h.u64(t.coordinator_epoch);
 }
 
+fn hash_group_manifest(h: &mut Hasher, m: &GroupPayloadManifest) {
+    h.bytes(m.upload_id.as_bytes());
+    h.u8(m.format);
+    h.u64(m.total_bytes);
+    h.u32(m.chunk_count);
+    h.0.update(&m.sha256);
+}
+
 fn hash_group_header(h: &mut Hasher, hdr: &super::GroupHeader) {
     h.str(&hdr.group_id);
     h.u8(hdr.state as u8);
@@ -300,6 +298,13 @@ fn hash_group_header(h: &mut Hasher, hdr: &super::GroupHeader) {
     h.str(&hdr.protocol_type);
     h.str(&hdr.protocol_name);
     h.str(&hdr.leader_id);
+    match &hdr.manifest {
+        Some(m) => {
+            h.u8(1);
+            hash_group_manifest(h, m);
+        }
+        None => h.u8(0),
+    }
 }
 
 fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
@@ -560,9 +565,27 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
                 None => h.u8(0),
             }
         }
+        BrokerMutation::BeginGroupUpload {
+            token,
+            base_version,
+            persist_seq,
+            upload_id,
+        } => {
+            h.u8(28);
+            hash_token(h, token);
+            h.u64(*base_version);
+            h.u64(*persist_seq);
+            h.bytes(upload_id.as_bytes());
+        }
+        BrokerMutation::AbortGroupUpload { token, upload_id } => {
+            h.u8(29);
+            hash_token(h, token);
+            h.bytes(upload_id.as_bytes());
+        }
         BrokerMutation::PutGroupSnapshot {
             token,
             base_version,
+            persist_seq,
             state_version,
             header,
             members,
@@ -570,9 +593,10 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
             h.u8(21);
             hash_token(h, token);
             h.u64(*base_version);
+            h.u64(*persist_seq);
             h.u64(*state_version);
             hash_group_header(h, header);
-            let mut sorted: Vec<&GroupMemberRecord> = members.iter().collect();
+            let mut sorted: Vec<&GroupMemberDescriptor> = members.iter().collect();
             sorted.sort_by(|a, b| a.member_id.as_bytes().cmp(b.member_id.as_bytes()));
             h.u32(sorted.len() as u32);
             for m in sorted {
@@ -582,9 +606,17 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
                 h.str(&m.client_host);
                 h.i32(m.session_timeout_ms);
                 h.i32(m.rebalance_timeout_ms);
-                h.opt_bytes(m.subscription_meta.as_deref());
-                h.opt_bytes(m.assignment.as_deref());
+                h.u8(u8::from(m.sub_meta_present));
+                h.u64(m.sub_meta_offset);
+                h.u32(m.sub_meta_len);
+                h.u8(u8::from(m.assignment_present));
+                h.u64(m.assignment_offset);
+                h.u32(m.assignment_len);
             }
+        }
+        BrokerMutation::AckGroupUploadRetired { upload_id } => {
+            h.u8(30);
+            h.bytes(upload_id.as_bytes());
         }
         BrokerMutation::CommitOffsets {
             token,
@@ -611,44 +643,10 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
         BrokerMutation::ReserveProducerBlock => {
             h.u8(23);
         }
-        BrokerMutation::ApplyRouteDelta {
-            base_route_version,
-            ordinary,
-            shared,
-        } => {
+        BrokerMutation::RecordRoutesCleared { target, died_at_ms } => {
             h.u8(24);
-            h.u64(*base_route_version);
-            let mut ord: Vec<&OrdinaryRouteChange> = ordinary.iter().collect();
-            ord.sort_by(|a, b| {
-                a.filter
-                    .as_bytes()
-                    .cmp(b.filter.as_bytes())
-                    .then(a.present.cmp(&b.present))
-            });
-            h.u32(ord.len() as u32);
-            for item in ord {
-                h.str(&item.filter);
-                h.bool(item.present);
-            }
-            let mut sh: Vec<&SharedRouteChange> = shared.iter().collect();
-            sh.sort_by(|a, b| {
-                a.share_group
-                    .as_bytes()
-                    .cmp(b.share_group.as_bytes())
-                    .then(a.filter.as_bytes().cmp(b.filter.as_bytes()))
-                    .then(a.local_members.cmp(&b.local_members))
-            });
-            h.u32(sh.len() as u32);
-            for item in sh {
-                h.str(&item.share_group);
-                h.str(&item.filter);
-                h.u32(item.local_members);
-            }
-        }
-        BrokerMutation::DropRoutes { dead_peer, cursor } => {
-            h.u8(25);
-            h.peer(*dead_peer);
-            hash_cursor(h, cursor);
+            h.peer(*target);
+            h.u64(*died_at_ms);
         }
         BrokerMutation::BeginVersion(req) => {
             h.u8(26);
@@ -664,6 +662,15 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
                 }
                 None => h.u8(0),
             }
+            match req.operation_id {
+                Some(op) => {
+                    h.u8(1);
+                    h.uuid(&op);
+                }
+                None => h.u8(0),
+            }
+            h.bool(req.is_create);
+            h.opt_str(req.default_filter.as_deref());
         }
         BrokerMutation::PutPart(req) => {
             h.u8(27);
@@ -674,6 +681,10 @@ fn hash_mutation(h: &mut Hasher, op: &BrokerMutation) {
             h.u32(req.records_in_part);
             h.0.update(&req.payload_sha256);
             h.bytes(&req.payload);
+            h.u32(req.filters.len() as u32);
+            for f in &req.filters {
+                h.str(f);
+            }
         }
         BrokerMutation::CommitVersion(req) => {
             h.u8(28);

@@ -35,6 +35,7 @@ pub struct View {
     pub catalog: Catalog,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Mysql(mysql::Store),
     Raft(raft::Store),
@@ -434,7 +435,34 @@ impl Local {
     }
 }
 
-async fn control(mut io: tokio::net::TcpStream, pm: Arc<PartitionManager>) -> Result<()> {
+/// Listener scope enforced on every decoded frame of a PM control connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerScope {
+    /// Dedicated lifecycle listener (`lifecycle_listen`): accepts ONLY `PmAdmissionClass::Lifecycle`.
+    Lifecycle,
+    /// General control listener (`listen`): accepts ONLY `Ordinary` and `Bulk` classes.
+    General,
+    /// Legacy single-listener test helper accepting all classes.
+    All,
+}
+
+impl ListenerScope {
+    #[inline]
+    fn allows(self, class: partition_api::broker::PmAdmissionClass) -> bool {
+        use partition_api::broker::PmAdmissionClass;
+        match self {
+            Self::Lifecycle => matches!(class, PmAdmissionClass::Lifecycle),
+            Self::General => matches!(class, PmAdmissionClass::Ordinary | PmAdmissionClass::Bulk),
+            Self::All => true,
+        }
+    }
+}
+
+async fn control(
+    mut io: tokio::net::TcpStream,
+    pm: Arc<PartitionManager>,
+    scope: ListenerScope,
+) -> Result<()> {
     let _ = io.set_nodelay(true);
     const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
     loop {
@@ -449,6 +477,25 @@ async fn control(mut io: tokio::net::TcpStream, pm: Arc<PartitionManager>) -> Re
         let msg = partition_api::fb_codec::pm::decode_control_request(&raw)?;
         let deadline = msg.deadline_ms.unwrap_or(start + 5000);
         let class = msg.request.admission_class();
+        if !scope.allows(class) {
+            let reply = match msg.request {
+                Request::Broker { .. } => {
+                    Reply::Broker(partition_api::broker::BrokerReply::Rejected(
+                        partition_api::broker::BrokerError::Invalid {
+                            message: format!(
+                                "request class {class:?} rejected on PM listener scope {scope:?}"
+                            ),
+                        },
+                    ))
+                }
+                _ => Reply::Unavailable,
+            };
+            pm.pm_metrics
+                .record_outcome(class, health::MetricOutcome::Rejected);
+            let encoded = partition_api::fb_codec::pm::encode_control_reply(&reply);
+            wire::send_bytes(&mut io, &encoded, 4 * 1024 * 1024).await?;
+            continue;
+        }
         let reply = match pm.admission.try_acquire(class) {
             Some(_permit) => {
                 let req_timeout =
@@ -497,16 +544,42 @@ async fn control(mut io: tokio::net::TcpStream, pm: Arc<PartitionManager>) -> Re
     }
 }
 
-/// Trusted control network only. Forwarded requests use a separate peer framing domain.
-pub async fn serve(socket: TcpListener, pm: Arc<PartitionManager>) -> Result<()> {
+/// Serve a single PM listener with an explicit [`ListenerScope`] and bounded connection accept cap.
+pub async fn serve_scoped(
+    socket: TcpListener,
+    pm: Arc<PartitionManager>,
+    scope: ListenerScope,
+    max_conns: usize,
+) -> Result<()> {
+    let cap = max_conns.max(1);
     let mut jobs = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            Some(_)=jobs.join_next()=>{},
-            incoming=socket.accept(),if jobs.len()<512=>{
-                let (io,_)=incoming?;
-                jobs.spawn(control(io,pm.clone()));
+            Some(_) = jobs.join_next() => {},
+            incoming = socket.accept(), if jobs.len() < cap => {
+                let (io, _) = incoming?;
+                jobs.spawn(control(io, pm.clone(), scope));
             }
         }
     }
+}
+
+/// Production dual-listener PM server isolating lifecycle accept/connection budgets from
+/// ordinary/bulk broker metadata traffic.
+pub async fn serve_dual(
+    general_socket: TcpListener,
+    lifecycle_socket: TcpListener,
+    pm: Arc<PartitionManager>,
+) -> Result<()> {
+    let general = serve_scoped(general_socket, pm.clone(), ListenerScope::General, 512);
+    let lifecycle = serve_scoped(lifecycle_socket, pm, ListenerScope::Lifecycle, 256);
+    tokio::select! {
+        r = general => r,
+        r = lifecycle => r,
+    }
+}
+
+/// Trusted control network only. Forwarded requests use a separate peer framing domain.
+pub async fn serve(socket: TcpListener, pm: Arc<PartitionManager>) -> Result<()> {
+    serve_scoped(socket, pm, ListenerScope::All, 512).await
 }

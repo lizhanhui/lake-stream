@@ -1,51 +1,46 @@
-//! MQTT incarnation-scoped subscription route checkpoint DTOs for PM broker metadata.
+//! PM route-cleanup tracking DTOs for confirmed-dead MQTT broker incarnations.
+//!
+//! Actual MQTT route checkpoints live in routed PS-KV (`mqtt_routes`). PM tracks only
+//! whether a confirmed-dead incarnation requires PS-KV route cleanup before death-record GC.
 
 use serde::{Deserialize, Serialize};
 
-use super::BrokerCursor;
+use super::{BrokerCursor, Peer};
 
-/// Absolute presence update for one ordinary MQTT topic filter.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrdinaryRouteChange {
-    pub filter: String,
-    pub present: bool,
+/// Durable route cleanup status attached to each `broker_incarnation_death` record.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum RouteCleanupState {
+    /// Incarnation never served MQTT (`mqtt_port == 0`) and could not open routes.
+    #[default]
+    NotApplicable = 0,
+    /// Incarnation was MQTT-capable (`mqtt_port != 0`); PS-KV guard closure & purge pending.
+    Pending = 1,
+    /// PS-KV guard closed, route rows exhausted, and `RecordRoutesCleared` committed in PM.
+    Done = 2,
 }
 
-/// Absolute member-count update for one `$share/{share_group}/{filter}` entry (`0` deletes).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedRouteChange {
-    pub share_group: String,
-    pub filter: String,
-    pub local_members: u32,
+impl RouteCleanupState {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::NotApplicable),
+            1 => Some(Self::Pending),
+            2 => Some(Self::Done),
+            _ => None,
+        }
+    }
 }
 
-/// Result of `ApplyRouteDelta`.
+/// One confirmed-dead MQTT incarnation awaiting PS-KV route guard closure and purge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ApplyRouteDeltaResult {
-    pub route_version: u64,
+pub struct PendingRouteCleanup {
+    pub peer: Peer,
+    pub died_at_ms: u64,
 }
 
-/// One persisted `$share` subscription weight.
+/// One bounded page of pending route cleanups returned by `ListPendingRouteCleanups`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SharedRouteEntry {
-    pub share_group: String,
-    pub filter: String,
-    pub local_members: u32,
-}
-
-/// One consistent page of ordinary and shared routes for a peer incarnation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReadRoutesPage {
-    pub route_version: u64,
-    pub ordinary: Vec<String>,
-    pub shared: Vec<SharedRouteEntry>,
-    pub next: Option<BrokerCursor>,
-}
-
-/// Result of one bounded `DropRoutes` cleanup page for a confirmed-dead peer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DropRoutesResult {
-    pub deleted: u32,
-    pub done: bool,
+pub struct PendingRouteCleanupsPage {
+    pub entries: Vec<PendingRouteCleanup>,
     pub next: Option<BrokerCursor>,
 }

@@ -88,6 +88,16 @@ fn sample_token() -> CoordinatorToken {
     }
 }
 
+fn sample_group_manifest() -> GroupPayloadManifest {
+    GroupPayloadManifest {
+        upload_id: Uuid::from_u128(0xABCD_EF01_2345_6789_0123_4567_89AB_CDEF),
+        format: GROUP_PAYLOAD_FORMAT_V1,
+        total_bytes: 3,
+        chunk_count: 1,
+        sha256: [0x5A; 32],
+    }
+}
+
 fn sample_group_header() -> GroupHeader {
     GroupHeader {
         group_id: "cg-orders".into(),
@@ -96,19 +106,24 @@ fn sample_group_header() -> GroupHeader {
         protocol_type: "consumer".into(),
         protocol_name: "range".into(),
         leader_id: "m-1".into(),
+        manifest: Some(sample_group_manifest()),
     }
 }
 
-fn sample_member() -> GroupMemberRecord {
-    GroupMemberRecord {
+fn sample_member() -> GroupMemberDescriptor {
+    GroupMemberDescriptor {
         member_id: "m-1".into(),
         group_instance_id: Some("static-1".into()),
         client_id: "client-a".into(),
         client_host: "10.0.0.9".into(),
         session_timeout_ms: 30_000,
         rebalance_timeout_ms: 60_000,
-        subscription_meta: Some(Bytes::from_static(b"sub")),
-        assignment: Some(Bytes::new()), // explicitly Some(empty) vs None
+        sub_meta_present: true,
+        sub_meta_offset: 0,
+        sub_meta_len: 3,
+        assignment_present: true,
+        assignment_offset: 3,
+        assignment_len: 0,
     }
 }
 
@@ -227,9 +242,10 @@ fn roundtrip_all_broker_queries_direct_and_forwarded() {
             requested: None,
             cursor: None,
         },
-        BrokerQuery::ReadRoutes {
-            peer: sample_peer(),
+        BrokerQuery::ListPendingRouteCleanups { cursor: None },
+        BrokerQuery::ListRetiredGroupUploads {
             cursor: None,
+            limit: 64,
         },
         BrokerQuery::ReadBlobChunk(ReadBlobChunkRequest {
             owner_key: Bytes::from_static(b"cg"),
@@ -427,12 +443,35 @@ fn roundtrip_all_broker_mutations_direct_and_forwarded() {
         ),
         (
             BrokerCaller::Registered(sample_peer()),
+            BrokerMutation::BeginGroupUpload {
+                token: sample_token(),
+                base_version: 2,
+                persist_seq: 11,
+                upload_id: sample_group_manifest().upload_id,
+            },
+        ),
+        (
+            BrokerCaller::Registered(sample_peer()),
+            BrokerMutation::AbortGroupUpload {
+                token: sample_token(),
+                upload_id: sample_group_manifest().upload_id,
+            },
+        ),
+        (
+            BrokerCaller::Registered(sample_peer()),
             BrokerMutation::PutGroupSnapshot {
                 token: sample_token(),
                 base_version: 2,
+                persist_seq: 11,
                 state_version: 1,
                 header: sample_group_header(),
                 members: vec![sample_member()],
+            },
+        ),
+        (
+            BrokerCaller::Registered(sample_peer()),
+            BrokerMutation::AckGroupUploadRetired {
+                upload_id: sample_group_manifest().upload_id,
             },
         ),
         (
@@ -459,24 +498,9 @@ fn roundtrip_all_broker_mutations_direct_and_forwarded() {
         ),
         (
             BrokerCaller::Registered(sample_peer()),
-            BrokerMutation::ApplyRouteDelta {
-                base_route_version: 0,
-                ordinary: vec![OrdinaryRouteChange {
-                    filter: "sensors/#".into(),
-                    present: true,
-                }],
-                shared: vec![SharedRouteChange {
-                    share_group: "workers".into(),
-                    filter: "jobs/+".into(),
-                    local_members: 3,
-                }],
-            },
-        ),
-        (
-            BrokerCaller::Registered(sample_peer()),
-            BrokerMutation::DropRoutes {
-                dead_peer: sample_peer(),
-                cursor: None,
+            BrokerMutation::RecordRoutesCleared {
+                target: sample_peer(),
+                died_at_ms: 1_700_000_000_000,
             },
         ),
         (
@@ -488,6 +512,9 @@ fn roundtrip_all_broker_mutations_direct_and_forwarded() {
                 expected_records: 1,
                 expected_bytes: 128,
                 coordinator_token: Some(sample_token()),
+                operation_id: None,
+                is_create: false,
+                default_filter: None,
             }),
         ),
         (
@@ -500,6 +527,7 @@ fn roundtrip_all_broker_mutations_direct_and_forwarded() {
                 records_in_part: 1,
                 payload: Bytes::from_static(b"payload"),
                 payload_sha256: [0xAB; 32],
+                filters: Vec::new(),
             }),
         ),
         (
@@ -549,6 +577,7 @@ fn roundtrip_broker_results_and_errors() {
             now_ms: 1_700_000_000_000,
             membership_epoch: 1,
             kafka_epoch: 1,
+            ever_served_mqtt: true,
         }),
         BrokerResult::Registration(Some(sample_node_record())),
         BrokerResult::BootStatus(BootStatus::Active(sample_node_record())),
@@ -573,6 +602,7 @@ fn roundtrip_broker_results_and_errors() {
             membership_epoch: 2,
             kafka_epoch: 2,
             eval_time_ms: 1_700_000_003_500,
+            ever_served_mqtt: true,
             peers: vec![sample_node_record()],
             next: Some(sample_cursor()),
         }),
@@ -593,13 +623,39 @@ fn roundtrip_broker_results_and_errors() {
             start_inclusive: 1_000,
             end_exclusive: 2_000,
         }),
-        BrokerResult::ReadRoutes(ReadRoutesPage {
-            route_version: 3,
-            ordinary: vec!["a/#".into()],
-            shared: vec![SharedRouteEntry {
-                share_group: "g".into(),
-                filter: "b/+".into(),
-                local_members: 2,
+        BrokerResult::PendingRouteCleanups(PendingRouteCleanupsPage {
+            entries: vec![PendingRouteCleanup {
+                peer: sample_peer(),
+                died_at_ms: 1_700_000_000_000,
+            }],
+            next: None,
+        }),
+        BrokerResult::AcquireGroup(AcquireGroupResult {
+            token: sample_token(),
+            group_version: 2,
+            offset_revision: 5,
+            highest_persist_seq: 11,
+            exists: true,
+        }),
+        BrokerResult::ReadGroup(ReadGroupResult {
+            header: Some(sample_group_header()),
+            group_version: 2,
+            offset_revision: 5,
+            members: vec![sample_member()],
+            next: None,
+        }),
+        BrokerResult::DescribedGroup(DescribedGroupResult {
+            header: Some(sample_group_header()),
+            group_version: 2,
+            members: vec![sample_member()],
+            next: None,
+        }),
+        BrokerResult::RetiredGroupUploads(RetiredGroupUploadsPage {
+            entries: vec![RetiredGroupUpload {
+                upload_id: sample_group_manifest().upload_id,
+                group_id: "cg-orders".into(),
+                retired_at_ms: 1_700_000_000_000,
+                eligible_after_ms: 1_700_000_005_000,
             }],
             next: None,
         }),
@@ -644,6 +700,15 @@ fn roundtrip_broker_results_and_errors() {
         BrokerError::IllegalGeneration,
         BrokerError::RebalanceInProgress,
         BrokerError::UnknownTopicOrPartition,
+        BrokerError::GroupVersionConflict {
+            current_group_version: 9,
+        },
+        BrokerError::PersistSeqConflict {
+            highest_persist_seq: 12,
+        },
+        BrokerError::UploadSuperseded {
+            upload_id: sample_group_manifest().upload_id,
+        },
     ];
     for err in errors {
         roundtrip_reply(BrokerReply::Rejected(err));

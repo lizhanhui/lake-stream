@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
+use partition_client::broker::CoordinatorToken;
 use tokio::sync::oneshot;
 
 // Standard Kafka coordinator protocol error codes.
@@ -223,10 +224,14 @@ impl MemberState {
 
 pub(super) struct GroupEntry {
     pub(super) group_id: String,
+    /// Immutable PM coordinator claim token under which this entry was loaded.
+    /// Captured into every [`PersistedGroupSnapshot`] so a paused task from an evicted claim
+    /// can never coalesce, advance cursors, publish, or evict a successor claim.
+    pub(super) origin_token: Option<CoordinatorToken>,
     pub(super) state: GroupState,
     pub(super) generation_id: i32,
     /// Monotonic local snapshot sequence per loaded `GroupEntry` to prevent out-of-order
-    /// concurrent MySQL snapshot overwrites (`KBC-003`).
+    /// concurrent PM snapshot overwrites (`KBC-003`).
     pub(super) state_version: u64,
     pub(super) protocol_type: String,
     pub(super) protocol_name: String,
@@ -251,6 +256,7 @@ impl GroupEntry {
     pub(super) fn new(group_id: String, generation_id: i32, protocol_type: String) -> Self {
         Self {
             group_id,
+            origin_token: None,
             state: GroupState::Empty,
             generation_id,
             state_version: 0,
@@ -479,6 +485,7 @@ impl GroupEntry {
             .collect();
         PersistedGroupSnapshot {
             group_id: self.group_id.clone(),
+            origin_token: self.origin_token.clone(),
             state_version: self.state_version,
             state: self.state,
             generation_id: self.generation_id,
@@ -492,6 +499,7 @@ impl GroupEntry {
 
 pub(super) struct PersistedGroupSnapshot {
     pub(super) group_id: String,
+    pub(super) origin_token: Option<CoordinatorToken>,
     pub(super) state_version: u64,
     pub(super) state: GroupState,
     pub(super) generation_id: i32,
@@ -521,7 +529,8 @@ pub(super) struct PersistCursor {
     pub(super) state_version: u64,
     pub(super) group_version: u64,
     pub(super) offset_revision: u64,
-    pub(super) token: Option<partition_client::broker::CoordinatorToken>,
+    pub(super) next_persist_seq: u64,
+    pub(super) token: Option<CoordinatorToken>,
 }
 
 pub(super) type PersistLockMap =

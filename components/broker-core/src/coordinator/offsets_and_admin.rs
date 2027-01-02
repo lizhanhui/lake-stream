@@ -7,7 +7,7 @@ use partition_client::broker::{
 };
 
 use super::GroupCoordinator;
-use super::persistence::from_pm_group_state;
+use super::persistence::{from_pm_group_state, read_group_with_payloads};
 use super::types::{
     DescribedGroup, DescribedGroupMember, ERR_FENCED_INSTANCE_ID, ERR_ILLEGAL_GENERATION,
     ERR_INVALID_GROUP_ID, ERR_NONE, ERR_NOT_COORDINATOR, ERR_REBALANCE_IN_PROGRESS,
@@ -111,6 +111,7 @@ impl GroupCoordinator {
                         state_version: 0,
                         group_version: 0,
                         offset_revision: 0,
+                        next_persist_seq: 0,
                         token: None,
                     }))
                 })
@@ -386,54 +387,39 @@ impl GroupCoordinator {
                 continue;
             }
 
-            match self
-                .store
-                .query(BrokerQuery::DescribeGroup {
-                    group_id: gid.clone(),
-                    cursor: None,
-                })
-                .await?
-            {
-                BrokerResult::DescribedGroup(dg) => match dg.header {
-                    Some(hdr) => {
-                        let st = from_pm_group_state(hdr.state);
-                        let members = dg
-                            .members
-                            .into_iter()
-                            .map(|m| DescribedGroupMember {
-                                member_id: m.member_id,
-                                group_instance_id: m.group_instance_id,
-                                client_id: m.client_id,
-                                client_host: m.client_host,
-                                metadata: m.subscription_meta.unwrap_or_default(),
-                                assignment: m.assignment.unwrap_or_default(),
-                            })
-                            .collect();
-                        results.push(DescribedGroup {
-                            error_code: ERR_NONE,
-                            group_id: gid.clone(),
-                            state: st.as_kafka_str().to_string(),
-                            protocol_type: hdr.protocol_type,
-                            protocol_name: hdr.protocol_name,
-                            members,
-                        });
-                    }
-                    None => {
-                        results.push(DescribedGroup {
-                            error_code: ERR_NONE,
-                            group_id: gid.clone(),
-                            state: "Dead".to_string(),
-                            protocol_type: String::new(),
-                            protocol_name: String::new(),
-                            members: Vec::new(),
-                        });
-                    }
-                },
-                other => {
-                    return MetadataSnafu {
-                        message: format!("unexpected DescribeGroup reply: {other:?}"),
-                    }
-                    .fail();
+            match read_group_with_payloads(&self.store, &self.payload_store, gid, None).await? {
+                Some(snap) => {
+                    let st = from_pm_group_state(snap.header.state);
+                    let members = snap
+                        .members
+                        .into_iter()
+                        .map(|hm| DescribedGroupMember {
+                            member_id: hm.desc.member_id,
+                            group_instance_id: hm.desc.group_instance_id,
+                            client_id: hm.desc.client_id,
+                            client_host: hm.desc.client_host,
+                            metadata: hm.subscription_meta.unwrap_or_default(),
+                            assignment: hm.assignment.unwrap_or_default(),
+                        })
+                        .collect();
+                    results.push(DescribedGroup {
+                        error_code: ERR_NONE,
+                        group_id: gid.clone(),
+                        state: st.as_kafka_str().to_string(),
+                        protocol_type: snap.header.protocol_type,
+                        protocol_name: snap.header.protocol_name,
+                        members,
+                    });
+                }
+                None => {
+                    results.push(DescribedGroup {
+                        error_code: ERR_NONE,
+                        group_id: gid.clone(),
+                        state: "Dead".to_string(),
+                        protocol_type: String::new(),
+                        protocol_name: String::new(),
+                        members: Vec::new(),
+                    });
                 }
             }
         }

@@ -10,7 +10,7 @@ use partition_api::broker::{
     ROOT_STANDARD, TopicExtentPolicy, TopicLookupKey, TopicSpec, TopicState,
 };
 use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
-use partition_manager::{PartitionManager, serve};
+use partition_manager::{PartitionManager, serve_dual};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -65,13 +65,20 @@ pub async fn exercise_topics_bindings_and_atg(
     let leader_idx = leader(&nodes).await;
     let follower_idx = (leader_idx + 1) % nodes.len();
     let follower_pm = Arc::new(nodes.remove(follower_idx));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let serve_task = tokio::spawn(serve(listener, Arc::clone(&follower_pm)));
+    let general_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let general_addr = general_listener.local_addr().unwrap().to_string();
+    let lifecycle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lifecycle_addr = lifecycle_listener.local_addr().unwrap().to_string();
+    let serve_task = tokio::spawn(serve_dual(
+        general_listener,
+        lifecycle_listener,
+        Arc::clone(&follower_pm),
+    ));
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: cluster.into(),
-        endpoints: vec![addr],
+        endpoints: vec![general_addr],
+        lifecycle_endpoints: vec![lifecycle_addr],
     });
     let _ = client.get_policy().await.unwrap();
     let vu = client.next_valid_until_ms().await.unwrap();
@@ -505,6 +512,366 @@ pub async fn exercise_topics_bindings_and_atg(
         .find(|e| e.branch_kind == AtgBranchKind::TerminalStream && e.child_node_id == route_hash)
         .and_then(|e| e.terminal_stream_id);
     assert_eq!(term_sid, Some(7777));
+
+    // 5b. Typed multi-part PM binding staging (Phase A2: M2/M4):
+    //     - Forged arbitrary CommitStaged generation must be rejected.
+    //     - Staged create pins hidden rows, rejects default override & duplicates, and exposes
+    //       all custom filters + protected default on PublishTopic.
+    //     - Staged replacement consumes sealed generation atomically and rejects reuse.
+    {
+        use aws_lc_rs::digest;
+        use bytes::Bytes;
+        use partition_api::broker::{
+            BeginVersionRequest, CommitVersionRequest, PutPartRequest, StagingKind,
+            encode_binding_part_canonical, sha256_binding_filters,
+        };
+
+        let staged_tid = Uuid::new_v4();
+        let staged_op = Uuid::new_v4();
+        let owner_key = Bytes::copy_from_slice(staged_tid.as_bytes());
+        let p0 = vec!["staged/a/+".to_string(), "staged/b/#".to_string()];
+        let p1 = vec!["staged/c/exact".to_string()];
+        let expected_bytes: u64 = p0.iter().chain(&p1).map(|s| s.len() as u64).sum();
+
+        let (BrokerResult::BeginVersion(bv), _) = client
+            .mutate(
+                caller,
+                BrokerMutation::BeginVersion(BeginVersionRequest {
+                    owner_key: owner_key.clone(),
+                    kind: StagingKind::TopicBindings,
+                    base_version: 0,
+                    expected_records: 3,
+                    expected_bytes,
+                    coordinator_token: None,
+                    operation_id: Some(staged_op),
+                    is_create: true,
+                    default_filter: Some("staged/topic".into()),
+                }),
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected BeginVersion");
+        };
+        let staged_gen = bv.staged_version;
+
+        // Unsealed generation cannot be pinned by BeginTopic!
+        let mut unsealed_spec = sample_spec("staged.topic", 2);
+        unsealed_spec.initial_custom_filters.clear();
+        unsealed_spec.staged_bindings_gen = Some(staged_gen);
+        assert!(
+            client
+                .mutate(
+                    caller,
+                    BrokerMutation::BeginTopic {
+                        op_id: staged_op,
+                        topic_id: staged_tid,
+                        spec: unsealed_spec.clone(),
+                    },
+                    None,
+                )
+                .await
+                .is_err(),
+            "unsealed staged generation must be rejected by BeginTopic"
+        );
+
+        // Attempt to override protected default must fail.
+        let bad_default = vec!["staged/topic".to_string()];
+        assert!(
+            client
+                .mutate(
+                    caller,
+                    BrokerMutation::PutPart(PutPartRequest {
+                        owner_key: owner_key.clone(),
+                        kind: StagingKind::TopicBindings,
+                        staged_version: staged_gen,
+                        ordinal: 0,
+                        records_in_part: 1,
+                        payload: Bytes::new(),
+                        payload_sha256: sha256_binding_filters(&bad_default),
+                        filters: bad_default,
+                    }),
+                    None,
+                )
+                .await
+                .is_err()
+        );
+
+        // Upload part 0 twice (duplicate-part idempotency) + part 1.
+        for _ in 0..2 {
+            let (BrokerResult::PutPart(pp), _) = client
+                .mutate(
+                    caller,
+                    BrokerMutation::PutPart(PutPartRequest {
+                        owner_key: owner_key.clone(),
+                        kind: StagingKind::TopicBindings,
+                        staged_version: staged_gen,
+                        ordinal: 0,
+                        records_in_part: 2,
+                        payload: Bytes::new(),
+                        payload_sha256: sha256_binding_filters(&p0),
+                        filters: p0.clone(),
+                    }),
+                    None,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected PutPart");
+            };
+            assert_eq!(pp.next_ordinal, 1);
+        }
+        // Duplicate filter across parts must fail.
+        let dup_cross = vec!["staged/a/+".to_string()];
+        assert!(
+            client
+                .mutate(
+                    caller,
+                    BrokerMutation::PutPart(PutPartRequest {
+                        owner_key: owner_key.clone(),
+                        kind: StagingKind::TopicBindings,
+                        staged_version: staged_gen,
+                        ordinal: 1,
+                        records_in_part: 1,
+                        payload: Bytes::new(),
+                        payload_sha256: sha256_binding_filters(&dup_cross),
+                        filters: dup_cross,
+                    }),
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        // Valid part 1 succeeds.
+        client
+            .mutate(
+                caller,
+                BrokerMutation::PutPart(PutPartRequest {
+                    owner_key: owner_key.clone(),
+                    kind: StagingKind::TopicBindings,
+                    staged_version: staged_gen,
+                    ordinal: 1,
+                    records_in_part: 1,
+                    payload: Bytes::new(),
+                    payload_sha256: sha256_binding_filters(&p1),
+                    filters: p1.clone(),
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut rolling = digest::Context::new(&digest::SHA256);
+        rolling.update(&encode_binding_part_canonical(&p0));
+        rolling.update(&encode_binding_part_canonical(&p1));
+        let total_sha: [u8; 32] = rolling.finish().as_ref().try_into().unwrap();
+
+        // Seal generation (does not publish topic).
+        client
+            .mutate(
+                caller,
+                BrokerMutation::CommitVersion(CommitVersionRequest {
+                    owner_key: owner_key.clone(),
+                    kind: StagingKind::TopicBindings,
+                    staged_version: staged_gen,
+                    base_version: 0,
+                    total_sha256: total_sha,
+                    coordinator_token: None,
+                    state_version: None,
+                    group_header: None,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Pin & publish topic with the sealed generation!
+        client
+            .mutate(
+                caller,
+                BrokerMutation::BeginTopic {
+                    op_id: staged_op,
+                    topic_id: staged_tid,
+                    spec: unsealed_spec,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        for p in 0..2 {
+            client
+                .mutate(
+                    caller,
+                    BrokerMutation::RecordPartition {
+                        op_id: staged_op,
+                        topic_id: staged_tid,
+                        partition_idx: p,
+                        stream_id: 9000 + p as u32,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        // Forged bindings_gen on PublishTopic must fail!
+        assert!(
+            client
+                .mutate(
+                    caller,
+                    BrokerMutation::PublishTopic {
+                        op_id: staged_op,
+                        topic_id: staged_tid,
+                        bindings_gen: staged_gen + 99,
+                    },
+                    None,
+                )
+                .await
+                .is_err()
+        );
+        client
+            .mutate(
+                caller,
+                BrokerMutation::PublishTopic {
+                    op_id: staged_op,
+                    topic_id: staged_tid,
+                    bindings_gen: staged_gen,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let BrokerResult::Bindings(bp) = client
+            .query(
+                BrokerQuery::ListBindings {
+                    topic_id: Some(staged_tid),
+                    cursor: None,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Bindings");
+        };
+        let mut got: Vec<String> = bp.bindings.iter().map(|b| b.topic_filter.clone()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["staged/a/+", "staged/b/#", "staged/c/exact", "staged/topic"]
+        );
+
+        // Forged CommitStaged on active topic must be rejected!
+        assert!(
+            client
+                .mutate(
+                    caller,
+                    BrokerMutation::ChangeBindings {
+                        topic_id: staged_tid,
+                        expected_bindings_version: 1,
+                        change: BindingChange::CommitStaged { bindings_gen: 9999 },
+                    },
+                    None,
+                )
+                .await
+                .is_err()
+        );
+
+        // Valid staged replacement atomically swaps active_bindings_gen and drops old custom rows!
+        let rep = vec!["replaced/only".to_string()];
+        let (BrokerResult::BeginVersion(rep_bv), _) = client
+            .mutate(
+                caller,
+                BrokerMutation::BeginVersion(BeginVersionRequest {
+                    owner_key: owner_key.clone(),
+                    kind: StagingKind::TopicBindings,
+                    base_version: 1,
+                    expected_records: 1,
+                    expected_bytes: rep[0].len() as u64,
+                    coordinator_token: None,
+                    operation_id: Some(Uuid::new_v4()),
+                    is_create: false,
+                    default_filter: Some("staged/topic".into()),
+                }),
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected BeginVersion");
+        };
+        let rep_gen = rep_bv.staged_version;
+        let rep_sha = sha256_binding_filters(&rep);
+        client
+            .mutate(
+                caller,
+                BrokerMutation::PutPart(PutPartRequest {
+                    owner_key: owner_key.clone(),
+                    kind: StagingKind::TopicBindings,
+                    staged_version: rep_gen,
+                    ordinal: 0,
+                    records_in_part: 1,
+                    payload: Bytes::new(),
+                    payload_sha256: rep_sha,
+                    filters: rep,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        client
+            .mutate(
+                caller,
+                BrokerMutation::CommitVersion(CommitVersionRequest {
+                    owner_key,
+                    kind: StagingKind::TopicBindings,
+                    staged_version: rep_gen,
+                    base_version: 1,
+                    total_sha256: rep_sha,
+                    coordinator_token: None,
+                    state_version: None,
+                    group_header: None,
+                }),
+                None,
+            )
+            .await
+            .unwrap();
+        client
+            .mutate(
+                caller,
+                BrokerMutation::ChangeBindings {
+                    topic_id: staged_tid,
+                    expected_bindings_version: 1,
+                    change: BindingChange::CommitStaged {
+                        bindings_gen: rep_gen,
+                    },
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let BrokerResult::Bindings(bp_after) = client
+            .query(
+                BrokerQuery::ListBindings {
+                    topic_id: Some(staged_tid),
+                    cursor: None,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected Bindings");
+        };
+        let mut got_after: Vec<String> = bp_after
+            .bindings
+            .iter()
+            .map(|b| b.topic_filter.clone())
+            .collect();
+        got_after.sort();
+        assert_eq!(got_after, vec!["replaced/only", "staged/topic"]);
+    }
 
     serve_task.abort();
     follower_pm.stop().await.unwrap();

@@ -37,9 +37,8 @@ pub const PREFIX_GROUP: &[u8] = b"B/grp/";
 pub const PREFIX_GROUP_MEMBER: &[u8] = b"B/grp_mem/";
 pub const PREFIX_OFFSET: &[u8] = b"B/off/";
 pub const PREFIX_OFFSET_TOPIC: &[u8] = b"B/off_topic/";
-pub const PREFIX_ROUTE_HEAD: &[u8] = b"B/rhead/";
-pub const PREFIX_SUB_ROUTE: &[u8] = b"B/sub/";
-pub const PREFIX_SHARED_SUB_ROUTE: &[u8] = b"B/ssub/";
+pub const PREFIX_ROUTE_CLEANUP_PENDING: &[u8] = b"B/rclean/";
+pub const PREFIX_GROUP_RETIRED_UPLOAD: &[u8] = b"B/grp_ret/";
 
 pub fn receipt_key(request_id: Uuid) -> Vec<u8> {
     let mut k = Vec::with_capacity(PREFIX_RECEIPT.len() + 16);
@@ -351,59 +350,27 @@ pub fn parse_offset_topic_key(key: &[u8]) -> Option<(Uuid, String, i32)> {
     Some((topic_id, group_id, partition_idx))
 }
 
-pub fn route_head_key(broker_id: i32, incarnation_id: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(PREFIX_ROUTE_HEAD.len() + 12);
-    k.extend_from_slice(PREFIX_ROUTE_HEAD);
+pub fn route_cleanup_pending_key(broker_id: i32, incarnation_id: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(PREFIX_ROUTE_CLEANUP_PENDING.len() + 12);
+    k.extend_from_slice(PREFIX_ROUTE_CLEANUP_PENDING);
     k.extend_from_slice(&encode_i32_ordered(broker_id));
     k.extend_from_slice(&incarnation_id.to_be_bytes());
     k
 }
 
-pub fn sub_route_peer_prefix(broker_id: i32, incarnation_id: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(PREFIX_SUB_ROUTE.len() + 12);
-    k.extend_from_slice(PREFIX_SUB_ROUTE);
-    k.extend_from_slice(&encode_i32_ordered(broker_id));
-    k.extend_from_slice(&incarnation_id.to_be_bytes());
+pub fn parse_route_cleanup_pending_key(key: &[u8]) -> Option<(i32, u64)> {
+    let rest = key.strip_prefix(PREFIX_ROUTE_CLEANUP_PENDING)?;
+    if rest.len() != 12 {
+        return None;
+    }
+    let broker_id = decode_i32_ordered(rest[0..4].try_into().ok()?);
+    let incarnation_id = u64::from_be_bytes(rest[4..12].try_into().ok()?);
+    Some((broker_id, incarnation_id))
+}
+
+pub fn group_retired_upload_key(upload_id: Uuid) -> Vec<u8> {
+    let mut k = Vec::with_capacity(PREFIX_GROUP_RETIRED_UPLOAD.len() + 16);
+    k.extend_from_slice(PREFIX_GROUP_RETIRED_UPLOAD);
+    k.extend_from_slice(upload_id.as_bytes());
     k
-}
-
-pub fn sub_route_key(broker_id: i32, incarnation_id: u64, filter: &str) -> Vec<u8> {
-    let mut k = Vec::with_capacity(PREFIX_SUB_ROUTE.len() + 12 + filter.len());
-    k.extend_from_slice(PREFIX_SUB_ROUTE);
-    k.extend_from_slice(&encode_i32_ordered(broker_id));
-    k.extend_from_slice(&incarnation_id.to_be_bytes());
-    k.extend_from_slice(filter.as_bytes());
-    k
-}
-
-pub fn shared_sub_route_peer_prefix(broker_id: i32, incarnation_id: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(PREFIX_SHARED_SUB_ROUTE.len() + 12);
-    k.extend_from_slice(PREFIX_SHARED_SUB_ROUTE);
-    k.extend_from_slice(&encode_i32_ordered(broker_id));
-    k.extend_from_slice(&incarnation_id.to_be_bytes());
-    k
-}
-
-pub fn shared_sub_route_key(
-    broker_id: i32,
-    incarnation_id: u64,
-    share_group: &str,
-    filter: &str,
-) -> Vec<u8> {
-    let mut buf = BytesMut::with_capacity(
-        PREFIX_SHARED_SUB_ROUTE.len() + 14 + share_group.len() + filter.len(),
-    );
-    buf.extend_from_slice(PREFIX_SHARED_SUB_ROUTE);
-    buf.extend_from_slice(&encode_i32_ordered(broker_id));
-    buf.extend_from_slice(&incarnation_id.to_be_bytes());
-    push_escaped_bytes(&mut buf, share_group.as_bytes());
-    buf.extend_from_slice(filter.as_bytes());
-    buf.to_vec()
-}
-
-pub fn parse_shared_sub_route_suffix(suffix: &[u8]) -> Option<(String, String)> {
-    let (group_bytes, filter_bytes) = partition_api::broker::algo::take_escaped_bytes(suffix)?;
-    let group = String::from_utf8(group_bytes.to_vec()).ok()?;
-    let filter = String::from_utf8(filter_bytes.to_vec()).ok()?;
-    Some((group, filter))
 }

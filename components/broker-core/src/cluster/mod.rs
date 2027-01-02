@@ -5,7 +5,7 @@ mod tests;
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use log::{error, info, warn};
@@ -103,6 +103,7 @@ pub struct BrokerRegistry {
     policy: BrokerPolicy,
     live: Arc<RwLock<Vec<BrokerNodeInfo>>>,
     kafka_epoch: Arc<AtomicU64>,
+    ever_served_mqtt: Arc<AtomicBool>,
     registration: Arc<RwLock<Registration>>,
     fenced_tx: watch::Sender<bool>,
     expired_tx: broadcast::Sender<ExpiredBrokerEvent>,
@@ -145,6 +146,7 @@ impl BrokerRegistry {
 
         let policy_res = store.client().get_policy().await?;
         let policy = policy_res.policy;
+        let policy_ever_mqtt = policy_res.ever_served_mqtt;
         let renewal_budget_ms = partition_client::broker::LIFECYCLE_BUDGET.as_millis() as u64;
         if let Err(err) = validate_heartbeat_timing(
             heartbeat_interval.as_millis() as u64,
@@ -187,7 +189,8 @@ impl BrokerRegistry {
             incarnation_id: reg_outcome.peer.incarnation_id,
         };
 
-        let (initial_live, initial_kafka_epoch) = fetch_live_brokers(&store).await?;
+        let (initial_live, initial_kafka_epoch, list_ever_mqtt) =
+            fetch_live_brokers(&store).await?;
         let initially_present = initial_live
             .iter()
             .any(|b| b.broker_id == local.broker_id && b.incarnation_id == local.incarnation_id);
@@ -198,6 +201,9 @@ impl BrokerRegistry {
         let live = Arc::new(RwLock::new(initial_live));
         let kafka_epoch = Arc::new(AtomicU64::new(
             initial_kafka_epoch.max(reg_outcome.kafka_epoch),
+        ));
+        let ever_served_mqtt = Arc::new(AtomicBool::new(
+            policy_ever_mqtt || list_ever_mqtt || ports.mqtt_port != 0,
         ));
         let registration = Arc::new(RwLock::new(if initially_present {
             Registration::renewed(started, broker_ttl)
@@ -212,6 +218,7 @@ impl BrokerRegistry {
             policy,
             live: live.clone(),
             kafka_epoch: kafka_epoch.clone(),
+            ever_served_mqtt: ever_served_mqtt.clone(),
             registration: registration.clone(),
             fenced_tx: fenced_tx.clone(),
             expired_tx: expired_tx.clone(),
@@ -256,6 +263,7 @@ impl BrokerRegistry {
         let bg_peer = reg_outcome.peer;
         let bg_live = live;
         let bg_kafka_epoch = kafka_epoch;
+        let bg_ever_mqtt = ever_served_mqtt;
         let bg_expired = expired_tx;
         let bg_fenced = fenced_tx;
         let handle = tokio::spawn(async move {
@@ -293,8 +301,11 @@ impl BrokerRegistry {
                             }
                         }
                         match fetch_live_brokers(&bg_store).await {
-                            Ok((nodes, ke)) => {
+                            Ok((nodes, ke, ever_mqtt)) => {
                                 bg_kafka_epoch.fetch_max(ke, Ordering::AcqRel);
+                                if ever_mqtt {
+                                    bg_ever_mqtt.store(true, Ordering::Release);
+                                }
                                 let still_present = nodes.iter().any(|b| {
                                     b.broker_id == bg_peer.broker_id
                                         && b.incarnation_id == bg_peer.incarnation_id
@@ -353,6 +364,10 @@ impl BrokerRegistry {
 
     pub fn kafka_epoch(&self) -> u64 {
         self.kafka_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn ever_served_mqtt(&self) -> bool {
+        self.ever_served_mqtt.load(Ordering::Acquire)
     }
 
     pub fn find_sqs_peer_by_ps_endpoint(&self, ps_endpoint: &str) -> Option<(i32, String)> {
@@ -418,8 +433,11 @@ impl BrokerRegistry {
 
     /// Force an immediate refresh of live brokers from PM.
     pub async fn refresh_now(&self) -> Result<Vec<BrokerNodeInfo>, BrokerError> {
-        let (nodes, ke) = fetch_live_brokers(&self.store).await?;
+        let (nodes, ke, ever_mqtt) = fetch_live_brokers(&self.store).await?;
         self.kafka_epoch.fetch_max(ke, Ordering::AcqRel);
+        if ever_mqtt {
+            self.ever_served_mqtt.store(true, Ordering::Release);
+        }
         let still_present = nodes.iter().any(|b| {
             b.broker_id == self.local.broker_id && b.incarnation_id == self.local.incarnation_id
         });

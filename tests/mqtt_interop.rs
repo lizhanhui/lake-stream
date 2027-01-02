@@ -243,6 +243,7 @@ impl InteropCluster {
                 default_storage_class: StorageClass::Memory.as_u8(),
                 partition: PartitionConfig {
                     manager_addrs: vec![pm.addr.clone()],
+                    lifecycle_manager_addrs: vec![pm.lifecycle_addr.clone()],
                     rpc_key_env: INTEROP_PS_RPC_KEY_ENV.into(),
                     timeout_ms: 5_000,
                     replication_factor: 2,

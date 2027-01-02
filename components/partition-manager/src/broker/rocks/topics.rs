@@ -3,11 +3,11 @@
 use std::io;
 
 use partition_api::broker::{
-    BeginTopicResult, BindingChange, BindingDestinationType, BindingRecord, BindingsPage,
-    BrokerCursor, BrokerError, BrokerMutation, BrokerQuery, BrokerResult, ChangeBindingsResult,
-    MAX_BROKER_PAGE_ROWS, PendingTopicsPage, ProvisioningToken, PublishTopicResult,
-    PurgeTopicPageResult, RecordPartitionResult, TopicDescriptor, TopicLookupKey,
-    TopicLookupResult, TopicPartitionRecord, TopicSpec, TopicState, TopicWorkRecord, TopicsPage,
+    BeginTopicResult, BindingDestinationType, BindingRecord, BrokerCursor, BrokerError,
+    BrokerMutation, BrokerQuery, BrokerResult, ChangeBindingsResult, MAX_BROKER_PAGE_ROWS,
+    PendingTopicsPage, ProvisioningToken, PublishTopicResult, PurgeTopicPageResult,
+    RecordPartitionResult, TopicDescriptor, TopicLookupKey, TopicLookupResult,
+    TopicPartitionRecord, TopicSpec, TopicState, TopicWorkRecord, TopicsPage,
 };
 use rocksdb::{DB, Direction, IteratorMode, SnapshotWithThreadMode};
 use serde::{Deserialize, Serialize};
@@ -15,15 +15,13 @@ use uuid::Uuid;
 
 use super::{BatchOps, db_get, snap_get};
 use crate::broker::keys::{
-    PREFIX_BINDING, PREFIX_TOPIC, binding_dest_prefix, binding_gen_prefix, binding_key, topic_key,
-    topic_name_key, topic_part_key, topic_part_prefix, topic_removed_key, topic_removed_prefix,
-    topic_stream_key,
+    PREFIX_TOPIC, binding_dest_prefix, binding_key, topic_key, topic_name_key, topic_part_key,
+    topic_part_prefix, topic_removed_key, topic_removed_prefix, topic_stream_key,
 };
 use crate::broker::{BrokerCounters, BrokerPolicyRecord};
 
 const CURSOR_SCOPE_TOPICS: u8 = 10;
 const CURSOR_SCOPE_PENDING_TOPICS: u8 = 11;
-const CURSOR_SCOPE_BINDINGS: u8 = 12;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct TopicStateRecord {
@@ -251,81 +249,7 @@ pub(super) fn execute_query(
             })))
         }
         BrokerQuery::ListBindings { topic_id, cursor } => {
-            let prefix = match topic_id {
-                Some(tid) => {
-                    let Some(rec) = snap_get::<TopicStateRecord>(snap, &topic_key(*tid))? else {
-                        return Ok(Ok(BrokerResult::Bindings(BindingsPage {
-                            bindings_revision: counters.bindings_revision,
-                            bindings: Vec::new(),
-                            next: None,
-                        })));
-                    };
-                    if rec.state != TopicState::Active {
-                        return Ok(Ok(BrokerResult::Bindings(BindingsPage {
-                            bindings_revision: counters.bindings_revision,
-                            bindings: Vec::new(),
-                            next: None,
-                        })));
-                    }
-                    binding_gen_prefix(
-                        BindingDestinationType::Stream as u8,
-                        *tid,
-                        rec.active_bindings_gen,
-                    )
-                }
-                None => PREFIX_BINDING.to_vec(),
-            };
-
-            let start = match cursor {
-                Some(c) => {
-                    if c.scope != CURSOR_SCOPE_BINDINGS
-                        || c.read_version != counters.bindings_revision
-                    {
-                        return Ok(Err(BrokerError::StaleCursor));
-                    }
-                    next_after(&c.exclusive_last_key)
-                }
-                None => prefix.clone(),
-            };
-
-            let mut bindings = Vec::new();
-            let mut last_key = Vec::new();
-            let mut has_more = false;
-            for item in snap.iterator(IteratorMode::From(&start, Direction::Forward)) {
-                let (k, v) = item.map_err(io::Error::other)?;
-                if !k.starts_with(&prefix) {
-                    break;
-                }
-                let b: BindingRecord = serde_json::from_slice(&v).map_err(io::Error::other)?;
-                if topic_id.is_none() && b.destination_type == BindingDestinationType::Stream {
-                    // Only return rows belonging to an Active topic's current `active_bindings_gen`.
-                    let Some(rec) =
-                        snap_get::<TopicStateRecord>(snap, &topic_key(b.destination_id))?
-                    else {
-                        continue;
-                    };
-                    if rec.state != TopicState::Active || rec.active_bindings_gen != b.bindings_gen
-                    {
-                        continue;
-                    }
-                }
-                if bindings.len() >= MAX_BROKER_PAGE_ROWS {
-                    has_more = true;
-                    break;
-                }
-                last_key = k.to_vec();
-                bindings.push(b);
-            }
-            let next = has_more.then(|| BrokerCursor {
-                scope: CURSOR_SCOPE_BINDINGS,
-                read_version: counters.bindings_revision,
-                exclusive_last_key: last_key.into(),
-            });
-            Ok(Ok(BrokerResult::Bindings(BindingsPage {
-                bindings_revision: counters.bindings_revision,
-                bindings,
-                next,
-            })))
+            super::bindings::list_bindings(snap, counters, *topic_id, cursor.as_ref())
         }
         _ => Ok(Err(BrokerError::Invalid {
             message: "unsupported topic query".into(),
@@ -338,6 +262,7 @@ pub(super) fn apply_mutation(
     ops: &mut BatchOps,
     policy_rec: &BrokerPolicyRecord,
     counters: &mut BrokerCounters,
+    caller: &partition_api::broker::BrokerCaller,
     op: &BrokerMutation,
     now_ms: u64,
 ) -> io::Result<Result<BrokerResult, BrokerError>> {
@@ -378,7 +303,30 @@ pub(super) fn apply_mutation(
                 provision_seq,
             };
 
-            let bindings_gen = spec.staged_bindings_gen.unwrap_or(1);
+            let bindings_gen = if let Some(staged_gen) = spec.staged_bindings_gen {
+                if !spec.initial_custom_filters.is_empty() {
+                    return Ok(Err(BrokerError::Invalid {
+                        message: "BeginTopic with staged_bindings_gen must not also pass initial_custom_filters".into(),
+                    }));
+                }
+                if let Err(e) = super::staging::claim_sealed_binding_generation(
+                    db,
+                    ops,
+                    caller,
+                    *topic_id,
+                    staged_gen,
+                    true,
+                    Some(*op_id),
+                    0,
+                    &spec.default_filter,
+                    now_ms,
+                )? {
+                    return Ok(Err(e));
+                }
+                staged_gen
+            } else {
+                1
+            };
             let rec = TopicStateRecord {
                 topic_id: *topic_id,
                 op_id: *op_id,
@@ -396,48 +344,50 @@ pub(super) fn apply_mutation(
             ops.put(topic_key(*topic_id), &rec)?;
             ops.put(topic_name_key(&spec.name), topic_id)?;
 
-            // Write default binding + inline custom bindings under `bindings_gen`.
-            let default_bid = alloc_binding_id(counters)?;
-            let default_binding = BindingRecord {
-                binding_id: default_bid,
-                destination_type: BindingDestinationType::Stream,
-                destination_id: *topic_id,
-                bindings_gen,
-                topic_filter: spec.default_filter.clone(),
-                is_default: true,
-            };
-            ops.put(
-                binding_key(
-                    BindingDestinationType::Stream as u8,
-                    *topic_id,
-                    bindings_gen,
-                    &spec.default_filter,
-                ),
-                &default_binding,
-            )?;
-
-            for filter in &spec.initial_custom_filters {
-                if filter == &spec.default_filter {
-                    continue;
-                }
-                let bid = alloc_binding_id(counters)?;
-                let b = BindingRecord {
-                    binding_id: bid,
+            if spec.staged_bindings_gen.is_none() {
+                // Write default binding + inline custom bindings under generation 1.
+                let default_bid = alloc_binding_id(counters)?;
+                let default_binding = BindingRecord {
+                    binding_id: default_bid,
                     destination_type: BindingDestinationType::Stream,
                     destination_id: *topic_id,
                     bindings_gen,
-                    topic_filter: filter.clone(),
-                    is_default: false,
+                    topic_filter: spec.default_filter.clone(),
+                    is_default: true,
                 };
                 ops.put(
                     binding_key(
                         BindingDestinationType::Stream as u8,
                         *topic_id,
                         bindings_gen,
-                        filter,
+                        &spec.default_filter,
                     ),
-                    &b,
+                    &default_binding,
                 )?;
+
+                for filter in &spec.initial_custom_filters {
+                    if filter == &spec.default_filter {
+                        continue;
+                    }
+                    let bid = alloc_binding_id(counters)?;
+                    let b = BindingRecord {
+                        binding_id: bid,
+                        destination_type: BindingDestinationType::Stream,
+                        destination_id: *topic_id,
+                        bindings_gen,
+                        topic_filter: filter.clone(),
+                        is_default: false,
+                    };
+                    ops.put(
+                        binding_key(
+                            BindingDestinationType::Stream as u8,
+                            *topic_id,
+                            bindings_gen,
+                            filter,
+                        ),
+                        &b,
+                    )?;
+                }
             }
 
             Ok(Ok(BrokerResult::BeginTopic(BeginTopicResult {
@@ -517,6 +467,11 @@ pub(super) fn apply_mutation(
                     ),
                 }));
             }
+            if *bindings_gen != rec.active_bindings_gen {
+                return Ok(Err(BrokerError::Conflict {
+                    current_version: rec.active_bindings_gen,
+                }));
+            }
             // Verify default binding exists under `bindings_gen`.
             let def_k = binding_key(
                 BindingDestinationType::Stream as u8,
@@ -546,130 +501,16 @@ pub(super) fn apply_mutation(
             topic_id,
             expected_bindings_version,
             change,
-        } => {
-            let Some(mut rec) = db_get::<TopicStateRecord>(db, &topic_key(*topic_id))? else {
-                return Ok(Err(BrokerError::NotFound));
-            };
-            if rec.state != TopicState::Active {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: rec.bindings_version,
-                }));
-            }
-            if rec.bindings_version != *expected_bindings_version {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: rec.bindings_version,
-                }));
-            }
-            let dest = BindingDestinationType::Stream as u8;
-            match change {
-                BindingChange::Set(filters) => {
-                    // Delete all non-default rows under current `active_bindings_gen`, then insert new custom rows.
-                    let gen_prefix = binding_gen_prefix(dest, *topic_id, rec.active_bindings_gen);
-                    for item in db.iterator(IteratorMode::From(&gen_prefix, Direction::Forward)) {
-                        let (k, v) = item.map_err(io::Error::other)?;
-                        if !k.starts_with(&gen_prefix) {
-                            break;
-                        }
-                        let b: BindingRecord =
-                            serde_json::from_slice(&v).map_err(io::Error::other)?;
-                        if !b.is_default {
-                            ops.delete(k.to_vec());
-                        }
-                    }
-                    for f in filters {
-                        if f == &rec.spec.default_filter {
-                            continue;
-                        }
-                        let bid = alloc_binding_id(counters)?;
-                        let b = BindingRecord {
-                            binding_id: bid,
-                            destination_type: BindingDestinationType::Stream,
-                            destination_id: *topic_id,
-                            bindings_gen: rec.active_bindings_gen,
-                            topic_filter: f.clone(),
-                            is_default: false,
-                        };
-                        ops.put(binding_key(dest, *topic_id, rec.active_bindings_gen, f), &b)?;
-                    }
-                }
-                BindingChange::Add(filters) => {
-                    for f in filters {
-                        if f == &rec.spec.default_filter {
-                            continue;
-                        }
-                        let bk = binding_key(dest, *topic_id, rec.active_bindings_gen, f);
-                        if db_get::<BindingRecord>(db, &bk)?.is_some() {
-                            continue;
-                        }
-                        let bid = alloc_binding_id(counters)?;
-                        let b = BindingRecord {
-                            binding_id: bid,
-                            destination_type: BindingDestinationType::Stream,
-                            destination_id: *topic_id,
-                            bindings_gen: rec.active_bindings_gen,
-                            topic_filter: f.clone(),
-                            is_default: false,
-                        };
-                        ops.put(bk, &b)?;
-                    }
-                }
-                BindingChange::Subtract(filters) => {
-                    for f in filters {
-                        if f == &rec.spec.default_filter {
-                            continue;
-                        }
-                        let bk = binding_key(dest, *topic_id, rec.active_bindings_gen, f);
-                        if let Some(existing) = db_get::<BindingRecord>(db, &bk)?
-                            && !existing.is_default
-                        {
-                            ops.delete(bk);
-                        }
-                    }
-                }
-                BindingChange::Clear => {
-                    let gen_prefix = binding_gen_prefix(dest, *topic_id, rec.active_bindings_gen);
-                    for item in db.iterator(IteratorMode::From(&gen_prefix, Direction::Forward)) {
-                        let (k, v) = item.map_err(io::Error::other)?;
-                        if !k.starts_with(&gen_prefix) {
-                            break;
-                        }
-                        let b: BindingRecord =
-                            serde_json::from_slice(&v).map_err(io::Error::other)?;
-                        if !b.is_default {
-                            ops.delete(k.to_vec());
-                        }
-                    }
-                }
-                BindingChange::CommitStaged { bindings_gen } => {
-                    // Ensure protected default binding exists under the new generation.
-                    let def_k =
-                        binding_key(dest, *topic_id, *bindings_gen, &rec.spec.default_filter);
-                    if db_get::<BindingRecord>(db, &def_k)?.is_none() {
-                        let bid = alloc_binding_id(counters)?;
-                        let b = BindingRecord {
-                            binding_id: bid,
-                            destination_type: BindingDestinationType::Stream,
-                            destination_id: *topic_id,
-                            bindings_gen: *bindings_gen,
-                            topic_filter: rec.spec.default_filter.clone(),
-                            is_default: true,
-                        };
-                        ops.put(def_k, &b)?;
-                    }
-                    rec.active_bindings_gen = *bindings_gen;
-                }
-            }
-
-            rec.bindings_version = rec.bindings_version.saturating_add(1);
-            rec.topic_version = rec.topic_version.saturating_add(1);
-            counters.bindings_revision = counters.bindings_revision.saturating_add(1);
-            ops.put(topic_key(*topic_id), &rec)?;
-            Ok(Ok(BrokerResult::ChangeBindings(ChangeBindingsResult {
-                topic_version: rec.topic_version,
-                active_bindings_gen: rec.active_bindings_gen,
-                bindings_version: rec.bindings_version,
-            })))
-        }
+        } => super::bindings::change_bindings(
+            db,
+            ops,
+            counters,
+            caller,
+            *topic_id,
+            *expected_bindings_version,
+            change,
+            now_ms,
+        ),
         BrokerMutation::SetPartitionStrategy {
             topic_id,
             expected_topic_version,
@@ -950,7 +791,7 @@ pub(super) fn apply_mutation(
     }
 }
 
-fn alloc_binding_id(counters: &mut BrokerCounters) -> io::Result<u64> {
+pub(super) fn alloc_binding_id(counters: &mut BrokerCounters) -> io::Result<u64> {
     let id = counters.next_binding_id;
     counters.next_binding_id = id
         .checked_add(1)
@@ -958,7 +799,7 @@ fn alloc_binding_id(counters: &mut BrokerCounters) -> io::Result<u64> {
     Ok(id)
 }
 
-fn next_after(key: &[u8]) -> Vec<u8> {
+pub(super) fn next_after(key: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(key.len() + 1);
     out.extend_from_slice(key);
     out.push(0);

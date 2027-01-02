@@ -111,6 +111,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
         ps_listener: ps1_l,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class,
         domain: "az-a",
     })
@@ -120,6 +121,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
         ps_listener: ps2_l,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class,
         domain: "az-a",
     })
@@ -129,6 +131,7 @@ async fn run_auto_failover_power_loss_e2e(wal_class: WalStorageClass) {
         ps_listener: ps3_l,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class,
         domain: "az-b",
     })
@@ -295,7 +298,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
     let b1_pm_proxy_addr = proxy_listener.local_addr().unwrap().to_string();
     let proxy_task = {
         let allow = allow_b1_pm.clone();
-        let target = pm_addr.clone();
+        let target = pm.lifecycle_addr.clone();
         tokio::spawn(async move {
             while let Ok((mut inbound, _)) = proxy_listener.accept().await {
                 if !allow.load(Ordering::Acquire) {
@@ -337,7 +340,8 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         broker_id: 1,
         ps_listener: ps1_l,
         sm_addr: &sm_addr,
-        pm_addr: &b1_pm_proxy_addr,
+        pm_addr: &pm_addr,
+        pm_lifecycle_addr: &b1_pm_proxy_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-a",
     })
@@ -347,6 +351,7 @@ async fn asymmetric_pm_partition_fences_live_old_ps_across_wal_and_object_store(
         ps_listener: ps2_l,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-b",
     })

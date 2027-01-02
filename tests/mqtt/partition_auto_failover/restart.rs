@@ -111,6 +111,7 @@ async fn start_owner(
     ps_listener: TcpListener,
     sm_addr: &str,
     pm_addr: &str,
+    pm_lifecycle_addr: &str,
     pm: &support::DisposablePm,
 ) -> (Arc<BrokerContext>, CatalogSnapshot) {
     let endpoint = ps_listener.local_addr().unwrap().to_string();
@@ -119,6 +120,7 @@ async fn start_owner(
         ps_listener,
         sm_addr,
         pm_addr,
+        pm_lifecycle_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-a",
     };
@@ -164,8 +166,12 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_addr = proxy.local_addr().unwrap().to_string();
     let (lost, read_lost) = oneshot::channel();
-    let proxy_task = tokio::spawn(pm_proxy(proxy, pm_addr.clone(), Fault::LoseReplies(lost)));
-    let (first, before) = start_owner(listener, &sm_addr, &proxy_addr, &pm).await;
+    let proxy_task = tokio::spawn(pm_proxy(
+        proxy,
+        pm.lifecycle_addr.clone(),
+        Fault::LoseReplies(lost),
+    ));
+    let (first, before) = start_owner(listener, &sm_addr, &pm_addr, &proxy_addr, &pm).await;
     timeout(Duration::from_secs(1), read_lost)
         .await
         .unwrap()
@@ -192,7 +198,7 @@ async fn automatic_ps_enrollment_recovers_on_same_endpoint() {
     // Rebinding the only endpoint must not bypass the old serving grant or either storage fence.
     let listener = TcpListener::bind(addr).await.unwrap();
     let restart = Instant::now();
-    let (second, after) = start_owner(listener, &sm_addr, &pm_addr, &pm).await;
+    let (second, after) = start_owner(listener, &sm_addr, &pm_addr, &pm.lifecycle_addr, &pm).await;
     assert!(restart.elapsed() >= grant_wait);
     let target = &after.map.routes[&1];
     assert!(target.server_id > source.server_id);
@@ -265,6 +271,7 @@ async fn idle_broker_creates_retargeted_first_assignment_after_startup() {
         ps_listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-b",
     };
@@ -369,6 +376,7 @@ async fn conflicting_provisioning_is_never_adopted_or_recreated_after_claim() {
             ps_listener,
             sm_addr: &sm_addr,
             pm_addr: &pm_addr,
+            pm_lifecycle_addr: &pm.lifecycle_addr,
             wal_class: WalStorageClass::JournalS3,
             domain: "az-a",
         };
@@ -423,7 +431,7 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
     let (resume, gate) = oneshot::channel();
     let proxy_task = tokio::spawn(pm_proxy(
         proxy,
-        pm_addr.clone(),
+        pm.lifecycle_addr.clone(),
         Fault::PauseClaim(claimed, gate),
     ));
     let ps_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -432,7 +440,8 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
         broker_id: 1,
         ps_listener,
         sm_addr: &sm_addr,
-        pm_addr: &proxy_addr,
+        pm_addr: &pm_addr,
+        pm_lifecycle_addr: &proxy_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-a",
     };
@@ -465,7 +474,8 @@ async fn shutdown_finishes_a_committed_initial_claim_before_draining() {
         root.join("binding.json").exists(),
         "shutdown abandoned the initial claim"
     );
-    let (owner, recovered) = start_owner(listener, &sm_addr, &pm_addr, &pm).await;
+    let (owner, recovered) =
+        start_owner(listener, &sm_addr, &pm_addr, &pm.lifecycle_addr, &pm).await;
     assert_eq!(recovered.map.routes[&1].epoch, 2);
     assert_eq!(
         recovered.transfers[&1]
@@ -510,6 +520,7 @@ async fn sole_broker_mqtt_converges_without_deadlock_and_sql_fencing_closes_ps_r
         ps_listener,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-a",
     };

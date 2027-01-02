@@ -1,11 +1,11 @@
 //! MySQL executor for PM broker topic lifecycle, partition manifests, and split-generation bindings.
 
 use partition_api::broker::{
-    BeginTopicResult, BindingChange, BindingDestinationType, BindingRecord, BindingsPage,
-    BrokerCursor, BrokerError, BrokerMutation, BrokerQuery, BrokerResult, ChangeBindingsResult,
-    MAX_BROKER_PAGE_ROWS, PendingTopicsPage, ProvisioningToken, PublishTopicResult,
-    PurgeTopicPageResult, RecordPartitionResult, TopicDescriptor, TopicLookupKey,
-    TopicLookupResult, TopicPartitionRecord, TopicSpec, TopicState, TopicWorkRecord, TopicsPage,
+    BeginTopicResult, BindingDestinationType, BrokerCursor, BrokerError, BrokerMutation,
+    BrokerQuery, BrokerResult, ChangeBindingsResult, MAX_BROKER_PAGE_ROWS, PendingTopicsPage,
+    ProvisioningToken, PublishTopicResult, PurgeTopicPageResult, RecordPartitionResult,
+    TopicDescriptor, TopicLookupKey, TopicLookupResult, TopicPartitionRecord, TopicSpec,
+    TopicState, TopicWorkRecord, TopicsPage,
 };
 use sqlx::{MySql, Row, Transaction};
 use uuid::Uuid;
@@ -15,20 +15,19 @@ use crate::{InvalidConfigSnafu, Result};
 
 const CURSOR_SCOPE_TOPICS: u8 = 10;
 const CURSOR_SCOPE_PENDING_TOPICS: u8 = 11;
-const CURSOR_SCOPE_BINDINGS: u8 = 12;
 
-struct TopicRow {
-    topic_id: Uuid,
-    op_id: Uuid,
-    token: ProvisioningToken,
-    state: TopicState,
-    sm_creates_closed: bool,
-    spec: TopicSpec,
-    mqtt_partition_strategy: u8,
-    recorded_partitions: u32,
-    active_bindings_gen: u64,
-    bindings_version: u64,
-    topic_version: u64,
+pub(super) struct TopicRow {
+    pub(super) topic_id: Uuid,
+    pub(super) op_id: Uuid,
+    pub(super) token: ProvisioningToken,
+    pub(super) state: TopicState,
+    pub(super) sm_creates_closed: bool,
+    pub(super) spec: TopicSpec,
+    pub(super) mqtt_partition_strategy: u8,
+    pub(super) recorded_partitions: u32,
+    pub(super) active_bindings_gen: u64,
+    pub(super) bindings_version: u64,
+    pub(super) topic_version: u64,
 }
 
 fn parse_topic_row(row: &sqlx::mysql::MySqlRow) -> Result<TopicRow> {
@@ -77,7 +76,7 @@ fn parse_topic_row(row: &sqlx::mysql::MySqlRow) -> Result<TopicRow> {
     })
 }
 
-async fn load_topic_by_id_tx(
+pub(super) async fn load_topic_by_id_tx(
     tx: &mut Transaction<'_, MySql>,
     topic_id: Uuid,
     for_update: bool,
@@ -330,117 +329,7 @@ pub(super) async fn execute_query(
             })))
         }
         BrokerQuery::ListBindings { topic_id, cursor } => {
-            if let Some(c) = cursor
-                && (c.scope != CURSOR_SCOPE_BINDINGS
-                    || c.read_version != counters.bindings_revision)
-            {
-                return Ok(Err(BrokerError::StaleCursor));
-            }
-            let rows = match topic_id {
-                Some(tid) => {
-                    let Some(tr) = load_topic_by_id_tx(tx, *tid, false).await? else {
-                        return Ok(Ok(BrokerResult::Bindings(BindingsPage {
-                            bindings_revision: counters.bindings_revision,
-                            bindings: Vec::new(),
-                            next: None,
-                        })));
-                    };
-                    if tr.state != TopicState::Active {
-                        return Ok(Ok(BrokerResult::Bindings(BindingsPage {
-                            bindings_revision: counters.bindings_revision,
-                            bindings: Vec::new(),
-                            next: None,
-                        })));
-                    }
-                    let after_filter: &[u8] = cursor
-                        .as_ref()
-                        .map_or(&[][..], |c| c.exclusive_last_key.as_ref());
-                    if cursor.is_none() {
-                        sqlx::query(
-                            "SELECT binding_id, destination_type, destination_id, bindings_gen, topic_filter, is_default
-                             FROM pm_broker_binding
-                             WHERE destination_type = ? AND destination_id = ? AND bindings_gen = ?
-                             ORDER BY topic_filter ASC LIMIT ?",
-                        )
-                        .bind(BindingDestinationType::Stream as u8)
-                        .bind(tid.as_bytes().as_slice())
-                        .bind(tr.active_bindings_gen)
-                        .bind((MAX_BROKER_PAGE_ROWS + 1) as i64)
-                        .fetch_all(&mut **tx)
-                        .await?
-                    } else {
-                        sqlx::query(
-                            "SELECT binding_id, destination_type, destination_id, bindings_gen, topic_filter, is_default
-                             FROM pm_broker_binding
-                             WHERE destination_type = ? AND destination_id = ? AND bindings_gen = ?
-                               AND topic_filter > ?
-                             ORDER BY topic_filter ASC LIMIT ?",
-                        )
-                        .bind(BindingDestinationType::Stream as u8)
-                        .bind(tid.as_bytes().as_slice())
-                        .bind(tr.active_bindings_gen)
-                        .bind(after_filter)
-                        .bind((MAX_BROKER_PAGE_ROWS + 1) as i64)
-                        .fetch_all(&mut **tx)
-                        .await?
-                    }
-                }
-                None => {
-                    sqlx::query(
-                        "SELECT b.binding_id, b.destination_type, b.destination_id, b.bindings_gen,
-                                b.topic_filter, b.is_default
-                         FROM pm_broker_binding b
-                         JOIN pm_broker_topic t
-                           ON b.destination_type = 1
-                          AND t.topic_id = b.destination_id
-                          AND t.state = ?
-                          AND t.active_bindings_gen = b.bindings_gen
-                         ORDER BY b.destination_type ASC, b.destination_id ASC, b.bindings_gen ASC, b.topic_filter ASC
-                         LIMIT ?",
-                    )
-                    .bind(TopicState::Active as u8)
-                    .bind((MAX_BROKER_PAGE_ROWS + 1) as i64)
-                    .fetch_all(&mut **tx)
-                    .await?
-                }
-            };
-            let has_more = rows.len() > MAX_BROKER_PAGE_ROWS;
-            let mut bindings = Vec::with_capacity(rows.len().min(MAX_BROKER_PAGE_ROWS));
-            for r in rows.iter().take(MAX_BROKER_PAGE_ROWS) {
-                let dest_raw: u8 = r.get("destination_type");
-                let dest_id_b: Vec<u8> = r.get("destination_id");
-                let filter_b: Vec<u8> = r.get("topic_filter");
-                bindings.push(BindingRecord {
-                    binding_id: r.get("binding_id"),
-                    destination_type: BindingDestinationType::from_u8(dest_raw)
-                        .unwrap_or(BindingDestinationType::Stream),
-                    destination_id: Uuid::from_slice(&dest_id_b).map_err(|_| {
-                        InvalidConfigSnafu {
-                            message: "corrupt pm_broker_binding.destination_id",
-                        }
-                        .build()
-                    })?,
-                    bindings_gen: r.get("bindings_gen"),
-                    topic_filter: String::from_utf8(filter_b).unwrap_or_default(),
-                    is_default: r.get::<i8, _>("is_default") != 0,
-                });
-            }
-            let next = has_more.then(|| BrokerCursor {
-                scope: CURSOR_SCOPE_BINDINGS,
-                read_version: counters.bindings_revision,
-                exclusive_last_key: bindings
-                    .last()
-                    .unwrap()
-                    .topic_filter
-                    .as_bytes()
-                    .to_vec()
-                    .into(),
-            });
-            Ok(Ok(BrokerResult::Bindings(BindingsPage {
-                bindings_revision: counters.bindings_revision,
-                bindings,
-                next,
-            })))
+            super::bindings::list_bindings(tx, counters, *topic_id, cursor.as_ref()).await
         }
         _ => Ok(Err(BrokerError::Invalid {
             message: "unsupported topic query".into(),
@@ -452,6 +341,7 @@ pub(super) async fn apply_mutation(
     tx: &mut Transaction<'_, MySql>,
     policy_rec: &BrokerPolicyRecord,
     counters: &mut BrokerCounters,
+    caller: &partition_api::broker::BrokerCaller,
     op: &BrokerMutation,
     now_ms: u64,
 ) -> Result<std::result::Result<BrokerResult, BrokerError>> {
@@ -496,7 +386,31 @@ pub(super) async fn apply_mutation(
                 namespace_id: policy_rec.namespace_id,
                 provision_seq,
             };
-            let bindings_gen = spec.staged_bindings_gen.unwrap_or(1);
+            let bindings_gen = if let Some(staged_gen) = spec.staged_bindings_gen {
+                if !spec.initial_custom_filters.is_empty() {
+                    return Ok(Err(BrokerError::Invalid {
+                        message: "BeginTopic with staged_bindings_gen must not also pass initial_custom_filters".into(),
+                    }));
+                }
+                if let Err(e) = super::staging::claim_sealed_binding_generation_tx(
+                    tx,
+                    caller,
+                    *topic_id,
+                    staged_gen,
+                    true,
+                    Some(*op_id),
+                    0,
+                    &spec.default_filter,
+                    now_ms,
+                )
+                .await?
+                {
+                    return Ok(Err(e));
+                }
+                staged_gen
+            } else {
+                1
+            };
             let spec_json = serde_json::to_vec(spec)?;
 
             sqlx::query(
@@ -519,37 +433,39 @@ pub(super) async fn apply_mutation(
             .execute(&mut **tx)
             .await?;
 
-            let default_bid = alloc_binding_id(counters);
-            sqlx::query(
-                "INSERT INTO pm_broker_binding
-                 (destination_type, destination_id, bindings_gen, topic_filter, binding_id, is_default)
-                 VALUES (?, ?, ?, ?, ?, 1)",
-            )
-            .bind(BindingDestinationType::Stream as u8)
-            .bind(topic_id.as_bytes().as_slice())
-            .bind(bindings_gen)
-            .bind(spec.default_filter.as_bytes())
-            .bind(default_bid)
-            .execute(&mut **tx)
-            .await?;
-
-            for filter in &spec.initial_custom_filters {
-                if filter == &spec.default_filter {
-                    continue;
-                }
-                let bid = alloc_binding_id(counters);
+            if spec.staged_bindings_gen.is_none() {
+                let default_bid = alloc_binding_id(counters);
                 sqlx::query(
-                    "INSERT IGNORE INTO pm_broker_binding
+                    "INSERT INTO pm_broker_binding
                      (destination_type, destination_id, bindings_gen, topic_filter, binding_id, is_default)
-                     VALUES (?, ?, ?, ?, ?, 0)",
+                     VALUES (?, ?, ?, ?, ?, 1)",
                 )
                 .bind(BindingDestinationType::Stream as u8)
                 .bind(topic_id.as_bytes().as_slice())
                 .bind(bindings_gen)
-                .bind(filter.as_bytes())
-                .bind(bid)
+                .bind(spec.default_filter.as_bytes())
+                .bind(default_bid)
                 .execute(&mut **tx)
                 .await?;
+
+                for filter in &spec.initial_custom_filters {
+                    if filter == &spec.default_filter {
+                        continue;
+                    }
+                    let bid = alloc_binding_id(counters);
+                    sqlx::query(
+                        "INSERT IGNORE INTO pm_broker_binding
+                         (destination_type, destination_id, bindings_gen, topic_filter, binding_id, is_default)
+                         VALUES (?, ?, ?, ?, ?, 0)",
+                    )
+                    .bind(BindingDestinationType::Stream as u8)
+                    .bind(topic_id.as_bytes().as_slice())
+                    .bind(bindings_gen)
+                    .bind(filter.as_bytes())
+                    .bind(bid)
+                    .execute(&mut **tx)
+                    .await?;
+                }
             }
 
             Ok(Ok(BrokerResult::BeginTopic(BeginTopicResult {
@@ -650,6 +566,11 @@ pub(super) async fn apply_mutation(
                     message: "incomplete partitions for PublishTopic".into(),
                 }));
             }
+            if *bindings_gen != rec.active_bindings_gen {
+                return Ok(Err(BrokerError::Conflict {
+                    current_version: rec.active_bindings_gen,
+                }));
+            }
             let has_default: Option<i32> = sqlx::query_scalar(
                 "SELECT 1 FROM pm_broker_binding
                  WHERE destination_type = ? AND destination_id = ? AND bindings_gen = ?
@@ -692,132 +613,16 @@ pub(super) async fn apply_mutation(
             expected_bindings_version,
             change,
         } => {
-            let Some(rec) = load_topic_by_id_tx(tx, *topic_id, true).await? else {
-                return Ok(Err(BrokerError::NotFound));
-            };
-            if rec.state != TopicState::Active || rec.bindings_version != *expected_bindings_version
-            {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: rec.bindings_version,
-                }));
-            }
-            let dest = BindingDestinationType::Stream as u8;
-            let mut new_gen = rec.active_bindings_gen;
-            match change {
-                BindingChange::Set(filters) => {
-                    sqlx::query(
-                        "DELETE FROM pm_broker_binding
-                         WHERE destination_type = ? AND destination_id = ? AND bindings_gen = ? AND is_default = 0",
-                    )
-                    .bind(dest)
-                    .bind(topic_id.as_bytes().as_slice())
-                    .bind(rec.active_bindings_gen)
-                    .execute(&mut **tx)
-                    .await?;
-                    for f in filters {
-                        if f == &rec.spec.default_filter {
-                            continue;
-                        }
-                        let bid = alloc_binding_id(counters);
-                        sqlx::query(
-                            "INSERT IGNORE INTO pm_broker_binding
-                             (destination_type, destination_id, bindings_gen, topic_filter, binding_id, is_default)
-                             VALUES (?, ?, ?, ?, ?, 0)",
-                        )
-                        .bind(dest)
-                        .bind(topic_id.as_bytes().as_slice())
-                        .bind(rec.active_bindings_gen)
-                        .bind(f.as_bytes())
-                        .bind(bid)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                }
-                BindingChange::Add(filters) => {
-                    for f in filters {
-                        if f == &rec.spec.default_filter {
-                            continue;
-                        }
-                        let bid = alloc_binding_id(counters);
-                        sqlx::query(
-                            "INSERT IGNORE INTO pm_broker_binding
-                             (destination_type, destination_id, bindings_gen, topic_filter, binding_id, is_default)
-                             VALUES (?, ?, ?, ?, ?, 0)",
-                        )
-                        .bind(dest)
-                        .bind(topic_id.as_bytes().as_slice())
-                        .bind(rec.active_bindings_gen)
-                        .bind(f.as_bytes())
-                        .bind(bid)
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                }
-                BindingChange::Subtract(filters) => {
-                    for f in filters {
-                        if f == &rec.spec.default_filter {
-                            continue;
-                        }
-                        sqlx::query(
-                            "DELETE FROM pm_broker_binding
-                             WHERE destination_type = ? AND destination_id = ? AND bindings_gen = ?
-                               AND topic_filter = ? AND is_default = 0",
-                        )
-                        .bind(dest)
-                        .bind(topic_id.as_bytes().as_slice())
-                        .bind(rec.active_bindings_gen)
-                        .bind(f.as_bytes())
-                        .execute(&mut **tx)
-                        .await?;
-                    }
-                }
-                BindingChange::Clear => {
-                    sqlx::query(
-                        "DELETE FROM pm_broker_binding
-                         WHERE destination_type = ? AND destination_id = ? AND bindings_gen = ? AND is_default = 0",
-                    )
-                    .bind(dest)
-                    .bind(topic_id.as_bytes().as_slice())
-                    .bind(rec.active_bindings_gen)
-                    .execute(&mut **tx)
-                    .await?;
-                }
-                BindingChange::CommitStaged { bindings_gen } => {
-                    let bid = alloc_binding_id(counters);
-                    sqlx::query(
-                        "INSERT IGNORE INTO pm_broker_binding
-                         (destination_type, destination_id, bindings_gen, topic_filter, binding_id, is_default)
-                         VALUES (?, ?, ?, ?, ?, 1)",
-                    )
-                    .bind(dest)
-                    .bind(topic_id.as_bytes().as_slice())
-                    .bind(*bindings_gen)
-                    .bind(rec.spec.default_filter.as_bytes())
-                    .bind(bid)
-                    .execute(&mut **tx)
-                    .await?;
-                    new_gen = *bindings_gen;
-                }
-            }
-            let new_bver = rec.bindings_version.saturating_add(1);
-            let new_tver = rec.topic_version.saturating_add(1);
-            counters.bindings_revision = counters.bindings_revision.saturating_add(1);
-            sqlx::query(
-                "UPDATE pm_broker_topic
-                 SET active_bindings_gen = ?, bindings_version = ?, topic_version = ?
-                 WHERE topic_id = ?",
+            super::bindings::change_bindings(
+                tx,
+                counters,
+                caller,
+                *topic_id,
+                *expected_bindings_version,
+                change,
+                now_ms,
             )
-            .bind(new_gen)
-            .bind(new_bver)
-            .bind(new_tver)
-            .bind(topic_id.as_bytes().as_slice())
-            .execute(&mut **tx)
-            .await?;
-            Ok(Ok(BrokerResult::ChangeBindings(ChangeBindingsResult {
-                topic_version: new_tver,
-                active_bindings_gen: new_gen,
-                bindings_version: new_bver,
-            })))
+            .await
         }
         BrokerMutation::SetPartitionStrategy {
             topic_id,
@@ -1122,7 +927,7 @@ pub(super) async fn apply_mutation(
     }
 }
 
-fn alloc_binding_id(counters: &mut BrokerCounters) -> u64 {
+pub(super) fn alloc_binding_id(counters: &mut BrokerCounters) -> u64 {
     let id = counters.next_binding_id;
     counters.next_binding_id = id.saturating_add(1);
     id

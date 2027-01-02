@@ -79,6 +79,7 @@ async fn broker(pm: &Managers, broker_id: i32, sm: &str, rf: u8) -> Arc<BrokerCo
         stream_manager_addrs: vec![sm.into()],
         partition: PartitionConfig {
             manager_addrs: pm.endpoints.clone(),
+            lifecycle_manager_addrs: pm.lifecycle_endpoints.clone(),
             timeout_ms: 5_000,
             rpc_key_env: "PS_TEST_KEY".into(),
             replication_factor: rf,
@@ -399,6 +400,7 @@ async fn main() {
         let managers = Managers {
             cluster: "partition-test".into(),
             endpoints: vec![args[4].clone()],
+            lifecycle_endpoints: vec![args[5].clone()],
         };
         let _owner = broker(&managers, 3, &args[2], args[3].parse().unwrap()).await;
         std::future::pending::<()>().await;
@@ -406,19 +408,21 @@ async fn main() {
     }
     let dir = Path::new(&args[2]);
     let mut ports = vec![];
-    for _ in 0..2 {
+    for _ in 0..3 {
         ports.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let addr = |index: usize| ports[index].local_addr().unwrap().to_string();
     let managers = Managers {
         cluster: "partition-test".into(),
         endpoints: vec![addr(0)],
+        lifecycle_endpoints: vec![addr(2)],
     };
     let cfg = dir.join("pm.toml");
     fs::write(
         &cfg,
         format!(
             r#"listen = "{}"
+lifecycle_listen = "{}"
 cluster = "partition-test"
 metadata_backend = "raft"
 raft_node_id = 1
@@ -429,6 +433,7 @@ node_id = 1
 raft_addr = "{}"
 "#,
             addr(0),
+            addr(2),
             dir.display(),
             addr(1)
         ),

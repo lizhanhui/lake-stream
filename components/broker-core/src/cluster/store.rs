@@ -141,16 +141,18 @@ pub(super) async fn renew_broker_lease(
 
 pub(super) async fn fetch_live_brokers(
     store: &BrokerMetadataStore,
-) -> Result<(Vec<BrokerNodeInfo>, u64), BrokerError> {
+) -> Result<(Vec<BrokerNodeInfo>, u64, bool), BrokerError> {
     for _ in 0..4 {
         let mut out = Vec::new();
         let mut cursor = None;
         let mut kafka_epoch = 0u64;
+        let mut ever_served_mqtt = false;
         let mut stale = false;
         loop {
             match store.client().list_live(cursor).await {
                 Ok(page) => {
                     kafka_epoch = page.kafka_epoch;
+                    ever_served_mqtt |= page.ever_served_mqtt;
                     out.extend(page.peers.into_iter().map(node_info_from_record));
                     cursor = page.next;
                     if cursor.is_none() {
@@ -165,7 +167,7 @@ pub(super) async fn fetch_live_brokers(
             }
         }
         if !stale {
-            return Ok((out, kafka_epoch));
+            return Ok((out, kafka_epoch, ever_served_mqtt));
         }
     }
     MetadataSnafu {

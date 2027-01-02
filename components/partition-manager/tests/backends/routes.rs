@@ -1,14 +1,13 @@
-//! Backend parity tests for incarnation-scoped MQTT route checkpoints (`ApplyRouteDelta`,
-//! `ReadRoutes`, `DropRoutes`) across MySQL and 3-voter OpenRaft + RocksDB.
+//! Backend parity tests for PM MQTT route-cleanup tracking (`ListPendingRouteCleanups`,
+//! `RecordRoutesCleared`, `ever_served_mqtt` persistence across departure, and death-GC gating).
 
 use std::sync::Arc;
 
 use partition_api::broker::{
-    BrokerAdvertisement, BrokerCaller, BrokerError, BrokerMutation, BrokerQuery, BrokerResult,
-    OrdinaryRouteChange, SharedRouteChange,
+    BrokerAdvertisement, BrokerCaller, BrokerError, BrokerMutation, BrokerQuery, BrokerResult, Peer,
 };
 use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
-use partition_manager::{PartitionManager, serve};
+use partition_manager::{PartitionManager, serve_dual};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -16,19 +15,21 @@ use super::leader;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RoutesSummary {
-    pub version_after_delta1: u64,
-    pub version_after_delta2: u64,
-    pub ordinary_filters: Vec<String>,
-    pub shared_entries: Vec<(String, String, u32)>,
-    pub dropped_count: u32,
-    pub remaining_after_drop: usize,
+    pub ever_served_mqtt_initial: bool,
+    pub ever_served_mqtt_after_kafka_only: bool,
+    pub ever_served_mqtt_after_mqtt_join: bool,
+    pub ever_served_mqtt_after_mqtt_stop: bool,
+    pub pending_peers_after_deaths: Vec<(i32, u64)>,
+    pub pending_peers_after_ack: Vec<(i32, u64)>,
+    pub wrong_died_at_rejected: bool,
+    pub idempotent_ack_ok: bool,
 }
 
-fn mqtt_adv(host: &str) -> BrokerAdvertisement {
+fn adv(host: &str, mqtt_port: u16) -> BrokerAdvertisement {
     BrokerAdvertisement {
         host: host.into(),
-        kafka_port: 0,
-        mqtt_port: 1883,
+        kafka_port: 9092,
+        mqtt_port,
         mesh_port: 9093,
         ps_endpoint: format!("{host}:7921"),
         sqs_enabled: false,
@@ -43,19 +44,29 @@ pub async fn exercise_mqtt_routes(
     let leader_idx = leader(&nodes).await;
     let follower_idx = (leader_idx + 1) % nodes.len();
     let follower_pm = Arc::new(nodes.remove(follower_idx));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let serve_task = tokio::spawn(serve(listener, Arc::clone(&follower_pm)));
+    let general_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let general_addr = general_listener.local_addr().unwrap().to_string();
+    let lifecycle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lifecycle_addr = lifecycle_listener.local_addr().unwrap().to_string();
+    let serve_task = tokio::spawn(serve_dual(
+        general_listener,
+        lifecycle_listener,
+        Arc::clone(&follower_pm),
+    ));
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: cluster.into(),
-        endpoints: vec![addr],
+        endpoints: vec![general_addr],
+        lifecycle_endpoints: vec![lifecycle_addr],
     });
-    let _ = client.get_policy().await.unwrap();
+
+    // 1. Fresh cluster: ever_served_mqtt == false.
+    let p0 = client.get_policy().await.unwrap();
+    let ever_served_mqtt_initial = p0.ever_served_mqtt;
     let vu = client.next_valid_until_ms().await.unwrap();
 
-    // Register peer 1 (inc=10) and peer 2 (inc=20).
-    let (p1, _) = client
+    // 2. Register Kafka-only peer (broker 1, mqtt_port = 0): ever_served_mqtt stays false.
+    let (k1, _) = client
         .register(
             Uuid::new_v4(),
             vu,
@@ -63,11 +74,15 @@ pub async fn exercise_mqtt_routes(
             Some(1),
             None,
             10,
-            mqtt_adv("10.0.0.1"),
+            adv("10.0.0.1", 0),
         )
         .await
         .unwrap();
-    let (p2, _) = client
+    let live_after_kafka = client.list_live(None).await.unwrap();
+    let ever_served_mqtt_after_kafka_only = live_after_kafka.ever_served_mqtt;
+
+    // 3. Register MQTT-capable peer (broker 2, mqtt_port = 1883): ever_served_mqtt flips true.
+    let (m2, _) = client
         .register(
             Uuid::new_v4(),
             vu,
@@ -75,247 +90,144 @@ pub async fn exercise_mqtt_routes(
             Some(2),
             None,
             20,
-            mqtt_adv("10.0.0.2"),
+            adv("10.0.0.2", 1883),
         )
         .await
         .unwrap();
-    let caller1 = BrokerCaller::Registered(p1.peer);
-    let caller2 = BrokerCaller::Registered(p2.peer);
+    let live_after_mqtt = client.list_live(None).await.unwrap();
+    let ever_served_mqtt_after_mqtt_join = live_after_mqtt.ever_served_mqtt;
 
-    // 1. ApplyRouteDelta #1 at base_route_version = 0, plus lost-ACK replay check (must not double weights!).
-    let req1 = Uuid::new_v4();
-    let vu1 = client.next_valid_until_ms().await.unwrap();
-    let op1 = BrokerMutation::ApplyRouteDelta {
-        base_route_version: 0,
-        ordinary: vec![
-            OrdinaryRouteChange {
-                filter: "sensors/+/temp".into(),
-                present: true,
-            },
-            OrdinaryRouteChange {
-                filter: "alerts/#".into(),
-                present: true,
-            },
-        ],
-        shared: vec![
-            SharedRouteChange {
-                share_group: "workers".into(),
-                filter: "jobs/+".into(),
-                local_members: 3,
-            },
-            SharedRouteChange {
-                share_group: "audit".into(),
-                filter: "events/#".into(),
-                local_members: 1,
-            },
-        ],
-    };
-    let (BrokerResult::ApplyRouteDelta(d1), replay1) = client
-        .mutate_with_identity(req1, vu1, caller1, op1.clone(), None)
+    // Register peer 3 (live worker to call cleanup queries/mutations).
+    let (w3, _) = client
+        .register(
+            Uuid::new_v4(),
+            vu,
+            Uuid::new_v4(),
+            Some(3),
+            None,
+            30,
+            adv("10.0.0.3", 0),
+        )
+        .await
+        .unwrap();
+    let caller3 = BrokerCaller::Registered(w3.peer);
+
+    // 4. Stop both Kafka-only peer 1 and MQTT peer 2.
+    //    - Peer 1 must be NotApplicable (not in ListPendingRouteCleanups).
+    //    - Peer 2 must be Pending (in ListPendingRouteCleanups) and ever_served_mqtt stays true!
+    client.stop_peer(k1.peer).await.unwrap();
+    client.stop_peer(m2.peer).await.unwrap();
+
+    let live_after_stop = client.list_live(None).await.unwrap();
+    let ever_served_mqtt_after_mqtt_stop = live_after_stop.ever_served_mqtt;
+    assert_eq!(
+        client.get_policy().await.unwrap().ever_served_mqtt,
+        ever_served_mqtt_after_mqtt_stop
+    );
+
+    let BrokerResult::PendingRouteCleanups(pending_page) = client
+        .query(BrokerQuery::ListPendingRouteCleanups { cursor: None }, None)
         .await
         .unwrap()
     else {
-        panic!("expected ApplyRouteDelta #1");
+        panic!("expected PendingRouteCleanups");
     };
-    assert!(!replay1);
-    assert_eq!(d1.route_version, 1);
+    let pending_peers_after_deaths: Vec<(i32, u64)> = pending_page
+        .entries
+        .iter()
+        .map(|e| (e.peer.broker_id, e.peer.incarnation_id))
+        .collect();
+    assert_eq!(pending_page.entries.len(), 1);
+    let m2_died_at = pending_page.entries[0].died_at_ms;
+    assert_eq!(pending_page.entries[0].peer, m2.peer);
 
-    let (BrokerResult::ApplyRouteDelta(d1_rep), is_rep) = client
-        .mutate_with_identity(req1, vu1, caller1, op1, None)
-        .await
-        .unwrap()
-    else {
-        panic!("expected ApplyRouteDelta replay");
-    };
-    assert!(is_rep);
-    assert_eq!(d1_rep.route_version, 1);
-
-    // Stale base_route_version = 0 with a new request_id must Conflict(1)!
-    let stale_err = client
+    // 5. RecordRoutesCleared with wrong died_at_ms must conflict; exact tuple succeeds and is idempotent.
+    let wrong_err = client
         .mutate(
-            caller1,
-            BrokerMutation::ApplyRouteDelta {
-                base_route_version: 0,
-                ordinary: vec![OrdinaryRouteChange {
-                    filter: "x".into(),
-                    present: true,
-                }],
-                shared: Vec::new(),
+            caller3,
+            BrokerMutation::RecordRoutesCleared {
+                target: m2.peer,
+                died_at_ms: m2_died_at.saturating_add(1),
             },
             None,
         )
         .await
         .unwrap_err();
-    assert_eq!(
-        stale_err,
-        BrokerClientError::Broker(BrokerError::Conflict { current_version: 1 })
+    let wrong_died_at_rejected = matches!(
+        wrong_err,
+        BrokerClientError::Broker(BrokerError::Conflict { .. })
     );
 
-    // 2. ApplyRouteDelta #2: remove one ordinary filter, zero-delete one shared route, update another.
-    let (BrokerResult::ApplyRouteDelta(d2), _) = client
+    client
         .mutate(
-            caller1,
-            BrokerMutation::ApplyRouteDelta {
-                base_route_version: 1,
-                ordinary: vec![OrdinaryRouteChange {
-                    filter: "alerts/#".into(),
-                    present: false,
-                }],
-                shared: vec![
-                    SharedRouteChange {
-                        share_group: "audit".into(),
-                        filter: "events/#".into(),
-                        local_members: 0, // delete
-                    },
-                    SharedRouteChange {
-                        share_group: "workers".into(),
-                        filter: "jobs/+".into(),
-                        local_members: 5,
-                    },
-                ],
+            caller3,
+            BrokerMutation::RecordRoutesCleared {
+                target: m2.peer,
+                died_at_ms: m2_died_at,
             },
             None,
         )
         .await
-        .unwrap()
-    else {
-        panic!("expected ApplyRouteDelta #2");
-    };
-    assert_eq!(d2.route_version, 2);
+        .unwrap();
+    let idempotent_ack_ok = client
+        .mutate(
+            caller3,
+            BrokerMutation::RecordRoutesCleared {
+                target: m2.peer,
+                died_at_ms: m2_died_at,
+            },
+            None,
+        )
+        .await
+        .is_ok();
 
-    // ReadRoutes returns exact ordinary + shared state at version 2.
-    let BrokerResult::ReadRoutes(rr) = client
-        .query(
-            BrokerQuery::ReadRoutes {
-                peer: p1.peer,
-                cursor: None,
-            },
-            None,
-        )
+    let BrokerResult::PendingRouteCleanups(after_ack) = client
+        .query(BrokerQuery::ListPendingRouteCleanups { cursor: None }, None)
         .await
         .unwrap()
     else {
-        panic!("expected ReadRoutes");
+        panic!("expected PendingRouteCleanups");
     };
-    assert_eq!(rr.route_version, 2);
-    let ordinary_filters = rr.ordinary;
-    let shared_entries: Vec<(String, String, u32)> = rr
-        .shared
-        .into_iter()
-        .map(|s| (s.share_group, s.filter, s.local_members))
+    let pending_peers_after_ack: Vec<(i32, u64)> = after_ack
+        .entries
+        .iter()
+        .map(|e| (e.peer.broker_id, e.peer.incarnation_id))
         .collect();
-    assert_eq!(ordinary_filters, vec!["sensors/+/temp"]);
-    assert_eq!(shared_entries, vec![("workers".into(), "jobs/+".into(), 5)]);
 
-    // 3. DropRoutes on a STILL-LIVE peer must fail with Conflict!
-    let live_drop = client
+    // Non-existent death target returns NotFound.
+    let missing_err = client
         .mutate(
-            caller2,
-            BrokerMutation::DropRoutes {
-                dead_peer: p1.peer,
-                cursor: None,
+            caller3,
+            BrokerMutation::RecordRoutesCleared {
+                target: Peer {
+                    broker_id: 999,
+                    incarnation_id: 1,
+                },
+                died_at_ms: m2_died_at,
             },
             None,
         )
         .await
         .unwrap_err();
     assert!(matches!(
-        live_drop,
-        BrokerClientError::Broker(BrokerError::Conflict { .. })
+        missing_err,
+        BrokerClientError::Broker(BrokerError::NotFound)
     ));
-
-    // 4. Replace peer 1 with a new incarnation (inc=11) -> old inc=10 is dead, new inc=11 has clean routes!
-    let (p1_new, _) = client
-        .register(
-            Uuid::new_v4(),
-            vu1,
-            Uuid::new_v4(),
-            Some(1),
-            Some(p1.peer),
-            11,
-            mqtt_adv("10.0.0.1"),
-        )
-        .await
-        .unwrap();
-    // Add one route on new inc=11 so we prove DropRoutes on dead inc=10 does NOT touch inc=11!
-    client
-        .mutate(
-            BrokerCaller::Registered(p1_new.peer),
-            BrokerMutation::ApplyRouteDelta {
-                base_route_version: 0,
-                ordinary: vec![OrdinaryRouteChange {
-                    filter: "fresh/topic".into(),
-                    present: true,
-                }],
-                shared: Vec::new(),
-            },
-            None,
-        )
-        .await
-        .unwrap();
-
-    // Now DropRoutes on confirmed-dead inc=10 succeeds and deletes ONLY inc=10's 2 rows!
-    let (BrokerResult::DropRoutes(dr), _) = client
-        .mutate(
-            caller2,
-            BrokerMutation::DropRoutes {
-                dead_peer: p1.peer,
-                cursor: None,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected DropRoutes");
-    };
-    assert!(dr.done);
-    assert_eq!(dr.deleted, 2);
-
-    // Verify inc=10 is empty while inc=11 still has its route intact!
-    let BrokerResult::ReadRoutes(rr_old) = client
-        .query(
-            BrokerQuery::ReadRoutes {
-                peer: p1.peer,
-                cursor: None,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected ReadRoutes old");
-    };
-    let remaining_after_drop = rr_old.ordinary.len() + rr_old.shared.len();
-    assert_eq!(remaining_after_drop, 0);
-
-    let BrokerResult::ReadRoutes(rr_new) = client
-        .query(
-            BrokerQuery::ReadRoutes {
-                peer: p1_new.peer,
-                cursor: None,
-            },
-            None,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected ReadRoutes new");
-    };
-    assert_eq!(rr_new.ordinary, vec!["fresh/topic"]);
 
     serve_task.abort();
     follower_pm.stop().await.unwrap();
-    for node in nodes {
-        node.stop().await.unwrap();
+    for n in nodes {
+        n.stop().await.unwrap();
     }
 
     RoutesSummary {
-        version_after_delta1: d1.route_version,
-        version_after_delta2: d2.route_version,
-        ordinary_filters,
-        shared_entries,
-        dropped_count: dr.deleted,
-        remaining_after_drop,
+        ever_served_mqtt_initial,
+        ever_served_mqtt_after_kafka_only,
+        ever_served_mqtt_after_mqtt_join,
+        ever_served_mqtt_after_mqtt_stop,
+        pending_peers_after_deaths,
+        pending_peers_after_ack,
+        wrong_died_at_rejected,
+        idempotent_ack_ok,
     }
 }

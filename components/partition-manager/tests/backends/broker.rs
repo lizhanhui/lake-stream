@@ -6,12 +6,12 @@ use std::sync::Arc;
 use aws_lc_rs::digest;
 use bytes::Bytes;
 use partition_api::broker::{
-    AbortVersionRequest, BeginVersionRequest, BootStatus, BrokerAdvertisement, BrokerCaller,
-    BrokerError, BrokerMutation, BrokerQuery, BrokerResult, CommitVersionRequest, PutPartRequest,
-    ReadBlobChunkRequest, RegistrationStatus, StagingKind,
+    AbortVersionRequest, BeginVersionRequest, BootStatus, BrokerAdvertisement, BrokerCall,
+    BrokerCaller, BrokerError, BrokerMutation, BrokerQuery, BrokerReply, BrokerResult,
+    CommitVersionRequest, PutPartRequest, ReadBlobChunkRequest, RegistrationStatus, StagingKind,
 };
 use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
-use partition_manager::{PartitionManager, serve};
+use partition_manager::{ListenerScope, PartitionManager, serve_dual, serve_scoped};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -54,13 +54,20 @@ pub async fn exercise_broker_registry_and_staging(
     // Pick a follower endpoint to prove broker metadata works through forwarding before any PS exists.
     let follower_idx = (leader_idx + 1) % nodes.len();
     let follower_pm = Arc::new(nodes.remove(follower_idx));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let follower_addr = listener.local_addr().unwrap().to_string();
-    let serve_task = tokio::spawn(serve(listener, Arc::clone(&follower_pm)));
+    let general_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let general_addr = general_listener.local_addr().unwrap().to_string();
+    let lifecycle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lifecycle_addr = lifecycle_listener.local_addr().unwrap().to_string();
+    let serve_task = tokio::spawn(serve_dual(
+        general_listener,
+        lifecycle_listener,
+        Arc::clone(&follower_pm),
+    ));
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: cluster.into(),
-        endpoints: vec![follower_addr],
+        endpoints: vec![general_addr],
+        lifecycle_endpoints: vec![lifecycle_addr],
     });
 
     // 1. Policy fetch via follower.
@@ -248,6 +255,9 @@ pub async fn exercise_broker_registry_and_staging(
                 expected_records: 2,
                 expected_bytes: full.len() as u64,
                 coordinator_token: None,
+                operation_id: None,
+                is_create: false,
+                default_filter: None,
             }),
             None,
         )
@@ -270,6 +280,7 @@ pub async fn exercise_broker_registry_and_staging(
                 records_in_part: 1,
                 payload: Bytes::from_static(chunk1),
                 payload_sha256: sha1,
+                filters: Vec::new(),
             }),
             None,
         )
@@ -293,6 +304,7 @@ pub async fn exercise_broker_registry_and_staging(
                     records_in_part: 1,
                     payload: Bytes::from_static(chunk0),
                     payload_sha256: sha0,
+                    filters: Vec::new(),
                 }),
                 None,
             )
@@ -315,6 +327,7 @@ pub async fn exercise_broker_registry_and_staging(
                 records_in_part: 1,
                 payload: Bytes::from_static(chunk1),
                 payload_sha256: sha1,
+                filters: Vec::new(),
             }),
             None,
         )
@@ -372,17 +385,22 @@ pub async fn exercise_broker_registry_and_staging(
     }
     assert_eq!(read_back_blob, full);
 
-    // Abort of a separate uncommitted version succeeds cleanly.
+    // Abort of a separate uncommitted TopicBindings version succeeds cleanly.
+    let abort_topic_id = Uuid::new_v4();
+    let abort_owner = Bytes::copy_from_slice(abort_topic_id.as_bytes());
     let (BrokerResult::BeginVersion(bv2), _) = client
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::BeginVersion(BeginVersionRequest {
-                owner_key: owner_key.clone(),
+                owner_key: abort_owner.clone(),
                 kind: StagingKind::TopicBindings,
                 base_version: 0,
                 expected_records: 1,
                 expected_bytes: 16,
                 coordinator_token: None,
+                operation_id: Some(Uuid::new_v4()),
+                is_create: true,
+                default_filter: Some("abort/default".into()),
             }),
             None,
         )
@@ -395,7 +413,7 @@ pub async fn exercise_broker_registry_and_staging(
         .mutate(
             BrokerCaller::Registered(reg1_new.peer),
             BrokerMutation::AbortVersion(AbortVersionRequest {
-                owner_key,
+                owner_key: abort_owner,
                 kind: StagingKind::TopicBindings,
                 staged_version: bv2.staged_version,
             }),
@@ -491,11 +509,18 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
     let serve_pm = Arc::new(nodes.remove(0));
     let ctrl_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ctrl_addr = ctrl_listener.local_addr().unwrap().to_string();
-    let serve_task = tokio::spawn(serve(ctrl_listener, Arc::clone(&serve_pm)));
+    let lc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lc_addr = lc_listener.local_addr().unwrap().to_string();
+    let serve_task = tokio::spawn(serve_dual(
+        ctrl_listener,
+        lc_listener,
+        Arc::clone(&serve_pm),
+    ));
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: "snap-big".into(),
         endpoints: vec![ctrl_addr],
+        lifecycle_endpoints: vec![lc_addr],
     });
     let _ = client.get_policy().await.unwrap();
     let valid_until = client.next_valid_until_ms().await.unwrap();
@@ -537,6 +562,9 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
                 expected_records: 140,
                 expected_bytes: (140 * 64 * 1024) as u64,
                 coordinator_token: None,
+                operation_id: None,
+                is_create: false,
+                default_filter: None,
             }),
             None,
         )
@@ -568,6 +596,7 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
                     records_in_part: 1,
                     payload: Bytes::from(chunk_data.clone()),
                     payload_sha256: chunk_sha,
+                    filters: Vec::new(),
                 }),
                 None,
             )
@@ -612,11 +641,18 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
     let restarted_arc = Arc::new(restarted);
     let r_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let r_addr = r_listener.local_addr().unwrap().to_string();
-    let r_serve = tokio::spawn(serve(r_listener, Arc::clone(&restarted_arc)));
+    let r_lc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let r_lc_addr = r_lc_listener.local_addr().unwrap().to_string();
+    let r_serve = tokio::spawn(serve_dual(
+        r_listener,
+        r_lc_listener,
+        Arc::clone(&restarted_arc),
+    ));
 
     let client2 = BrokerMetadataClient::new(Managers {
         cluster: "snap-big".into(),
         endpoints: vec![r_addr],
+        lifecycle_endpoints: vec![r_lc_addr],
     });
 
     // Wait for election & verify broker node + last 64 KiB chunk survived chunked >8 MiB snapshot install!
@@ -664,4 +700,162 @@ pub async fn exercise_raft_lagging_voter_large_snapshot_catchup(
         n.stop().await.unwrap();
     }
     let _ = dir;
+}
+
+/// Verifies Phase A1 (M1):
+/// 1. `Managers::validate` rejects empty or overlapping general/lifecycle endpoint lists.
+/// 2. Each PM listener enforces its [`ListenerScope`] on every frame (rejecting cross-class frames).
+/// 3. Saturating all general/bulk accept slots with persistent idle sockets does not stall
+///    fresh or pooled lifecycle renewals or PS directory reads through a follower.
+pub async fn exercise_lifecycle_listener_isolation_under_general_saturation(
+    mut nodes: Vec<PartitionManager>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    assert!(
+        Managers::new(
+            "sat-c1",
+            vec!["127.0.0.1:7900".into()],
+            vec!["127.0.0.1:7900".into()]
+        )
+        .is_err(),
+        "overlapping general and lifecycle endpoints must be rejected"
+    );
+    assert!(
+        Managers::new("sat-c1", vec![], vec!["127.0.0.1:7901".into()]).is_err(),
+        "empty general endpoints must be rejected"
+    );
+
+    let leader_idx = leader(&nodes).await;
+    let follower_idx = (leader_idx + 1) % nodes.len();
+    let follower_pm = Arc::new(nodes.remove(follower_idx));
+
+    let general_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let general_addr = general_listener.local_addr().unwrap().to_string();
+    let lifecycle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lifecycle_addr = lifecycle_listener.local_addr().unwrap().to_string();
+
+    // Small general accept cap (4) so we can deterministically saturate every slot.
+    let gen_task = tokio::spawn(serve_scoped(
+        general_listener,
+        Arc::clone(&follower_pm),
+        ListenerScope::General,
+        4,
+    ));
+    let lc_task = tokio::spawn(serve_scoped(
+        lifecycle_listener,
+        Arc::clone(&follower_pm),
+        ListenerScope::Lifecycle,
+        32,
+    ));
+
+    // Helper: send one raw PmRequest frame directly to a chosen socket address.
+    async fn send_raw(
+        addr: &str,
+        req: partition_api::control::PmRequest,
+    ) -> partition_api::control::PmReply {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let bytes = partition_api::fb_codec::pm::encode_control_request(
+            &partition_api::control::PmControlRequest {
+                deadline_ms: Some(partition_api::rpc::now_ms().unwrap() + 5_000),
+                request: req,
+            },
+        );
+        s.write_u32(bytes.len() as u32).await.unwrap();
+        s.write_all(&bytes).await.unwrap();
+        let len = s.read_u32().await.unwrap() as usize;
+        let mut reply_buf = vec![0u8; len];
+        s.read_exact(&mut reply_buf).await.unwrap();
+        partition_api::fb_codec::pm::decode_control_reply(&reply_buf).unwrap()
+    }
+
+    // Cross-class frames must be rejected on both listeners.
+    let wrong_on_general = send_raw(
+        &general_addr,
+        partition_api::control::PmRequest::Broker {
+            cluster: "sat-c1".into(),
+            call: BrokerCall::Query(BrokerQuery::GetBrokerPolicy),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong_on_general,
+            partition_api::control::PmReply::Broker(BrokerReply::Rejected(
+                BrokerError::Invalid { .. }
+            ))
+        ),
+        "general listener must reject Lifecycle frames, got {wrong_on_general:?}"
+    );
+
+    let wrong_on_lifecycle = send_raw(
+        &lifecycle_addr,
+        partition_api::control::PmRequest::Broker {
+            cluster: "sat-c1".into(),
+            call: BrokerCall::Query(BrokerQuery::ListTopics { cursor: None }),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            wrong_on_lifecycle,
+            partition_api::control::PmReply::Broker(BrokerReply::Rejected(
+                BrokerError::Invalid { .. }
+            ))
+        ),
+        "lifecycle listener must reject Bulk/Ordinary frames, got {wrong_on_lifecycle:?}"
+    );
+
+    // Saturate ALL 4 general accept slots with persistent idle sockets.
+    let mut idle_hogs = Vec::new();
+    for _ in 0..8 {
+        idle_hogs.push(TcpStream::connect(&general_addr).await.unwrap());
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Both pooled client lifecycle calls and brand-new lifecycle connections through the follower
+    // must complete well within the 2s renewal budget while general ingress is saturated.
+    let managers =
+        Managers::new("sat-c1", vec![general_addr], vec![lifecycle_addr.clone()]).unwrap();
+    let client = BrokerMetadataClient::new(managers.clone());
+    let _policy = client.get_policy().await.unwrap();
+    let vu = client.next_valid_until_ms().await.unwrap();
+    let (reg, _) = client
+        .register(
+            Uuid::new_v4(),
+            vu,
+            Uuid::new_v4(),
+            None,
+            None,
+            10,
+            adv("10.0.0.10", 9092, 0, false),
+        )
+        .await
+        .unwrap();
+    let (renewed, _) = client.renew(Uuid::new_v4(), vu, reg.peer, 1).await.unwrap();
+    assert_eq!(renewed.renewal_seq, 1);
+    let _dir = managers.directory().await.unwrap();
+
+    // Fresh non-pooled TCP connection to lifecycle listener also succeeds immediately.
+    let fresh_reply = send_raw(
+        &lifecycle_addr,
+        partition_api::control::PmRequest::Broker {
+            cluster: "sat-c1".into(),
+            call: BrokerCall::Query(BrokerQuery::GetBrokerPolicy),
+        },
+    )
+    .await;
+    assert!(matches!(
+        fresh_reply,
+        partition_api::control::PmReply::Broker(BrokerReply::Ok { .. })
+    ));
+
+    drop(idle_hogs);
+    gen_task.abort();
+    lc_task.abort();
+    follower_pm.stop().await.unwrap();
+    for n in nodes {
+        n.stop().await.unwrap();
+    }
 }

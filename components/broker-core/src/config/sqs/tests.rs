@@ -7,6 +7,7 @@ health_port = 7902
 mesh_port = 9093
 [partition]
 manager_addrs = ["127.0.0.1:7903"]
+lifecycle_manager_addrs = ["127.0.0.1:7905"]
 port = 7904
 rpc_key_env = "RPC_KEY_ENV"
 timeout_ms = 5000
@@ -53,6 +54,14 @@ fn minimal_partition_config_defaults_wal_and_tuning_for_all_listener_modes() {
 fn common_validation_rejects_missing_pm_and_port_collisions_without_sqs() {
     for bad in [
         BASE.replace("manager_addrs = [\"127.0.0.1:7903\"]", "manager_addrs = []"),
+        BASE.replace(
+            "lifecycle_manager_addrs = [\"127.0.0.1:7905\"]",
+            "lifecycle_manager_addrs = []",
+        ),
+        BASE.replace(
+            "lifecycle_manager_addrs = [\"127.0.0.1:7905\"]",
+            "lifecycle_manager_addrs = [\"127.0.0.1:7903\"]",
+        ),
         BASE.replace("port = 7904", "port = 0"),
         BASE.replace("port = 7904", "port = 9092"),
         BASE.replace("port = 7904", "port = 1883"),

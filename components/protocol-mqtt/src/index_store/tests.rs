@@ -578,6 +578,7 @@ async fn multi_range_routed_bootstrap_topology_supports_paginated_scans_and_fail
         Managers {
             cluster: "test".into(),
             endpoints: vec!["127.0.0.1:1".into()],
+            lifecycle_endpoints: vec!["127.0.0.1:2".into()],
         },
         map,
         Some((server, dispatcher.clone())),

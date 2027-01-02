@@ -4,15 +4,15 @@
 
 use std::sync::Arc;
 
-use bytes::Bytes;
 use partition_api::broker::algo::rendezvous_rank;
 use partition_api::broker::{
     BrokerAdvertisement, BrokerCaller, BrokerError, BrokerMutation, BrokerQuery, BrokerResult,
-    GroupHeader, GroupMemberRecord, GroupStateKind, OffsetCommitItem, OffsetFetchRequestTopic,
-    OffsetItemStatus, TopicExtentPolicy, TopicSpec,
+    GROUP_PAYLOAD_FORMAT_V1, GroupHeader, GroupMemberDescriptor, GroupPayloadManifest,
+    GroupStateKind, OffsetCommitItem, OffsetFetchRequestTopic, OffsetItemStatus, TopicExtentPolicy,
+    TopicSpec,
 };
 use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
-use partition_manager::{PartitionManager, serve};
+use partition_manager::{PartitionManager, serve_dual};
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
@@ -48,13 +48,20 @@ pub async fn exercise_groups_offsets_and_producers(
     let leader_idx = leader(&nodes).await;
     let follower_idx = (leader_idx + 1) % nodes.len();
     let follower_pm = Arc::new(nodes.remove(follower_idx));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap().to_string();
-    let serve_task = tokio::spawn(serve(listener, Arc::clone(&follower_pm)));
+    let general_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let general_addr = general_listener.local_addr().unwrap().to_string();
+    let lifecycle_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lifecycle_addr = lifecycle_listener.local_addr().unwrap().to_string();
+    let serve_task = tokio::spawn(serve_dual(
+        general_listener,
+        lifecycle_listener,
+        Arc::clone(&follower_pm),
+    ));
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: cluster.into(),
-        endpoints: vec![addr],
+        endpoints: vec![general_addr],
+        lifecycle_endpoints: vec![lifecycle_addr],
     });
     let _ = client.get_policy().await.unwrap();
     let vu = client.next_valid_until_ms().await.unwrap();
@@ -371,6 +378,28 @@ pub async fn exercise_groups_offsets_and_producers(
         .unwrap();
     client.stop_peer(reg_high.peer).await.unwrap();
 
+    let manifest1 = GroupPayloadManifest {
+        upload_id: Uuid::new_v4(),
+        format: GROUP_PAYLOAD_FORMAT_V1,
+        total_bytes: 9,
+        chunk_count: 1,
+        sha256: [0x11; 32],
+    };
+    let member1 = GroupMemberDescriptor {
+        member_id: "m1".into(),
+        group_instance_id: Some("inst-1".into()),
+        client_id: "c1".into(),
+        client_host: "10.0.0.9".into(),
+        session_timeout_ms: 30_000,
+        rebalance_timeout_ms: 60_000,
+        sub_meta_present: true,
+        sub_meta_offset: 0,
+        sub_meta_len: 3,
+        assignment_present: true,
+        assignment_offset: 3,
+        assignment_len: 6,
+    };
+
     // A is once again the current rendezvous winner, yet A's old token MUST BE REJECTED!
     let displaced = client
         .mutate(
@@ -378,6 +407,7 @@ pub async fn exercise_groups_offsets_and_producers(
             BrokerMutation::PutGroupSnapshot {
                 token: acq1.token.clone(),
                 base_version: 1,
+                persist_seq: 1,
                 state_version: 1,
                 header: GroupHeader {
                     group_id: group_id.into(),
@@ -386,17 +416,9 @@ pub async fn exercise_groups_offsets_and_producers(
                     protocol_type: "consumer".into(),
                     protocol_name: "range".into(),
                     leader_id: "m1".into(),
+                    manifest: Some(manifest1.clone()),
                 },
-                members: vec![GroupMemberRecord {
-                    member_id: "m1".into(),
-                    group_instance_id: Some("inst-1".into()),
-                    client_id: "c1".into(),
-                    client_host: "10.0.0.9".into(),
-                    session_timeout_ms: 30_000,
-                    rebalance_timeout_ms: 60_000,
-                    subscription_meta: Some(Bytes::from_static(b"sub")),
-                    assignment: Some(Bytes::from_static(b"assign")),
-                }],
+                members: vec![member1.clone()],
             },
             None,
         )
@@ -407,7 +429,7 @@ pub async fn exercise_groups_offsets_and_producers(
         BrokerClientError::Broker(BrokerError::NotCoordinator)
     );
 
-    // A reacquires freshly at current kafka_epoch -> succeeds with coordinator_epoch = 2!
+    // A reacquires freshly at current kafka_epoch -> succeeds with coordinator_epoch = 2, highest_persist_seq = 0!
     let live_now = client.list_live(None).await.unwrap();
     let (BrokerResult::AcquireGroup(acq2), _) = client
         .mutate(
@@ -427,13 +449,93 @@ pub async fn exercise_groups_offsets_and_producers(
     assert!(acq2.exists);
     assert_eq!(acq2.token.coordinator_epoch, 2);
     assert_eq!(acq2.offset_revision, 2); // never reset on reacquire!
+    assert_eq!(acq2.highest_persist_seq, 0);
 
-    let (BrokerResult::PutGroupSnapshot(ps), _) = client
+    // Stage 3 upload lifecycle & typed error parity:
+    // 4a. Wrong base_version -> GroupVersionConflict!
+    let gv_conflict = client
+        .mutate(
+            caller_a,
+            BrokerMutation::BeginGroupUpload {
+                token: acq2.token.clone(),
+                base_version: 99,
+                persist_seq: 1,
+                upload_id: manifest1.upload_id,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        gv_conflict,
+        BrokerClientError::Broker(BrokerError::GroupVersionConflict {
+            current_group_version: 1,
+        })
+    );
+
+    // 4b. Reserve seq=11 (u11), then supersede with seq=12 (u12), then reject reordered seq=11!
+    let u11 = Uuid::new_v4();
+    client
+        .mutate(
+            caller_a,
+            BrokerMutation::BeginGroupUpload {
+                token: acq2.token.clone(),
+                base_version: 1,
+                persist_seq: 11,
+                upload_id: u11,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .mutate(
+            caller_a,
+            BrokerMutation::BeginGroupUpload {
+                token: acq2.token.clone(),
+                base_version: 1,
+                persist_seq: 12,
+                upload_id: manifest1.upload_id,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    // Stale seq <= 12 -> PersistSeqConflict(12)
+    let ps_conflict = client
+        .mutate(
+            caller_a,
+            BrokerMutation::BeginGroupUpload {
+                token: acq2.token.clone(),
+                base_version: 1,
+                persist_seq: 11,
+                upload_id: Uuid::new_v4(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ps_conflict,
+        BrokerClientError::Broker(BrokerError::PersistSeqConflict {
+            highest_persist_seq: 12,
+        })
+    );
+    // Late PutGroupSnapshot with superseded u11 -> UploadSuperseded(u11)
+    let u11_manifest = GroupPayloadManifest {
+        upload_id: u11,
+        format: GROUP_PAYLOAD_FORMAT_V1,
+        total_bytes: 9,
+        chunk_count: 1,
+        sha256: [0x22; 32],
+    };
+    let superseded = client
         .mutate(
             caller_a,
             BrokerMutation::PutGroupSnapshot {
                 token: acq2.token.clone(),
                 base_version: 1,
+                persist_seq: 11,
                 state_version: 1,
                 header: GroupHeader {
                     group_id: group_id.into(),
@@ -442,17 +544,61 @@ pub async fn exercise_groups_offsets_and_producers(
                     protocol_type: "consumer".into(),
                     protocol_name: "range".into(),
                     leader_id: "m1".into(),
+                    manifest: Some(u11_manifest),
                 },
-                members: vec![GroupMemberRecord {
-                    member_id: "m1".into(),
-                    group_instance_id: Some("inst-1".into()),
-                    client_id: "c1".into(),
-                    client_host: "10.0.0.9".into(),
-                    session_timeout_ms: 30_000,
-                    rebalance_timeout_ms: 60_000,
-                    subscription_meta: Some(Bytes::from_static(b"sub")),
-                    assignment: Some(Bytes::from_static(b"assign")),
-                }],
+                members: vec![member1.clone()],
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        superseded,
+        BrokerClientError::Broker(BrokerError::UploadSuperseded { upload_id: u11 })
+    );
+    // u11 was immediately retired (grace=0) and visible in ListRetiredGroupUploads!
+    let BrokerResult::RetiredGroupUploads(ret_page) = client
+        .query(
+            BrokerQuery::ListRetiredGroupUploads {
+                cursor: None,
+                limit: 32,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected RetiredGroupUploads");
+    };
+    assert!(ret_page.entries.iter().any(|e| e.upload_id == u11));
+    client
+        .mutate(
+            caller_a,
+            BrokerMutation::AckGroupUploadRetired { upload_id: u11 },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 4c. Publish with matching seq=12 and reserved manifest1 -> group_version = 2!
+    let (BrokerResult::PutGroupSnapshot(ps), _) = client
+        .mutate(
+            caller_a,
+            BrokerMutation::PutGroupSnapshot {
+                token: acq2.token.clone(),
+                base_version: 1,
+                persist_seq: 12,
+                state_version: 1,
+                header: GroupHeader {
+                    group_id: group_id.into(),
+                    state: GroupStateKind::Stable,
+                    generation_id: 1,
+                    protocol_type: "consumer".into(),
+                    protocol_name: "range".into(),
+                    leader_id: "m1".into(),
+                    manifest: Some(manifest1.clone()),
+                },
+                members: vec![member1.clone()],
             },
             None,
         )
@@ -462,6 +608,108 @@ pub async fn exercise_groups_offsets_and_producers(
         panic!("expected PutGroupSnapshot");
     };
     assert_eq!(ps.group_version, 2);
+
+    // Verify DescribeGroup & ReadGroup return exact manifest & descriptor!
+    let BrokerResult::DescribedGroup(dg) = client
+        .query(
+            BrokerQuery::DescribeGroup {
+                group_id: group_id.into(),
+                cursor: None,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected DescribedGroup");
+    };
+    assert_eq!(dg.group_version, 2);
+    assert_eq!(dg.header.unwrap().manifest, Some(manifest1.clone()));
+    assert_eq!(dg.members, vec![member1]);
+
+    // 4d. Zero-byte publish requires persist_seq > 12 (rejects 12, accepts 13) and retires manifest1 with grace!
+    let zb_conflict = client
+        .mutate(
+            caller_a,
+            BrokerMutation::PutGroupSnapshot {
+                token: acq2.token.clone(),
+                base_version: 2,
+                persist_seq: 12,
+                state_version: 2,
+                header: GroupHeader {
+                    group_id: group_id.into(),
+                    state: GroupStateKind::Empty,
+                    generation_id: 2,
+                    protocol_type: "consumer".into(),
+                    protocol_name: String::new(),
+                    leader_id: String::new(),
+                    manifest: None,
+                },
+                members: Vec::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        zb_conflict,
+        BrokerClientError::Broker(BrokerError::PersistSeqConflict {
+            highest_persist_seq: 12,
+        })
+    );
+    // AbortGroupUpload on pending upload retires it immediately; then claim takeover resets highest_persist_seq.
+    let u_abort = Uuid::new_v4();
+    client
+        .mutate(
+            caller_a,
+            BrokerMutation::BeginGroupUpload {
+                token: acq2.token.clone(),
+                base_version: 2,
+                persist_seq: 13,
+                upload_id: u_abort,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    client
+        .mutate(
+            caller_a,
+            BrokerMutation::AbortGroupUpload {
+                token: acq2.token.clone(),
+                upload_id: u_abort,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let BrokerResult::RetiredGroupUploads(ret_after_abort) = client
+        .query(
+            BrokerQuery::ListRetiredGroupUploads {
+                cursor: None,
+                limit: 32,
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected RetiredGroupUploads");
+    };
+    assert!(
+        ret_after_abort
+            .entries
+            .iter()
+            .any(|e| e.upload_id == u_abort)
+    );
+    client
+        .mutate(
+            caller_a,
+            BrokerMutation::AckGroupUploadRetired { upload_id: u_abort },
+            None,
+        )
+        .await
+        .unwrap();
 
     // Negative generation admin commit on non-empty group must fail with IllegalGeneration!
     let illegal_admin = client

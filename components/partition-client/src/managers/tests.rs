@@ -12,7 +12,8 @@ async fn uncertain_enrollment_reads_back_the_original_boot_without_replacing_its
         let addr = socket.local_addr().unwrap().to_string();
         let pm = Managers {
             cluster: "test".into(),
-            endpoints: vec![addr],
+            endpoints: vec!["127.0.0.1:1".into()],
+            lifecycle_endpoints: vec![addr],
         };
         let session = Uuid::new_v4();
         let endpoint = "127.0.0.1:7910";

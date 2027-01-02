@@ -301,6 +301,15 @@ async fn test_fencing_readiness_kip74_metrics_and_idempotence_opt_out() {
 #[serial]
 async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validation() {
     support::init_logging("warn");
+    let tmp_dir = tempfile::TempDir::new().expect("create kbc tmp dir");
+    let extents_dir = tmp_dir.path().join("extents");
+    let payloads_dir = tmp_dir.path().join("kafka-group-payloads");
+    std::fs::create_dir_all(&extents_dir).unwrap();
+    std::fs::create_dir_all(&payloads_dir).unwrap();
+    let extents_url = url::Url::from_directory_path(&extents_dir)
+        .unwrap()
+        .to_string();
+
     let sm = support::DisposableSm::start().await;
     let sm_addr = sm.addr().to_string();
 
@@ -311,12 +320,55 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
         metrics_port: 0,
         stream_manager_addrs: vec![sm_addr.clone()],
         heartbeat_interval_ms: 500,
+        replication_timeout_ms: 3_000,
+        flush_interval_secs: 600,
+        object_storage: common::config::ObjectStorageConfig {
+            object_store_url: extents_url,
+            s3_namespace: "kbc-test".into(),
+            ..Default::default()
+        },
+        journal_path: tmp_dir
+            .path()
+            .join("journal-1")
+            .to_string_lossy()
+            .into_owned(),
+        journal_size_bytes: 32 * 1024 * 1024,
+        journal_io_depth: 16,
+        journal_direct_io: false,
         ..Default::default()
     })
     .await;
     sm.wait_alive_nodes(1, Duration::from_secs(10)).await;
 
-    let pm = support::DisposablePm::start("lake-stream-cluster").await;
+    let managed_tables = vec![common::config::PartitionTableConfig {
+        id: 3,
+        base_url: url::Url::from_directory_path(&payloads_dir)
+            .unwrap()
+            .to_string(),
+        storage_class: common::config::PartitionWalClass::JournalS3,
+        replication_factor: 1,
+        ranges: vec![common::config::PartitionRangeConfig {
+            id: 300,
+            lower: None,
+            upper: None,
+        }],
+    }];
+    let failover = common::config::FailoverConfig {
+        enabled: true,
+        reconcile_interval_ms: 100,
+        heartbeat_timeout_ms: 1_500,
+        grant_expiry_wait_ms: 5_500,
+        ..Default::default()
+    };
+    let pm = support::DisposablePm::start_with_offload(
+        "lake-stream-cluster",
+        failover,
+        managed_tables,
+        10_000,
+        &[1000, 100],
+        1,
+    )
+    .await;
     let mut brokers = Vec::new();
     for _ in 0..2 {
         brokers.push(
@@ -340,6 +392,21 @@ async fn test_coordinator_large_blob_fencing_vip_batching_and_protocol_validatio
             .expect("start broker"),
         );
     }
+    pm.wait_table_routes(3, 1).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let total: usize = brokers
+                .iter()
+                .map(|b| b.context().hosted_status().len())
+                .sum();
+            if total >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("kbc brokers did not activate Table 3 grant");
     for b in &brokers {
         let _ = b.context().registry.refresh_now().await;
     }

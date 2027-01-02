@@ -1,45 +1,33 @@
-//! Narrow typed facade over Partition Manager's [`BrokerMetadataClient`].
+//! Narrow facade over [`BrokerMetadataClient`] translating broker domain requests into PM RPCs.
 //!
-//! Owns the client handle, local peer identity (bound upon registration), route-checkpoint
-//! version tracking, and deterministic fault-injection hooks above transport. Contains no SQL,
-//! pools, or migrations.
+//! No SQLx, MySQL, Refinery, or PM storage internals live here; all broker control-plane metadata
+//! is mediated through [`partition_client::BrokerMetadataClient`].
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use parking_lot::RwLock;
 use partition_client::broker::{
-    BrokerCaller, BrokerError as PmBrokerError, BrokerMutation, BrokerQuery, BrokerResult,
-    OrdinaryRouteChange, Peer, SharedRouteChange,
+    BrokerCall, BrokerCaller, BrokerError as PmBrokerError, BrokerMutation, BrokerQuery,
+    BrokerResult, Peer, PendingRouteCleanup,
 };
 use partition_client::{BrokerClientError, BrokerMetadataClient, Managers};
 
-use crate::errors::{BrokerError, FencedSnafu, InternalSnafu, MetadataSnafu};
+use crate::errors::{BrokerError, InternalSnafu, MetadataSnafu};
 
-/// Partition Manager-backed metadata store for the stateless `broker` tier.
+/// Shared PM-backed metadata facade owned by [`crate::BrokerContext`].
 #[derive(Clone)]
 pub struct BrokerMetadataStore {
     client: BrokerMetadataClient,
     local_peer: Arc<RwLock<Option<Peer>>>,
-    route_version: Arc<AtomicU64>,
-    /// Deterministic test failpoint: remaining route-delta writes to fail.
-    fail_next_route_writes: Arc<AtomicUsize>,
-    /// Counter of injected route-delta failures (for regression assertions).
-    route_write_failures_injected: Arc<AtomicUsize>,
 }
 
 impl BrokerMetadataStore {
-    pub fn from_managers(managers: Managers) -> Self {
-        Self::new(managers.broker_metadata())
-    }
-
-    pub fn new(client: BrokerMetadataClient) -> Self {
+    /// Construct a new PM-backed metadata facade from the shared `Managers` handle.
+    pub fn new(managers: Managers) -> Self {
         Self {
-            client,
+            client: managers.broker_metadata(),
             local_peer: Arc::new(RwLock::new(None)),
-            route_version: Arc::new(AtomicU64::new(0)),
-            fail_next_route_writes: Arc::new(AtomicUsize::new(0)),
-            route_write_failures_injected: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -47,19 +35,38 @@ impl BrokerMetadataStore {
         &self.client
     }
 
+    /// Record the registered local `(broker_id, incarnation_id)` once registration succeeds.
     pub fn set_local_peer(&self, peer: Peer) {
         *self.local_peer.write() = Some(peer);
-        self.route_version.store(0, Ordering::Release);
     }
 
     pub fn local_peer(&self) -> Result<Peer, BrokerError> {
-        self.local_peer.read().ok_or_else(|| FencedSnafu.build())
+        self.local_peer.read().ok_or_else(|| {
+            InternalSnafu {
+                message: "broker not registered with Partition Manager yet",
+            }
+            .build()
+        })
     }
 
-    pub async fn query(&self, q: BrokerQuery) -> Result<BrokerResult, BrokerError> {
-        self.client.query(q, None).await.map_err(BrokerError::from)
+    /// Execute one read-only PM broker metadata query.
+    pub async fn query(&self, query: BrokerQuery) -> Result<BrokerResult, BrokerError> {
+        self.client.query(query, None).await.map_err(Into::into)
     }
 
+    /// Execute one read-only PM broker metadata query with an explicit timeout budget.
+    pub async fn query_with_budget(
+        &self,
+        query: BrokerQuery,
+        budget: Duration,
+    ) -> Result<BrokerResult, BrokerError> {
+        self.client
+            .query(query, Some(budget))
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Execute one authenticated PM broker mutation on behalf of the registered local peer.
     pub async fn mutate_registered(
         &self,
         op: BrokerMutation,
@@ -68,247 +75,67 @@ impl BrokerMetadataStore {
         self.client
             .mutate(BrokerCaller::Registered(peer), op, None)
             .await
-            .map_err(BrokerError::from)
+            .map_err(Into::into)
     }
 
-    /// Arm a deterministic transient failure on the next `count` calls to
-    /// [`Self::apply_broker_route_deltas`] (used by fault-injection regression tests).
-    pub fn arm_fail_route_writes(&self, count: usize) {
-        self.fail_next_route_writes.store(count, Ordering::Relaxed);
+    /// Execute one raw [`BrokerCall`] (mainly for diagnostics and health checks).
+    pub async fn call(&self, call: BrokerCall) -> Result<(BrokerResult, bool), BrokerError> {
+        self.client.call(call, None).await.map_err(Into::into)
     }
 
-    /// Number of route-delta failures injected via [`Self::arm_fail_route_writes`].
-    pub fn route_write_failures_injected(&self) -> usize {
-        self.route_write_failures_injected.load(Ordering::Relaxed)
-    }
-
-    /// List all persisted ordinary and shared subscription routes for `(broker_id, incarnation_id)`
-    /// at one consistent per-incarnation `route_version`.
-    pub async fn read_broker_routes(
+    /// List one page of confirmed-dead MQTT incarnations awaiting PS-KV route guard closure & purge.
+    pub async fn list_pending_route_cleanups(
         &self,
-        broker_id: i32,
-        incarnation_id: u64,
-    ) -> Result<(u64, Vec<String>, Vec<(String, String, u32)>), BrokerError> {
-        let peer = Peer {
-            broker_id,
-            incarnation_id,
-        };
-        for _ in 0..4 {
-            let mut ordinary = Vec::new();
-            let mut shared = Vec::new();
-            let mut cursor = None;
-            let mut read_version = 0u64;
-            let mut stale = false;
-            loop {
-                match self
-                    .client
-                    .query(BrokerQuery::ReadRoutes { peer, cursor }, None)
-                    .await
-                {
-                    Ok(BrokerResult::ReadRoutes(page)) => {
-                        read_version = page.route_version;
-                        ordinary.extend(page.ordinary);
-                        shared.extend(
-                            page.shared
-                                .into_iter()
-                                .map(|s| (s.share_group, s.filter, s.local_members)),
-                        );
-                        cursor = page.next;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                    Err(BrokerClientError::Broker(PmBrokerError::StaleCursor)) => {
-                        stale = true;
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
-                    Ok(other) => {
-                        return MetadataSnafu {
-                            message: format!("unexpected ReadRoutes reply: {other:?}"),
-                        }
-                        .fail();
-                    }
-                }
-            }
-            if !stale {
-                return Ok((read_version, ordinary, shared));
-            }
-        }
-        MetadataSnafu {
-            message: "ReadRoutes repeatedly hit StaleCursor under churn",
-        }
-        .fail()
-    }
-
-    /// List all persisted ordinary subscription route filters for `(broker_id, incarnation_id)`.
-    pub async fn list_broker_routes(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-    ) -> Result<Vec<String>, BrokerError> {
-        let (_, ordinary, _) = self.read_broker_routes(broker_id, incarnation_id).await?;
-        Ok(ordinary)
-    }
-
-    /// List all persisted `$share` subscription weights for `(broker_id, incarnation_id)`.
-    pub async fn list_broker_shared_routes(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-    ) -> Result<Vec<(String, String, u32)>, BrokerError> {
-        let (_, _, shared) = self.read_broker_routes(broker_id, incarnation_id).await?;
-        Ok(shared)
-    }
-
-    /// Persist `0 -> 1` / `1 -> 0` ordinary route deltas (and optional shared weights) atomically
-    /// through PM using per-incarnation `base_route_version` CAS.
-    pub async fn apply_broker_route_deltas(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-        added: &[String],
-        removed: &[String],
-    ) -> Result<(), BrokerError> {
-        if added.is_empty() && removed.is_empty() {
-            return Ok(());
-        }
-        let mut prev = self.fail_next_route_writes.load(Ordering::Relaxed);
-        while prev > 0 {
-            match self.fail_next_route_writes.compare_exchange_weak(
-                prev,
-                prev - 1,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    self.route_write_failures_injected
-                        .fetch_add(1, Ordering::Relaxed);
-                    return InternalSnafu {
-                        message: "injected broker_sub_route write failure",
-                    }
-                    .fail();
-                }
-                Err(cur) => prev = cur,
-            }
-        }
-
-        let ordinary: Vec<OrdinaryRouteChange> = added
-            .iter()
-            .map(|f| OrdinaryRouteChange {
-                filter: f.clone(),
-                present: true,
-            })
-            .chain(removed.iter().map(|f| OrdinaryRouteChange {
-                filter: f.clone(),
-                present: false,
-            }))
-            .collect();
-        self.apply_route_batch(broker_id, incarnation_id, ordinary, Vec::new())
-            .await
-    }
-
-    /// Persist updated `$share` subscription weights (`0` deletes, `> 0` upserts) for a broker.
-    pub async fn apply_broker_shared_route_deltas(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-        updates: &[(String, String, u32)],
-    ) -> Result<(), BrokerError> {
-        if updates.is_empty() {
-            return Ok(());
-        }
-        let shared: Vec<SharedRouteChange> = updates
-            .iter()
-            .map(|(g, f, m)| SharedRouteChange {
-                share_group: g.clone(),
-                filter: f.clone(),
-                local_members: *m,
-            })
-            .collect();
-        self.apply_route_batch(broker_id, incarnation_id, Vec::new(), shared)
-            .await
-    }
-
-    async fn apply_route_batch(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-        ordinary: Vec<OrdinaryRouteChange>,
-        shared: Vec<SharedRouteChange>,
-    ) -> Result<(), BrokerError> {
-        let peer = Peer {
-            broker_id,
-            incarnation_id,
-        };
-        for _ in 0..3 {
-            let base = self.route_version.load(Ordering::Acquire);
+    ) -> Result<Vec<PendingRouteCleanup>, BrokerError> {
+        let mut out = Vec::new();
+        let mut cursor = None;
+        for _ in 0..16 {
             match self
                 .client
-                .mutate(
-                    BrokerCaller::Registered(peer),
-                    BrokerMutation::ApplyRouteDelta {
-                        base_route_version: base,
-                        ordinary: ordinary.clone(),
-                        shared: shared.clone(),
-                    },
-                    None,
-                )
-                .await
+                .query(BrokerQuery::ListPendingRouteCleanups { cursor }, None)
+                .await?
             {
-                Ok((BrokerResult::ApplyRouteDelta(res), _)) => {
-                    self.route_version
-                        .store(res.route_version, Ordering::Release);
-                    return Ok(());
-                }
-                Err(BrokerClientError::Broker(PmBrokerError::Conflict { current_version })) => {
-                    self.route_version.store(current_version, Ordering::Release);
-                }
-                Err(e) => return Err(e.into()),
-                Ok(other) => {
-                    return MetadataSnafu {
-                        message: format!("unexpected ApplyRouteDelta reply: {other:?}"),
+                BrokerResult::PendingRouteCleanups(page) => {
+                    out.extend(page.entries);
+                    cursor = page.next;
+                    if cursor.is_none() {
+                        break;
                     }
-                    .fail();
-                }
-            }
-        }
-        MetadataSnafu {
-            message: "ApplyRouteDelta conflicted repeatedly",
-        }
-        .fail()
-    }
-
-    /// Delete all persisted subscription routes (ordinary and shared) owned by a confirmed-dead
-    /// broker incarnation in bounded pages.
-    pub async fn delete_broker_routes(
-        &self,
-        broker_id: i32,
-        incarnation_id: u64,
-    ) -> Result<(), BrokerError> {
-        let dead_peer = Peer {
-            broker_id,
-            incarnation_id,
-        };
-        let mut cursor = None;
-        loop {
-            let (res, _) = self
-                .mutate_registered(BrokerMutation::DropRoutes { dead_peer, cursor })
-                .await?;
-            match res {
-                BrokerResult::DropRoutes(r) => {
-                    if r.done {
-                        return Ok(());
-                    }
-                    cursor = r.next;
                 }
                 other => {
                     return MetadataSnafu {
-                        message: format!("unexpected DropRoutes reply: {other:?}"),
+                        message: format!("unexpected ListPendingRouteCleanups reply: {other:?}"),
                     }
                     .fail();
                 }
             }
+        }
+        Ok(out)
+    }
+
+    /// Durably acknowledge in PM that PS-KV route guard closure & purge completed for `(peer, died_at_ms)`.
+    pub async fn record_routes_cleared(
+        &self,
+        target: Peer,
+        died_at_ms: u64,
+    ) -> Result<(), BrokerError> {
+        let peer = self.local_peer()?;
+        match self
+            .client
+            .mutate(
+                BrokerCaller::Registered(peer),
+                BrokerMutation::RecordRoutesCleared { target, died_at_ms },
+                None,
+            )
+            .await
+        {
+            Ok((BrokerResult::Ack, _)) => Ok(()),
+            Err(BrokerClientError::Broker(PmBrokerError::NotFound)) => Ok(()),
+            Err(e) => Err(e.into()),
+            Ok(other) => MetadataSnafu {
+                message: format!("unexpected RecordRoutesCleared reply: {other:?}"),
+            }
+            .fail(),
         }
     }
 }

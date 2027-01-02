@@ -225,8 +225,10 @@ rpc_addr = "{sm_addr}"
     }
 
     let pm_port = allocate_port();
+    let pm_lifecycle_port = allocate_port();
     let pm_raft_port = allocate_port();
     let pm_addr = format!("127.0.0.1:{pm_port}");
+    let pm_lifecycle_addr = format!("127.0.0.1:{pm_lifecycle_port}");
     let pm_raft_dir = tmp.path().join("pm-raft");
     let kv_url = url::Url::from_directory_path(&kv_dir).unwrap().to_string();
     let pm_cfg_path = tmp.path().join("pm.toml");
@@ -234,6 +236,7 @@ rpc_addr = "{sm_addr}"
         &pm_cfg_path,
         format!(
             r#"listen = "{pm_addr}"
+lifecycle_listen = "{pm_lifecycle_addr}"
 cluster = "{BENCH_CLUSTER_ID}"
 metadata_backend = "raft"
 raft_bootstrap = true
@@ -302,6 +305,7 @@ key = []
     let managers = Managers {
         cluster: BENCH_CLUSTER_ID.into(),
         endpoints: vec![pm_addr.clone()],
+        lifecycle_endpoints: vec![pm_lifecycle_addr.clone()],
     };
     while !managers
         .directory()
@@ -330,6 +334,7 @@ key = []
                 default_storage_class: StorageClass::Memory.as_u8(),
                 partition: PartitionConfig {
                     manager_addrs: vec![pm_addr.clone()],
+                    lifecycle_manager_addrs: vec![pm_lifecycle_addr.clone()],
                     rpc_key_env: BENCH_PS_KEY_ENV.into(),
                     timeout_ms: 5_000,
                     replication_factor: 2,

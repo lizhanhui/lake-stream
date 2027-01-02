@@ -2,6 +2,7 @@
 //! `FOR SHARE` leadership fencing, and ordered row locking.
 
 mod atg;
+mod bindings;
 mod groups;
 mod registry;
 mod routes;
@@ -83,21 +84,26 @@ pub async fn initialize_schema(
         let thresholds_json = serde_json::to_vec(&local_policy.atg_generalize_thresholds)?;
         sqlx::query(
             "INSERT IGNORE INTO pm_broker_policy
-             (singleton, namespace_id, broker_ttl_ms, atg_thresholds_json, max_clock_error_ms, ever_served_mqtt)
-             VALUES (1, ?, ?, ?, ?, 0)",
+             (singleton, namespace_id, broker_ttl_ms, atg_thresholds_json, max_clock_error_ms,
+              mqtt_routes_table_id, mqtt_routes_buckets, kafka_group_payloads_table_id,
+              kafka_group_payloads_buckets, offload_dev_rf, ever_served_mqtt)
+             VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(ns_id.as_bytes().as_slice())
         .bind(local_policy.broker_ttl_ms)
         .bind(&thresholds_json)
         .bind(local_policy.max_clock_error_ms)
+        .bind(local_policy.mqtt_routes_table_id)
+        .bind(local_policy.mqtt_routes_buckets)
+        .bind(local_policy.kafka_group_payloads_table_id)
+        .bind(local_policy.kafka_group_payloads_buckets)
+        .bind(local_policy.offload_dev_rf)
         .execute(&mut *conn)
         .await?;
 
-        sqlx::query(
-            "INSERT IGNORE INTO pm_broker_counters (singleton) VALUES (1)",
-        )
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query("INSERT IGNORE INTO pm_broker_counters (singleton) VALUES (1)")
+            .execute(&mut *conn)
+            .await?;
 
         atg::seed_roots_conn(&mut conn).await?;
 
@@ -206,7 +212,9 @@ pub(super) async fn recheck_leadership_before_commit(
 
 async fn load_policy_conn(conn: &mut MySqlConnection) -> Result<BrokerPolicyRecord> {
     let row = sqlx::query(
-        "SELECT namespace_id, broker_ttl_ms, atg_thresholds_json, max_clock_error_ms, ever_served_mqtt
+        "SELECT namespace_id, broker_ttl_ms, atg_thresholds_json, max_clock_error_ms,
+                mqtt_routes_table_id, mqtt_routes_buckets, kafka_group_payloads_table_id,
+                kafka_group_payloads_buckets, offload_dev_rf, ever_served_mqtt
          FROM pm_broker_policy WHERE singleton = 1",
     )
     .fetch_one(conn)
@@ -216,7 +224,9 @@ async fn load_policy_conn(conn: &mut MySqlConnection) -> Result<BrokerPolicyReco
 
 pub(super) async fn load_policy_tx(tx: &mut Transaction<'_, MySql>) -> Result<BrokerPolicyRecord> {
     let row = sqlx::query(
-        "SELECT namespace_id, broker_ttl_ms, atg_thresholds_json, max_clock_error_ms, ever_served_mqtt
+        "SELECT namespace_id, broker_ttl_ms, atg_thresholds_json, max_clock_error_ms,
+                mqtt_routes_table_id, mqtt_routes_buckets, kafka_group_payloads_table_id,
+                kafka_group_payloads_buckets, offload_dev_rf, ever_served_mqtt
          FROM pm_broker_policy WHERE singleton = 1",
     )
     .fetch_one(&mut **tx)
@@ -239,6 +249,11 @@ fn parse_policy_row(row: &sqlx::mysql::MySqlRow) -> Result<BrokerPolicyRecord> {
             broker_ttl_ms: row.get("broker_ttl_ms"),
             atg_generalize_thresholds,
             max_clock_error_ms: row.get("max_clock_error_ms"),
+            mqtt_routes_table_id: row.get("mqtt_routes_table_id"),
+            mqtt_routes_buckets: row.get("mqtt_routes_buckets"),
+            kafka_group_payloads_table_id: row.get("kafka_group_payloads_table_id"),
+            kafka_group_payloads_buckets: row.get("kafka_group_payloads_buckets"),
+            offload_dev_rf: row.get("offload_dev_rf"),
         },
         namespace_id,
         ever_served_mqtt: row.get::<i8, _>("ever_served_mqtt") != 0,
@@ -356,10 +371,13 @@ pub async fn execute_query(
         BrokerQuery::ReadGroup { .. }
         | BrokerQuery::ListGroups { .. }
         | BrokerQuery::DescribeGroup { .. }
-        | BrokerQuery::FetchOffsets { .. } => {
-            groups::execute_query(&mut tx, &counters, query).await?
+        | BrokerQuery::FetchOffsets { .. }
+        | BrokerQuery::ListRetiredGroupUploads { .. } => {
+            groups::execute_query(&mut tx, &counters, query, eval_now).await?
         }
-        BrokerQuery::ReadRoutes { .. } => routes::execute_query(&mut tx, query).await?,
+        BrokerQuery::ListPendingRouteCleanups { .. } => {
+            routes::execute_query(&mut tx, query).await?
+        }
         BrokerQuery::ReadBlobChunk(req) => staging::execute_read_blob_chunk(&mut tx, req).await?,
     };
 
@@ -389,6 +407,8 @@ pub async fn execute_mutation(
     if matches!(
         req.op,
         BrokerMutation::AcquireGroup { .. }
+            | BrokerMutation::BeginGroupUpload { .. }
+            | BrokerMutation::AbortGroupUpload { .. }
             | BrokerMutation::PutGroupSnapshot { .. }
             | BrokerMutation::CommitOffsets { .. }
     ) {
@@ -455,7 +475,15 @@ pub async fn execute_mutation(
         | BrokerMutation::RecordStreamRemoved { .. }
         | BrokerMutation::PurgeTopicPage { .. }
         | BrokerMutation::FinishDelete { .. } => {
-            topics::apply_mutation(&mut tx, &policy_rec, &mut counters, &req.op, now_ms).await?
+            topics::apply_mutation(
+                &mut tx,
+                &policy_rec,
+                &mut counters,
+                &req.caller,
+                &req.op,
+                now_ms,
+            )
+            .await?
         }
         BrokerMutation::StepAtg { .. }
         | BrokerMutation::BeginAtgStream { .. }
@@ -463,19 +491,20 @@ pub async fn execute_mutation(
             atg::apply_mutation(&mut tx, &policy_rec, &mut counters, &req.op).await?
         }
         BrokerMutation::AcquireGroup { .. }
+        | BrokerMutation::BeginGroupUpload { .. }
+        | BrokerMutation::AbortGroupUpload { .. }
         | BrokerMutation::PutGroupSnapshot { .. }
+        | BrokerMutation::AckGroupUploadRetired { .. }
         | BrokerMutation::CommitOffsets { .. }
         | BrokerMutation::ReserveProducerBlock => {
             groups::apply_mutation(&mut tx, &policy_rec.policy, &mut counters, req, now_ms).await?
         }
-        BrokerMutation::ApplyRouteDelta { .. } | BrokerMutation::DropRoutes { .. } => {
-            routes::apply_mutation(&mut tx, req).await?
-        }
+        BrokerMutation::RecordRoutesCleared { .. } => routes::apply_mutation(&mut tx, req).await?,
         BrokerMutation::BeginVersion(_)
         | BrokerMutation::PutPart(_)
         | BrokerMutation::CommitVersion(_)
         | BrokerMutation::AbortVersion(_) => {
-            staging::apply_mutation(&mut tx, &mut counters, &req.op, now_ms).await?
+            staging::apply_mutation(&mut tx, &mut counters, &req.caller, &req.op, now_ms).await?
         }
     };
 

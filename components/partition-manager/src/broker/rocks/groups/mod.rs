@@ -1,5 +1,7 @@
-//! RocksDB executor for Kafka consumer groups (with continuous ownership proof),
-//! committed offsets (with `expected_offset_revision` CAS), and producer ID blocks.
+//! RocksDB executor for Kafka consumer groups (with continuous ownership proof,
+//! offloaded PS-KV member payload manifests, and retired-upload work records).
+
+mod offsets;
 
 use std::collections::HashSet;
 use std::io;
@@ -8,26 +10,26 @@ use partition_api::broker::algo::{rendezvous_rank, rendezvous_winner};
 use partition_api::broker::{
     AcquireGroupResult, BrokerCaller, BrokerCursor, BrokerError, BrokerMutateRequest,
     BrokerMutation, BrokerNodeRecord, BrokerNodeState, BrokerPolicy, BrokerQuery, BrokerResult,
-    CommitOffsetsResult, CoordinatorToken, DescribedGroupResult, FetchOffsetsPage,
-    FetchedOffsetRecord, GroupHeader, GroupMemberRecord, GroupStateKind, ListedGroupEntry,
-    ListedGroupsPage, MAX_BROKER_PAGE_ROWS, OffsetItemStatus, PRODUCER_ID_BLOCK_SIZE, Peer,
-    ProducerBlockResult, PutGroupSnapshotResult, ReadGroupResult, TopicState,
+    CoordinatorToken, DescribedGroupResult, GROUP_UPLOAD_RETIRE_GRACE_MS, GroupHeader,
+    GroupMemberDescriptor, GroupPayloadManifest, GroupStateKind, ListedGroupEntry,
+    ListedGroupsPage, MAX_BROKER_PAGE_ROWS, Peer, PutGroupSnapshotResult, ReadGroupResult,
+    RetiredGroupUpload, RetiredGroupUploadsPage,
 };
 use rocksdb::{DB, Direction, IteratorMode, SnapshotWithThreadMode};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::topics::TopicStateRecord;
 use super::{BatchOps, db_get, snap_get};
 use crate::broker::keys::{
-    PREFIX_GROUP, PREFIX_KAFKA_JOIN, PREFIX_NODE, group_key, group_member_key,
-    group_member_version_prefix, offset_group_prefix, offset_key, offset_topic_key, topic_key,
-    topic_name_key, topic_part_key,
+    PREFIX_GROUP, PREFIX_GROUP_RETIRED_UPLOAD, PREFIX_KAFKA_JOIN, PREFIX_NODE, group_key,
+    group_member_key, group_member_version_prefix, group_retired_upload_key,
 };
 use crate::broker::{BrokerCounters, is_peer_expired};
 
 const CURSOR_SCOPE_LIST_GROUPS: u8 = 30;
-const CURSOR_SCOPE_FETCH_OFFSETS: u8 = 31;
+pub(super) const CURSOR_SCOPE_FETCH_OFFSETS: u8 = 31;
+const CURSOR_SCOPE_GROUP_MEMBERS: u8 = 32;
+const CURSOR_SCOPE_RETIRED_UPLOADS: u8 = 33;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ConsumerGroupRecord {
@@ -44,6 +46,14 @@ pub(crate) struct ConsumerGroupRecord {
     pub last_state_version: u64,
     pub group_version: u64,
     pub offset_revision: u64,
+    #[serde(default)]
+    pub highest_persist_seq: u64,
+    #[serde(default)]
+    pub published_persist_seq: u64,
+    #[serde(default)]
+    pub pending_upload_id: Option<Uuid>,
+    #[serde(default)]
+    pub manifest: Option<GroupPayloadManifest>,
 }
 
 impl ConsumerGroupRecord {
@@ -62,6 +72,10 @@ impl ConsumerGroupRecord {
             last_state_version: 0,
             group_version: 0,
             offset_revision: 0,
+            highest_persist_seq: 0,
+            published_persist_seq: 0,
+            pending_upload_id: None,
+            manifest: None,
         }
     }
 
@@ -73,18 +87,33 @@ impl ConsumerGroupRecord {
             protocol_type: self.protocol_type.clone(),
             protocol_name: self.protocol_name.clone(),
             leader_id: self.leader_id.clone(),
+            manifest: self.manifest.clone(),
         }
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct CommittedOffsetRecord {
-    pub topic_id: Uuid,
-    pub partition_idx: i32,
-    pub committed_offset: i64,
-    pub leader_epoch: i32,
-    pub metadata: String,
-    pub committed_at_ms: u64,
+struct RetiredUploadRecord {
+    upload_id: Uuid,
+    group_id: String,
+    retired_at_ms: u64,
+    eligible_after_ms: u64,
+}
+
+fn retire_upload_ops(
+    ops: &mut BatchOps,
+    upload_id: Uuid,
+    group_id: &str,
+    retired_at_ms: u64,
+    grace_ms: u64,
+) -> io::Result<()> {
+    let rec = RetiredUploadRecord {
+        upload_id,
+        group_id: group_id.to_owned(),
+        retired_at_ms,
+        eligible_after_ms: retired_at_ms.saturating_add(grace_ms),
+    };
+    ops.put(group_retired_upload_key(upload_id), &rec)
 }
 
 fn load_live_kafka_ids(db: &DB, policy: &BrokerPolicy, now_ms: u64) -> io::Result<Vec<i32>> {
@@ -107,7 +136,7 @@ fn load_live_kafka_ids(db: &DB, policy: &BrokerPolicy, now_ms: u64) -> io::Resul
 
 /// Verify exact live coordinator claim, current rendezvous winner, AND continuous ownership
 /// across all intervening Kafka membership joins (`last_kafka_join_epoch > checked_kafka_epoch`).
-fn verify_continuous_ownership(
+pub(super) fn verify_continuous_ownership(
     db: &DB,
     policy: &BrokerPolicy,
     counters: &BrokerCounters,
@@ -152,7 +181,6 @@ fn verify_continuous_ownership(
             if entrant_id != token.peer.broker_id
                 && rendezvous_rank(group.group_id.as_bytes(), entrant_id) > claimant_rank
             {
-                // Displaced during (checked_kafka_epoch, kafka_epoch] even if entrant later departed!
                 return Ok(Err(BrokerError::NotCoordinator));
             }
         }
@@ -161,7 +189,11 @@ fn verify_continuous_ownership(
     Ok(Ok(()))
 }
 
-fn load_members_db(db: &DB, group_id: &str, version: u64) -> io::Result<Vec<GroupMemberRecord>> {
+pub(super) fn load_members_db(
+    db: &DB,
+    group_id: &str,
+    version: u64,
+) -> io::Result<Vec<GroupMemberDescriptor>> {
     if version == 0 {
         return Ok(Vec::new());
     }
@@ -172,45 +204,77 @@ fn load_members_db(db: &DB, group_id: &str, version: u64) -> io::Result<Vec<Grou
         if !k.starts_with(&prefix) {
             break;
         }
-        let m: GroupMemberRecord = serde_json::from_slice(&v).map_err(io::Error::other)?;
+        let m: GroupMemberDescriptor = serde_json::from_slice(&v).map_err(io::Error::other)?;
         members.push(m);
     }
     Ok(members)
 }
 
-fn load_members_snap(
+type MembersPage = (Vec<GroupMemberDescriptor>, Option<BrokerCursor>);
+
+fn load_members_page_snap(
     snap: &SnapshotWithThreadMode<'_, DB>,
     group_id: &str,
     version: u64,
-) -> io::Result<Vec<GroupMemberRecord>> {
+    cursor: &Option<BrokerCursor>,
+) -> io::Result<Result<MembersPage, BrokerError>> {
+    if let Some(c) = cursor
+        && (c.scope != CURSOR_SCOPE_GROUP_MEMBERS || c.read_version != version)
+    {
+        return Ok(Err(BrokerError::StaleCursor));
+    }
     if version == 0 {
-        return Ok(Vec::new());
+        return Ok(Ok((Vec::new(), None)));
     }
     let prefix = group_member_version_prefix(group_id, version);
+    let start = match cursor {
+        Some(c) => {
+            let mut next = c.exclusive_last_key.to_vec();
+            next.push(0);
+            next
+        }
+        None => prefix.clone(),
+    };
     let mut members = Vec::new();
-    for item in snap.iterator(IteratorMode::From(&prefix, Direction::Forward)) {
+    let mut last_key = Vec::new();
+    let mut has_more = false;
+    for item in snap.iterator(IteratorMode::From(&start, Direction::Forward)) {
         let (k, v) = item.map_err(io::Error::other)?;
         if !k.starts_with(&prefix) {
             break;
         }
-        let m: GroupMemberRecord = serde_json::from_slice(&v).map_err(io::Error::other)?;
+        if members.len() >= MAX_BROKER_PAGE_ROWS {
+            has_more = true;
+            break;
+        }
+        let m: GroupMemberDescriptor = serde_json::from_slice(&v).map_err(io::Error::other)?;
+        last_key = k.to_vec();
         members.push(m);
     }
-    Ok(members)
+    let next = has_more.then(|| BrokerCursor {
+        scope: CURSOR_SCOPE_GROUP_MEMBERS,
+        read_version: version,
+        exclusive_last_key: last_key.into(),
+    });
+    Ok(Ok((members, next)))
 }
 
 pub(super) fn execute_query(
     snap: &SnapshotWithThreadMode<'_, DB>,
     counters: &BrokerCounters,
     query: &BrokerQuery,
+    eval_now: u64,
 ) -> io::Result<Result<BrokerResult, BrokerError>> {
     match query {
         BrokerQuery::ReadGroup {
             group_id,
             version,
-            cursor: _,
+            cursor,
         } => {
             let Some(g) = snap_get::<ConsumerGroupRecord>(snap, &group_key(group_id))? else {
+                if cursor.is_some() {
+                    return Ok(Err(BrokerError::StaleCursor));
+                }
                 return Ok(Ok(BrokerResult::ReadGroup(ReadGroupResult {
                     header: None,
                     group_version: 0,
@@ -222,11 +286,14 @@ pub(super) fn execute_query(
             if let Some(req_v) = version
                 && *req_v != g.group_version
             {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: g.group_version,
+                return Ok(Err(BrokerError::GroupVersionConflict {
+                    current_group_version: g.group_version,
                 }));
             }
             if !g.visible {
+                if cursor.is_some() {
+                    return Ok(Err(BrokerError::StaleCursor));
+                }
                 return Ok(Ok(BrokerResult::ReadGroup(ReadGroupResult {
                     header: None,
                     group_version: g.group_version,
@@ -235,13 +302,17 @@ pub(super) fn execute_query(
                     next: None,
                 })));
             }
-            let members = load_members_snap(snap, group_id, g.group_version)?;
+            let (members, next) =
+                match load_members_page_snap(snap, group_id, g.group_version, cursor)? {
+                    Ok(pair) => pair,
+                    Err(e) => return Ok(Err(e)),
+                };
             Ok(Ok(BrokerResult::ReadGroup(ReadGroupResult {
                 header: Some(g.to_header()),
                 group_version: g.group_version,
                 offset_revision: g.offset_revision,
                 members,
-                next: None,
+                next,
             })))
         }
         BrokerQuery::ListGroups { cursor } => {
@@ -293,11 +364,11 @@ pub(super) fn execute_query(
                 next,
             })))
         }
-        BrokerQuery::DescribeGroup {
-            group_id,
-            cursor: _,
-        } => {
+        BrokerQuery::DescribeGroup { group_id, cursor } => {
             let Some(g) = snap_get::<ConsumerGroupRecord>(snap, &group_key(group_id))? else {
+                if cursor.is_some() {
+                    return Ok(Err(BrokerError::StaleCursor));
+                }
                 return Ok(Ok(BrokerResult::DescribedGroup(DescribedGroupResult {
                     header: None,
                     group_version: 0,
@@ -306,6 +377,9 @@ pub(super) fn execute_query(
                 })));
             };
             if !g.visible {
+                if cursor.is_some() {
+                    return Ok(Err(BrokerError::StaleCursor));
+                }
                 return Ok(Ok(BrokerResult::DescribedGroup(DescribedGroupResult {
                     header: None,
                     group_version: g.group_version,
@@ -313,132 +387,74 @@ pub(super) fn execute_query(
                     next: None,
                 })));
             }
-            let members = load_members_snap(snap, group_id, g.group_version)?;
+            let (members, next) =
+                match load_members_page_snap(snap, group_id, g.group_version, cursor)? {
+                    Ok(pair) => pair,
+                    Err(e) => return Ok(Err(e)),
+                };
             Ok(Ok(BrokerResult::DescribedGroup(DescribedGroupResult {
                 header: Some(g.to_header()),
                 group_version: g.group_version,
                 members,
-                next: None,
+                next,
             })))
+        }
+        BrokerQuery::ListRetiredGroupUploads { cursor, limit } => {
+            let max_rows = if *limit == 0 {
+                MAX_BROKER_PAGE_ROWS
+            } else {
+                (*limit as usize).min(MAX_BROKER_PAGE_ROWS)
+            };
+            let start = match cursor {
+                Some(c) => {
+                    if c.scope != CURSOR_SCOPE_RETIRED_UPLOADS {
+                        return Ok(Err(BrokerError::StaleCursor));
+                    }
+                    let mut next = c.exclusive_last_key.to_vec();
+                    next.push(0);
+                    next
+                }
+                None => PREFIX_GROUP_RETIRED_UPLOAD.to_vec(),
+            };
+            let mut entries = Vec::new();
+            let mut last_key = Vec::new();
+            let mut has_more = false;
+            for item in snap.iterator(IteratorMode::From(&start, Direction::Forward)) {
+                let (k, v) = item.map_err(io::Error::other)?;
+                if !k.starts_with(PREFIX_GROUP_RETIRED_UPLOAD) {
+                    break;
+                }
+                let rec: RetiredUploadRecord =
+                    serde_json::from_slice(&v).map_err(io::Error::other)?;
+                if rec.eligible_after_ms > eval_now {
+                    continue;
+                }
+                if entries.len() >= max_rows {
+                    has_more = true;
+                    break;
+                }
+                last_key = k.to_vec();
+                entries.push(RetiredGroupUpload {
+                    upload_id: rec.upload_id,
+                    group_id: rec.group_id,
+                    retired_at_ms: rec.retired_at_ms,
+                    eligible_after_ms: rec.eligible_after_ms,
+                });
+            }
+            let next = has_more.then(|| BrokerCursor {
+                scope: CURSOR_SCOPE_RETIRED_UPLOADS,
+                read_version: 0,
+                exclusive_last_key: last_key.into(),
+            });
+            Ok(Ok(BrokerResult::RetiredGroupUploads(
+                RetiredGroupUploadsPage { entries, next },
+            )))
         }
         BrokerQuery::FetchOffsets {
             group_id,
             requested,
             cursor,
-        } => {
-            let offset_revision = snap_get::<ConsumerGroupRecord>(snap, &group_key(group_id))?
-                .map_or(0, |g| g.offset_revision);
-            let combined_rev = offset_revision ^ counters.topic_visibility_revision.rotate_left(17);
-
-            match requested {
-                Some(topics) => {
-                    let mut entries = Vec::new();
-                    for req_t in topics {
-                        let active_topic =
-                            match snap_get::<Uuid>(snap, &topic_name_key(&req_t.topic_name))? {
-                                Some(tid) => {
-                                    match snap_get::<TopicStateRecord>(snap, &topic_key(tid))? {
-                                        Some(rec) if rec.state == TopicState::Active => Some(rec),
-                                        _ => None,
-                                    }
-                                }
-                                None => None,
-                            };
-                        for &partition in &req_t.partitions {
-                            if let Some(ref topic) = active_topic
-                                && let Some(off) = snap_get::<CommittedOffsetRecord>(
-                                    snap,
-                                    &offset_key(group_id, topic.topic_id, partition),
-                                )?
-                            {
-                                entries.push(FetchedOffsetRecord {
-                                    topic_name: req_t.topic_name.clone(),
-                                    topic_id: Some(topic.topic_id),
-                                    partition,
-                                    offset: off.committed_offset,
-                                    leader_epoch: off.leader_epoch,
-                                    metadata: (!off.metadata.is_empty()).then_some(off.metadata),
-                                });
-                            } else {
-                                entries.push(FetchedOffsetRecord {
-                                    topic_name: req_t.topic_name.clone(),
-                                    topic_id: active_topic.as_ref().map(|t| t.topic_id),
-                                    partition,
-                                    offset: -1,
-                                    leader_epoch: -1,
-                                    metadata: None,
-                                });
-                            }
-                        }
-                    }
-                    Ok(Ok(BrokerResult::FetchOffsets(FetchOffsetsPage {
-                        offset_revision,
-                        topic_visibility_revision: counters.topic_visibility_revision,
-                        entries,
-                        next: None,
-                    })))
-                }
-                None => {
-                    let prefix = offset_group_prefix(group_id);
-                    let start = match cursor {
-                        Some(c) => {
-                            if c.scope != CURSOR_SCOPE_FETCH_OFFSETS
-                                || c.read_version != combined_rev
-                            {
-                                return Ok(Err(BrokerError::StaleCursor));
-                            }
-                            let mut next = c.exclusive_last_key.to_vec();
-                            next.push(0);
-                            next
-                        }
-                        None => prefix.clone(),
-                    };
-                    let mut entries = Vec::new();
-                    let mut last_key = Vec::new();
-                    let mut has_more = false;
-                    for item in snap.iterator(IteratorMode::From(&start, Direction::Forward)) {
-                        let (k, v) = item.map_err(io::Error::other)?;
-                        if !k.starts_with(&prefix) {
-                            break;
-                        }
-                        let off: CommittedOffsetRecord =
-                            serde_json::from_slice(&v).map_err(io::Error::other)?;
-                        let Some(topic) =
-                            snap_get::<TopicStateRecord>(snap, &topic_key(off.topic_id))?
-                        else {
-                            continue;
-                        };
-                        if topic.state != TopicState::Active {
-                            continue;
-                        }
-                        if entries.len() >= MAX_BROKER_PAGE_ROWS {
-                            has_more = true;
-                            break;
-                        }
-                        last_key = k.to_vec();
-                        entries.push(FetchedOffsetRecord {
-                            topic_name: topic.spec.name,
-                            topic_id: Some(off.topic_id),
-                            partition: off.partition_idx,
-                            offset: off.committed_offset,
-                            leader_epoch: off.leader_epoch,
-                            metadata: (!off.metadata.is_empty()).then_some(off.metadata),
-                        });
-                    }
-                    let next = has_more.then(|| BrokerCursor {
-                        scope: CURSOR_SCOPE_FETCH_OFFSETS,
-                        read_version: combined_rev,
-                        exclusive_last_key: last_key.into(),
-                    });
-                    Ok(Ok(BrokerResult::FetchOffsets(FetchOffsetsPage {
-                        offset_revision,
-                        topic_visibility_revision: counters.topic_visibility_revision,
-                        entries,
-                        next,
-                    })))
-                }
-            }
-        }
+        } => offsets::execute_fetch_offsets(snap, counters, group_id, requested, cursor),
         _ => Ok(Err(BrokerError::Invalid {
             message: "unsupported group query".into(),
         })),
@@ -486,10 +502,14 @@ pub(super) fn apply_mutation(
                     message: "coordinator_epoch exhausted".into(),
                 }));
             };
+            if let Some(pending_uid) = group.pending_upload_id.take() {
+                retire_upload_ops(ops, pending_uid, group_id, now_ms, 0)?;
+            }
             group.coordinator_peer = Some(caller_peer);
             group.coordinator_epoch = next_epoch;
             group.checked_kafka_epoch = counters.kafka_epoch;
             group.last_state_version = 0;
+            group.highest_persist_seq = 0;
             ops.put(group_key(group_id), &group)?;
             Ok(Ok(BrokerResult::AcquireGroup(AcquireGroupResult {
                 token: CoordinatorToken {
@@ -499,12 +519,76 @@ pub(super) fn apply_mutation(
                 },
                 group_version: group.group_version,
                 offset_revision: group.offset_revision,
+                highest_persist_seq: 0,
                 exists: group.visible,
             })))
+        }
+        BrokerMutation::BeginGroupUpload {
+            token,
+            base_version,
+            persist_seq,
+            upload_id,
+        } => {
+            let Some(mut group) = db_get::<ConsumerGroupRecord>(db, &group_key(&token.group_id))?
+            else {
+                return Ok(Err(BrokerError::NotCoordinator));
+            };
+            if let Err(err) = verify_continuous_ownership(
+                db,
+                policy,
+                counters,
+                &mut group,
+                caller_peer,
+                token,
+                now_ms,
+            )? {
+                return Ok(Err(err));
+            }
+            if group.group_version != *base_version {
+                return Ok(Err(BrokerError::GroupVersionConflict {
+                    current_group_version: group.group_version,
+                }));
+            }
+            if *persist_seq <= group.highest_persist_seq {
+                return Ok(Err(BrokerError::PersistSeqConflict {
+                    highest_persist_seq: group.highest_persist_seq,
+                }));
+            }
+            if let Some(prev_uid) = group.pending_upload_id.take() {
+                retire_upload_ops(ops, prev_uid, &group.group_id, now_ms, 0)?;
+            }
+            group.highest_persist_seq = *persist_seq;
+            group.pending_upload_id = Some(*upload_id);
+            ops.put(group_key(&group.group_id), &group)?;
+            Ok(Ok(BrokerResult::Ack))
+        }
+        BrokerMutation::AbortGroupUpload { token, upload_id } => {
+            let Some(mut group) = db_get::<ConsumerGroupRecord>(db, &group_key(&token.group_id))?
+            else {
+                return Ok(Err(BrokerError::NotCoordinator));
+            };
+            if let Err(err) = verify_continuous_ownership(
+                db,
+                policy,
+                counters,
+                &mut group,
+                caller_peer,
+                token,
+                now_ms,
+            )? {
+                return Ok(Err(err));
+            }
+            if group.pending_upload_id == Some(*upload_id) {
+                group.pending_upload_id = None;
+                retire_upload_ops(ops, *upload_id, &group.group_id, now_ms, 0)?;
+                ops.put(group_key(&group.group_id), &group)?;
+            }
+            Ok(Ok(BrokerResult::Ack))
         }
         BrokerMutation::PutGroupSnapshot {
             token,
             base_version,
+            persist_seq,
             state_version,
             header,
             members,
@@ -525,16 +609,37 @@ pub(super) fn apply_mutation(
                 return Ok(Err(err));
             }
             if group.group_version != *base_version {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: group.group_version,
+                return Ok(Err(BrokerError::GroupVersionConflict {
+                    current_group_version: group.group_version,
                 }));
+            }
+            match &header.manifest {
+                Some(manifest) => {
+                    if group.pending_upload_id != Some(manifest.upload_id) {
+                        return Ok(Err(BrokerError::UploadSuperseded {
+                            upload_id: manifest.upload_id,
+                        }));
+                    }
+                    if *persist_seq != group.highest_persist_seq {
+                        return Ok(Err(BrokerError::PersistSeqConflict {
+                            highest_persist_seq: group.highest_persist_seq,
+                        }));
+                    }
+                }
+                None => {
+                    if *persist_seq <= group.highest_persist_seq {
+                        return Ok(Err(BrokerError::PersistSeqConflict {
+                            highest_persist_seq: group.highest_persist_seq,
+                        }));
+                    }
+                }
             }
             if *state_version <= group.last_state_version {
                 return Ok(Err(BrokerError::Conflict {
                     current_version: group.last_state_version,
                 }));
             }
-            // Enforce unique member_id and unique non-null group_instance_id within version.
+
             let mut seen_members = HashSet::with_capacity(members.len());
             let mut seen_instances = HashSet::new();
             for m in members {
@@ -557,7 +662,24 @@ pub(super) fn apply_mutation(
                     message: "group_version exhausted".into(),
                 }));
             };
-            // Delete previous version's member rows and write the complete new version atomically.
+
+            if header.manifest.is_none()
+                && let Some(prev_pending) = group.pending_upload_id.take()
+            {
+                retire_upload_ops(ops, prev_pending, &group.group_id, now_ms, 0)?;
+            } else {
+                group.pending_upload_id = None;
+            }
+            if let Some(old_manifest) = group.manifest.take() {
+                retire_upload_ops(
+                    ops,
+                    old_manifest.upload_id,
+                    &group.group_id,
+                    now_ms,
+                    GROUP_UPLOAD_RETIRE_GRACE_MS,
+                )?;
+            }
+
             if group.group_version > 0 {
                 let old_prefix = group_member_version_prefix(&group.group_id, group.group_version);
                 for item in db.iterator(IteratorMode::From(&old_prefix, Direction::Forward)) {
@@ -581,6 +703,9 @@ pub(super) fn apply_mutation(
             group.protocol_type = header.protocol_type.clone();
             group.protocol_name = header.protocol_name.clone();
             group.leader_id = header.leader_id.clone();
+            group.manifest = header.manifest.clone();
+            group.highest_persist_seq = (*persist_seq).max(group.highest_persist_seq);
+            group.published_persist_seq = *persist_seq;
             group.last_state_version = *state_version;
             group.group_version = new_version;
             counters.groups_revision = counters.groups_revision.saturating_add(1);
@@ -590,6 +715,10 @@ pub(super) fn apply_mutation(
                 group_version: new_version,
             })))
         }
+        BrokerMutation::AckGroupUploadRetired { upload_id } => {
+            ops.delete(group_retired_upload_key(*upload_id));
+            Ok(Ok(BrokerResult::Ack))
+        }
         BrokerMutation::CommitOffsets {
             token,
             group_version,
@@ -598,135 +727,22 @@ pub(super) fn apply_mutation(
             member_id,
             group_instance_id,
             entries,
-        } => {
-            let Some(mut group) = db_get::<ConsumerGroupRecord>(db, &group_key(&token.group_id))?
-            else {
-                return Ok(Err(BrokerError::NotCoordinator));
-            };
-            if let Err(err) = verify_continuous_ownership(
-                db,
-                policy,
-                counters,
-                &mut group,
-                caller_peer,
-                token,
-                now_ms,
-            )? {
-                return Ok(Err(err));
-            }
-            if group.group_version != *group_version {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: group.group_version,
-                }));
-            }
-            if group.offset_revision != *expected_offset_revision {
-                return Ok(Err(BrokerError::Conflict {
-                    current_version: group.offset_revision,
-                }));
-            }
-
-            // Validate Kafka membership, static instance fencing, generation, and Stable state.
-            let members = load_members_db(db, &group.group_id, group.group_version)?;
-            if *generation_id >= 0 {
-                if let Some(inst) = group_instance_id
-                    && let Some(owner) = members
-                        .iter()
-                        .find(|m| m.group_instance_id.as_deref() == Some(inst.as_str()))
-                    && owner.member_id != *member_id
-                {
-                    return Ok(Err(BrokerError::FencedInstanceId));
-                }
-                if member_id.is_empty() || !members.iter().any(|m| m.member_id == *member_id) {
-                    return Ok(Err(BrokerError::UnknownMemberId));
-                }
-                if *generation_id != group.generation_id {
-                    return Ok(Err(BrokerError::IllegalGeneration));
-                }
-                if group.state != GroupStateKind::Stable {
-                    return Ok(Err(BrokerError::RebalanceInProgress));
-                }
-            } else if !members.is_empty() {
-                return Ok(Err(BrokerError::IllegalGeneration));
-            }
-
-            let mut item_statuses = Vec::with_capacity(entries.len());
-            let mut any_ok = false;
-            for item in entries {
-                let valid_partition =
-                    match db_get::<TopicStateRecord>(db, &topic_key(item.topic_id))? {
-                        Some(t) if t.state == TopicState::Active => {
-                            db_get::<u32>(db, &topic_part_key(item.topic_id, item.partition))?
-                                .is_some()
-                        }
-                        _ => false,
-                    };
-                if !valid_partition {
-                    item_statuses.push(OffsetItemStatus::UnknownTopicOrPartition);
-                    continue;
-                }
-                let rec = CommittedOffsetRecord {
-                    topic_id: item.topic_id,
-                    partition_idx: item.partition,
-                    committed_offset: item.offset,
-                    leader_epoch: item.leader_epoch,
-                    metadata: item.metadata.clone(),
-                    committed_at_ms: now_ms,
-                };
-                ops.put(
-                    offset_key(&group.group_id, item.topic_id, item.partition),
-                    &rec,
-                )?;
-                ops.put_raw(
-                    offset_topic_key(item.topic_id, &group.group_id, item.partition),
-                    Vec::new(),
-                );
-                item_statuses.push(OffsetItemStatus::Ok);
-                any_ok = true;
-            }
-
-            if any_ok {
-                let Some(next_off_rev) = group.offset_revision.checked_add(1) else {
-                    return Ok(Err(BrokerError::Capacity {
-                        message: "offset_revision exhausted".into(),
-                    }));
-                };
-                group.offset_revision = next_off_rev;
-                if *generation_id < 0 && !group.visible && group.group_version == 0 {
-                    group.visible = true;
-                    group.state = GroupStateKind::Empty;
-                    group.group_version = 1;
-                    counters.groups_revision = counters.groups_revision.saturating_add(1);
-                }
-                ops.put(group_key(&group.group_id), &group)?;
-            } else if group.checked_kafka_epoch == counters.kafka_epoch {
-                // Persist checked_kafka_epoch advancement if needed only when mutating;
-                // an all-error batch changes nothing per Section 6!
-            }
-
-            Ok(Ok(BrokerResult::CommitOffsets(CommitOffsetsResult {
-                group_version: group.group_version,
-                offset_revision: group.offset_revision,
-                item_statuses,
-            })))
-        }
-        BrokerMutation::ReserveProducerBlock => {
-            let start = counters.next_producer_id;
-            let Some(end) = start.checked_add(PRODUCER_ID_BLOCK_SIZE) else {
-                return Ok(Err(BrokerError::Capacity {
-                    message: "producer_id signed 64-bit space exhausted".into(),
-                }));
-            };
-            if start <= 0 {
-                return Ok(Err(BrokerError::Capacity {
-                    message: "invalid producer_id seed".into(),
-                }));
-            }
-            counters.next_producer_id = end;
-            Ok(Ok(BrokerResult::ProducerBlock(ProducerBlockResult {
-                start_inclusive: start,
-                end_exclusive: end,
-            })))
-        }
+        } => offsets::apply_commit_offsets(
+            db,
+            ops,
+            policy,
+            counters,
+            caller_peer,
+            token,
+            *group_version,
+            *expected_offset_revision,
+            *generation_id,
+            member_id,
+            group_instance_id.as_deref(),
+            entries,
+            now_ms,
+        ),
+        BrokerMutation::ReserveProducerBlock => offsets::apply_reserve_producer_block(counters),
         _ => Ok(Err(BrokerError::Invalid {
             message: "unsupported group mutation".into(),
         })),

@@ -53,6 +53,7 @@ audit_log_enabled = true
 # the root table (do not add a separate `[partition]` header alongside them).
 # Set the named environment variable to the shared PS RPC key (>= 32 bytes).
 partition.manager_addrs = ["127.0.0.1:7900"]
+partition.lifecycle_manager_addrs = ["127.0.0.1:7901"]
 partition.port = 7921
 partition.rpc_key_env = "LAKE_PS_RPC_KEY"
 partition.timeout_ms = 5000

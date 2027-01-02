@@ -71,6 +71,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
         ps_listener: ps1_l,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-a",
     })
@@ -80,6 +81,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
         ps_listener: ps2_l,
         sm_addr: &sm_addr,
         pm_addr: &pm_addr,
+        pm_lifecycle_addr: &pm.lifecycle_addr,
         wal_class: WalStorageClass::JournalS3,
         domain: "az-b",
     })
@@ -93,7 +95,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     let reg_out = tokio::process::Command::new(lsctl)
         .args([
             "--pm-addr",
-            &pm_addr,
+            &pm.lifecycle_addr,
             "-o",
             "json",
             "partition",
@@ -148,7 +150,14 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
 
     // Operator inspects status via `lsctl partition status` (both table and json).
     let status_out = tokio::process::Command::new(lsctl)
-        .args(["--pm-addr", &pm_addr, "-o", "json", "partition", "status"])
+        .args([
+            "--pm-addr",
+            &pm.lifecycle_addr,
+            "-o",
+            "json",
+            "partition",
+            "status",
+        ])
         .output()
         .await
         .expect("run lsctl partition status");
@@ -168,7 +177,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     let fo_out = tokio::process::Command::new(lsctl)
         .args([
             "--pm-addr",
-            &pm_addr,
+            &pm.lifecycle_addr,
             "-o",
             "json",
             "partition",
@@ -221,7 +230,7 @@ async fn lsctl_manual_failover_restores_kv_service_when_auto_criteria_unmet() {
     let enroll_out = tokio::process::Command::new(lsctl)
         .args([
             "--pm-addr",
-            &pm_addr,
+            &pm.lifecycle_addr,
             "partition",
             "set-managed",
             "1",

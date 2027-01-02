@@ -9,7 +9,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use partition_api::broker::{
     BrokerError, BrokerMutateRequest, BrokerPolicy, BrokerReply, BrokerResult,
-    DEFAULT_BROKER_REQUEST_TTL_MS, DeathReason, INITIAL_PRODUCER_ID_SEED, StagingKind,
+    DEFAULT_BROKER_REQUEST_TTL_MS, DeathReason, INITIAL_PRODUCER_ID_SEED, RouteCleanupState,
+    StagingKind,
 };
 use partition_api::control::{Command, Outcome};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ use uuid::Uuid;
 
 /// Unified PM Raft log entry separating placement transitions from broker metadata transitions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum PmEntry {
     Placement(Command),
     Broker(BrokerRaftCommand),
@@ -123,7 +125,7 @@ impl Default for BrokerCounters {
             atg_head: 0,
             next_provision_seq: 1,
             next_producer_id: INITIAL_PRODUCER_ID_SEED,
-            next_staged_version: 1,
+            next_staged_version: 2,
             next_binding_id: 1,
         }
     }
@@ -142,6 +144,8 @@ pub struct ReceiptRecord {
 pub struct DeathRecord {
     pub died_at_ms: u64,
     pub reason: DeathReason,
+    #[serde(default)]
+    pub route_cleanup_state: RouteCleanupState,
 }
 
 /// Durable boot-ID lookup pointing to the registered `(broker_id, incarnation_id)`.
@@ -151,7 +155,7 @@ pub struct BootLookupRecord {
     pub incarnation_id: u64,
 }
 
-/// Metadata for a staged multi-part version upload (group snapshot or topic bindings).
+/// Metadata for a staged multi-part version upload (group snapshot or typed topic bindings).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedVersionMeta {
     pub owner_key: Vec<u8>,
@@ -166,6 +170,18 @@ pub struct StagedVersionMeta {
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     pub committed: bool,
+    #[serde(default)]
+    pub caller_broker_id: i32,
+    #[serde(default)]
+    pub caller_incarnation_id: u64,
+    #[serde(default)]
+    pub operation_id: Option<Uuid>,
+    #[serde(default)]
+    pub is_create: bool,
+    #[serde(default)]
+    pub default_filter: Option<String>,
+    #[serde(default)]
+    pub claimed: bool,
 }
 
 /// Maximum staged bytes per individual upload (64 MiB), per owner (128 MiB), cluster (512 MiB).
@@ -212,6 +228,11 @@ pub fn policy_from_config(cfg: &common::config::BrokerMetadataConfig) -> BrokerP
         broker_ttl_ms: cfg.broker_ttl_ms,
         atg_generalize_thresholds: cfg.atg_generalize_thresholds.clone(),
         max_clock_error_ms: cfg.max_clock_error_ms,
+        mqtt_routes_table_id: cfg.mqtt_routes_table_id,
+        mqtt_routes_buckets: cfg.mqtt_routes_buckets,
+        kafka_group_payloads_table_id: cfg.kafka_group_payloads_table_id,
+        kafka_group_payloads_buckets: cfg.kafka_group_payloads_buckets,
+        offload_dev_rf: cfg.offload_dev_rf,
     }
 }
 

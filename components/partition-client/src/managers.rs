@@ -6,16 +6,74 @@ use std::time::Duration;
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Managers {
     pub cluster: String,
+    /// General (ordinary/bulk) PM control endpoints (`host:port`).
     pub endpoints: Vec<String>,
+    /// Dedicated lifecycle PM control endpoints (`host:port`) for placement, PS heartbeats,
+    /// broker registration/renewal, and `lsctl` operations. Must be disjoint from `endpoints`.
+    pub lifecycle_endpoints: Vec<String>,
 }
 
 #[cfg(test)]
 mod tests;
 
 impl Managers {
+    /// Construct a validated [`Managers`] handle with distinct general and lifecycle endpoint lists.
+    pub fn new(
+        cluster: impl Into<String>,
+        endpoints: Vec<String>,
+        lifecycle_endpoints: Vec<String>,
+    ) -> Result<Self> {
+        let m = Self {
+            cluster: cluster.into(),
+            endpoints,
+            lifecycle_endpoints,
+        };
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// Validate cluster name and both PM endpoint lists (nonempty, bounded, trimmed-distinct).
+    pub fn validate(&self) -> Result<()> {
+        if self.cluster.trim().is_empty()
+            || self.endpoints.is_empty()
+            || self.endpoints.len() > 16
+            || self.lifecycle_endpoints.is_empty()
+            || self.lifecycle_endpoints.len() > 16
+            || self.endpoints.iter().any(|e| e.trim().is_empty())
+            || self.lifecycle_endpoints.iter().any(|e| e.trim().is_empty())
+        {
+            return Err(invalid(
+                "invalid PM cluster, general endpoints, or lifecycle endpoints",
+            ));
+        }
+        for ep in &self.endpoints {
+            let trimmed = ep.trim();
+            if self
+                .lifecycle_endpoints
+                .iter()
+                .any(|le| le.trim() == trimmed)
+            {
+                return Err(invalid(
+                    "PM general endpoints and lifecycle endpoints must be distinct",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Single authoritative endpoint selector shared by PS placement and broker metadata clients.
+    /// Never falls back across admission classes.
+    pub fn endpoints_for(&self, class: partition_api::broker::PmAdmissionClass) -> &[String] {
+        match class {
+            partition_api::broker::PmAdmissionClass::Lifecycle => &self.lifecycle_endpoints,
+            partition_api::broker::PmAdmissionClass::Ordinary
+            | partition_api::broker::PmAdmissionClass::Bulk => &self.endpoints,
+        }
+    }
+
     /// Construct a cloneable typed [`crate::BrokerMetadataClient`] sharing these PM endpoints.
     pub fn broker_metadata(&self) -> crate::BrokerMetadataClient {
         crate::BrokerMetadataClient::new(self.clone())
@@ -100,17 +158,16 @@ impl Managers {
     }
 
     async fn call(&self, request: PmRequest) -> Result<PmReply> {
-        if self.endpoints.is_empty() || self.endpoints.len() > 16 || self.cluster.is_empty() {
-            return Err(invalid("invalid PM endpoints or cluster"));
-        }
+        self.validate()?;
         static SHARED_POOL: std::sync::OnceLock<crate::pool::PmConnPool> =
             std::sync::OnceLock::new();
         let pool = SHARED_POOL.get_or_init(crate::pool::PmConnPool::new);
         let class = request.admission_class();
+        let endpoints = self.endpoints_for(class);
         // Endpoint failover is for outages, not routine leader discovery. Keep
         // all attempts inside the supervisor's two-second renewal budget.
         let end = rpc::now_ms()? + 2_000;
-        for addr in &self.endpoints {
+        for addr in endpoints {
             let now = rpc::now_ms()?;
             let budget_ms = end.saturating_sub(now).min(750);
             if budget_ms == 0 {

@@ -411,6 +411,7 @@ async fn retained_cross_broker_wildcards_expiry_transfer_and_restart() {
         default_storage_class: StorageClass::Memory.as_u8(),
         partition: PartitionConfig {
             manager_addrs: vec![cluster.pm_addr.clone()],
+            lifecycle_manager_addrs: vec![cluster.pm_lifecycle_addr.clone()],
             rpc_key_env: TEST_PS_RPC_KEY_ENV.into(),
             timeout_ms: 5_000,
             replication_factor: 2,

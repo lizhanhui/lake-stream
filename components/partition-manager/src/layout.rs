@@ -58,6 +58,25 @@ pub(crate) fn validate(config: &mut PartitionManagerConfig) -> Result<()> {
                 "replication factor must be in 1..={MAX_REPLICATION_FACTOR}"
             )));
         }
+        let bm = &config.broker_metadata;
+        if table.id == bm.mqtt_routes_table_id || table.id == bm.kafka_group_payloads_table_id {
+            if !matches!(table.storage_class, PartitionWalClass::JournalS3) {
+                return Err(invalid(
+                    "PS-KV broker offload tables require storage_class = journal_s3",
+                ));
+            }
+            if bm.offload_dev_rf == 0 {
+                if table.replication_factor < 3 {
+                    return Err(invalid(
+                        "production PS-KV broker offload tables require replication_factor >= 3 (set broker_metadata.offload_dev_rf = 1|2 only in isolated dev/test)",
+                    ));
+                }
+            } else if table.replication_factor != bm.offload_dev_rf {
+                return Err(invalid(
+                    "offload table replication_factor must match broker_metadata.offload_dev_rf exactly",
+                ));
+            }
+        }
         if table.ranges.is_empty() {
             return Err(invalid("expected at least one range"));
         }

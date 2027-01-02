@@ -154,19 +154,15 @@ impl BrokerMetadataClient {
         call: BrokerCall,
         budget_override: Option<Duration>,
     ) -> Result<(BrokerResult, bool), BrokerClientError> {
-        if self.managers.endpoints.is_empty()
-            || self.managers.endpoints.len() > 16
-            || self.managers.cluster.is_empty()
-        {
-            return Err(BrokerClientError::Invalid(
-                "invalid PM endpoints or cluster".into(),
-            ));
+        if let Err(err) = self.managers.validate() {
+            return Err(BrokerClientError::Invalid(err.to_string()));
         }
         if let Err(err) = validate_broker_call(&self.managers.cluster, &call) {
             return Err(BrokerClientError::Broker(err));
         }
 
         let class = call.admission_class();
+        let endpoints = self.managers.endpoints_for(class);
         let (default_budget, per_endpoint_cap) = Self::default_budget(class);
         let budget = budget_override.unwrap_or(default_budget);
         let deadline = Instant::now() + budget;
@@ -189,7 +185,7 @@ impl BrokerMetadataClient {
                 };
             }
 
-            for addr in &self.managers.endpoints {
+            for addr in endpoints {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;

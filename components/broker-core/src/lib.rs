@@ -6,6 +6,8 @@ pub mod cluster;
 pub mod config;
 pub mod coordinator;
 pub mod errors;
+pub mod group_payload_store;
+pub mod kv_guard;
 pub mod mesh;
 pub mod metadata;
 pub mod metrics;
@@ -13,6 +15,8 @@ pub mod partition;
 pub mod producer;
 pub mod publish;
 pub mod record_batch;
+pub mod route_store;
+pub mod route_sync;
 pub mod routing;
 pub mod security;
 pub mod sqs_peer;
@@ -24,7 +28,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use client::ClusterClient;
-use log::{debug, warn};
+use log::warn;
 use parking_lot::Mutex;
 use partition_client::Managers;
 use partition_client::control::Server as PartitionIdentity;
@@ -38,17 +42,20 @@ use crate::cluster::{BrokerRegistry, BrokerRegistryConfig};
 use crate::config::{BoundBrokerPorts, BrokerConfig};
 use crate::coordinator::GroupCoordinator;
 use crate::errors::BrokerError;
+use crate::group_payload_store::GroupPayloadStore;
 use crate::mesh::{BrokerMesh, MeshMsg};
 use crate::metadata::BrokerMetadataStore;
 use crate::metrics::{BrokerMetrics, ProtocolHealth};
 use crate::partition::PartitionRuntime;
 use crate::producer::ProducerIdAllocator;
 use crate::publish::PublishRouter;
+use crate::route_store::RouteCheckpointStore;
+use crate::route_sync::{RouteSyncCoordinator, run_pending_route_cleanups};
 use crate::routing::BindingStore;
 use crate::security::SecurityServices;
 use crate::sqs_peer::SqsPeerRpc;
 use crate::storage::PartitionLogManager;
-use crate::sub_router::{ClusterSubRouter, compute_filters_crc32};
+use crate::sub_router::ClusterSubRouter;
 
 /// Optional dependency overrides passed to [`BrokerContext::start_with_options`].
 #[derive(Default)]
@@ -77,6 +84,9 @@ pub struct BrokerContext {
     pub log_manager: Arc<PartitionLogManager>,
     /// Routed KV client using local exact-owner dispatch or authenticated peer RPC.
     pub kv: partition_client::PartitionClient,
+    pub route_store: Arc<RouteCheckpointStore>,
+    pub group_payload_store: Arc<GroupPayloadStore>,
+    pub route_sync: Arc<RouteSyncCoordinator>,
     partition_runtime: PartitionRuntime,
     pub sub_router: Arc<ClusterSubRouter>,
     pub publish_router: Arc<PublishRouter>,
@@ -126,7 +136,7 @@ impl BrokerContext {
             .security
             .unwrap_or_else(|| SecurityServices::from_config(&config));
         let managers = config.partition.managers(&config.cluster_id);
-        let store = BrokerMetadataStore::from_managers(managers);
+        let store = BrokerMetadataStore::new(managers);
 
         let mesh_listener = TcpListener::bind(&config.mesh_bind_addr()).await?;
         bound_ports.mesh_port = mesh_listener.local_addr()?.port();
@@ -199,6 +209,7 @@ impl BrokerContext {
         let partition_runtime = match PartitionRuntime::start(
             prepared_ps,
             &config,
+            registry.policy().clone(),
             cluster_client.clone(),
             registry.subscribe_fenced(),
         )
@@ -213,6 +224,20 @@ impl BrokerContext {
         };
         let log_manager = Arc::new(PartitionLogManager::new(cluster_client, metrics.clone()));
         let sub_router = Arc::new(ClusterSubRouter::new());
+        let route_sync = Arc::new(RouteSyncCoordinator::new());
+        route_sync.mark_local_ready(registry.local().broker_id, registry.local().incarnation_id);
+        let live_peers = registry.live_brokers();
+        for peer in &live_peers {
+            sub_router.set_live_incarnation(peer.broker_id, peer.incarnation_id);
+        }
+        let has_remote_mqtt_peer = live_peers
+            .iter()
+            .any(|p| p.broker_id != registry.local().broker_id && p.mqtt_port != 0);
+        if !registry.ever_served_mqtt() && !has_remote_mqtt_peer {
+            // Non-MQTT fast path: zero PS-KV reads and immediate admission.
+            route_sync.open_admission();
+        }
+
         let publish_router = Arc::new(PublishRouter::new(
             catalog.clone(),
             bindings.clone(),
@@ -220,21 +245,22 @@ impl BrokerContext {
             log_manager.clone(),
             sub_router.clone(),
             mesh.clone(),
+            route_sync.clone(),
         ));
 
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let kv = partition_runtime.kv.clone();
+        let route_store = Arc::new(RouteCheckpointStore::new(kv.clone(), registry.policy()));
+        let group_payload_store = Arc::new(GroupPayloadStore::new(kv.clone(), registry.policy()));
         let coordinator = GroupCoordinator::start(
             store.clone(),
+            group_payload_store.clone(),
             registry.clone(),
             catalog.clone(),
             config.clone(),
         );
         let producer_ids = Arc::new(ProducerIdAllocator::new(store.clone()));
 
-        // Hydrate ClusterSubRouter from MySQL for all currently live peers.
-        hydrate_sub_routes(&store, &registry, &sub_router).await;
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let kv = partition_runtime.kv.clone();
         let ctx = Arc::new(Self {
             config: config.clone(),
             store,
@@ -246,6 +272,9 @@ impl BrokerContext {
             atg,
             log_manager,
             kv,
+            route_store,
+            group_payload_store,
+            route_sync,
             partition_runtime,
             sub_router,
             publish_router,
@@ -259,7 +288,10 @@ impl BrokerContext {
         });
 
         let mut tasks = Vec::new();
+        // Start mesh control receiver BEFORE spawning background hydration so incoming RouteProof
+        // and SubRouteSnapshotChunk replies are handled immediately.
         tasks.push(spawn_mesh_control_loop(ctx.clone(), shutdown_rx.clone()));
+        tasks.push(spawn_route_hydration_loop(ctx.clone(), shutdown_rx.clone()));
         tasks.push(spawn_expiry_cleanup_loop(ctx.clone(), shutdown_rx.clone()));
 
         if config.health_port > 0 {
@@ -320,6 +352,16 @@ impl BrokerContext {
         Arc::clone(&self.sqs_peer_rpc)
     }
 
+    /// Returns `true` once MQTT route hydration is complete (or immediately for non-MQTT clusters).
+    pub fn is_route_admission_open(&self) -> bool {
+        self.route_sync.is_admission_open()
+    }
+
+    /// Wait up to `timeout` for MQTT route hydration to open admission.
+    pub async fn wait_route_admission(&self, timeout: Duration) -> bool {
+        self.route_sync.wait_admission(timeout).await
+    }
+
     /// Gracefully stop placement, background loops, coordinator sweepers, embedded PS ranges
     /// and RPC, `BrokerMesh`, then deregister this broker from MySQL.
     pub async fn stop(&self) {
@@ -340,33 +382,15 @@ impl BrokerContext {
     }
 }
 
-async fn hydrate_sub_routes(
-    store: &BrokerMetadataStore,
-    registry: &BrokerRegistry,
-    sub_router: &ClusterSubRouter,
-) {
-    for peer in registry.live_brokers() {
-        sub_router.set_live_incarnation(peer.broker_id, peer.incarnation_id);
-        match store
-            .read_broker_routes(peer.broker_id, peer.incarnation_id)
-            .await
-        {
-            Ok((_, filters, shared)) => {
-                sub_router.replace_broker_routes(peer.broker_id, peer.incarnation_id, &filters);
-                sub_router.replace_broker_shared_routes(
-                    peer.broker_id,
-                    peer.incarnation_id,
-                    &shared,
-                );
-            }
-            Err(e) => {
-                debug!(
-                    "failed to hydrate sub routes for broker {}: {e}",
-                    peer.broker_id
-                );
-            }
-        }
-    }
+fn spawn_route_hydration_loop(
+    ctx: Arc<BrokerContext>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        ctx.route_sync
+            .run_startup_hydration(&ctx, shutdown_rx)
+            .await;
+    })
 }
 
 async fn verify_live_incarnation(ctx: &BrokerContext, broker_id: i32, incarnation_id: u64) -> bool {
@@ -404,83 +428,128 @@ fn spawn_mesh_control_loop(
             tokio::select! {
                 res = rx.recv() => {
                     match res {
-                        Ok(MeshMsg::SubRouteDelta { broker_id, incarnation_id, added, removed, .. }) => {
+                        Ok(MeshMsg::SubRouteDelta { broker_id, incarnation_id, seq, added, removed }) => {
                             if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
-                                ctx.sub_router.apply_delta(broker_id, incarnation_id, &added, &removed);
+                                ctx.route_sync.on_sub_route_delta(
+                                    &ctx,
+                                    broker_id,
+                                    incarnation_id,
+                                    seq,
+                                    &added,
+                                    &removed,
+                                );
                             }
                         }
-                        Ok(MeshMsg::SubRouteDigest { broker_id, incarnation_id, crc32, .. }) => {
-                            if !verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
-                                continue;
+                        Ok(MeshMsg::SharedRouteUpdate { broker_id, incarnation_id, seq, share_group, filter, local_members }) => {
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.route_sync.on_shared_route_update(
+                                    &ctx,
+                                    broker_id,
+                                    incarnation_id,
+                                    seq,
+                                    &share_group,
+                                    &filter,
+                                    local_members,
+                                );
                             }
-                            let local_crc = ctx.sub_router.broker_route_digest(broker_id, incarnation_id);
-                            if local_crc != crc32 {
-                                let db_matched = if let Ok(filters) = ctx
-                                    .store
-                                    .list_broker_routes(broker_id, incarnation_id)
-                                    .await
-                                {
-                                    if compute_filters_crc32(&filters) == crc32 {
-                                        ctx.sub_router.replace_broker_routes(broker_id, incarnation_id, &filters);
-                                        true
-                                    } else {
-                                        false
-                                    }
-                                } else {
-                                    false
-                                };
-                                // If SQL checkpoints are lagging or a checkpoint failed, request the
-                                // authoritative RAM snapshot directly from the owning broker instead
-                                // of installing stale routes.
-                                if !db_matched {
-                                    ctx.mesh.send_to_broker(
-                                        broker_id,
-                                        &MeshMsg::SubRouteSnapshotRequest {
-                                            requester_broker_id: ctx.registry.local().broker_id,
-                                            target_broker_id: broker_id,
-                                            target_incarnation_id: incarnation_id,
-                                        },
-                                    );
-                                }
+                        }
+                        Ok(MeshMsg::RouteNeedsResync { broker_id, incarnation_id, highest_seq }) => {
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.route_sync.on_route_needs_resync(
+                                    &ctx,
+                                    broker_id,
+                                    incarnation_id,
+                                    highest_seq,
+                                );
                             }
+                        }
+                        Ok(MeshMsg::SubRouteDigest { broker_id, incarnation_id, seq, crc32 }) => {
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.route_sync
+                                    .on_sub_route_digest(&ctx, broker_id, incarnation_id, seq, crc32)
+                                    .await;
+                            }
+                        }
+                        Ok(MeshMsg::RouteProofRequest {
+                            requester_broker_id,
+                            target_broker_id,
+                            target_incarnation_id,
+                            nonce,
+                        }) => {
+                            ctx.route_sync
+                                .on_route_proof_request(
+                                    &ctx,
+                                    requester_broker_id,
+                                    target_broker_id,
+                                    target_incarnation_id,
+                                    nonce,
+                                )
+                                .await;
+                        }
+                        Ok(MeshMsg::RouteProof {
+                            broker_id,
+                            incarnation_id,
+                            nonce,
+                            seq,
+                            crc32,
+                        }) => {
+                            ctx.route_sync
+                                .on_route_proof(broker_id, incarnation_id, nonce, seq, crc32);
                         }
                         Ok(MeshMsg::SubRouteSnapshotRequest {
                             requester_broker_id,
                             target_broker_id,
                             target_incarnation_id,
                         }) => {
-                            let local = ctx.registry.local();
-                            if target_broker_id == local.broker_id
-                                && target_incarnation_id == local.incarnation_id
-                            {
-                                let filters = ctx
-                                    .sub_router
-                                    .broker_filters_snapshot(local.broker_id, local.incarnation_id);
-                                ctx.mesh.send_to_broker(
+                            ctx.route_sync
+                                .on_snapshot_request(
+                                    &ctx,
                                     requester_broker_id,
-                                    &MeshMsg::SubRouteSnapshot {
-                                        broker_id: local.broker_id,
-                                        incarnation_id: local.incarnation_id,
-                                        seq: 0,
-                                        filters,
-                                    },
+                                    target_broker_id,
+                                    target_incarnation_id,
+                                )
+                                .await;
+                        }
+                        Ok(MeshMsg::SubRouteSnapshotChunk {
+                            broker_id,
+                            incarnation_id,
+                            snapshot_id,
+                            seq,
+                            ordinal,
+                            total_chunks,
+                            crc32,
+                            filters,
+                            shared,
+                        }) => {
+                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
+                                ctx.route_sync.on_snapshot_chunk(
+                                    &ctx,
+                                    broker_id,
+                                    incarnation_id,
+                                    snapshot_id,
+                                    seq,
+                                    ordinal,
+                                    total_chunks,
+                                    crc32,
+                                    filters,
+                                    shared,
                                 );
                             }
                         }
                         Ok(MeshMsg::SubRouteSnapshot {
                             broker_id,
                             incarnation_id,
+                            seq,
                             filters,
-                            ..
                         }) => {
                             if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
-                                ctx.sub_router
-                                    .replace_broker_routes(broker_id, incarnation_id, &filters);
-                            }
-                        }
-                        Ok(MeshMsg::SharedRouteUpdate { broker_id, incarnation_id, share_group, filter, local_members }) => {
-                            if verify_live_incarnation(&ctx, broker_id, incarnation_id).await {
-                                ctx.sub_router.update_shared_weight(broker_id, incarnation_id, &share_group, &filter, local_members);
+                                ctx.route_sync.on_legacy_snapshot(
+                                    &ctx,
+                                    broker_id,
+                                    incarnation_id,
+                                    seq,
+                                    &filters,
+                                );
                             }
                         }
                         Ok(MeshMsg::AtgAdvance { min_epoch }) => {
@@ -495,8 +564,20 @@ fn spawn_mesh_control_loop(
                         }
                         Ok(_) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                            warn!("broker mesh control loop lagged by {n} messages; refreshing routes & ATG");
-                            hydrate_sub_routes(&ctx.store, &ctx.registry, &ctx.sub_router).await;
+                            warn!("broker mesh control loop lagged by {n} messages; requesting peer route repairs, ATG & bindings");
+                            let local_id = ctx.registry.local().broker_id;
+                            for peer in ctx.registry.live_brokers() {
+                                if peer.broker_id != local_id && peer.mqtt_port != 0 {
+                                    ctx.mesh.send_to_broker(
+                                        peer.broker_id,
+                                        &MeshMsg::SubRouteSnapshotRequest {
+                                            requester_broker_id: local_id,
+                                            target_broker_id: peer.broker_id,
+                                            target_incarnation_id: peer.incarnation_id,
+                                        },
+                                    );
+                                }
+                            }
                             let _ = ctx.atg.reload().await;
                             let _ = ctx.bindings.reload().await;
                         }
@@ -519,19 +600,20 @@ fn spawn_expiry_cleanup_loop(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut rx = ctx.registry.subscribe_expired();
+        let mut cleanup_tick = tokio::time::interval(Duration::from_secs(1));
+        cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 res = rx.recv() => {
                     if let Ok(ev) = res {
                         ctx.sub_router.remove_broker_incarnation(ev.broker_id, ev.incarnation_id);
+                        ctx.route_sync.remove_peer(ev.broker_id, ev.incarnation_id);
                         ctx.mesh.evict_peer(ev.broker_id);
-                        if ctx.registry.is_controller() {
-                            let _ = ctx
-                                .store
-                                .delete_broker_routes(ev.broker_id, ev.incarnation_id)
-                                .await;
-                        }
+                        run_pending_route_cleanups(&ctx).await;
                     }
+                }
+                _ = cleanup_tick.tick() => {
+                    run_pending_route_cleanups(&ctx).await;
                 }
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {

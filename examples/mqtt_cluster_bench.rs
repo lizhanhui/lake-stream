@@ -233,6 +233,7 @@ async fn main() {
             let managers = Managers {
                 cluster,
                 endpoints: vec![pm_addr.clone()],
+                lifecycle_endpoints: vec![pm_addr.replace(":7900", ":7901")],
             };
             let parsed_servers: Vec<Server> = servers
                 .split(',')

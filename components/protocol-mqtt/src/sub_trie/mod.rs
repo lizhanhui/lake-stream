@@ -2,18 +2,20 @@
 //! (`ClusterSubRouter` + `BrokerMesh` + MySQL `broker_sub_route`).
 
 mod delivery;
+mod fanout;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use broker_core::BrokerContext;
 use broker_core::mesh::MeshMsg;
 use broker_core::record_batch::MqttRecordMetadata;
+use broker_core::route_store::{OrdinaryRouteDelta, SharedRouteDelta};
+use broker_core::route_sync::{LocalRouteOwner, LocalRouteSnapshot};
 use broker_core::routing::{TopicFilter, parse_shared_subscription};
+use broker_core::sub_router::compute_routes_crc32;
 use bytes::{Bytes, BytesMut};
-use common::types::StreamId;
 use log::warn;
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, mpsc, watch};
@@ -199,12 +201,37 @@ struct LocalSubState {
     /// session (`E1`) can never wipe out subscriptions owned by a newer takeover session (`E2`).
     by_client: HashMap<String, HashMap<String, u64>>,
     shared_groups: HashMap<(String, String), SharedGroupEntry>,
-    /// Filters whose `0 <-> 1` membership changed since the last SQL checkpoint.
+    /// Unified monotonic route sequence covering BOTH ordinary `0 <-> 1` transitions and `$share`
+    /// weight mutations, allocated strictly under the write lock alongside non-blocking mesh FIFO enqueue.
+    route_seq: u64,
+    /// Filters whose `0 <-> 1` membership changed since the last PS-KV checkpoint.
     /// Reconciled against `refcounts` under the write lock at flush time so rapid
     /// `0 -> 1 -> 0 -> 1` churn never produces conflicting adds and removes.
     pending_route_dirty: HashSet<String>,
-    /// `(share_group, inner_filter)` keys whose member count changed since the last SQL checkpoint.
+    /// `(share_group, inner_filter)` keys whose member count changed since the last PS-KV checkpoint.
     pending_shared_dirty: HashSet<(String, String)>,
+}
+
+impl LocalSubState {
+    fn snapshot_routes(&self) -> (Vec<String>, Vec<(String, String, u32)>, u32) {
+        let filters: Vec<String> = self.refcounts.keys().cloned().collect();
+        let mut shared: Vec<(String, String, u32)> = self
+            .shared_groups
+            .iter()
+            .filter_map(|((g, f), e)| {
+                let len = e.members.len() as u32;
+                (len > 0).then(|| (g.clone(), f.clone(), len))
+            })
+            .collect();
+        shared.sort();
+        let crc32 = compute_routes_crc32(&filters, &shared);
+        (filters, shared, crc32)
+    }
+
+    fn next_seq(&mut self) -> u64 {
+        self.route_seq = self.route_seq.saturating_add(1);
+        self.route_seq
+    }
 }
 
 /// Tier 1 node-local MQTT subscription trie bridged to Tier 2 (`ClusterSubRouter` + `BrokerMesh`).
@@ -212,17 +239,48 @@ pub struct LocalSubTrie {
     ctx: Arc<BrokerContext>,
     state: RwLock<LocalSubState>,
     route_flush: Mutex<()>,
-    route_seq: AtomicU64,
+}
+
+impl LocalRouteOwner for LocalSubTrie {
+    fn capture_proof(&self, requester_broker_id: i32) -> (u64, u32) {
+        let st = self.state.read();
+        let seq = st.route_seq;
+        let (_, _, crc32) = st.snapshot_routes();
+        if requester_broker_id != self.ctx.registry.local().broker_id {
+            self.ctx
+                .mesh
+                .reset_peer_sequenced_for_repair(requester_broker_id, seq);
+        }
+        (seq, crc32)
+    }
+
+    fn capture_snapshot(&self, requester_broker_id: i32) -> LocalRouteSnapshot {
+        let st = self.state.read();
+        let seq = st.route_seq;
+        let (filters, shared, crc32) = st.snapshot_routes();
+        if requester_broker_id != self.ctx.registry.local().broker_id {
+            self.ctx
+                .mesh
+                .reset_peer_sequenced_for_repair(requester_broker_id, seq);
+        }
+        LocalRouteSnapshot {
+            seq,
+            crc32,
+            filters,
+            shared,
+        }
+    }
 }
 
 impl LocalSubTrie {
     pub fn new(ctx: Arc<BrokerContext>) -> Arc<Self> {
-        Arc::new(Self {
-            ctx,
+        let trie = Arc::new(Self {
+            ctx: ctx.clone(),
             state: RwLock::new(LocalSubState::default()),
             route_flush: Mutex::new(()),
-            route_seq: AtomicU64::new(0),
-        })
+        });
+        ctx.route_sync.register_local_owner(trie.clone());
+        trie
     }
 
     pub fn spawn_background(
@@ -255,14 +313,14 @@ impl LocalSubTrie {
         })
     }
 
-    /// Broadcast this broker's current authoritative route CRC32 digest to peers.
+    /// Broadcast this broker's current authoritative route `(seq, crc32)` digest to peers.
     pub fn broadcast_route_digest(&self) {
         let local = self.ctx.registry.local();
-        let crc32 = self
-            .ctx
-            .sub_router
-            .broker_route_digest(local.broker_id, local.incarnation_id);
-        let seq = self.route_seq.load(Ordering::Relaxed);
+        let (seq, crc32) = {
+            let st = self.state.read();
+            let (_, _, crc) = st.snapshot_routes();
+            (st.route_seq, crc)
+        };
         self.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDigest {
             broker_id: local.broker_id,
             incarnation_id: local.incarnation_id,
@@ -272,73 +330,60 @@ impl LocalSubTrie {
     }
 
     /// Persist pending `0 -> 1` / `1 -> 0` route deltas (and `$share` member-count updates) to
-    /// MySQL, reconciling against the authoritative in-memory state under the write lock.
+    /// PS-KV, reconciling against the authoritative in-memory state under the write lock.
     pub async fn flush_route_deltas(&self) {
         // Even an empty batch must wait for a previous flush to commit or requeue
-        // its deltas. Keep the trie lock out of the SQL awaits.
+        // its deltas. Keep the trie lock out of PS-KV awaits.
         let _flush = self.route_flush.lock().await;
-        let (adds, removes, shared_updates) = {
+        let (cut_seq, ordinary, shared) = {
             let mut st = self.state.write();
             if st.pending_route_dirty.is_empty() && st.pending_shared_dirty.is_empty() {
                 return;
             }
+            let cut_seq = st.route_seq;
             let dirty = std::mem::take(&mut st.pending_route_dirty);
-            let mut adds = Vec::new();
-            let mut removes = Vec::new();
-            for f in dirty {
-                if st.refcounts.contains_key(&f) {
-                    adds.push(f);
-                } else {
-                    removes.push(f);
-                }
+            let mut ordinary = Vec::with_capacity(dirty.len());
+            for filter in dirty {
+                let present = st.refcounts.contains_key(&filter);
+                ordinary.push(OrdinaryRouteDelta { filter, present });
             }
             let dirty_shared = std::mem::take(&mut st.pending_shared_dirty);
-            let mut shared_updates = Vec::with_capacity(dirty_shared.len());
+            let mut shared = Vec::with_capacity(dirty_shared.len());
             for key in dirty_shared {
-                let count = st
+                let local_members = st
                     .shared_groups
                     .get(&key)
                     .map(|e| e.members.len() as u32)
                     .unwrap_or(0);
-                shared_updates.push((key.0, key.1, count));
+                shared.push(SharedRouteDelta {
+                    share_group: key.0,
+                    filter: key.1,
+                    local_members,
+                });
             }
-            (adds, removes, shared_updates)
+            (cut_seq, ordinary, shared)
         };
-        let local = self.ctx.registry.local();
-        if (!adds.is_empty() || !removes.is_empty())
-            && let Err(e) = self
-                .ctx
-                .store
-                .apply_broker_route_deltas(local.broker_id, local.incarnation_id, &adds, &removes)
-                .await
+        let peer = self.ctx.registry.local_peer();
+        let registry = self.ctx.registry.clone();
+        if let Err(e) = self
+            .ctx
+            .route_store
+            .flush_cut(peer, cut_seq, &ordinary, &shared, || {
+                let registry = registry.clone();
+                async move { registry.check_local_registration_live().await }
+            })
+            .await
         {
             warn!(
-                "failed to flush {} MQTT sub route delta(s) to MySQL (will retry): {e}",
-                adds.len() + removes.len()
+                "failed to flush {} MQTT route delta(s) to PS-KV (will retry): {e}",
+                ordinary.len() + shared.len()
             );
             let mut st = self.state.write();
-            for f in adds.into_iter().chain(removes) {
-                st.pending_route_dirty.insert(f);
+            for d in ordinary {
+                st.pending_route_dirty.insert(d.filter);
             }
-        }
-        if !shared_updates.is_empty()
-            && let Err(e) = self
-                .ctx
-                .store
-                .apply_broker_shared_route_deltas(
-                    local.broker_id,
-                    local.incarnation_id,
-                    &shared_updates,
-                )
-                .await
-        {
-            warn!(
-                "failed to flush {} MQTT shared sub route delta(s) to MySQL (will retry): {e}",
-                shared_updates.len()
-            );
-            let mut st = self.state.write();
-            for (g, f, _) in shared_updates {
-                st.pending_shared_dirty.insert((g, f));
+            for s in shared {
+                st.pending_shared_dirty.insert((s.share_group, s.filter));
             }
         }
     }
@@ -350,30 +395,28 @@ impl LocalSubTrie {
     ) -> Result<(), broker_core::errors::BrokerError> {
         let local = self.ctx.registry.local();
         if let Some((group, inner)) = parse_shared_subscription(raw_filter)? {
+            let mut st = self.state.write();
             let new_count = {
-                let mut st = self.state.write();
-                let new_count = {
-                    let entry = st
-                        .shared_groups
-                        .entry((group.to_string(), inner.to_string()))
-                        .or_default();
-                    if let Some(slot) = entry
-                        .members
-                        .iter_mut()
-                        .find(|m| m.client_id == sub.client_id)
-                    {
-                        *slot = sub.clone();
-                    } else {
-                        entry.members.push(sub.clone());
-                    }
-                    entry.members.len() as u32
-                };
-                let map = st.by_client.entry(sub.client_id.clone()).or_default();
-                map.insert(raw_filter.to_string(), sub.session_epoch);
-                st.pending_shared_dirty
-                    .insert((group.to_string(), inner.to_string()));
-                new_count
+                let entry = st
+                    .shared_groups
+                    .entry((group.to_string(), inner.to_string()))
+                    .or_default();
+                if let Some(slot) = entry
+                    .members
+                    .iter_mut()
+                    .find(|m| m.client_id == sub.client_id)
+                {
+                    *slot = sub.clone();
+                } else {
+                    entry.members.push(sub.clone());
+                }
+                entry.members.len() as u32
             };
+            let map = st.by_client.entry(sub.client_id.clone()).or_default();
+            map.insert(raw_filter.to_string(), sub.session_epoch);
+            st.pending_shared_dirty
+                .insert((group.to_string(), inner.to_string()));
+            let seq = st.next_seq();
             self.ctx
                 .sub_router
                 .set_live_incarnation(local.broker_id, local.incarnation_id);
@@ -384,58 +427,63 @@ impl LocalSubTrie {
                 inner,
                 new_count,
             );
-            self.ctx.mesh.broadcast_peers(&MeshMsg::SharedRouteUpdate {
-                broker_id: local.broker_id,
-                incarnation_id: local.incarnation_id,
-                share_group: group.to_string(),
-                filter: inner.to_string(),
-                local_members: new_count,
-            });
+            self.ctx.mesh.broadcast_sequenced_route(
+                seq,
+                &MeshMsg::SharedRouteUpdate {
+                    broker_id: local.broker_id,
+                    incarnation_id: local.incarnation_id,
+                    seq,
+                    share_group: group.to_string(),
+                    filter: inner.to_string(),
+                    local_members: new_count,
+                },
+            );
             return Ok(());
         }
 
         let parsed = TopicFilter::parse(raw_filter)?;
-        let became_active = {
-            let mut st = self.state.write();
-            let map = st.by_client.entry(sub.client_id.clone()).or_default();
-            let already_present = map
-                .insert(raw_filter.to_string(), sub.session_epoch)
-                .is_some();
-            if parsed.as_str().starts_with('$') {
-                st.dollar_root.insert(parsed.levels(), 0, sub);
-            } else {
-                st.standard_root.insert(parsed.levels(), 0, sub);
-            }
-            if !already_present {
-                let count = st.refcounts.entry(raw_filter.to_string()).or_insert(0);
-                *count += 1;
-                if *count == 1 {
-                    st.pending_route_dirty.insert(raw_filter.to_string());
-                    true
-                } else {
-                    false
-                }
+        let mut st = self.state.write();
+        let map = st.by_client.entry(sub.client_id.clone()).or_default();
+        let already_present = map
+            .insert(raw_filter.to_string(), sub.session_epoch)
+            .is_some();
+        if parsed.as_str().starts_with('$') {
+            st.dollar_root.insert(parsed.levels(), 0, sub);
+        } else {
+            st.standard_root.insert(parsed.levels(), 0, sub);
+        }
+        let became_active = if !already_present {
+            let count = st.refcounts.entry(raw_filter.to_string()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                st.pending_route_dirty.insert(raw_filter.to_string());
+                true
             } else {
                 false
             }
+        } else {
+            false
         };
 
         if became_active {
             let added = vec![raw_filter.to_string()];
+            let seq = st.next_seq();
             self.ctx
                 .sub_router
                 .set_live_incarnation(local.broker_id, local.incarnation_id);
             self.ctx
                 .sub_router
                 .apply_delta(local.broker_id, local.incarnation_id, &added, &[]);
-            let seq = self.route_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            self.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDelta {
-                broker_id: local.broker_id,
-                incarnation_id: local.incarnation_id,
+            self.ctx.mesh.broadcast_sequenced_route(
                 seq,
-                added,
-                removed: Vec::new(),
-            });
+                &MeshMsg::SubRouteDelta {
+                    broker_id: local.broker_id,
+                    incarnation_id: local.incarnation_id,
+                    seq,
+                    added,
+                    removed: Vec::new(),
+                },
+            );
         }
         Ok(())
     }
@@ -443,29 +491,27 @@ impl LocalSubTrie {
     pub fn unsubscribe(&self, client_id: &str, raw_filter: &str) -> bool {
         let local = self.ctx.registry.local();
         if let Ok(Some((group, inner))) = parse_shared_subscription(raw_filter) {
-            let new_count = {
-                let mut st = self.state.write();
-                let mut existed = false;
-                if let Some(map) = st.by_client.get_mut(client_id) {
-                    existed = map.remove(raw_filter).is_some();
+            let mut st = self.state.write();
+            let mut existed = false;
+            if let Some(map) = st.by_client.get_mut(client_id) {
+                existed = map.remove(raw_filter).is_some();
+            }
+            let key = (group.to_string(), inner.to_string());
+            let new_count = if let Some(entry) = st.shared_groups.get_mut(&key) {
+                entry.members.retain(|m| m.client_id != client_id);
+                let len = entry.members.len() as u32;
+                if len == 0 {
+                    st.shared_groups.remove(&key);
                 }
-                let key = (group.to_string(), inner.to_string());
-                let count = if let Some(entry) = st.shared_groups.get_mut(&key) {
-                    entry.members.retain(|m| m.client_id != client_id);
-                    let len = entry.members.len() as u32;
-                    if len == 0 {
-                        st.shared_groups.remove(&key);
-                    }
-                    len
-                } else {
-                    0
-                };
-                if !existed {
-                    return false;
-                }
-                st.pending_shared_dirty.insert(key);
-                count
+                len
+            } else {
+                0
             };
+            if !existed {
+                return false;
+            }
+            st.pending_shared_dirty.insert(key);
+            let seq = st.next_seq();
             self.ctx.sub_router.update_shared_weight(
                 local.broker_id,
                 local.incarnation_id,
@@ -473,63 +519,67 @@ impl LocalSubTrie {
                 inner,
                 new_count,
             );
-            self.ctx.mesh.broadcast_peers(&MeshMsg::SharedRouteUpdate {
-                broker_id: local.broker_id,
-                incarnation_id: local.incarnation_id,
-                share_group: group.to_string(),
-                filter: inner.to_string(),
-                local_members: new_count,
-            });
+            self.ctx.mesh.broadcast_sequenced_route(
+                seq,
+                &MeshMsg::SharedRouteUpdate {
+                    broker_id: local.broker_id,
+                    incarnation_id: local.incarnation_id,
+                    seq,
+                    share_group: group.to_string(),
+                    filter: inner.to_string(),
+                    local_members: new_count,
+                },
+            );
             return true;
         }
 
         let Ok(parsed) = TopicFilter::parse(raw_filter) else {
             return false;
         };
-        let (existed, became_empty) = {
-            let mut st = self.state.write();
-            let mut found = false;
-            if let Some(map) = st.by_client.get_mut(client_id) {
-                found = map.remove(raw_filter).is_some();
-            }
-            if !found {
-                return false;
-            }
-            if parsed.as_str().starts_with('$') {
-                st.dollar_root.remove(parsed.levels(), 0, client_id);
-            } else {
-                st.standard_root.remove(parsed.levels(), 0, client_id);
-            }
-            let empty = if let Some(cnt) = st.refcounts.get_mut(raw_filter) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    st.refcounts.remove(raw_filter);
-                    st.pending_route_dirty.insert(raw_filter.to_string());
-                    true
-                } else {
-                    false
-                }
+        let mut st = self.state.write();
+        let mut found = false;
+        if let Some(map) = st.by_client.get_mut(client_id) {
+            found = map.remove(raw_filter).is_some();
+        }
+        if !found {
+            return false;
+        }
+        if parsed.as_str().starts_with('$') {
+            st.dollar_root.remove(parsed.levels(), 0, client_id);
+        } else {
+            st.standard_root.remove(parsed.levels(), 0, client_id);
+        }
+        let became_empty = if let Some(cnt) = st.refcounts.get_mut(raw_filter) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                st.refcounts.remove(raw_filter);
+                st.pending_route_dirty.insert(raw_filter.to_string());
+                true
             } else {
                 false
-            };
-            (true, empty)
+            }
+        } else {
+            false
         };
 
         if became_empty {
             let removed = vec![raw_filter.to_string()];
+            let seq = st.next_seq();
             self.ctx
                 .sub_router
                 .apply_delta(local.broker_id, local.incarnation_id, &[], &removed);
-            let seq = self.route_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            self.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDelta {
-                broker_id: local.broker_id,
-                incarnation_id: local.incarnation_id,
+            self.ctx.mesh.broadcast_sequenced_route(
                 seq,
-                added: Vec::new(),
-                removed,
-            });
+                &MeshMsg::SubRouteDelta {
+                    broker_id: local.broker_id,
+                    incarnation_id: local.incarnation_id,
+                    seq,
+                    added: Vec::new(),
+                    removed,
+                },
+            );
         }
-        existed
+        true
     }
 
     pub fn unsubscribe_all(&self, client_id: &str) {
@@ -565,51 +615,6 @@ impl LocalSubTrie {
     fn remove_filter_entry_for_epoch(&self, client_id: &str, raw_filter: &str, session_epoch: u64) {
         let local = self.ctx.registry.local();
         if let Ok(Some((group, inner))) = parse_shared_subscription(raw_filter) {
-            let new_count = {
-                let mut st = self.state.write();
-                if st
-                    .by_client
-                    .get(client_id)
-                    .and_then(|m| m.get(raw_filter))
-                    .is_some_and(|&ep| ep > session_epoch)
-                {
-                    return;
-                }
-                let key = (group.to_string(), inner.to_string());
-                if let Some(entry) = st.shared_groups.get_mut(&key) {
-                    entry
-                        .members
-                        .retain(|m| m.client_id != client_id || m.session_epoch > session_epoch);
-                    let len = entry.members.len() as u32;
-                    if len == 0 {
-                        st.shared_groups.remove(&key);
-                    }
-                    st.pending_shared_dirty.insert(key);
-                    len
-                } else {
-                    0
-                }
-            };
-            self.ctx.sub_router.update_shared_weight(
-                local.broker_id,
-                local.incarnation_id,
-                group,
-                inner,
-                new_count,
-            );
-            self.ctx.mesh.broadcast_peers(&MeshMsg::SharedRouteUpdate {
-                broker_id: local.broker_id,
-                incarnation_id: local.incarnation_id,
-                share_group: group.to_string(),
-                filter: inner.to_string(),
-                local_members: new_count,
-            });
-            return;
-        }
-        let Ok(parsed) = TopicFilter::parse(raw_filter) else {
-            return;
-        };
-        let became_empty = {
             let mut st = self.state.write();
             if st
                 .by_client
@@ -619,282 +624,86 @@ impl LocalSubTrie {
             {
                 return;
             }
-            if parsed.as_str().starts_with('$') {
-                st.dollar_root.remove(parsed.levels(), 0, client_id);
-            } else {
-                st.standard_root.remove(parsed.levels(), 0, client_id);
-            }
-            if let Some(cnt) = st.refcounts.get_mut(raw_filter) {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    st.refcounts.remove(raw_filter);
-                    st.pending_route_dirty.insert(raw_filter.to_string());
-                    true
-                } else {
-                    false
+            let key = (group.to_string(), inner.to_string());
+            let new_count = if let Some(entry) = st.shared_groups.get_mut(&key) {
+                entry
+                    .members
+                    .retain(|m| m.client_id != client_id || m.session_epoch > session_epoch);
+                let len = entry.members.len() as u32;
+                if len == 0 {
+                    st.shared_groups.remove(&key);
                 }
+                st.pending_shared_dirty.insert(key);
+                len
+            } else {
+                0
+            };
+            let seq = st.next_seq();
+            self.ctx.sub_router.update_shared_weight(
+                local.broker_id,
+                local.incarnation_id,
+                group,
+                inner,
+                new_count,
+            );
+            self.ctx.mesh.broadcast_sequenced_route(
+                seq,
+                &MeshMsg::SharedRouteUpdate {
+                    broker_id: local.broker_id,
+                    incarnation_id: local.incarnation_id,
+                    seq,
+                    share_group: group.to_string(),
+                    filter: inner.to_string(),
+                    local_members: new_count,
+                },
+            );
+            return;
+        }
+        let Ok(parsed) = TopicFilter::parse(raw_filter) else {
+            return;
+        };
+        let mut st = self.state.write();
+        if st
+            .by_client
+            .get(client_id)
+            .and_then(|m| m.get(raw_filter))
+            .is_some_and(|&ep| ep > session_epoch)
+        {
+            return;
+        }
+        if parsed.as_str().starts_with('$') {
+            st.dollar_root.remove(parsed.levels(), 0, client_id);
+        } else {
+            st.standard_root.remove(parsed.levels(), 0, client_id);
+        }
+        let became_empty = if let Some(cnt) = st.refcounts.get_mut(raw_filter) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                st.refcounts.remove(raw_filter);
+                st.pending_route_dirty.insert(raw_filter.to_string());
+                true
             } else {
                 false
             }
+        } else {
+            false
         };
         if became_empty {
             let removed = vec![raw_filter.to_string()];
+            let seq = st.next_seq();
             self.ctx
                 .sub_router
                 .apply_delta(local.broker_id, local.incarnation_id, &[], &removed);
-            let seq = self.route_seq.fetch_add(1, Ordering::AcqRel) + 1;
-            self.ctx.mesh.broadcast_peers(&MeshMsg::SubRouteDelta {
-                broker_id: local.broker_id,
-                incarnation_id: local.incarnation_id,
+            self.ctx.mesh.broadcast_sequenced_route(
                 seq,
-                added: Vec::new(),
-                removed,
-            });
-        }
-    }
-
-    /// Best-effort non-blocking fan-out for QoS 0 (`DirectPublish`).
-    pub fn fanout_local_qos0(
-        &self,
-        topic: &str,
-        payload: Bytes,
-        meta: &MqttRecordMetadata,
-        publisher_client_id: Option<&str>,
-    ) {
-        if topic.is_empty() {
-            return;
-        }
-        let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
-        let segments: Vec<&str> = topic.split('/').collect();
-        let st = self.state.read();
-        let mut maps = Vec::new();
-        if topic.starts_with('$') {
-            st.dollar_root
-                .collect_matching_maps(&segments, 0, &mut maps);
-        } else {
-            st.standard_root
-                .collect_matching_maps(&segments, 0, &mut maps);
-        }
-        if maps.is_empty() {
-            return;
-        }
-        // Single-node fast path (zero HashMap allocation, zero client_id clones, one shared
-        // `Arc<SharedPublication>` across all matching subscribers).
-        if maps.len() == 1 {
-            let map = maps[0];
-            let preencoded = (msg_qos == QoS::AtMostOnce && map.len() >= 4)
-                .then(|| preencode_v5_qos0(topic, &payload, meta))
-                .flatten();
-            let shared = Arc::new(SharedPublication {
-                topic: topic.to_string(),
-                payload,
-                meta: meta.clone(),
-                stream_origin: None,
-                share_group: None,
-                publisher_client_id: publisher_client_id.map(str::to_string),
-                preencoded_v5_qos0: preencoded,
-            });
-            for sub in map.values() {
-                if sub.no_local
-                    && publisher_client_id.is_some_and(|pub_cid| pub_cid == sub.client_id)
-                {
-                    continue;
-                }
-                let granted_qos = sub.max_qos.min_qos(msg_qos);
-                let delivery = SessionDelivery::from_sub_id(
-                    Arc::clone(&shared),
-                    granted_qos,
-                    sub.retain_as_published,
-                    sub.sub_id,
-                );
-                let _ = sub.tx.try_send(delivery);
-            }
-            return;
-        }
-        let mut matched = HashMap::new();
-        for map in maps {
-            for sub in map.values() {
-                merge_matched(&mut matched, sub);
-            }
-        }
-        drop(st);
-        let preencoded = (msg_qos == QoS::AtMostOnce && matched.len() >= 4)
-            .then(|| preencode_v5_qos0(topic, &payload, meta))
-            .flatten();
-        let shared = Arc::new(SharedPublication {
-            topic: topic.to_string(),
-            payload,
-            meta: meta.clone(),
-            stream_origin: None,
-            share_group: None,
-            publisher_client_id: publisher_client_id.map(str::to_string),
-            preencoded_v5_qos0: preencoded,
-        });
-        for (_, m) in matched {
-            if m.all_no_local
-                && publisher_client_id.is_some_and(|pub_cid| pub_cid == m.sub.client_id)
-            {
-                continue;
-            }
-            let granted_qos = m.max_qos.min_qos(msg_qos);
-            let delivery = SessionDelivery::from_sub_ids(
-                Arc::clone(&shared),
-                granted_qos,
-                m.retain_as_published,
-                m.sub_ids,
+                &MeshMsg::SubRouteDelta {
+                    broker_id: local.broker_id,
+                    incarnation_id: local.incarnation_id,
+                    seq,
+                    added: Vec::new(),
+                    removed,
+                },
             );
-            let _ = m.sub.tx.try_send(delivery);
-        }
-    }
-
-    /// Backpressure-aware reliable fan-out for durable QoS 1/2 stream entries.
-    ///
-    /// Returns `true` if every active matching QoS 1/2 subscriber accepted the delivery (either
-    /// immediately or after awaiting channel capacity), so the caller marks the offset seen ONLY
-    /// AFTER delivery is queued (never dropping QoS 1/2 on a full channel!).
-    pub async fn fanout_local_reliable(
-        &self,
-        topic: &str,
-        payload: Bytes,
-        meta: &MqttRecordMetadata,
-        stream_origin: Option<(StreamId, u64)>,
-        publisher_client_id: Option<&str>,
-    ) -> bool {
-        let matched = self.collect_matched(topic);
-        if matched.is_empty() {
-            return true;
-        }
-        let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
-        let preencoded = (matched.len() >= 4)
-            .then(|| preencode_v5_qos0(topic, &payload, meta))
-            .flatten();
-        let shared = Arc::new(SharedPublication {
-            topic: topic.to_string(),
-            payload,
-            meta: meta.clone(),
-            stream_origin,
-            share_group: None,
-            publisher_client_id: publisher_client_id.map(str::to_string),
-            preencoded_v5_qos0: preencoded,
-        });
-        let mut all_delivered = true;
-        let mut backpressured = Vec::new();
-
-        for (_, m) in matched {
-            if m.all_no_local
-                && publisher_client_id.is_some_and(|pub_cid| pub_cid == m.sub.client_id)
-            {
-                continue;
-            }
-            let granted = m.max_qos.min_qos(msg_qos);
-            let delivery = SessionDelivery::from_sub_ids(
-                Arc::clone(&shared),
-                granted,
-                m.retain_as_published,
-                m.sub_ids,
-            );
-            match m.sub.tx.try_send(delivery) {
-                Ok(()) => {}
-                Err(mpsc::error::TrySendError::Full(d)) => {
-                    if granted != QoS::AtMostOnce {
-                        backpressured.push((m.sub.tx, d));
-                    }
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {}
-            }
-        }
-
-        for (tx, delivery) in backpressured {
-            match tokio::time::timeout(RELIABLE_DELIVERY_TIMEOUT, tx.send(delivery)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_closed)) => {}
-                Err(_timeout) => {
-                    all_delivered = false;
-                }
-            }
-        }
-        all_delivered
-    }
-
-    fn collect_matched(&self, topic: &str) -> HashMap<String, MatchedLocalSub> {
-        let mut matched = HashMap::new();
-        if topic.is_empty() {
-            return matched;
-        }
-        let segments: Vec<&str> = topic.split('/').collect();
-        let st = self.state.read();
-        let mut maps = Vec::new();
-        if topic.starts_with('$') {
-            st.dollar_root
-                .collect_matching_maps(&segments, 0, &mut maps);
-        } else {
-            st.standard_root
-                .collect_matching_maps(&segments, 0, &mut maps);
-        }
-        for map in maps {
-            for sub in map.values() {
-                merge_matched(&mut matched, sub);
-            }
-        }
-        matched
-    }
-
-    /// Deliver one shared-subscription message to a single local group member via round-robin,
-    /// applying backpressure for QoS 1/2 and failing over to another local member if a socket closed.
-    pub async fn deliver_shared_local(
-        &self,
-        share_group: &str,
-        filter: &str,
-        topic: &str,
-        payload: Bytes,
-        meta: &MqttRecordMetadata,
-        stream_origin: Option<(StreamId, u64)>,
-    ) {
-        let candidates: Vec<LocalSubscriber> = {
-            let mut st = self.state.write();
-            let key = (share_group.to_string(), filter.to_string());
-            let Some(entry) = st.shared_groups.get_mut(&key) else {
-                return;
-            };
-            if entry.members.is_empty() {
-                return;
-            }
-            let n = entry.members.len();
-            let start = entry.rr_cursor % n;
-            entry.rr_cursor = entry.rr_cursor.wrapping_add(1);
-            (0..n)
-                .map(|i| entry.members[(start + i) % n].clone())
-                .collect()
-        };
-
-        let msg_qos = QoS::from_u8(meta.qos).unwrap_or(QoS::AtMostOnce);
-        let shared = Arc::new(SharedPublication {
-            topic: topic.to_string(),
-            payload,
-            meta: meta.clone(),
-            stream_origin,
-            share_group: Some((share_group.to_string(), filter.to_string())),
-            publisher_client_id: meta.publisher_client_id.clone(),
-            preencoded_v5_qos0: None,
-        });
-        for chosen in candidates {
-            let granted = chosen.max_qos.min_qos(msg_qos);
-            let delivery = SessionDelivery::from_sub_id(
-                Arc::clone(&shared),
-                granted,
-                chosen.retain_as_published,
-                chosen.sub_id,
-            );
-            if granted == QoS::AtMostOnce {
-                if chosen.tx.try_send(delivery).is_ok() {
-                    return;
-                }
-            } else if tokio::time::timeout(RELIABLE_DELIVERY_TIMEOUT, chosen.tx.send(delivery))
-                .await
-                .is_ok_and(|r| r.is_ok())
-            {
-                return;
-            }
         }
     }
 }

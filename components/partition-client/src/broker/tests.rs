@@ -72,6 +72,7 @@ async fn client_reuses_persistent_connection_and_preserves_retry_identity() {
                     now_ms: 1_700_000_000_000,
                     membership_epoch: 1,
                     kafka_epoch: 1,
+                    ever_served_mqtt: false,
                 }),
                 replay: false,
             }),
@@ -101,7 +102,8 @@ async fn client_reuses_persistent_connection_and_preserves_retry_identity() {
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: "c1".into(),
-        endpoints: vec![addr1],
+        endpoints: vec!["127.0.0.1:1".into()],
+        lifecycle_endpoints: vec![addr1],
     });
 
     let policy = client.get_policy().await.unwrap();
@@ -143,7 +145,8 @@ async fn client_preserves_domain_rejections_without_retrying_or_collapsing_to_un
 
     let client = BrokerMetadataClient::new(Managers {
         cluster: "c1".into(),
-        endpoints: vec![addr],
+        endpoints: vec!["127.0.0.1:1".into()],
+        lifecycle_endpoints: vec![addr],
     });
     let err = client
         .mutate_with_identity(

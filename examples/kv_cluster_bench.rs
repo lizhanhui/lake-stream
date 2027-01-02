@@ -200,6 +200,7 @@ async fn main() {
             let managers = Managers {
                 cluster: cli.cluster.clone(),
                 endpoints: vec![pm.clone()],
+                lifecycle_endpoints: vec![pm.replace(":7900", ":7901")],
             };
             let mut parsed_servers = Vec::new();
             for entry in servers.split(',').filter(|s| !s.is_empty()) {
@@ -298,6 +299,7 @@ async fn main() {
             let managers = Managers {
                 cluster: cli.cluster.clone(),
                 endpoints: pm.split(',').map(str::to_string).collect(),
+                lifecycle_endpoints: pm.split(',').map(|s| s.replace(":7900", ":7901")).collect(),
             };
             let sm_addrs: Vec<String> = sm.split(',').map(str::to_string).collect();
             let cluster_client = Arc::new(ClusterClient::new(sm_addrs));
@@ -478,6 +480,7 @@ async fn main() {
             let managers = Managers {
                 cluster: cli.cluster.clone(),
                 endpoints: pm.split(',').map(str::to_string).collect(),
+                lifecycle_endpoints: pm.split(',').map(|s| s.replace(":7900", ":7901")).collect(),
             };
             let dir = managers.directory().await.expect("pm directory");
             assert_eq!(

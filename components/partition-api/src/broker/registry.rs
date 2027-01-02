@@ -124,6 +124,7 @@ pub struct LivePeersPage {
     pub membership_epoch: u64,
     pub kafka_epoch: u64,
     pub eval_time_ms: u64,
+    pub ever_served_mqtt: bool,
     pub peers: Vec<BrokerNodeRecord>,
     pub next: Option<BrokerCursor>,
 }

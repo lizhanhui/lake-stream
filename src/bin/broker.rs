@@ -163,8 +163,7 @@ mod tests {
 
     #[test]
     fn every_protocol_combination_requires_the_shared_partition_runtime() {
-        let valid =
-            "[partition]\nmanager_addrs = ['127.0.0.1:7900']\nport = 7921\nrpc_key_env = 'KEY'\n";
+        let valid = "[partition]\nmanager_addrs = ['127.0.0.1:7900']\nlifecycle_manager_addrs = ['127.0.0.1:7901']\nport = 7921\nrpc_key_env = 'KEY'\n";
         for mode in [
             "kafka_port = 0\nmqtt_port = 0",
             "mqtt_port = 0",

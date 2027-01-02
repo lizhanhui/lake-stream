@@ -18,18 +18,44 @@ pub type BrokerIdList = SmallVec<[i32; 8]>;
 
 const MAX_RETIRED_INCARNATIONS: usize = 4096;
 
-/// Compute the deterministic CRC32 digest over a slice of topic filter strings.
+/// Empty-route canonical digest (0 ordinary filters and 0 shared weights).
+pub const EMPTY_ROUTE_DIGEST: u32 = 0;
+
+/// Compute the deterministic CRC32 digest over a slice of ordinary topic filter strings.
 pub fn compute_filters_crc32(filters: &[String]) -> u32 {
-    if filters.is_empty() {
-        return 0;
+    compute_routes_crc32(filters, &[])
+}
+
+/// Compute the deterministic canonical CRC32 digest covering **both** ordinary topic filters
+/// and `$share` subscription weights `(share_group, filter, local_members)`.
+pub fn compute_routes_crc32(filters: &[String], shared: &[(String, String, u32)]) -> u32 {
+    let active_shared: Vec<(&str, &str, u32)> = shared
+        .iter()
+        .filter(|(_, _, m)| *m > 0)
+        .map(|(g, f, m)| (g.as_str(), f.as_str(), *m))
+        .collect();
+    if filters.is_empty() && active_shared.is_empty() {
+        return EMPTY_ROUTE_DIGEST;
     }
-    let mut sorted: Vec<&str> = filters.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    sorted.dedup();
+    let mut sorted_f: Vec<&str> = filters.iter().map(String::as_str).collect();
+    sorted_f.sort_unstable();
+    sorted_f.dedup();
+    let mut sorted_s = active_shared;
+    sorted_s.sort_unstable();
     let mut hasher = crc32fast::Hasher::new();
-    for f in sorted {
+    for f in sorted_f {
         hasher.update(f.as_bytes());
         hasher.update(&[0]);
+    }
+    if !sorted_s.is_empty() {
+        hasher.update(&[0xFF]);
+        for (g, f, m) in sorted_s {
+            hasher.update(g.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(f.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&m.to_be_bytes());
+        }
     }
     hasher.finalize()
 }
@@ -417,6 +443,51 @@ impl ClusterSubRouter {
         out
     }
 
+    /// Atomically replace BOTH ordinary filters and `$share` weights owned by
+    /// `(broker_id, incarnation_id)` under a single write lock.
+    pub fn replace_broker_all_routes(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+        filters: &[String],
+        shared: &[(String, String, u32)],
+    ) {
+        let mut guard = self.state.write();
+        if !guard.is_incarnation_allowed(broker_id, incarnation_id) {
+            return;
+        }
+        if let Some(old_filters) = guard.by_broker.remove(&(broker_id, incarnation_id)) {
+            for f in old_filters {
+                if let Ok(parsed) = TopicFilter::parse(&f) {
+                    guard
+                        .root_mut(&parsed)
+                        .remove(parsed.levels(), 0, broker_id);
+                }
+            }
+        }
+        guard.shared_weights.retain(|_, brokers| {
+            brokers.remove(&(broker_id, incarnation_id));
+            !brokers.is_empty()
+        });
+        guard
+            .live_incarnation
+            .entry(broker_id)
+            .or_insert(incarnation_id);
+        for f in filters {
+            guard.add_filter(broker_id, incarnation_id, f);
+        }
+        for (share_group, filter, local_members) in shared {
+            if *local_members == 0 {
+                continue;
+            }
+            guard
+                .shared_weights
+                .entry((share_group.clone(), filter.clone()))
+                .or_default()
+                .insert((broker_id, incarnation_id), *local_members);
+        }
+    }
+
     pub fn broker_filters_snapshot(&self, broker_id: i32, incarnation_id: u64) -> Vec<String> {
         let guard = self.state.read();
         guard
@@ -426,9 +497,40 @@ impl ClusterSubRouter {
             .unwrap_or_default()
     }
 
+    pub fn broker_shared_snapshot(
+        &self,
+        broker_id: i32,
+        incarnation_id: u64,
+    ) -> Vec<(String, String, u32)> {
+        let guard = self.state.read();
+        let mut out = Vec::new();
+        for ((g, f), brokers) in &guard.shared_weights {
+            if let Some(&m) = brokers.get(&(broker_id, incarnation_id))
+                && m > 0
+            {
+                out.push((g.clone(), f.clone(), m));
+            }
+        }
+        out.sort();
+        out
+    }
+
     pub fn broker_route_digest(&self, broker_id: i32, incarnation_id: u64) -> u32 {
-        let filters = self.broker_filters_snapshot(broker_id, incarnation_id);
-        compute_filters_crc32(&filters)
+        let guard = self.state.read();
+        let filters: Vec<String> = guard
+            .by_broker
+            .get(&(broker_id, incarnation_id))
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        let mut shared = Vec::new();
+        for ((g, f), brokers) in &guard.shared_weights {
+            if let Some(&m) = brokers.get(&(broker_id, incarnation_id))
+                && m > 0
+            {
+                shared.push((g.clone(), f.clone(), m));
+            }
+        }
+        compute_routes_crc32(&filters, &shared)
     }
 }
 

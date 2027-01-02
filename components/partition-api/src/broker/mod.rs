@@ -70,12 +70,44 @@ pub enum PmAdmissionClass {
     Bulk = 2,
 }
 
+/// Default managed PS-KV table ID for MQTT route checkpoints.
+pub const DEFAULT_MQTT_ROUTES_TABLE_ID: u32 = 2;
+/// Default fixed bucket count for `mqtt_routes`.
+pub const DEFAULT_MQTT_ROUTES_BUCKETS: u32 = 256;
+/// Default managed PS-KV table ID for Kafka group member payloads.
+pub const DEFAULT_KAFKA_GROUP_PAYLOADS_TABLE_ID: u32 = 3;
+/// Default fixed bucket count for `kafka_group_payloads`.
+pub const DEFAULT_KAFKA_GROUP_PAYLOADS_BUCKETS: u32 = 256;
+
 /// Cluster-wide broker metadata policy persisted once at fresh PM initialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrokerPolicy {
     pub broker_ttl_ms: u64,
     pub atg_generalize_thresholds: Vec<u32>,
     pub max_clock_error_ms: u64,
+    #[serde(default = "default_mqtt_routes_table_id")]
+    pub mqtt_routes_table_id: u32,
+    #[serde(default = "default_mqtt_routes_buckets")]
+    pub mqtt_routes_buckets: u32,
+    #[serde(default = "default_kafka_group_payloads_table_id")]
+    pub kafka_group_payloads_table_id: u32,
+    #[serde(default = "default_kafka_group_payloads_buckets")]
+    pub kafka_group_payloads_buckets: u32,
+    #[serde(default)]
+    pub offload_dev_rf: u8,
+}
+
+fn default_mqtt_routes_table_id() -> u32 {
+    DEFAULT_MQTT_ROUTES_TABLE_ID
+}
+fn default_mqtt_routes_buckets() -> u32 {
+    DEFAULT_MQTT_ROUTES_BUCKETS
+}
+fn default_kafka_group_payloads_table_id() -> u32 {
+    DEFAULT_KAFKA_GROUP_PAYLOADS_TABLE_ID
+}
+fn default_kafka_group_payloads_buckets() -> u32 {
+    DEFAULT_KAFKA_GROUP_PAYLOADS_BUCKETS
 }
 
 impl Default for BrokerPolicy {
@@ -84,6 +116,11 @@ impl Default for BrokerPolicy {
             broker_ttl_ms: 10_000,
             atg_generalize_thresholds: vec![100, 10],
             max_clock_error_ms: 250,
+            mqtt_routes_table_id: DEFAULT_MQTT_ROUTES_TABLE_ID,
+            mqtt_routes_buckets: DEFAULT_MQTT_ROUTES_BUCKETS,
+            kafka_group_payloads_table_id: DEFAULT_KAFKA_GROUP_PAYLOADS_TABLE_ID,
+            kafka_group_payloads_buckets: DEFAULT_KAFKA_GROUP_PAYLOADS_BUCKETS,
+            offload_dev_rf: 0,
         }
     }
 }
@@ -95,6 +132,7 @@ pub struct BrokerPolicyResult {
     pub now_ms: u64,
     pub membership_epoch: u64,
     pub kafka_epoch: u64,
+    pub ever_served_mqtt: bool,
 }
 
 /// Scoped pagination cursor bound to cluster, operation scope, read version, and last key.
@@ -194,9 +232,12 @@ pub enum BrokerQuery {
         requested: Option<Vec<OffsetFetchRequestTopic>>,
         cursor: Option<BrokerCursor>,
     },
-    ReadRoutes {
-        peer: Peer,
+    ListPendingRouteCleanups {
         cursor: Option<BrokerCursor>,
+    },
+    ListRetiredGroupUploads {
+        cursor: Option<BrokerCursor>,
+        limit: u32,
     },
     ReadBlobChunk(ReadBlobChunkRequest),
 }
@@ -230,7 +271,8 @@ impl BrokerQuery {
             | Self::FetchOffsets {
                 requested: None, ..
             }
-            | Self::ReadRoutes { .. }
+            | Self::ListPendingRouteCleanups { .. }
+            | Self::ListRetiredGroupUploads { .. }
             | Self::ReadBlobChunk(_) => PmAdmissionClass::Bulk,
         }
     }
@@ -340,12 +382,26 @@ pub enum BrokerMutation {
         kafka_epoch: u64,
         expected_claim_epoch: Option<u64>,
     },
+    BeginGroupUpload {
+        token: CoordinatorToken,
+        base_version: u64,
+        persist_seq: u64,
+        upload_id: Uuid,
+    },
+    AbortGroupUpload {
+        token: CoordinatorToken,
+        upload_id: Uuid,
+    },
     PutGroupSnapshot {
         token: CoordinatorToken,
         base_version: u64,
+        persist_seq: u64,
         state_version: u64,
         header: GroupHeader,
-        members: Vec<GroupMemberRecord>,
+        members: Vec<GroupMemberDescriptor>,
+    },
+    AckGroupUploadRetired {
+        upload_id: Uuid,
     },
     CommitOffsets {
         token: CoordinatorToken,
@@ -358,15 +414,10 @@ pub enum BrokerMutation {
     },
     ReserveProducerBlock,
 
-    // ── MQTT route checkpoints ───────────────────────────────────────────
-    ApplyRouteDelta {
-        base_route_version: u64,
-        ordinary: Vec<OrdinaryRouteChange>,
-        shared: Vec<SharedRouteChange>,
-    },
-    DropRoutes {
-        dead_peer: Peer,
-        cursor: Option<BrokerCursor>,
+    // ── MQTT route cleanup acknowledgement ───────────────────────────────
+    RecordRoutesCleared {
+        target: Peer,
+        died_at_ms: u64,
     },
 
     // ── Bounded version staging ──────────────────────────────────────────
@@ -386,7 +437,6 @@ impl BrokerMutation {
 
             Self::CollectDeaths { .. }
             | Self::PurgeTopicPage { .. }
-            | Self::DropRoutes { .. }
             | Self::BeginVersion(_)
             | Self::PutPart(_)
             | Self::CommitVersion(_)
@@ -406,10 +456,13 @@ impl BrokerMutation {
             | Self::BeginAtgStream { .. }
             | Self::PublishAtgStream { .. }
             | Self::AcquireGroup { .. }
+            | Self::BeginGroupUpload { .. }
+            | Self::AbortGroupUpload { .. }
             | Self::PutGroupSnapshot { .. }
+            | Self::AckGroupUploadRetired { .. }
             | Self::CommitOffsets { .. }
             | Self::ReserveProducerBlock
-            | Self::ApplyRouteDelta { .. } => PmAdmissionClass::Ordinary,
+            | Self::RecordRoutesCleared { .. } => PmAdmissionClass::Ordinary,
         }
     }
 }
@@ -457,9 +510,8 @@ pub enum BrokerResult {
     CommitOffsets(CommitOffsetsResult),
     FetchOffsets(FetchOffsetsPage),
     ProducerBlock(ProducerBlockResult),
-    ApplyRouteDelta(ApplyRouteDeltaResult),
-    ReadRoutes(ReadRoutesPage),
-    DropRoutes(DropRoutesResult),
+    PendingRouteCleanups(PendingRouteCleanupsPage),
+    RetiredGroupUploads(RetiredGroupUploadsPage),
     BeginVersion(BeginVersionResult),
     PutPart(PutPartResult),
     CommitVersion(CommitVersionResult),
@@ -474,6 +526,15 @@ pub enum BrokerError {
     NotCoordinator,
     Conflict {
         current_version: u64,
+    },
+    GroupVersionConflict {
+        current_group_version: u64,
+    },
+    PersistSeqConflict {
+        highest_persist_seq: u64,
+    },
+    UploadSuperseded {
+        upload_id: Uuid,
     },
     StaleCursor,
     Exists,

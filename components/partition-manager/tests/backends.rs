@@ -859,6 +859,7 @@ async fn mysql_and_raft_topics_bindings_and_atg_parity() {
         broker_ttl_ms: 10_000,
         atg_generalize_thresholds: vec![2, 0],
         max_clock_error_ms: 250,
+        ..BrokerMetadataConfig::default()
     };
 
     // 1. MySQL backend (3 nodes).
@@ -984,4 +985,11 @@ async fn mysql_and_raft_mqtt_routes_parity() {
         mysql_summary, raft_summary,
         "MySQL and OpenRaft backends must produce identical MQTT route checkpoint outcomes"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raft_lifecycle_listener_survives_general_ingress_saturation() {
+    let dir = tempfile::tempdir().unwrap();
+    let raft_nodes = start_three_raft_nodes("sat-c1", dir.path()).await;
+    broker::exercise_lifecycle_listener_isolation_under_general_saturation(raft_nodes).await;
 }

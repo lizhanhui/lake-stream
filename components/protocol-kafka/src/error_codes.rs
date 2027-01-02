@@ -70,6 +70,7 @@ pub fn broker_error_to_kafka_code(err: &BrokerError) -> i16 {
         BrokerError::FetchMetadataTimeout { .. } => REQUEST_TIMED_OUT,
         BrokerError::NotCoordinator { .. } => NOT_COORDINATOR,
         BrokerError::CoordinatorLoadInProgress { .. } => 14,
+        BrokerError::RouteAdmissionClosed { .. } => NOT_LEADER_OR_FOLLOWER,
         BrokerError::GroupError { code, .. } => *code,
         BrokerError::Storage { source, .. } => match source {
             StorageError::UnknownStream { .. } => UNKNOWN_TOPIC_OR_PARTITION,

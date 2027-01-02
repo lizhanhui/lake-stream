@@ -83,6 +83,7 @@ default_replication_factor = 3
 default_storage_class = 2
 [partition]
 manager_addrs = {pm:?}
+lifecycle_manager_addrs = {pm_lifecycle:?}
 port = {ps}
 rpc_key_env = "TEST_PS_KEY"
 timeout_ms = 5000
@@ -117,6 +118,7 @@ actions = ["CreateQueue", "GetQueueUrl", "GetQueueAttributes", "SetQueueAttribut
             cluster = self.managers.cluster,
             sm = ports.sm.map(|a| a.to_string()),
             pm = self.managers.endpoints,
+            pm_lifecycle = self.managers.lifecycle_endpoints,
             ps = ports.ps[index].port(),
             id = index + 1,
             health = ports.health[index].port(),

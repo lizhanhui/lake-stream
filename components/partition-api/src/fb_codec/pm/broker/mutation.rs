@@ -335,9 +335,47 @@ pub(super) fn encode_mutation<'a>(
             );
             (fb::BrokerMutationBody::MAcquireGroup, t.as_union_value())
         }
+        BrokerMutation::BeginGroupUpload {
+            token,
+            base_version,
+            persist_seq,
+            upload_id,
+        } => {
+            let token = encode_coord_token(fbb, token);
+            let upload_id = encode_uuid(fbb, upload_id);
+            let t = fb::MBeginGroupUpload::create(
+                fbb,
+                &fb::MBeginGroupUploadArgs {
+                    token: Some(token),
+                    base_version: *base_version,
+                    persist_seq: *persist_seq,
+                    upload_id: Some(upload_id),
+                },
+            );
+            (
+                fb::BrokerMutationBody::MBeginGroupUpload,
+                t.as_union_value(),
+            )
+        }
+        BrokerMutation::AbortGroupUpload { token, upload_id } => {
+            let token = encode_coord_token(fbb, token);
+            let upload_id = encode_uuid(fbb, upload_id);
+            let t = fb::MAbortGroupUpload::create(
+                fbb,
+                &fb::MAbortGroupUploadArgs {
+                    token: Some(token),
+                    upload_id: Some(upload_id),
+                },
+            );
+            (
+                fb::BrokerMutationBody::MAbortGroupUpload,
+                t.as_union_value(),
+            )
+        }
         BrokerMutation::PutGroupSnapshot {
             token,
             base_version,
+            persist_seq,
             state_version,
             header,
             members,
@@ -354,6 +392,7 @@ pub(super) fn encode_mutation<'a>(
                 &fb::MPutGroupSnapshotArgs {
                     token: Some(token),
                     base_version: *base_version,
+                    persist_seq: *persist_seq,
                     state_version: *state_version,
                     header: Some(header),
                     members: Some(members),
@@ -361,6 +400,19 @@ pub(super) fn encode_mutation<'a>(
             );
             (
                 fb::BrokerMutationBody::MPutGroupSnapshot,
+                t.as_union_value(),
+            )
+        }
+        BrokerMutation::AckGroupUploadRetired { upload_id } => {
+            let upload_id = encode_uuid(fbb, upload_id);
+            let t = fb::MAckGroupUploadRetired::create(
+                fbb,
+                &fb::MAckGroupUploadRetiredArgs {
+                    upload_id: Some(upload_id),
+                },
+            );
+            (
+                fb::BrokerMutationBody::MAckGroupUploadRetired,
                 t.as_union_value(),
             )
         }
@@ -402,42 +454,19 @@ pub(super) fn encode_mutation<'a>(
                 t.as_union_value(),
             )
         }
-        BrokerMutation::ApplyRouteDelta {
-            base_route_version,
-            ordinary,
-            shared,
-        } => {
-            let ord_offsets: Vec<_> = ordinary
-                .iter()
-                .map(|o| encode_ordinary_route_change(fbb, o))
-                .collect();
-            let ordinary = fbb.create_vector(&ord_offsets);
-            let shared_offsets: Vec<_> = shared
-                .iter()
-                .map(|s| encode_shared_route_change(fbb, s))
-                .collect();
-            let shared = fbb.create_vector(&shared_offsets);
-            let t = fb::MApplyRouteDelta::create(
+        BrokerMutation::RecordRoutesCleared { target, died_at_ms } => {
+            let target = encode_peer(fbb, *target);
+            let t = fb::MRecordRoutesCleared::create(
                 fbb,
-                &fb::MApplyRouteDeltaArgs {
-                    base_route_version: *base_route_version,
-                    ordinary: Some(ordinary),
-                    shared: Some(shared),
+                &fb::MRecordRoutesClearedArgs {
+                    target: Some(target),
+                    died_at_ms: *died_at_ms,
                 },
             );
-            (fb::BrokerMutationBody::MApplyRouteDelta, t.as_union_value())
-        }
-        BrokerMutation::DropRoutes { dead_peer, cursor } => {
-            let dead_peer = encode_peer(fbb, *dead_peer);
-            let cursor = cursor.as_ref().map(|c| encode_cursor(fbb, c));
-            let t = fb::MDropRoutes::create(
-                fbb,
-                &fb::MDropRoutesArgs {
-                    dead_peer: Some(dead_peer),
-                    cursor,
-                },
-            );
-            (fb::BrokerMutationBody::MDropRoutes, t.as_union_value())
+            (
+                fb::BrokerMutationBody::MRecordRoutesCleared,
+                t.as_union_value(),
+            )
         }
         BrokerMutation::BeginVersion(req) => {
             let req = encode_begin_version(fbb, req);
@@ -677,6 +706,32 @@ pub(super) fn decode_mutation(m: fb::BrokerCallMutate<'_>) -> Result<BrokerMutat
                     .then(|| r.expected_claim_epoch()),
             })
         }
+        fb::BrokerMutationBody::MBeginGroupUpload => {
+            let r = m
+                .op_as_mbegin_group_upload()
+                .ok_or_else(|| invalid("missing MBeginGroupUpload"))?;
+            Ok(BrokerMutation::BeginGroupUpload {
+                token: decode_coord_token(
+                    r.token()
+                        .ok_or_else(|| invalid("missing MBeginGroupUpload.token"))?,
+                )?,
+                base_version: r.base_version(),
+                persist_seq: r.persist_seq(),
+                upload_id: decode_uuid(r.upload_id())?,
+            })
+        }
+        fb::BrokerMutationBody::MAbortGroupUpload => {
+            let r = m
+                .op_as_mabort_group_upload()
+                .ok_or_else(|| invalid("missing MAbortGroupUpload"))?;
+            Ok(BrokerMutation::AbortGroupUpload {
+                token: decode_coord_token(
+                    r.token()
+                        .ok_or_else(|| invalid("missing MAbortGroupUpload.token"))?,
+                )?,
+                upload_id: decode_uuid(r.upload_id())?,
+            })
+        }
         fb::BrokerMutationBody::MPutGroupSnapshot => {
             let r = m
                 .op_as_mput_group_snapshot()
@@ -693,12 +748,21 @@ pub(super) fn decode_mutation(m: fb::BrokerCallMutate<'_>) -> Result<BrokerMutat
                         .ok_or_else(|| invalid("missing MPutGroupSnapshot.token"))?,
                 )?,
                 base_version: r.base_version(),
+                persist_seq: r.persist_seq(),
                 state_version: r.state_version(),
                 header: decode_group_header(
                     r.header()
                         .ok_or_else(|| invalid("missing MPutGroupSnapshot.header"))?,
                 )?,
                 members,
+            })
+        }
+        fb::BrokerMutationBody::MAckGroupUploadRetired => {
+            let r = m
+                .op_as_mack_group_upload_retired()
+                .ok_or_else(|| invalid("missing MAckGroupUploadRetired"))?;
+            Ok(BrokerMutation::AckGroupUploadRetired {
+                upload_id: decode_uuid(r.upload_id())?,
             })
         }
         fb::BrokerMutationBody::MCommitOffsets => {
@@ -725,38 +789,16 @@ pub(super) fn decode_mutation(m: fb::BrokerCallMutate<'_>) -> Result<BrokerMutat
             })
         }
         fb::BrokerMutationBody::MReserveProducerBlock => Ok(BrokerMutation::ReserveProducerBlock),
-        fb::BrokerMutationBody::MApplyRouteDelta => {
+        fb::BrokerMutationBody::MRecordRoutesCleared => {
             let r = m
-                .op_as_mapply_route_delta()
-                .ok_or_else(|| invalid("missing MApplyRouteDelta"))?;
-            let mut ordinary = Vec::new();
-            if let Some(vec) = r.ordinary() {
-                for item in vec.iter() {
-                    ordinary.push(decode_ordinary_route_change(item)?);
-                }
-            }
-            let mut shared = Vec::new();
-            if let Some(vec) = r.shared() {
-                for item in vec.iter() {
-                    shared.push(decode_shared_route_change(item)?);
-                }
-            }
-            Ok(BrokerMutation::ApplyRouteDelta {
-                base_route_version: r.base_route_version(),
-                ordinary,
-                shared,
-            })
-        }
-        fb::BrokerMutationBody::MDropRoutes => {
-            let r = m
-                .op_as_mdrop_routes()
-                .ok_or_else(|| invalid("missing MDropRoutes"))?;
-            Ok(BrokerMutation::DropRoutes {
-                dead_peer: decode_peer(
-                    r.dead_peer()
-                        .ok_or_else(|| invalid("missing MDropRoutes.dead_peer"))?,
+                .op_as_mrecord_routes_cleared()
+                .ok_or_else(|| invalid("missing MRecordRoutesCleared"))?;
+            Ok(BrokerMutation::RecordRoutesCleared {
+                target: decode_peer(
+                    r.target()
+                        .ok_or_else(|| invalid("missing MRecordRoutesCleared.target"))?,
                 ),
-                cursor: r.cursor().map(decode_cursor),
+                died_at_ms: r.died_at_ms(),
             })
         }
         fb::BrokerMutationBody::MBeginVersion => {

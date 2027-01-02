@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use broker_core::config::BrokerConfig;
 use bytes::{BufMut, Bytes, BytesMut};
-use common::config::ExtentNodeConfig;
+use common::config::{
+    ExtentNodeConfig, FailoverConfig, ObjectStorageConfig, PartitionRangeConfig,
+    PartitionTableConfig, PartitionWalClass,
+};
 use common::types::StorageClass;
 use extent_node::ExtentNode;
 use kafka_protocol::indexmap::IndexMap;
@@ -15,6 +18,7 @@ use kafka_protocol::records::{
     TimestampType as KafkaTimestampType,
 };
 use protocol_kafka::KafkaServer;
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -26,14 +30,52 @@ pub(crate) struct TestCluster {
     pub(crate) ens: Vec<ExtentNode>,
     pub(crate) brokers: Vec<Option<KafkaServer>>,
     pub(crate) sm_addr: String,
+    pub(crate) tmp_dir: TempDir,
 }
 
 impl TestCluster {
     pub(crate) async fn start(num_brokers: usize, cache_extents: u16) -> Self {
         support::init_logging("warn");
+        let tmp_dir = TempDir::new().expect("create kafka test tmp dir");
+        let extents_dir = tmp_dir.path().join("extents");
+        let payloads_dir = tmp_dir.path().join("kafka-group-payloads");
+        std::fs::create_dir_all(&extents_dir).unwrap();
+        std::fs::create_dir_all(&payloads_dir).unwrap();
+        let extents_url = url::Url::from_directory_path(&extents_dir)
+            .unwrap()
+            .to_string();
+
         let sm = support::DisposableSm::start().await;
         let sm_addr = sm.addr().to_string();
-        let pm = support::DisposablePm::start("lake-stream-cluster").await;
+        let managed_tables = vec![PartitionTableConfig {
+            id: 3,
+            base_url: url::Url::from_directory_path(&payloads_dir)
+                .unwrap()
+                .to_string(),
+            storage_class: PartitionWalClass::JournalS3,
+            replication_factor: 2,
+            ranges: vec![PartitionRangeConfig {
+                id: 300,
+                lower: None,
+                upper: None,
+            }],
+        }];
+        let failover = FailoverConfig {
+            enabled: true,
+            reconcile_interval_ms: 100,
+            heartbeat_timeout_ms: 1_500,
+            grant_expiry_wait_ms: 5_500,
+            ..Default::default()
+        };
+        let pm = support::DisposablePm::start_with_offload(
+            "lake-stream-cluster",
+            failover,
+            managed_tables,
+            10_000,
+            &[1000, 100],
+            2,
+        )
+        .await;
 
         let mut ens = Vec::new();
         for idx in 1..=2 {
@@ -44,6 +86,21 @@ impl TestCluster {
                 metrics_port: 0,
                 stream_manager_addrs: vec![sm_addr.clone()],
                 heartbeat_interval_ms: 500,
+                replication_timeout_ms: 3_000,
+                flush_interval_secs: 600,
+                object_storage: ObjectStorageConfig {
+                    object_store_url: extents_url.clone(),
+                    s3_namespace: "kafka-test".into(),
+                    ..Default::default()
+                },
+                journal_path: tmp_dir
+                    .path()
+                    .join(format!("journal-{idx}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                journal_size_bytes: 32 * 1024 * 1024,
+                journal_io_depth: 16,
+                journal_direct_io: false,
                 ..Default::default()
             })
             .await;
@@ -78,6 +135,27 @@ impl TestCluster {
             brokers.push(Some(server));
         }
 
+        // Wait for PM automatic placement of Table 3 (`kafka_group_payloads`) and grant activation
+        // whenever at least one broker PS host was started.
+        if num_brokers > 0 {
+            pm.wait_table_routes(3, 1).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let total: usize = brokers
+                        .iter()
+                        .flatten()
+                        .map(|b| b.context().hosted_status().len())
+                        .sum();
+                    if total >= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("brokers did not activate Table 3 kafka_group_payloads grant");
+        }
+
         // Refresh topology across brokers so every broker sees all live peers immediately.
         for b in brokers.iter().flatten() {
             let _ = b.context().registry.refresh_now().await;
@@ -89,6 +167,7 @@ impl TestCluster {
             ens,
             brokers,
             sm_addr,
+            tmp_dir,
         }
     }
 
