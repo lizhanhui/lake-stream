@@ -789,6 +789,8 @@ See [docs/plan/stream-timestamp.md](plan/stream-timestamp.md) for the complete t
 
 Run `broker --config conf/broker.toml`. The binary binds the enabled listeners and gives each adapter the same `Arc<BrokerContext>`. Kafka and MQTT keep their existing port switches; an optional `[sqs]` section enables the HTTPS listener. Platform metadata and membership live in the broker metadata database, while Partition KV stores MQTT and SQS state.
 
+**Proposed change:** [Broker metadata through Partition Manager](plan/broker-metadata.md) describes moving broker metadata and membership behind PM RPCs. The placement catalog stays separate, and MQTT and SQS application state stays in Partition KV. The diagram below shows the current implementation.
+
 Brokers without a bound Kafka listener register `kafka_port = 0`. They remain live for mesh and other protocols but are excluded from Kafka discovery, controller and partition leadership, replica lists and group coordination. VIP forwarding uses the same Kafka-only membership rule.
 
 ~~~text
